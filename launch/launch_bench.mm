@@ -381,6 +381,166 @@ const char* workKindName(WorkKind kind) {
     return "?";
 }
 
+// Run one scenario (kind, batchSize) and collect every timed iteration's raw
+// values. On failure the returned MeasurementSamples has usedGpu=false and a
+// non-empty error (no samples). Shared by runBenchmark and
+// runBenchmarkPerIteration so the two stay identical in behavior.
+launch::MeasurementSamples runScenarioSamples(
+    id<MTLCommandQueue> queue,
+    id<MTLComputePipelineState> workPipe,
+    id<MTLComputePipelineState> reducePipe,
+    id<MTLComputePipelineState> emptyPipe,
+    id<MTLDevice> device,
+    const std::string& deviceName,
+    const launch::Config& config,
+    launch::WorkKind kind, int batchSize,
+    NSUInteger tgWidthWork, NSUInteger tgWidthEmpty,
+    id<MTLBuffer> outWord) {
+
+    launch::MeasurementSamples out;
+    out.scenario.kind = kind;
+    out.scenario.batchSize = batchSize;
+    out.deviceName = deviceName;
+    out.elements = (kind == launch::WorkKind::Real) ? config.elements : 0;
+    if (config.elements == 0 && kind == launch::WorkKind::Real) {
+        out.error = "real task has zero elements";
+        return out;
+    }
+
+    const std::size_t elements = (kind == launch::WorkKind::Real) ? config.elements : 1;
+    NSUInteger tgWidth = (kind == launch::WorkKind::Real) ? tgWidthWork : tgWidthEmpty;
+    if (tgWidth == 0) tgWidth = 1;
+    NSUInteger groupCount = (kind == launch::WorkKind::Real)
+        ? static_cast<NSUInteger>((elements + tgWidth - 1) / tgWidth)
+        : 1;
+    if (groupCount == 0) groupCount = 1;
+
+    id<MTLBuffer> outBuf = nil;
+    id<MTLBuffer> sink = nil;
+    if (kind == launch::WorkKind::Real) {
+        outBuf = [device newBufferWithLength:elements * sizeof(float)
+                                            options:MTLResourceStorageModeShared];
+        sink = [device newBufferWithLength:groupCount * sizeof(uint32_t)
+                                            options:MTLResourceStorageModeShared];
+        if (!outBuf || !sink) {
+            out.error = "buffer allocation failed";
+            return out;
+        }
+    }
+
+    // Warmup (untimed): same path, result discarded.
+    for (int i = 0; i < config.warmupIterations; ++i) {
+        if (!warmupBatch(queue, kind, workPipe, reducePipe, emptyPipe,
+                         elements, tgWidth, groupCount,
+                         sink, outWord, batchSize, out.error)) {
+            return out;
+        }
+    }
+
+    int timed = config.timedIterations > 0 ? config.timedIterations : 1;
+    double sumEncode = 0.0, sumGpu = 0.0, sumSpan = 0.0, sumWait = 0.0;
+    std::uint64_t lastChecksum = 0;
+    bool scenarioAnyGpuTime = false;  // any iteration in this scenario got GPU timestamps
+    out.samples.reserve(static_cast<std::size_t>(timed));
+    for (int i = 0; i < timed; ++i) {
+        @autoreleasepool {
+            std::vector<launch::EncodedCommand> cmds;
+            cmds.reserve(static_cast<std::size_t>(batchSize));
+
+            auto tEnc0 = std::chrono::steady_clock::now();
+            bool encodeFailed = false;
+            if (!encodeBatch(queue, kind, workPipe, emptyPipe, elements, tgWidth,
+                             groupCount, sink, batchSize, out.error, cmds)) {
+                encodeFailed = true;
+            }
+            auto tEnc1 = std::chrono::steady_clock::now();
+            if (encodeFailed) {
+                releaseCommands(cmds);
+                return out;
+            }
+
+            // Wait once for the whole batch, timing the wait.
+            auto tWait0 = std::chrono::steady_clock::now();
+            double gpuStart = 0.0, gpuEnd = 0.0;
+            bool anyGpuTime = false;
+            if (!waitBatch(cmds, gpuStart, gpuEnd, anyGpuTime, out.error)) {
+                releaseCommands(cmds);
+                return out;
+            }
+            auto tWait1 = std::chrono::steady_clock::now();
+            double waitS = std::chrono::duration<double>(tWait1 - tWait0).count();
+            sumWait += waitS;
+
+            // Pass B (Real only): reduce the per-group sink into the single
+            // output word, then read it back as the forced-consume checksum.
+            if (kind == launch::WorkKind::Real) {
+                launch::EncodedCommand rc;
+                if (!encodeReduce(queue, reducePipe, groupCount, sink, outWord, rc, out.error)) {
+                    releaseCommands(cmds);
+                    releaseOne(rc);
+                    return out;
+                }
+                id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)rc.enc;
+                id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)rc.cmdBuf;
+                [enc endEncoding];
+                [cmdBuf commit];
+                [cmdBuf waitUntilCompleted];
+                if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
+                    out.error = "reduce failed status " +
+                                std::to_string(static_cast<int>(cmdBuf.status));
+                    releaseCommands(cmds);
+                    releaseOne(rc);
+                    return out;
+                }
+                releaseOne(rc);
+            }
+            releaseCommands(cmds);
+
+            double encodeS = std::chrono::duration<double>(tEnc1 - tEnc0).count();
+            sumEncode += encodeS;
+            double span = 0.0;
+            if (anyGpuTime) {
+                span = gpuEnd - gpuStart;
+                sumGpu += span;
+                sumSpan += span;
+                scenarioAnyGpuTime = true;  // aggregate up from per-iteration
+            }
+
+            std::uint64_t checksum = 0u;
+            if (kind == launch::WorkKind::Real) {
+                const uint32_t* outPtr2 =
+                    static_cast<const uint32_t*>(outWord.contents);
+                checksum = outPtr2 ? outPtr2[0] : 0u;
+                lastChecksum = checksum;
+            } else {
+                lastChecksum = 0u;
+            }
+
+            launch::Sample s;
+            s.cpuEncodeSeconds = encodeS;
+            s.gpuSeconds = span;
+            s.cpuWaitSeconds = waitS;
+            s.result = checksum;
+            out.samples.push_back(s);
+        }
+    }
+
+    double inv = 1.0 / static_cast<double>(timed);
+    out.cpuEncodeSeconds = sumEncode * inv;
+    out.gpuSeconds = sumGpu * inv;
+    out.gpuStartToEndSeconds = sumSpan * inv;
+    out.cpuWaitSeconds = sumWait * inv;
+    out.result = lastChecksum;
+    out.scenario.iterations = timed;
+    out.scenario.usedGpu = true;
+    out.usedGpu = true;
+    // Aggregate per-iteration GPU timestamp availability up to the scenario so
+    // runMeasure can tell whether out.gpuSeconds is trustworthy. If any
+    // iteration lacked timestamps, treat the whole scenario as unvalidated.
+    out.gpuTimestamp = scenarioAnyGpuTime;
+    return out;
+}
+
 std::vector<launch::Measurement> runBenchmark(const launch::Config& config,
                                       std::string& errorOut) {
     std::vector<launch::Measurement> results;
@@ -412,9 +572,7 @@ std::vector<launch::Measurement> runBenchmark(const launch::Config& config,
         if (queue == nil) { errorOut = "command queue alloc failed"; return results; }
 
         std::string deviceName = nsStringToStd(device.name);
-        const std::size_t kFloat = sizeof(float);
 
-        // One sink word per group (capped to 64k groups) plus a single out word.
         NSUInteger tgWidthWork = workPipe.threadExecutionWidth;
         if (tgWidthWork == 0 || tgWidthWork > 1024) tgWidthWork = 256;
         NSUInteger tgWidthEmpty = emptyPipe.threadExecutionWidth;
@@ -423,155 +581,118 @@ std::vector<launch::Measurement> runBenchmark(const launch::Config& config,
                                                         options:MTLResourceStorageModeShared];
         if (!outWord) { errorOut = "out word buffer alloc failed"; return results; }
 
-        // Run one scenario (kind, batchSize). Warmup iterations prime the GPU;
-        // timed iterations each encode+commit `batchSize` pass-A commands, wait
-        // once (timing the wait), then run one reduce (for Real) and read the
-        // checksum. CPU encode time is the steady_clock around encode+commit
-        // only; GPU time is the GPU's own timestamps.
-        auto runScenario = [&](launch::WorkKind kind, int batchSize) {
-            launch::Measurement m;
-            m.scenario.kind = kind;
-            m.scenario.batchSize = batchSize;
-            m.deviceName = deviceName;
-            m.scenario.usedGpu = false;
-            m.elements = (kind == launch::WorkKind::Real) ? config.elements : 0;
-            if (config.elements == 0 && kind == launch::WorkKind::Real) {
-                m.error = "real task has zero elements";
-                results.push_back(std::move(m));
-                return;
-            }
-
-            const std::size_t elements = (kind == launch::WorkKind::Real) ? config.elements : 1;
-            NSUInteger tgWidth = (kind == launch::WorkKind::Real) ? tgWidthWork : tgWidthEmpty;
-            if (tgWidth == 0) tgWidth = 1;
-            // Real: groups sized so each thread writes one element.
-            NSUInteger groupCount = (kind == launch::WorkKind::Real)
-                ? static_cast<NSUInteger>((elements + tgWidth - 1) / tgWidth)
-                : 1;
-            if (groupCount == 0) groupCount = 1;
-
-            id<MTLBuffer> outBuf = nil;
-            id<MTLBuffer> sink = nil;
-            if (kind == launch::WorkKind::Real) {
-                outBuf = [device newBufferWithLength:elements * kFloat
-                                                options:MTLResourceStorageModeShared];
-                sink = [device newBufferWithLength:groupCount * sizeof(uint32_t)
-                                                options:MTLResourceStorageModeShared];
-                if (!outBuf || !sink) {
-                    m.error = "buffer allocation failed";
-                    results.push_back(std::move(m));
-                    return;
-                }
-            }
-
-            // Warmup (untimed): same path, result discarded.
-            for (int i = 0; i < config.warmupIterations; ++i) {
-                if (!warmupBatch(queue, kind, workPipe, reducePipe, emptyPipe,
-                                 elements, tgWidth, groupCount,
-                                 sink, outWord, batchSize, m.error)) {
-                    results.push_back(std::move(m));
-                    return;
-                }
-            }
-
-            // Timed iterations.
-            int timed = config.timedIterations > 0 ? config.timedIterations : 1;
-            double sumEncode = 0.0, sumGpu = 0.0, sumSpan = 0.0, sumWait = 0.0;
-            std::uint64_t lastChecksum = 0;
-            for (int i = 0; i < timed; ++i) {
-                @autoreleasepool {
-                    std::vector<launch::EncodedCommand> cmds;
-                    cmds.reserve(static_cast<std::size_t>(batchSize));
-
-                    auto tEnc0 = std::chrono::steady_clock::now();
-                    bool encodeFailed = false;
-                    if (!encodeBatch(queue, kind, workPipe, emptyPipe, elements, tgWidth,
-                                     groupCount, sink, batchSize, m.error, cmds)) {
-                        encodeFailed = true;
-                    }
-                    auto tEnc1 = std::chrono::steady_clock::now();
-                    if (encodeFailed) {
-                        releaseCommands(cmds);
-                        results.push_back(std::move(m));
-                        return;
-                    }
-
-                    // Wait once for the whole batch, timing the wait.
-                    auto tWait0 = std::chrono::steady_clock::now();
-                    double gpuStart = 0.0, gpuEnd = 0.0;
-                    bool anyGpuTime = false;
-                    if (!waitBatch(cmds, gpuStart, gpuEnd, anyGpuTime, m.error)) {
-                        releaseCommands(cmds);
-                        results.push_back(std::move(m));
-                        return;
-                    }
-                    auto tWait1 = std::chrono::steady_clock::now();
-                    sumWait += std::chrono::duration<double>(tWait1 - tWait0).count();
-
-                    // Pass B (Real only): reduce the per-group sink into the
-                    // single output word, then read it back as the forced-
-                    // consume checksum.
-                    if (kind == launch::WorkKind::Real) {
-                        launch::EncodedCommand rc;
-                        if (!encodeReduce(queue, reducePipe, groupCount, sink, outWord, rc, m.error)) {
-                            releaseCommands(cmds);
-                            releaseOne(rc);
-                            results.push_back(std::move(m));
-                            return;
-                        }
-                        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)rc.enc;
-                        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)rc.cmdBuf;
-                        [enc endEncoding];
-                        [cmdBuf commit];
-                        [cmdBuf waitUntilCompleted];
-                        if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
-                            m.error = "reduce failed status " +
-                                      std::to_string(static_cast<int>(cmdBuf.status));
-                            releaseCommands(cmds);
-                            releaseOne(rc);
-                            results.push_back(std::move(m));
-                            return;
-                        }
-                        releaseOne(rc);
-                    }
-                    releaseCommands(cmds);
-
-                    sumEncode += std::chrono::duration<double>(tEnc1 - tEnc0).count();
-                    if (anyGpuTime) {
-                        double span = gpuEnd - gpuStart;
-                        sumGpu += span;
-                        sumSpan += span;
-                    }
-
-                    if (kind == launch::WorkKind::Real) {
-                        const uint32_t* outPtr2 =
-                            static_cast<const uint32_t*>(outWord.contents);
-                        lastChecksum = outPtr2 ? outPtr2[0] : 0u;
-                    } else {
-                        lastChecksum = 0u;
-                    }
-                }
-            }
-
-            double inv = 1.0 / static_cast<double>(timed);
-            m.cpuEncodeSeconds = sumEncode * inv;
-            m.gpuSeconds = sumGpu * inv;
-            m.gpuStartToEndSeconds = sumSpan * inv;
-            m.cpuWaitSeconds = sumWait * inv;
-            m.result = lastChecksum;
-            m.scenario.iterations = timed;
-            m.scenario.usedGpu = true;
-            results.push_back(std::move(m));
-        };
-
         // Real scenarios: one per batch size (given order).
         for (int bs : config.batchSizes) {
             if (bs < 1) continue;
-            runScenario(launch::WorkKind::Real, bs);
+            launch::MeasurementSamples s = runScenarioSamples(
+                queue, workPipe, reducePipe, emptyPipe, device, deviceName,
+                config, launch::WorkKind::Real, bs, tgWidthWork, tgWidthEmpty, outWord);
+            if (!s.usedGpu) {
+                // Carry the error up; keep the failed scenario in the output.
+                launch::Measurement m;
+                m.scenario = s.scenario;
+                m.scenario.usedGpu = false;
+                m.deviceName = s.deviceName;
+                m.elements = s.elements;
+                m.error = s.error;
+                results.push_back(std::move(m));
+                continue;
+            }
+            launch::Measurement m;
+            m.scenario = s.scenario;
+            m.scenario.usedGpu = true;
+            m.usedGpu = true;
+            m.deviceName = s.deviceName;
+            m.elements = s.elements;
+            m.cpuEncodeSeconds = s.cpuEncodeSeconds;
+            m.gpuSeconds = s.gpuSeconds;
+            m.gpuStartToEndSeconds = s.gpuStartToEndSeconds;
+            m.cpuWaitSeconds = s.cpuWaitSeconds;
+            m.result = s.result;
+            results.push_back(std::move(m));
         }
         // Empty control scenario.
         if (config.includeEmpty) {
-            runScenario(launch::WorkKind::Empty, 1);
+            launch::MeasurementSamples s = runScenarioSamples(
+                queue, workPipe, reducePipe, emptyPipe, device, deviceName,
+                config, launch::WorkKind::Empty, 1, tgWidthWork, tgWidthEmpty, outWord);
+            if (!s.usedGpu) {
+                launch::Measurement m;
+                m.scenario = s.scenario;
+                m.scenario.usedGpu = false;
+                m.deviceName = s.deviceName;
+                m.elements = s.elements;
+                m.error = s.error;
+                results.push_back(std::move(m));
+            } else {
+            launch::Measurement m;
+            m.scenario = s.scenario;
+            m.scenario.usedGpu = true;
+            m.usedGpu = true;
+            m.deviceName = s.deviceName;
+            m.elements = s.elements;
+            m.cpuEncodeSeconds = s.cpuEncodeSeconds;
+            m.gpuSeconds = s.gpuSeconds;
+            m.gpuStartToEndSeconds = s.gpuStartToEndSeconds;
+            m.cpuWaitSeconds = s.cpuWaitSeconds;
+            m.result = s.result;
+            results.push_back(std::move(m));
+            }
+        }
+    }
+
+    return results;
+}
+
+std::vector<launch::MeasurementSamples> runBenchmarkPerIteration(
+    const launch::Config& config, std::string& errorOut) {
+    std::vector<launch::MeasurementSamples> results;
+
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device == nil) {
+            errorOut = "MTLCreateSystemDefaultDevice returned nil — no Metal GPU";
+            return results;
+        }
+
+        launch::Kernels kernels;
+        std::string compileErr;
+        if (!compileKernels(device, kernels, compileErr)) {
+            errorOut = compileErr;
+            return results;
+        }
+
+        id<MTLComputePipelineState> workPipe, reducePipe, emptyPipe;
+        std::string pipeErr;
+        if (!makePipeline(device, kernels.workFn, workPipe, pipeErr) ||
+            !makePipeline(device, kernels.reduceFn, reducePipe, pipeErr) ||
+            !makePipeline(device, kernels.emptyFn, emptyPipe, pipeErr)) {
+            errorOut = pipeErr;
+            return results;
+        }
+
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (queue == nil) { errorOut = "command queue alloc failed"; return results; }
+
+        std::string deviceName = nsStringToStd(device.name);
+        NSUInteger tgWidthWork = workPipe.threadExecutionWidth;
+        if (tgWidthWork == 0 || tgWidthWork > 1024) tgWidthWork = 256;
+        NSUInteger tgWidthEmpty = emptyPipe.threadExecutionWidth;
+        if (tgWidthEmpty == 0) tgWidthEmpty = 1;
+        id<MTLBuffer> outWord = [device newBufferWithLength:sizeof(uint32_t)
+                                                        options:MTLResourceStorageModeShared];
+        if (!outWord) { errorOut = "out word buffer alloc failed"; return results; }
+
+        for (int bs : config.batchSizes) {
+            if (bs < 1) continue;
+            results.push_back(runScenarioSamples(
+                queue, workPipe, reducePipe, emptyPipe, device, deviceName,
+                config, launch::WorkKind::Real, bs, tgWidthWork, tgWidthEmpty, outWord));
+        }
+        if (config.includeEmpty) {
+            results.push_back(runScenarioSamples(
+                queue, workPipe, reducePipe, emptyPipe, device, deviceName,
+                config, launch::WorkKind::Empty, 1, tgWidthWork, tgWidthEmpty, outWord));
         }
     }
 

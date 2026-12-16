@@ -63,6 +63,41 @@ struct Measurement {
     std::string error;             // non-empty on failure
 };
 
+// One timed iteration of a scenario: the raw per-iteration measurements. The
+// measurement side (verification.md V3) computes mean/P50/P99 from these; the
+// tool only emits the raw values, keeping it minimal.
+struct Sample {
+    double cpuEncodeSeconds = 0.0;     // CPU time to encode+commit this iteration
+    double gpuSeconds = 0.0;           // GPU execution time (GPU event timestamps);
+                                       // 0 when the GPU timestamps were not
+                                       // populated for this iteration
+    double cpuWaitSeconds = 0.0;       // CPU time blocked in waitUntilCompleted
+    std::uint64_t result = 0;          // forced-consume checksum
+};
+
+// Per-iteration scenario: a scenario description plus every timed sample. The
+// scenario-level mean fields on Measurement are filled from these samples so a
+// caller can use either the raw or the aggregated view.
+struct MeasurementSamples {
+    Scenario scenario;
+    bool usedGpu = false;
+    // False when the GPU event timestamps (GPUStartTime/GPUEndTime) were not
+    // populated for this scenario's command buffers — the per-iteration
+    // gpuSeconds values are then 0 and the GPU timing is NOT trustworthy. The
+    // CPU-side measurements (encode/wait) are still valid.
+    bool gpuTimestamp = false;
+    std::vector<Sample> samples;  // one per timed iteration
+    // Means over samples (0 when there are no samples). Filled for convenience.
+    double cpuEncodeSeconds = 0.0;
+    double gpuSeconds = 0.0;
+    double gpuStartToEndSeconds = 0.0;
+    double cpuWaitSeconds = 0.0;
+    std::uint64_t result = 0;
+    std::size_t elements = 0;
+    std::string deviceName;
+    std::string error;
+};
+
 // Configuration for a benchmark run.
 struct Config {
     std::size_t elements = 0;              // elements the real task processes
@@ -81,6 +116,14 @@ struct Config {
 // (in the given batchSizes order), then the Empty scenario (when included).
 std::vector<Measurement> runBenchmark(const Config& config,
                                       std::string& errorOut);
+
+// Same run as runBenchmark but keeps every timed iteration's raw values
+// (per-iteration cpuEncodeSeconds/gpuSeconds/cpuWaitSeconds/checksum) so the
+// measurement side can compute its own statistics (>=30 iterations, P50/P99).
+// Same ordering and contract as runBenchmark; the mean fields on each
+// MeasurementSamples are the arithmetic mean of that scenario's samples.
+std::vector<MeasurementSamples> runBenchmarkPerIteration(const Config& config,
+                                                        std::string& errorOut);
 
 // Human-readable names.
 const char* workKindName(WorkKind kind);
