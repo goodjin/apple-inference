@@ -50,10 +50,19 @@ python3 -m cases.generate --out cases/data --tokenizer fallback --allow-fallback
 
 ## 测试
 
+直接用 pytest 跑：
+
 ```
 python3 -m pytest tests/test_limits/test_cases_corpus.py -q
 ```
 
-覆盖 C01 专属验收：重复生成一致性、每类样例非空、token ID 均在词表范围内
+该 pytest 套件也已注册进 ctest（CMakeLists 里 `add_test(NAME c01_corpus_pytest …)`，
+用 `find_program` 定位 Python 与 pytest，缺失时该 ctest 项标记为 skipped 而不阻断配置）。所以也可以用 ctest 一并跑：
+
+```
+ctest --test-dir <build> -R c01_corpus_pytest --output-on-failure
+```
+
+覆盖 C01 专属验收：重复生成一致性（含跨进程）、每类样例非空、token ID 均在词表范围内
 （0 ≤ id < 248320）、指纹清单与样例一一对应、分词方法为引擎真实 tokenizer、
-ctest/pytest 可发现且失败可传递（非零退出）。
+失败可传递（用篡改越界 token 的临时语料跑该套件，进程退出码非 0）。

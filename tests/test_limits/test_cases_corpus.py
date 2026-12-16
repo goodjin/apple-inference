@@ -10,15 +10,20 @@ Card C01 (docs/engine/tasks/C.md) requires a new ``cases/`` module that:
   - records stable SHA-256 fingerprints of content and token sequence;
   - ships a fingerprint manifest that maps 1:1 to the samples;
   - token IDs all lie within the model vocab size (248320, from B02 evidence);
-  - is discoverable by ctest and a failure propagates a non-zero exit.
+  - is wired into ctest and a failure propagates a non-zero exit.
 
 These tests read the committed data under ``cases/data`` (so they run without
 llama.cpp installed), and additionally exercise the generator + tokenizer live
 when the toolchain is present. The dedicated tests below are marked and
 guarded so a missing tokenizer is reported as a skip, never a silent pass.
 
-Run with the repo's Python test runner:
+This pytest suite is registered with ctest in CMakeLists.txt as the
+``c01_corpus_pytest`` test (located via find_program for Python and pytest; if
+either is missing that ctest entry is marked skipped rather than failing
+configuration). It can be run either directly:
     python -m pytest tests/test_limits/test_cases_corpus.py -q
+or through ctest alongside the C++ suites:
+    ctest --test-dir <build> -R c01_corpus_pytest --output-on-failure
 """
 from __future__ import annotations
 
@@ -52,7 +57,10 @@ from cases.tokenizer import (  # noqa: E402
 )
 
 _CASES_DIR = _REPO_ROOT / "cases"
-_DATA_DIR = _CASES_DIR / "data"
+# The data directory can be overridden with C01_DATA_DIR so the failure-
+# propagation test can point the suite at a tampered temp corpus. The default
+# is the committed cases/data directory.
+_DATA_DIR = Path(os.environ.get("C01_DATA_DIR", str(_CASES_DIR / "data")))
 _CASES_JSONL = _DATA_DIR / "cases.jsonl"
 _MANIFEST = _DATA_DIR / "manifest.json"
 
@@ -340,16 +348,56 @@ class TestCtestDiscoverability:
         )
         assert "passed" in proc.stdout.lower()
 
-    def test_failure_propagates_nonzero_exit(self):
-        """The range check must actually catch an out-of-vocab id (non-zero /
-        assertion), proving the suite fails loudly rather than passing vacuously.
+    def test_failure_propagates_nonzero_exit(self, tmp_path):
+        """A corrupted corpus must make the suite FAIL (non-zero exit), not pass.
 
-        A token id equal to the vocab size is one past the last valid id; the
-        same predicate the real range test uses must reject it.
+        This is the real failure-propagation test: we copy the committed corpus
+        to a temp dir, tamper one sample's token id to an out-of-vocab value,
+        point the suite at it via C01_DATA_DIR, and run the test file as a
+        subprocess. The run must exit non-zero (the range check fires), proving
+        a bad corpus is caught loudly rather than passing vacuously. The temp
+        dir is cleaned by pytest's tmp_path fixture.
         """
-        bad = N_VOCAB_EXPECTED  # one past the last valid id [0, vocab)
-        caught = not (0 <= bad < N_VOCAB_EXPECTED)
-        assert caught, "range check failed to catch an out-of-vocab token id"
+        import shutil
+
+        src = _DATA_DIR
+        bad_dir = tmp_path / "data"
+        shutil.copytree(src, bad_dir)
+
+        # Tamper: set the first sample's first token id to an out-of-vocab value.
+        cases_path = bad_dir / "cases.jsonl"
+        lines = [ln for ln in cases_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        first = json.loads(lines[0])
+        original_id = first["token_ids"][0]
+        first["token_ids"][0] = N_VOCAB_EXPECTED  # one past the last valid id
+        first["n_tokens"] = len(first["token_ids"])
+        # Recompute the token fingerprint so the ONLY defect is the out-of-vocab
+        # id (the fingerprint test would also catch it, but the range check is
+        # the contract under test here).
+        first["fingerprint_tokens"] = sha256_ids(first["token_ids"])
+        lines[0] = json.dumps(first, ensure_ascii=False, sort_keys=True)
+        cases_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        env = dict(os.environ)
+        env["C01_DATA_DIR"] = str(bad_dir)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        this_file = Path(__file__).resolve()
+        # Run only the range test against the tampered corpus; it must fail.
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest",
+             f"{this_file}::TestTokenRange::test_token_ids_within_vocab",
+             "-q", "--no-header", "-p", "no:cacheprovider"],
+            capture_output=True, text=True,
+            cwd=str(_REPO_ROOT), env=env,
+        )
+        assert proc.returncode != 0, (
+            "suite passed on a corpus with an out-of-vocab token id -- "
+            "failure did not propagate:\n" + proc.stdout[-2000:]
+        )
+        assert "failed" in proc.stdout.lower() or "error" in proc.stdout.lower()
+        # Sanity: the original (un tampered) id really was in range, so the
+        # test above failed because of our tampering, not an unrelated break.
+        assert 0 <= original_id < N_VOCAB_EXPECTED
 
 
 # ---------------------------------------------------------------------------

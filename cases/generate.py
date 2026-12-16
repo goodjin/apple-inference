@@ -34,15 +34,10 @@ from .tokenizer import (
     N_VOCAB_EXPECTED,
     TokenizerError,
     llama_available,
+    sha256_ids,
     tokenize_texts,
     tokenize_texts_fallback,
 )
-
-
-def _sha256_ids(ids: List[int]) -> str:
-    import hashlib
-    payload = ",".join(str(int(i)) for i in ids).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -130,7 +125,7 @@ def main(argv: List[str] | None = None) -> int:
         for c, ids in zip(cases, ids_list):
             c.token_ids = list(ids)
             c.n_tokens = len(ids)
-            c.fingerprint_tokens = _sha256_ids(ids)
+            c.fingerprint_tokens = sha256_ids(ids)
 
     # --- Write cases.jsonl ---------------------------------------------------
     cases_path = out_dir / "cases.jsonl"

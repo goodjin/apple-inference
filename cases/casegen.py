@@ -22,6 +22,7 @@ test run without llama.cpp installed.
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 from dataclasses import dataclass, field
 from enum import Enum
@@ -200,20 +201,11 @@ def _gen_json(rng: random.Random) -> str:
             obj[k] = f"2026-{rng.randint(1,12):02d}-{rng.randint(1,28):02d}"
         elif k == "note":
             obj[k] = rng.choice(_ZH_CLOSERS)
-    # Compact, deterministic key order (insertion order is deterministic in py3.7+).
-    return "{" + ", ".join(f'"{k}": {_json_value(v)}' for k, v in obj.items()) + "}"
-
-
-def _json_value(v) -> str:
-    if isinstance(v, str):
-        return '"' + v + '"'
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, list):
-        return "[" + ", ".join(_json_value(x) for x in v) + "]"
-    if isinstance(v, dict):
-        return "{" + ", ".join(f'"{k}": {_json_value(x)}' for k, x in v.items()) + "}"
-    return str(v)
+    # Serialize via json.dumps so all string escaping (quotes, backslashes,
+    # control chars, unicode) is handled by the standard library rather than a
+    # hand-rolled quoter. ensure_ascii=False keeps Chinese readable; the
+    # default separators give the same compact ", "/": " layout as before.
+    return json.dumps(obj, ensure_ascii=False, separators=(", ", ": "))
 
 
 _MT_USER_TOPICS = [

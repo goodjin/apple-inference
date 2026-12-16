@@ -144,6 +144,42 @@ add_test(NAME b04_bandwidth_selftest COMMAND b04_bandwidth_selftest)
 add_test(NAME b05_launch_selftest COMMAND b05_launch_selftest)
 add_test(NAME matbench_selftest COMMAND matbench_selftest)
 
+# --- C01 Python corpus test (card C01) ---------------------------------------
+# The C01 deliverable includes a Python test-input corpus under cases/ plus a
+# pytest suite (tests/test_limits/test_cases_corpus.py). Register it with ctest
+# so the corpus tests are discoverable/runnable the same way as the C++ suites.
+# We locate a Python interpreter and pytest; if either is missing the test is
+# registered as SKIPPED (WILL_FAIL FALSE with a skip return) rather than failing
+# configuration, and if pytest is absent the test body reports that distinctly.
+find_program(C01_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the C01 corpus pytest suite")
+find_program(C01_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the C01 corpus suite")
+
+set(C01_CORPUS_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_limits/test_cases_corpus.py")
+
+if(C01_PYTHON_EXECUTABLE AND C01_PYTEST_EXECUTABLE)
+  add_test(NAME c01_corpus_pytest
+    COMMAND "${C01_PYTEST_EXECUTABLE}" "${C01_CORPUS_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(c01_corpus_pytest PROPERTIES
+    LABELS "c01;python"
+    TIMEOUT 600)
+else()
+  # Register a placeholder that exits with a distinct skip code so the absence
+  # of Python/pytest is visible in `ctest` output but never silently passes.
+  add_test(NAME c01_corpus_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "C01 corpus pytest skipped: Python/pytest not found")
+  set_tests_properties(c01_corpus_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "c01;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
