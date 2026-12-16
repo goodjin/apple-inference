@@ -16,25 +16,30 @@ What it records per call
   - ``version``   : the Splash engine version, read from the package's
                     ``release.json`` (the engine's own version stamp), so the
                     recorded version is the engine's, not the server's.
-  - ``device``    : the compute device this run used. Splash on Apple Silicon
-                    runs its Metal backend; recorded honestly as the backend
-                    the server reports (and derived from the flags we pass).
+  - ``device_used`` : the compute device this run used, derived from the
+                    server argv we launch (Splash's ``--binary`` is the Metal
+                    build on Apple Silicon, so compute runs on the Metal GPU).
+                    Derived from the invocation, not read from a log line.
   - ``input_fingerprint`` : SHA-256 of the prompt bytes actually sent, compared
                     against the C01 manifest fingerprint so a changed input is
                     never run silently.
   - ``tokens`` / ``timestamps`` : the generated text fragments and the monotonic
-                    time each was *received by the adapter* from the SSE stream.
+                    time each SSE chunk *arrived at the adapter* over the local
+                    HTTP connection.
 
 Timestamp convention (declared honestly)
 ----------------------------------------
 Splash streams the decoded generation as server-sent events (``text/event-stream``,
-one ``data:`` line per chunk). The adapter reads that HTTP response body and
-stamps each non-empty chunk with ``time.monotonic()`` at the moment it is read.
-So a "timestamp" marks the adapter's *observation* of a chunk of generated text
-over the local HTTP connection, not the model's internal per-token compute, and
-is not comparable to the GPU hardware event timestamps used elsewhere (V3). For a
-normal streaming run the timestamps are non-decreasing; granularity is one per
-SSE chunk, which for Splash's streaming is at least per generated fragment.
+one ``data:`` line per chunk). The adapter reads that HTTP response body as a
+**stream** and stamps each chunk with ``time.monotonic()`` at the moment it is
+read off the socket -- not after the full body has been buffered. So a
+"timestamp" marks the adapter's *observation* of a chunk of generated text over
+the local HTTP connection, not the model's internal per-token compute, and is not
+comparable to the GPU hardware event timestamps used elsewhere (V3). For a normal
+streaming run the timestamps are non-decreasing; granularity is one per SSE
+chunk, which for Splash's streaming is at least per generated fragment. The
+transport (``_urllib_post``) yields the response body incrementally, so the
+stamp reflects chunk arrival, not read-after-whole-body processing.
 
 Splash is a server, not a CLI -- the "stderr drain" mapping
 -----------------------------------------------------------
@@ -74,7 +79,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -127,9 +131,6 @@ DEFAULT_STARTUP_TIMEOUT_S = 180.0
 # The readiness marker the server prints once the runtime is up (launcher waits
 # for "Ready" in serve.log).
 READY_MARKER = "Ready"
-
-# Engine version we validated against (recorded from release.json, not enforced).
-EXPECTED_VERSION = "1.7.6"
 
 # When a fact cannot be captured (release.json missing, server never reported a
 # device), the field carries this explicit marker instead of a silent empty
@@ -204,8 +205,9 @@ class GenerationResult:
     text: str
     tokens: List[str] = field(default_factory=list)
     timestamps: List[float] = field(default_factory=list)
-    device: str = ""              # compute device this run used
-    device_used: str = ""         # actual compute device, from the server
+    device_used: str = ""         # compute device this run used, derived from
+                                   # the server argv we launch (Metal GPU on
+                                   # Apple Silicon). Not read from a log line.
     version: str = ""
     input_fingerprint: str = ""
     prompt_sha256: str = ""
@@ -224,7 +226,6 @@ class GenerationResult:
             "tokens": self.tokens,
             "n_tokens": self.n_tokens,
             "timestamps": self.timestamps,
-            "device": self.device,
             "device_used": self.device_used,
             "version": self.version,
             "input_fingerprint": self.input_fingerprint,
@@ -241,13 +242,6 @@ class GenerationResult:
 # ---------------------------------------------------------------------------
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _format_sampling_value(v) -> str:
-    # Render floats without trailing-zero noise so 1.0 -> "1.0", 0.95 -> "0.95".
-    if isinstance(v, float):
-        return repr(v)
-    return str(v)
 
 
 def build_chat_request(
@@ -343,21 +337,6 @@ def parse_sse_chunk(data_line: str) -> Optional[str]:
     return content
 
 
-def parse_device_from_log(log_text: str) -> str:
-    """Pull the compute device the server reports, if any.
-
-    Splash prints a capabilities/readiness line at startup. We look for a
-    Metal/device mention; if none is found the caller records ``UNAVAILABLE``
-    rather than guessing. This is best-effort: a missing line is not an error.
-    """
-    if not log_text:
-        return UNAVAILABLE
-    m = re.search(r"(Metal[^\s,]*|MTL[0-9]+|CPU\(BLAS\)|Apple\s+[A-Za-z0-9 ]+GPU)", log_text)
-    if m:
-        return m.group(1).strip()
-    return UNAVAILABLE
-
-
 def parse_version_from_release(release: Dict[str, Any]) -> str:
     """The engine version from the package's release.json (e.g. 1.7.6)."""
     if not isinstance(release, dict):
@@ -397,12 +376,19 @@ def _urllib_post(
     *,
     headers: Dict[str, str],
     timeout_s: float,
-) -> Tuple[int, str, str]:
-    """POST ``body`` (JSON) to ``url`` and return ``(status, text, err)``.
+) -> Tuple[int, Any, str]:
+    """POST ``body`` (JSON) to ``url`` and return ``(status, chunks, err)``.
 
-    Uses only the standard library (``urllib.request``). This is the REAL
-    transport; tests inject a fake ``http_post`` so no socket is opened. The
-    request is to ``127.0.0.1`` (loopback) only -- no external network.
+    ``chunks`` is an iterable of ``str`` pieces yielded **as the response body
+    arrives** -- the transport streams the SSE body incrementally so the
+    adapter can stamp each chunk at arrival (see ``_request_generation``). On a
+    non-2xx HTTP error the (small) error body is yielded as a single chunk so
+    the caller can still surface it. On a transport failure ``chunks`` is empty
+    and ``err`` carries the reason.
+
+    Uses only the standard library (``urllib.request``); tests inject a fake
+    ``http_post`` so no socket is opened. The request is to ``127.0.0.1``
+    (loopback) only -- no external network.
     """
     import urllib.request
     import urllib.error
@@ -410,19 +396,34 @@ def _urllib_post(
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            status = getattr(resp, "status", 0) or resp.getcode() or 0
-            text = resp.read().decode("utf-8", errors="replace")
-            return status, text, ""
+        resp = urllib.request.urlopen(req, timeout=timeout_s)
     except urllib.error.HTTPError as exc:
-        # Non-2xx: read the body for diagnostics, report the status.
+        # Non-2xx: read the (small) error body for diagnostics, report status.
         try:
             text = exc.read().decode("utf-8", errors="replace")
         except Exception:  # noqa: BLE001
             text = ""
-        return exc.code, text, str(exc)
+        return exc.code, iter([text]), str(exc)
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        return 0, "", str(exc)
+        return 0, iter(()), str(exc)
+
+    status = getattr(resp, "status", 0) or resp.getcode() or 0
+
+    def _chunks():
+        # Stream the body line by line as chunks arrive. ``for line in resp``
+        # iterates the underlying file object incrementally (it does NOT buffer
+        # the whole body first), so each yield is a real arrival. Close the
+        # response when the stream ends or is abandoned.
+        try:
+            for line in resp:
+                yield line.decode("utf-8", errors="replace")
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return status, _chunks(), ""
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +520,6 @@ class SplashCliAdapter:
         self._preflight()
 
         version_str = self.version()
-        device_recorded = self._detect_device_recorded()
 
         model_dir = self._prepare_model_dir()
         argv = build_server_argv(
@@ -551,7 +551,6 @@ class SplashCliAdapter:
             text=_reconstruct_text(tokens),
             tokens=tokens,
             timestamps=timestamps,
-            device=device_recorded,
             device_used=device_used,
             version=version_str,
             input_fingerprint=fingerprint,
@@ -595,17 +594,32 @@ class SplashCliAdapter:
         instead makes the server exit non-zero before Ready. We reproduce
         that: run ``prepare_local_model`` through the Splash python (a
         short subprocess, like the launcher's ``prepare_model``) and return
-        the resolved dir it prints. If the prep call fails for any reason we
-        fall back to the GGUF's parent (and let the server decide), so a
-        prep hiccup is visible as a server error rather than a silent skip.
+        the resolved dir it prints.
+
+        ``models_dir`` is pointed at a directory **under our own run_dir**
+        (mirroring the launcher's ``$DATA_DIR/models``), NOT at the user's
+        shared model directory. ``prepare_local_model`` writes a
+        selection-link/record into ``models_dir``; pointing it at the shared
+        dir would write outside the run dir, so we keep every write inside
+        ``run_dir``. If the prep call fails for any reason we fall back to
+        the GGUF's parent (and let the server decide), so a prep hiccup is
+        visible as a server error rather than a silent skip.
         """
+        models_dir = Path(self.run_dir) / "splash-data" / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        # Guard: never point the prep at a path outside run_dir. This is the
+        # regression net for the out-of-bounds write the review flagged.
+        run_root = Path(self.run_dir).resolve()
+        assert str(models_dir.resolve()).startswith(str(run_root)), (
+            f"models_dir {models_dir} escapes run_dir {run_root}"
+        )
         try:
             proc = self.deps.popen(
                 [self.python, "-c",
                  "import sys; from install.local import prepare_local_model; "
                  "print(prepare_local_model(sys.argv[1], draft=sys.argv[2], "
                  "language_only=True, models_dir=sys.argv[3]))",
-                 self.model, self.draft, str(Path(self.model).parent / "models")],
+                 self.model, self.draft, str(models_dir)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -615,16 +629,14 @@ class SplashCliAdapter:
             out, _ = proc.communicate(timeout=120)
             resolved = (out or "").strip().splitlines()[-1].strip() if out else ""
             if resolved and Path(resolved).exists():
+                # The resolved dir must also live inside run_dir.
+                assert str(Path(resolved).resolve()).startswith(str(run_root)), (
+                    f"prep wrote {resolved} outside run_dir {run_root}"
+                )
                 return resolved
         except (OSError, subprocess.SubprocessError):
             pass
         return str(Path(self.model).parent)
-
-    def _detect_device_recorded(self) -> str:
-        """Best-effort device record. On Apple Silicon Splash uses Metal; we
-        record the Metal backend as the device this run used, derived from the
-        engine binary, not a guess from the environment."""
-        return "Metal(GPU)" if "splash" in self.engine else UNAVAILABLE
 
     # -- server lifecycle --------------------------------------------------
     def _start_server(self, argv: Sequence[str]) -> subprocess.Popen:
@@ -723,9 +735,14 @@ class SplashCliAdapter:
         timeout_s: float,
     ) -> Tuple[List[str], List[float], str]:
         """Send one streaming chat-completion request and collect (token,
-        timestamp) pairs. The HTTP response is read line-by-line; each SSE
-        ``data:`` chunk is stamped at read. A hard wall-clock timeout kills the
-        server (the caller's ``except`` handles the kill).
+        timestamp) pairs.
+
+        The HTTP response is consumed **as a stream**: each chunk yielded by
+        the transport is stamped with ``time.monotonic()`` at the moment it
+        arrives, then parsed for SSE ``data:`` lines. So a timestamp reflects
+        when the chunk reached the adapter over the local HTTP connection, not
+        when the whole body was finally buffered. A hard wall-clock timeout
+        on the request kills the server (the caller's ``except`` handles it).
         """
         body = build_chat_request(
             prompt, self.served_name, sampling, n_predict=n_predict, stream=True,
@@ -736,29 +753,44 @@ class SplashCliAdapter:
             "Authorization": "Bearer splash-local",
         }
         post = self.deps.http_post or _urllib_post
-        status, text, err = post(url, body, headers=headers, timeout_s=timeout_s)
+        status, chunks, err = post(url, body, headers=headers, timeout_s=timeout_s)
         if status == 0:
             # Transport failure (connection refused, read timeout, ...).
             raise TimeoutError_(
                 f"Splash request failed: {err}",
             )
         if status < 200 or status >= 300:
+            # Consume the (small) error body for diagnostics.
+            detail = "".join(chunks) if chunks is not None else ""
             raise NonZeroExitError(
                 f"Splash chat-completion returned HTTP {status}",
-                returncode=status, stderr=text[-2000:],
+                returncode=status, stderr=detail[-2000:],
             )
         tokens: List[str] = []
         timestamps: List[float] = []
-        for line in text.splitlines():
-            frag = parse_sse_chunk(line)
-            if frag is None:
-                continue
-            # An empty-content delta is a keep-alive/role-only chunk: record the
-            # timestamp (the server emitted something) but no token text.
-            timestamps.append(self.deps.clock())
-            if frag:
-                tokens.append(frag)
-        return tokens, timestamps, text
+        raw_parts: List[str] = []
+        # ``chunks`` is an iterable of str pieces yielded as the body arrives.
+        # (A fake transport may hand back a plain str; treat it as one chunk so
+        # the contract stays forgiving in tests. The real transport streams.)
+        if isinstance(chunks, str):
+            chunk_iter: Any = iter([chunks])
+        else:
+            chunk_iter = chunks
+        for piece in chunk_iter:
+            raw_parts.append(piece)
+            # Stamp at chunk ARRIVAL, before parsing this piece's lines.
+            ts = self.deps.clock()
+            for line in piece.splitlines():
+                frag = parse_sse_chunk(line)
+                if frag is None:
+                    continue
+                # An empty-content delta is a keep-alive/role-only chunk:
+                # record the timestamp (the server emitted something) but no
+                # token text.
+                timestamps.append(ts)
+                if frag:
+                    tokens.append(frag)
+        return tokens, timestamps, "".join(raw_parts)
 
     def _stop_server(self, proc: subprocess.Popen) -> int:
         """Stop the server cleanly (SIGINT, the launcher's stop signal) and reap

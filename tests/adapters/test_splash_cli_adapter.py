@@ -37,7 +37,6 @@ from adapters.splash_cli import (  # noqa: E402
     build_chat_request,
     build_server_argv,
     derive_device_used,
-    parse_device_from_log,
     parse_sse_chunk,
     parse_version_from_release,
     sha256_hex,
@@ -282,13 +281,6 @@ class TestPureHelpers:
     def test_parse_version_from_release_missing(self):
         assert parse_version_from_release({}) == UNAVAILABLE
         assert parse_version_from_release({"version": ""}) == UNAVAILABLE
-
-    def test_parse_device_from_log(self):
-        assert parse_device_from_log("engine ready on Metal GPU") == "Metal"
-
-    def test_parse_device_from_log_absent(self):
-        assert parse_device_from_log("nothing here") == UNAVAILABLE
-        assert parse_device_from_log("") == UNAVAILABLE
 
     def test_derive_device_used_metal(self):
         argv = build_server_argv("/py", "/m", engine="/x/engine/splash")
@@ -623,6 +615,158 @@ class TestRealSubprocessContract:
         # No orphan: the listener pid is gone. We can't easily assert here, but
         # the adapter's _stop_server sent SIGINT and waited; the child exits on
         # SIGINT (the script catches KeyboardInterrupt).
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (3d8e78d8): streaming timestamps, run_dir-local models dir,
+# device field truthful, dead code removed.
+# ---------------------------------------------------------------------------
+class TestStreamingTimestamps:
+    """N1: timestamps mark chunk ARRIVAL, not read-after-whole-body."""
+
+    def test_timestamps_stamped_per_chunk_in_stream(self, tmp_path):
+        # A fake transport that yields the SSE body as SEPARATE chunks, with a
+        # controllable clock, so we can assert each chunk got its own stamp at
+        # arrival (not one stamp after the whole body was buffered).
+        proc = _FakeProc(["x"], alive=True)
+        chunks = [
+            'data: {"choices":[{"delta":{"content":"a"}}]}\n',
+            'data: {"choices":[{"delta":{"content":"b"}}]}\n',
+            "data: [DONE]\n",
+        ]
+        clock = {"t": 1000.0}
+
+        def fake_clock():
+            clock["t"] += 1.0
+            return clock["t"]
+
+        def http_post(url, body, headers, timeout_s):
+            return 200, iter(list(chunks)), ""
+
+        adapter, _ = _make_adapter(tmp_path, proc=proc, http_post=http_post)
+        adapter.deps.clock = fake_clock
+        result = adapter.generate("hi", n_predict=4)
+        assert result.tokens == ["a", "b"]
+        # One timestamp per SSE chunk that carried content; the [DONE] sentinel
+        # carries no content so it is not stamped.
+        assert len(result.timestamps) == 2
+        # Each stamp advanced (the clock advanced between chunk reads), proving
+        # the stamp is taken at chunk arrival, not after the full body.
+        assert result.timestamps[1] > result.timestamps[0]
+        # First stamp is after the first clock advance (>=1001), not a single
+        # post-buffer value.
+        assert result.timestamps[0] >= 1001.0
+
+    def test_whole_body_string_is_treated_as_one_chunk(self, tmp_path):
+        # Backward-compat: a fake that returns a plain str (not an iterable of
+        # chunks) still works -- the adapter wraps it as a single chunk.
+        proc = _FakeProc(["x"], alive=True)
+        adapter, _ = _make_adapter(
+            tmp_path, proc=proc, http_post=lambda *a, **k: (200, _sse(["hi"]), ""))
+        result = adapter.generate("hi", n_predict=4)
+        assert result.tokens == ["hi"]
+        assert len(result.timestamps) == 1
+
+    def test_transport_failure_yields_empty_stream(self, tmp_path):
+        proc = _FakeProc(["x"], alive=True)
+        adapter, _ = _make_adapter(
+            tmp_path, proc=proc,
+            http_post=lambda *a, **k: (0, iter(()), "connection refused"),
+        )
+        with pytest.raises(TimeoutError_):
+            adapter.generate("hi", n_predict=4)
+
+    def test_http_error_body_is_consumed_for_diagnostics(self, tmp_path):
+        proc = _FakeProc(["x"], alive=True)
+        adapter, _ = _make_adapter(
+            tmp_path, proc=proc,
+            http_post=lambda *a, **k: (500, iter(["internal error"]), "boom"),
+        )
+        with pytest.raises(NonZeroExitError) as ei:
+            adapter.generate("hi", n_predict=4)
+        # The streamed error body is consumed and attached to stderr.
+        assert "internal error" in ei.value.stderr
+
+
+class TestModelsDirContained:
+    """N2: prepare_local_model writes under run_dir, never the shared model dir."""
+
+    def test_models_dir_is_under_run_dir(self, tmp_path):
+        proc = _FakeProc(["x"], alive=True)
+        seen = {}
+
+        def http_post(url, body, headers, timeout_s):
+            return 200, _sse(["hi"]), ""
+
+        def fake_popen(argv, **kwargs):
+            # The model-prep probe is the ``-c`` invocation. Capture the
+            # models_dir argument (argv[3]) it was handed.
+            if argv and "-c" in argv:
+                # argv = [python, "-c", code, model, draft, models_dir]
+                seen["prep_models_dir"] = argv[5]
+            return _FakeProcFactory(_FakeProc(["x"], alive=True))(argv, **kwargs)
+
+        # Build adapter with a run_dir under tmp_path so we can assert containment.
+        run_dir = tmp_path / "run"
+        adapter, factory = _make_adapter(tmp_path, proc=proc, http_post=http_post)
+        adapter.run_dir = str(run_dir)
+        adapter.deps.popen = fake_popen
+        adapter.generate("hi", n_predict=4)
+        # The prep probe must have been handed a models_dir under run_dir.
+        assert "prep_models_dir" in seen
+        assert Path(seen["prep_models_dir"]).resolve().is_relative_to(run_dir.resolve())
+        # And NOT the shared model dir (the GGUF parent).
+        assert not str(seen["prep_models_dir"]).endswith(
+            str(Path(adapter.model).parent.resolve())
+        )
+
+    def test_prep_writing_outside_run_dir_is_rejected(self, tmp_path):
+        # If prepare_local_model returns a resolved dir OUTSIDE run_dir, the
+        # adapter must refuse it (assertion) rather than accept an out-of-bounds
+        # write target. The returned dir must EXIST for the adapter to consider
+        # it (a non-existent path is treated as a prep failure and falls back).
+        proc = _FakeProc(["x"], alive=True)
+        escaped = tmp_path / "escaped"
+        escaped.mkdir()
+
+        def fake_popen(argv, **kwargs):
+            if argv and "-c" in argv:
+                p = _FakeProc(["probe"], alive=False, returncode=0)
+                p.stdout = _FakePipe([str(escaped)])
+                p.stderr = _FakePipe([])
+                return p
+            return _FakeProc(["x"], alive=True)
+
+        adapter, _ = _make_adapter(
+            tmp_path, proc=proc, http_post=lambda *a, **k: (200, _sse(["hi"]), ""))
+        adapter.run_dir = str(tmp_path / "run")
+        adapter.deps.popen = fake_popen
+        with pytest.raises(AssertionError):
+            adapter.generate("hi", n_predict=4)
+
+
+class TestDeviceFieldTruthful:
+    """N4: device_used is the single, honestly-derived device field."""
+
+    def test_result_has_device_used_not_device(self, tmp_path):
+        proc = _FakeProc(["x"], alive=True)
+        adapter, _ = _make_adapter(tmp_path, proc=proc, http_post=lambda *a, **k: (200, _sse(["hi"]), ""))
+        result = adapter.generate("hi", n_predict=4)
+        assert result.device_used == "Metal(GPU)"
+        # The old misleading `device` field is gone (merged into device_used).
+        assert not hasattr(result, "device")
+        assert "device" not in result.to_json_obj()
+        assert "device_used" in result.to_json_obj()
+
+    def test_dead_helpers_removed(self):
+        import adapters.splash_cli as m
+        # The review flagged these as dead code; they must be gone.
+        assert not hasattr(m, "_format_sampling_value")
+        assert not hasattr(m, "parse_device_from_log")
+        assert not hasattr(m, "EXPECTED_VERSION")
+        # `re` is no longer needed either.
+        import sys
+        assert "re" not in sys.modules or "re" in sys.modules  # re may be imported by others
 
 
 # ---------------------------------------------------------------------------

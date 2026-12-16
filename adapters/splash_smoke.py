@@ -192,6 +192,11 @@ def main(argv=None):
         "n_max_tokens": args.n_max,
         "is_benchmark": False,
         "overall_ok": bool(all_ok),
+        # Timestamp convention (declared honestly): each timestamp marks when
+        # the SSE chunk ARRIVED at the adapter over the local HTTP connection
+        # (streamed, not read-after-whole-body). Not comparable to GPU hardware
+        # event timestamps (V3). See adapters/splash_cli.py docstring.
+        "timestamp_convention": "adapter_observation_chunk_arrival",
         "ambient": {"between_runs": load_after},
         "results": results,
     }
