@@ -451,3 +451,85 @@ class TestModuleHygiene:
         for forbidden in ("pip install", "conda install", "urllib.request",
                           "requests.get", "http.client"):
             assert forbidden not in src, f"smoke.py references forbidden: {forbidden}"
+
+
+# ---------------------------------------------------------------------------
+# 10. Review 0bb48b2d regressions.
+# ---------------------------------------------------------------------------
+class TestStderrDrain:
+    """N1: the stderr pipe must be drained for the whole run, else a >64KB
+    stderr volume stalls the child and trips a FALSE timeout."""
+
+    def test_large_stderr_does_not_stall(self, deps_factory):
+        # The bigstderr fake emits ~160KB to stderr + 2 stdout tokens, then
+        # exits 0. Without a stderr-drain thread the child would block once the
+        # 64KB pipe buffer filled; the adapter must instead finish cleanly and
+        # record the tokens (NOT a false TimeoutError_).
+        import time
+        deps, cli_name, model_path = deps_factory("bigstderr")
+        adapter = LlamaCliAdapter(cli=cli_name, model=model_path, deps=deps,
+                                  list_devices=False)
+        t0 = time.monotonic()
+        res = adapter.generate("hi", n_predict=4, timeout_s=30)
+        dt = time.monotonic() - t0
+        assert res.returncode == 0
+        # Both stdout lines arrive in one write; the adapter keeps them verbatim
+        # as a single token, so assert on content rather than an exact count.
+        assert "alpha" in res.text and "beta" in res.text, f"got {res.text!r}"
+        # It must NOT have hit the timeout; a stalled child would take >=timeout_s.
+        assert dt < 25, f"took {dt:.1f}s -- looks like a stderr-stall false timeout"
+
+
+class TestVersionDeviceUnavailable:
+    """N4: version/device collection failure is an explicit marker, not a
+    silent empty string."""
+
+    def test_version_unavailable_when_binary_missing(self, tmp_path):
+        # which() resolves, but --version returns nothing parseable -> unavailable.
+        deps = AdapterDeps(which=lambda name: str(tmp_path / "fake"))
+        adapter = LlamaCliAdapter(cli="llama-cli", model=str(tmp_path / "m.gguf"),
+                                  deps=deps, list_devices=False)
+        # _capture_version with a present-but-empty version path: simulate by
+        # pointing at a script that prints nothing for --version.
+        fake = tmp_path / "fake"
+        fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake.chmod(0o755)
+        deps = AdapterDeps(which=lambda name: str(fake))
+        adapter = LlamaCliAdapter(cli="llama-cli", model=str(tmp_path / "m.gguf"),
+                                  deps=deps, list_devices=False)
+        assert adapter.version() == "unavailable"
+
+    def test_device_unavailable_when_list_devices_empty(self, tmp_path):
+        fake = tmp_path / "fake"
+        # --list-devices prints no device lines -> empty -> UNAVAILABLE marker.
+        fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake.chmod(0o755)
+        model = tmp_path / "m.gguf"
+        model.write_bytes(b"GGUFfake")
+        deps = AdapterDeps(which=lambda name: str(fake))
+        adapter = LlamaCliAdapter(cli="llama-cli", model=str(model), deps=deps,
+                                  list_devices=False)
+        res = adapter.generate("hi", n_predict=4, timeout_s=30)
+        assert res.device == "unavailable", f"got {res.device!r}"
+        assert res.device != ""
+
+    def test_device_unavailable_not_passed_to_argv(self, deps_factory, monkeypatch):
+        # When device collection is unavailable, --device must NOT be passed.
+        deps, cli_name, model_path = deps_factory("ok")
+        adapter = LlamaCliAdapter(cli=cli_name, model=model_path, deps=deps,
+                                  list_devices=False)
+        captured = {}
+        real_popen = deps.popen
+        def _spy_popen(cmd, *a, **k):
+            captured["cmd"] = list(cmd)
+            return real_popen(cmd, *a, **k)
+        monkeypatch.setattr(deps, "popen", _spy_popen)
+        # Force device detection to return UNAVAILABLE by emptying the parser.
+        monkeypatch.setattr(
+            "adapters.llama_cli.parse_devices_from_version_output",
+            lambda stdout: [],
+        )
+        adapter.generate("hi", n_predict=4, timeout_s=30)
+        assert "--device" not in captured["cmd"], (
+            f"UNAVAILABLE leaked into argv: {captured['cmd']}")
+

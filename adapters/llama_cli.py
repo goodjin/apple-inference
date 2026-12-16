@@ -82,6 +82,12 @@ DEFAULT_TIMEOUT_S = 600.0
 # llama-cli 1.1.1 build identity we validated against (recorded, not enforced).
 EXPECTED_VERSION_PREFIX = "version: 1.1.1"
 
+# N4 (review 0bb48b2d): when the engine version or the device list cannot be
+# captured (binary missing, --version hung, --list-devices failed), the result
+# fields carry this explicit marker instead of a silent empty string -- so a
+# reader can tell "collected and blank" apart from "could not collect".
+UNAVAILABLE = "unavailable"
+
 
 class LlamaCliError(RuntimeError):
     """Base class for every adapter failure. A failed run raises; it never
@@ -306,26 +312,20 @@ def derive_device_used(cmd: Sequence[str]) -> str:
     Honest about what the run really used, as distinct from the devices that
     are merely *available* (``--list-devices``). With ``-ngl 0`` and ``-fa off``
     no weights are placed on Metal, so compute is CPU (BLAS/Accelerate); a
-    non-zero ``-ngl`` or ``-fa on`` would put layers on the Metal device. This
-    is derived from the command, not guessed from the environment.
+    non-zero ``-ngl`` (with or without Flash-Attention) offloads layers to the
+    Metal device. This is derived from the command, not guessed from the
+    environment.
     """
     ngl = 0
-    fa_off = False
     for i, tok in enumerate(cmd):
         if tok == "-ngl" and i + 1 < len(cmd):
             try:
                 ngl = int(cmd[i + 1])
             except ValueError:
                 ngl = 0
-        if tok == "-fa" and i + 1 < len(cmd) and cmd[i + 1] == "off":
-            fa_off = True
-    if ngl > 0 and not fa_off:
-        return "Metal(GPU)"
-    if ngl > 0 and fa_off:
-        # Layers requested for GPU but Flash-Attention off still offloads to
-        # the Metal device; report Metal as the compute device.
-        return "Metal(GPU)"
-    return "CPU(BLAS)"
+            break
+    # Any GPU layer request puts compute on Metal, FA on or off.
+    return "Metal(GPU)" if ngl > 0 else "CPU(BLAS)"
 
 
 def _reconstruct_text(tokens: Sequence[str]) -> str:
@@ -357,6 +357,9 @@ class LlamaCliAdapter:
 
     # -- engine version + devices -------------------------------------------
     def version(self) -> str:
+        """Best-effort engine version; ``UNAVAILABLE`` if it could not be
+        captured (N4: never a silent empty string). Generation does not depend
+        on this -- it is a recorded fact, not a gate."""
         if self._version is not None:
             return self._version
         self._version = self._capture_version()
@@ -372,16 +375,25 @@ class LlamaCliAdapter:
         return path
 
     def _capture_version(self) -> str:
-        cli_path = self._resolve_cli_path()
         # llama.cpp's --version writes the banner to STDERR (not stdout) in
         # 1.1.1, so read both streams and parse whichever carries the banner.
+        # If the binary can't be resolved or the query fails/times out, mark
+        # the version UNAVAILABLE rather than returning "" (N4).
+        try:
+            cli_path = self._resolve_cli_path()
+        except StartupError:
+            return UNAVAILABLE
         stdout, stderr = self._run_quick_both([cli_path, "--version"])
-        return parse_version(stdout) or parse_version(stderr)
+        return parse_version(stdout) or parse_version(stderr) or UNAVAILABLE
 
     def _detect_device(self) -> str:
-        cli_path = self._resolve_cli_path()
+        try:
+            cli_path = self._resolve_cli_path()
+        except StartupError:
+            return UNAVAILABLE
         stdout = self._run_quick([cli_path, "--list-devices"])
-        return ",".join(parse_devices_from_version_output(stdout))
+        ids = parse_devices_from_version_output(stdout)
+        return ",".join(ids) if ids else UNAVAILABLE
 
     def _run_quick_both(self, cmd: Sequence[str], timeout_s: float = 30.0) -> Tuple[str, str]:
         """Run a short, non-streaming command (--version / --list-devices).
@@ -442,13 +454,16 @@ class LlamaCliAdapter:
 
         cli_path = self._resolve_cli_path()
 
-        # Record the engine version + actual device for THIS run. These are
-        # per-run facts the card requires, captured up front and best-effort:
-        # a flaky --version must never block generation, and a missing/fake
-        # model in a unit run must not prevent the timeout path from executing.
+        # Record the engine version + device for THIS run. These are per-run
+        # facts the card requires, captured up front and best-effort: a flaky
+        # --version/--list-devices must never block generation, and a missing/
+        # fake model in a unit run must not prevent the timeout path from
+        # executing. N4: if device collection fails it is recorded as
+        # UNAVAILABLE (not a silent empty string), and UNAVAILABLE is never
+        # passed to --device (we let llama-cli pick its default instead).
         version_str = self._capture_version()
-        if device is None:
-            device = self._detect_device()
+        device_recorded = device if device is not None else self._detect_device()
+        device_arg = device_recorded if device_recorded != UNAVAILABLE else None
 
         # Now that the recorded facts are gathered, gate on the input and the
         # model: a fingerprint mismatch fails before any expensive generation,
@@ -466,7 +481,7 @@ class LlamaCliAdapter:
         cmd = build_generate_command(
             cli_path, self.model, prompt, sampling,
             n_predict=n_predict, timeout_s=timeout_s,
-            device=device or None, mtp=self.mtp,
+            device=device_arg, mtp=self.mtp,
         )
 
         tokens: List[str] = []
@@ -490,7 +505,7 @@ class LlamaCliAdapter:
             text=_reconstruct_text(tokens),
             tokens=tokens,
             timestamps=timestamps,
-            device=device,
+            device=device_recorded,
             device_used=derive_device_used(cmd),
             version=version_str,
             input_fingerprint=fingerprint,
@@ -550,20 +565,47 @@ class LlamaCliAdapter:
             except BaseException as exc:  # noqa: BLE001 - propagate to main
                 reader_error.append(exc)
 
+        # N1 (review 0bb48b2d): the child's stderr pipe must be drained for the
+        # WHOLE run. If it fills (~64KB pipe buffer on macOS) and nothing reads
+        # it, the child BLOCKS on its next stderr write -- which looks exactly
+        # like a generation that hangs and trips a false timeout. So we run a
+        # dedicated stderr-drain thread alongside the stdout reader; either
+        # thread reading its pipe keeps the buffer empty and the child running.
+        def _stderr_drain() -> None:
+            try:
+                assert proc.stderr is not None
+                for _ in proc.stderr:  # discard; we only keep it drained
+                    pass
+            except (OSError, ValueError):
+                # Pipe closed / process killed mid-drain: nothing to do, the
+                # stdout path decides the outcome.
+                pass
+
         thread = threading.Thread(target=_reader, daemon=True)
         thread.start()
+        if proc.stderr is not None:
+            err_thread = threading.Thread(target=_stderr_drain, daemon=True)
+            err_thread.start()
+        else:
+            err_thread = None  # type: ignore[assignment]
         thread.join(timeout=timeout_s)
         if thread.is_alive():
             # The child is still producing (or stalled) past the deadline: kill
             # it, which closes the pipe and unblocks the reader, then reap.
             self._kill(proc)
             thread.join(timeout=5)
+            if err_thread is not None:
+                err_thread.join(timeout=5)
             raise TimeoutError_(
                 f"llama-cli exceeded timeout of {timeout_s}s", command=None
             )
         if reader_error:
             raise reader_error[0]
-        # Reader hit EOF cleanly. Move collected (token, ts) pairs out.
+        # Reader hit EOF cleanly. Wait for the stderr drain to finish too, so no
+        # reader thread is left running against a pipe we still hold.
+        if err_thread is not None:
+            err_thread.join(timeout=5)
+        # Move collected (token, ts) pairs out.
         for tok, ts in collected:
             tokens.append(tok)
             timestamps.append(ts)

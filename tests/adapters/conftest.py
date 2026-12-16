@@ -62,6 +62,19 @@ if "--list-devices" in args:
 # path is covered by the which->None test, and a 127-with-stdout would be
 # reclassified as a non-zero exit by the adapter. Startup failure is about the
 # process never launching, which the fake (a working script) cannot represent.
+if "bigstderr" in name:
+    # N1 regression: emit a stderr volume far larger than the ~64KB pipe
+    # buffer, WHILE slowly trickling stdout. Without a dedicated stderr-drain
+    # thread the child would block on its stderr write once the buffer fills,
+    # and the adapter's stdout-only reader would see a hang -> false timeout.
+    # With the drain in place, the child finishes quickly and exits 0.
+    for i in range(4000):  # ~4000 * ~40 bytes = ~160KB on stderr
+        sys.stderr.write("X%d: this is a verbose llama-cli stderr line\\n" % i)
+    sys.stdout.write("alpha\\n")
+    sys.stdout.write("beta\\n")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    sys.exit(0)
 if "nonzero" in name:
     # Realistic banner, then some generated text, then a failure exit.
     sys.stdout.write("\nLoading model...\n\n")

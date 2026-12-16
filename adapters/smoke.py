@@ -45,6 +45,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from adapters.llama_cli import (  # noqa: E402
     DEFAULT_MODEL,
+    UNAVAILABLE,
     LlamaCliAdapter,
     LlamaCliError,
     SamplingParams,
@@ -163,7 +164,9 @@ def main(argv=None) -> int:
             "ok": True,
             "version": res.version,
             "version_ok": version_ok,
+            "version_unavailable": res.version == UNAVAILABLE,
             "device": res.device,
+            "device_unavailable": res.device == UNAVAILABLE,
             "device_used": res.device_used,
             "n_tokens": res.n_tokens,
             "n_predict": res.n_predict,
