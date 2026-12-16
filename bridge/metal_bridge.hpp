@@ -44,26 +44,9 @@ struct VectorAddResult {
     bool usedGpu = false;
 };
 
-// Error codes returned by runVectorAddGpu.
-enum class GpuError : int {
-    NoDevice = 1,
-    DeviceCreateFailed = 2,
-    LibraryCompileFailed = 3,
-    PipelineFailed = 4,
-    BufferCreateFailed = 5,
-    CommandBufferFailed = 6,
-    SubmissionFailed = 7,
-    WaitFailed = 8,
-    MslCompileFailed = 9,       // runtime MSL compilation error (distinct from offline)
-    Unknown = 99,
-};
-
-const char* gpuErrorString(GpuError err);
-
-// Run vector-add on the GPU. Returns false and fills `error` on failure.
-// If no Metal device is available the error is NoDevice with a descriptive
-// reason in the string. The caller must NOT fall back to CPU silently —
-// the error path is the contract.
+// Error detail is returned through the `errorDetail` out-parameter (empty when
+// no error occurred); failures never throw and never fall back to the CPU
+// reference — the error path is the contract.
 bool runVectorAddGpu(const std::vector<float>& a,
                      const std::vector<float>& b,
                      VectorAddResult& result,

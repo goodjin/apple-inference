@@ -83,6 +83,17 @@ if ! run "${BUILD_DIR}/a04_selftest"; then
   fail=1
 fi
 
+# --- 3b. A05 bridge boundary / error-path selftest --------------------------
+# review 9c57a9cc follow-up: input-length guards, zero-length without a GPU
+# claim, no stale success residue, nil-string handling. Built from the same
+# tree, run offline (no network, no install). On a machine with a Metal device
+# it also drives the real GPU; without one the boundary cases still assert the
+# rejection contract.
+if ! run "${BUILD_DIR}/a05_bridge_bounds_selftest"; then
+  echo "A05 BOUNDS SELFTEST FAILED" | tee -a "${LOG}"
+  fail=1
+fi
+
 # --- 4. Positive CLI check: --version exits 0 and reports identity ----------
 if ! run "${BUILD_DIR}/a04" --version; then
   echo "CLI --version FAILED" | tee -a "${LOG}"

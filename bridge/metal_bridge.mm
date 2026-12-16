@@ -38,6 +38,17 @@ kernel void vector_add(device const float* a       [[buffer(0)]],
 }
 )msl";
 
+// Copy an Objective-C string into std::string without relying on UTF8String
+// being non-nil. `[nil UTF8String]` returns nil, and passing that to the
+// std::string(const char*) constructor is undefined behaviour, so the nil
+// case is handled explicitly with an empty string instead.
+static std::string nsStringToStd(NSString* value) {
+    if (value == nil) return std::string();
+    const char* utf8 = value.UTF8String;
+    if (utf8 == nullptr) return std::string();
+    return std::string(utf8);
+}
+
 // ---------------------------------------------------------------------------
 // Device enumeration
 // ---------------------------------------------------------------------------
@@ -54,7 +65,7 @@ std::vector<DeviceInfo> enumerateDevices(std::string& reason) {
         result.reserve(devices.count);
         for (id<MTLDevice> dev in devices) {
             DeviceInfo info;
-            info.name = std::string(dev.name.UTF8String);
+            info.name = nsStringToStd(dev.name);
             info.registryId = std::to_string(dev.registryID);
             info.isLowPower = dev.isLowPower;
             info.isHeadless = dev.isHeadless;
@@ -69,26 +80,6 @@ std::vector<DeviceInfo> enumerateDevices(std::string& reason) {
 }
 
 // ---------------------------------------------------------------------------
-// Error string helper
-// ---------------------------------------------------------------------------
-
-const char* gpuErrorString(GpuError err) {
-    switch (err) {
-        case GpuError::NoDevice:               return "No Metal device available";
-        case GpuError::DeviceCreateFailed:      return "Failed to create Metal device";
-        case GpuError::LibraryCompileFailed:    return "Failed to compile MSL source at runtime";
-        case GpuError::PipelineFailed:          return "Failed to create compute pipeline state";
-        case GpuError::BufferCreateFailed:      return "Failed to allocate Metal buffer";
-        case GpuError::CommandBufferFailed:     return "Failed to create command buffer";
-        case GpuError::SubmissionFailed:        return "Failed to commit command buffer";
-        case GpuError::WaitFailed:              return "GPU wait/execution failed";
-        case GpuError::MslCompileFailed:        return "MSL runtime compilation error";
-        case GpuError::Unknown:                 return "Unknown GPU error";
-    }
-    return "Unknown GPU error";
-}
-
-// ---------------------------------------------------------------------------
 // GPU vector-add
 // ---------------------------------------------------------------------------
 
@@ -97,6 +88,33 @@ bool runVectorAddGpu(const std::vector<float>& a,
                      VectorAddResult& result,
                      std::string& errorDetail) {
     @autoreleasepool {
+        // Start from a clean slate so a failed call never leaves the previous
+        // run's output/backend/usedGpu/deviceName in place for the caller to
+        // misread as this call's outcome. Every early return below leaves
+        // `result` empty and usedGpu false unless it returns true.
+        result = VectorAddResult{};
+
+        // --- 0. Input validation (entry point) ----------------------------
+        // a and b must describe the same number of elements. This is checked
+        // before any GPU work so a mismatched request is rejected instead of
+        // doing a full device/library/pipeline setup and then failing, and so
+        // the CPU reference never reads b out of bounds when b is shorter.
+        if (a.size() != b.size()) {
+            errorDetail = "Input vector size mismatch: a=" +
+                          std::to_string(a.size()) + " b=" +
+                          std::to_string(b.size());
+            return false;
+        }
+
+        // A zero-length addition has no elements to compute. It is a valid
+        // request but it never touches the GPU, so it must not be reported as
+        // a GPU run: usedGpu stays false and the backend stays at the default
+        // (empty), keeping `usedGpu` an honest claim about work submitted.
+        if (a.empty()) {
+            result.output.clear();
+            return true;
+        }
+
         // --- 1. Device -------------------------------------------------------
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (device == nil) {
@@ -105,7 +123,7 @@ bool runVectorAddGpu(const std::vector<float>& a,
             return false;
         }
 
-        result.deviceName = std::string(device.name.UTF8String);
+        result.deviceName = nsStringToStd(device.name);
 
         // --- 2. MSL compilation (V0 evidence #1) -----------------------------
         NSError* compileError = nil;
@@ -116,7 +134,7 @@ bool runVectorAddGpu(const std::vector<float>& a,
         if (library == nil) {
             errorDetail = "MSL compilation failed: ";
             if (compileError) {
-                errorDetail += std::string(compileError.localizedDescription.UTF8String);
+                errorDetail += nsStringToStd(compileError.localizedDescription);
             } else {
                 errorDetail += "unknown error (no NSError)";
             }
@@ -137,7 +155,7 @@ bool runVectorAddGpu(const std::vector<float>& a,
         if (pipeline == nil) {
             errorDetail = "Pipeline creation failed: ";
             if (pipelineError) {
-                errorDetail += std::string(pipelineError.localizedDescription.UTF8String);
+                errorDetail += nsStringToStd(pipelineError.localizedDescription);
             } else {
                 errorDetail += "unknown error (no NSError)";
             }
@@ -152,20 +170,6 @@ bool runVectorAddGpu(const std::vector<float>& a,
         }
 
         NSUInteger count = a.size();
-        if (count == 0) {
-            result.output = {};
-            result.backend = "metal";
-            result.usedGpu = true;
-            return true;
-        }
-
-        if (b.size() != count) {
-            errorDetail = "Input vector size mismatch: a=" +
-                          std::to_string(a.size()) + " b=" +
-                          std::to_string(b.size());
-            return false;
-        }
-
         NSUInteger bufferSize = count * sizeof(float);
         id<MTLBuffer> bufA = [device newBufferWithBytes:a.data()
                                                 length:bufferSize
@@ -219,7 +223,7 @@ bool runVectorAddGpu(const std::vector<float>& a,
                           std::to_string(static_cast<int>(status));
             if (cmdBuf.error) {
                 errorDetail += ": ";
-                errorDetail += std::string(cmdBuf.error.localizedDescription.UTF8String);
+                errorDetail += nsStringToStd(cmdBuf.error.localizedDescription);
             }
             return false;
         }
@@ -243,6 +247,12 @@ VectorAddResult runVectorAddCpu(const std::vector<float>& a,
     VectorAddResult result;
     result.backend = "cpu-reference";
     result.usedGpu = false;
+    // Same contract as the GPU path: a and b must describe the same number of
+    // elements. Without this check a shorter b would be read past its end.
+    if (a.size() != b.size()) {
+        result.output.clear();
+        return result;
+    }
     result.output.resize(a.size());
     for (std::size_t i = 0; i < a.size(); ++i) {
         result.output[i] = a[i] + b[i];

@@ -47,8 +47,14 @@ target_link_libraries(a05_bridge PUBLIC "-framework Metal" "-framework Foundatio
 add_executable(a05_bridge_selftest bridge/bridge_selftest.cpp)
 target_link_libraries(a05_bridge_selftest PRIVATE a05_bridge)
 
+# Dedicated boundary / error-path selftest for the A05 bridge (review 9c57a9cc
+# follow-up): input-length guards, zero-length without a GPU claim, no stale
+# success residue, nil-string handling, and GPU==CPU boundary equality.
+add_executable(a05_bridge_bounds_selftest bridge/bridge_bounds_selftest.cpp)
+target_link_libraries(a05_bridge_bounds_selftest PRIVATE a05_bridge)
+
 # The same exit-code contract is used by all binaries.
-foreach(tgt a04 a04_selftest a05_bridge_selftest)
+foreach(tgt a04 a04_selftest a05_bridge_selftest a05_bridge_bounds_selftest)
   target_compile_options(${tgt} PRIVATE
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 endforeach()
@@ -58,6 +64,7 @@ enable_testing()
 add_test(NAME a04_offline_suite COMMAND a04_selftest)
 add_test(NAME a04_cli_smoke COMMAND a04 --version)
 add_test(NAME a05_bridge_selftest COMMAND a05_bridge_selftest)
+add_test(NAME a05_bridge_bounds_selftest COMMAND a05_bridge_bounds_selftest)
 
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
