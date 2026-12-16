@@ -4,8 +4,8 @@
 // the model's real matrix shapes across three size groups — vector (GEMV, M=1),
 // short block (M=4/8/16) and large block (M=256/1024) — for every K→N shape the
 // main model actually uses: QKV projection, KV projection, expert routing, the
-// expert FFN intermediate, the output projection and (optionally) the SSM batch
-// small matmul. Each size records the CPU reference result and the GPU result's
+// expert FFN intermediate and the output projection. Each size records the CPU
+// reference result and the GPU result's
 // max absolute / relative error (fixed seed), device-path proof (whether the GPU
 // was really used, kernel name and GPU event timestamps), and timing taken from
 // the GPU's own events with the reduce helper kept OUTSIDE the timed window.
@@ -29,16 +29,17 @@ namespace matbench {
 
 // Which real model shape a scenario exercises. The label names the module the
 // K→N pair belongs to; dims come from the B02 modelmap and B03 semantics.
+// Only the five dense projection shapes are modelled here. The GDN recurrence
+// (state=state+k⊗delta: two 256-long dot products + a rank-1 outer product per
+// head per step, NOT a 256x256 dense contraction) is a different kernel and
+// belongs to a later engine-kernel card; this matrix tool does not fake it as
+// a dense matmul.
 enum class Shape {
     QkvProjection,    // K=2048 -> N=8192  (attn.q [2048,8192]; 16 heads x (256+256+256))
     KvProjection,     // K=2048 -> N=512   (attn.k/v [2048,512]; GQA 2 kv heads x 256)
     Router,           // K=2048 -> N=256   (ffn.gate_inp [2048,256]; 256 experts)
     ExpertFfn,        // K=2048 -> N=512   (ffn.gate/up_exps [2048,512,256]; expert SwiGLU middle)
     OutputProjection, // K=2048 -> N=4096  (attn.output [4096,2048]; 16 heads x 256)
-    SsmStateUpdate,   // K=256  -> N=8192  (state-update rank-1 update: B*32 heads,
-                      //                        state [32,256,256] x k[32,256] -> [32,256,256];
-                      //                        the 256x256 contraction per head is the real SSM
-                      //                        state shape per B03-gdn, padded 32*256 -> 8192 rows)
 };
 
 // One measured (M, shape) scenario. M is the number of rows (tokens); the K and
@@ -78,9 +79,8 @@ struct Config {
     // M ladders per the card: vector / short block / large block.
     std::vector<int> mLadder = {1, 4, 8, 16, 256, 1024};
     // Which shapes to run. Empty means "the required set" (QKV, KV, router,
-    // expert FFN, output projection); SSM is optional and off by default.
+    // expert FFN, output projection).
     std::vector<Shape> shapes;
-    bool includeSsm = false;   // also run the SSM batched small-matmul shape
     int warmupIterations = 2;  // untimed warmup before measuring
     int timedIterations = 5;   // timed repetitions averaged per scenario
 };
@@ -92,12 +92,18 @@ struct Config {
 // bridge path as the rest of the engine.
 //
 // Returned Measurements are in a stable order: for each shape (in the given
-// shapes order, SSM last when included) one Measurement per M (in mLadder order).
+// shapes order) one Measurement per M (in mLadder order).
 std::vector<Measurement> runBenchmark(const Config& config, std::string& errorOut);
 
 // Human-readable names.
 const char* shapeName(Shape shape);
 const char* sizeGroupName(int m);  // "vector" / "short-block" / "large-block"
+
+// The K (contraction length) of a shape, read from the same table that drives
+// the benchmark's real dims. Exposed so callers (self-test / CLI) can pick the
+// tolerance for the shape's actual K instead of reverse-inferring it from the
+// shape's identity — keeps the tolerance bound tied to the real kernel dim.
+std::size_t shapeK(Shape shape);
 
 // The CPU reference matmul for one scenario: out[m,n] = sum_k a[m,k]*b[k,n],
 // computed independently of the GPU kernel (verification.md V1: the reference

@@ -56,20 +56,14 @@ int caseRequiredShapesOnGpu() {
         if (std::string(sz) == "vector") sawVector = true;
         if (std::string(sz) == "short-block") sawShort = true;
         if (std::string(sz) == "large-block") sawLarge = true;
-        // N2: tolerance is graded by the shape's K (via toleranceFor), not a
+        // N2: tolerance is graded by the shape's real K (via toleranceFor), not a
         // flat 1e-3. The GPU sums in float with tiled reordering; the CPU
         // reference sums in double. At K=2048 the reordering gap reaches ~1e-2,
         // so the flat 1e-3 was fragile; K=2048 uses 5e-2, K<=512 uses 1e-3.
+        // Read the shape's real K from its own dims (shapeK) — no
+        // reverse-inference from the shape's enum identity.
         {
-            std::size_t kk = 0;
-            switch (m.scenario.shape) {
-                case matbench::Shape::QkvProjection:
-                case matbench::Shape::KvProjection:
-                case matbench::Shape::Router:
-                case matbench::Shape::ExpertFfn:
-                case matbench::Shape::OutputProjection: kk = 2048; break;
-                case matbench::Shape::SsmStateUpdate:     kk = 256;   break;
-            }
+            std::size_t kk = matbench::shapeK(m.scenario.shape);
             double ta = 0, tr = 0;
             matbench::toleranceFor(kk, ta, tr);
             if (m.error.maxAbs > ta || m.error.maxRel > tr) {

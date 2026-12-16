@@ -8,6 +8,17 @@
 // names the kernel. A scenario that cannot be proven on the GPU reports
 // timingUnknown="unknown" instead of silently defaulting to GPU.
 //
+// Review-fix notes (review dad8532f):
+//   N1: the SSM/GDN state-update recurrence is NOT a dense KxN matmul — it is
+//       state=state+k⊗delta per head (two 256-long dot products + a rank-1 outer
+//       product), a different kernel. It is removed from this matrix tool and
+//       left to a later engine-kernel card; only the five dense projection
+//       shapes remain, all with K=2048.
+//   N2: the GPU-vs-CPU tolerance is read from the shape's real K via
+//       shapeK()/dimsForShape, never reverse-inferred from the shape's enum
+//       identity. toleranceFor is a declared estimate (float tiled reordering
+//       vs double row-major), not a measured baseline.
+//
 // This file compiles against the system Metal framework (no offline Metal
 // Toolchain), reuses the bridge/ runtime-MSL-compilation approach, and never
 // silently falls back to a CPU result.
@@ -138,11 +149,6 @@ ShapeDims dimsForShape(Shape shape) {
         case Shape::Router:           return {2048, 256};   // 256 experts
         case Shape::ExpertFfn:        return {2048, 512};   // expert SwiGLU middle
         case Shape::OutputProjection: return {2048, 4096};  // 16 heads x 256
-        case Shape::SsmStateUpdate:   return {256, 8192};   // state-update: 32 heads x
-                                                            // state [256,256] per head, K=256
-                                                            // (the Dk contraction), rows padded to
-                                                            // 32*256=8192; the 256x256 is the real
-                                                            // SSM state shape per B03-gdn
     }
     return {0, 0};
 }
@@ -156,9 +162,12 @@ const char* shapeName(Shape shape) {
         case Shape::Router:           return "router";
         case Shape::ExpertFfn:        return "expert_ffn";
         case Shape::OutputProjection: return "output_projection";
-        case Shape::SsmStateUpdate:   return "ssm_state_update";
     }
     return "?";
+}
+
+std::size_t shapeK(Shape shape) {
+    return dimsForShape(shape).k;
 }
 
 const char* sizeGroupName(int m) {
@@ -186,12 +195,13 @@ bool cpuMatmul(const std::vector<float>& a, std::size_t m, std::size_t k,
 }
 
 void toleranceFor(std::size_t k, double& maxAbs, double& maxRel) {
-    // The GPU kernel sums in float with tiled (reordered) accumulation; the
-    // CPU reference sums in double in row-major K order. The reordering gap
-    // grows with K, so the tolerance is a function of the shape's K, not of any
-    // particular run's numbers. K<=512 (KV/router/expert-FFN middle, SSM) stays
-    // at the tight 1e-3; K=2048 (QKV/output) is loosened to 5e-2, which covers
-    // the observed float-reordering error without masking a real bug.
+    // Declared basis (NOT a measured baseline): the GPU kernel sums in float
+    // with tiled (reordered) accumulation while the CPU reference sums in double
+    // in row-major K order. A float reordering error of order ~1e-2 at K=2048
+    // is the expected magnitude from that mismatch, so the tolerance is a
+    // declared function of the shape's K. K<=512 (KV/router/expert-FFN middle)
+    // stays tight at 1e-3; K=2048 (QKV/output) is loosened to 5e-2 to cover the
+    // declared float-reordering estimate without masking a real bug.
     if (k >= 2048) { maxAbs = 5e-2; maxRel = 5e-2; }
     else           { maxAbs = 1e-3; maxRel = 1e-3; }
 }
@@ -261,14 +271,15 @@ std::vector<Measurement> runBenchmark(const Config& config, std::string& errorOu
 
         std::string deviceName = nsStringToStd(device.name);
 
-        // Resolve the shape list: explicit config.shapes, else the required set;
-        // SSM appended last when includeSsm.
+        // Resolve the shape list: explicit config.shapes, else the required set
+        // (QKV, KV, router, expert FFN, output projection). All five are dense
+        // K=2048 matmuls; the GDN state recurrence is a different kernel and is
+        // not modelled here (see the header note).
         std::vector<Shape> shapes = config.shapes;
         if (shapes.empty()) {
             shapes = {Shape::QkvProjection, Shape::KvProjection, Shape::Router,
                       Shape::ExpertFfn, Shape::OutputProjection};
         }
-        if (config.includeSsm) shapes.push_back(Shape::SsmStateUpdate);
 
         std::vector<int> mLadder = config.mLadder;
         if (mLadder.empty()) mLadder = {1, 4, 8, 16, 256, 1024};

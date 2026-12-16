@@ -21,19 +21,18 @@ namespace {
 
 void printUsage(const char* prog) {
     std::fprintf(stderr,
-        "usage: %s [--selftest] [--ssm] [--m M1,M2,...] [--warmup N] [--timed N]\n"
+        "usage: %s [--selftest] [--m M1,M2,...] [--warmup N] [--timed N]\n"
         "  Measures the model's real matrix shapes (QKV/KV/router/expert-FFN/output\n"
-        "  projection, and SSM with --ssm) across vector (M=1), short-block\n"
-        "  (M=4/8/16) and large-block (M=256/1024) groups. Reports CPU vs GPU\n"
-        "  max abs/rel error, kernel name and GPU event timing. Sizes that cannot\n"
-        "  be proven on the GPU report \"unknown\". This is a short self-test run,\n"
-        "  not a formal timing measurement.\n",
+        "  projection) across vector (M=1), short-block (M=4/8/16) and large-block\n"
+        "  (M=256/1024) groups. Reports CPU vs GPU max abs/rel error, kernel name\n"
+        "  and GPU event timing. Sizes that cannot be proven on the GPU report\n"
+        "  \"unknown\". This is a short self-test run, not a formal timing\n"
+        "  measurement.\n",
         prog);
 }
 
-int runSelftest(bool includeSsm, int warmup, int timed) {
+int runSelftest(int warmup, int timed) {
     matbench::Config config;
-    config.includeSsm = includeSsm;
     config.warmupIterations = warmup;
     config.timedIterations = timed;
 
@@ -57,9 +56,10 @@ int runSelftest(bool includeSsm, int warmup, int timed) {
                         m.kernelName.c_str());
             if (m.error.maxAbs > 1e-3f || m.error.maxRel > 1e-3f) {
                 // N2: graded tolerance — only re-check with the shape's own bound
-                // when the tight 1e-3 is exceeded; K=2048 uses 5e-2.
-                std::size_t kk = 2048;
-                if (m.scenario.shape == matbench::Shape::SsmStateUpdate) kk = 256;
+                // when the tight 1e-3 is exceeded; K=2048 uses 5e-2. Read the
+                // real K from the shape's own dims (no reverse-inference from
+                // the shape's enum identity).
+                std::size_t kk = matbench::shapeK(m.scenario.shape);
                 double ta = 0, tr = 0;
                 matbench::toleranceFor(kk, ta, tr);
                 if (m.error.maxAbs > ta || m.error.maxRel > tr) {
@@ -101,7 +101,6 @@ int runSelftest(bool includeSsm, int warmup, int timed) {
 
 int main(int argc, char** argv) {
     bool selftest = false;
-    bool includeSsm = false;
     int warmup = 2;
     int timed = 5;
     std::string mList;
@@ -109,8 +108,6 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--selftest") {
             selftest = true;
-        } else if (arg == "--ssm") {
-            includeSsm = true;
         } else if (arg == "--warmup" && i + 1 < argc) {
             warmup = std::atoi(argv[++i]);
         } else if (arg == "--timed" && i + 1 < argc) {
@@ -130,7 +127,6 @@ int main(int argc, char** argv) {
     if (selftest) {
         if (!mList.empty()) {
             matbench::Config c;
-            c.includeSsm = includeSsm;
             c.warmupIterations = warmup;
             c.timedIterations = timed;
             // parse M list
@@ -153,8 +149,9 @@ int main(int argc, char** argv) {
                                 matbench::shapeName(m.scenario.shape), m.scenario.m, sz,
                                 m.gpuSeconds, m.error.maxAbs, m.error.maxRel,
                                 static_cast<unsigned long long>(m.checksum), m.kernelName.c_str());
-                    // N2: graded tolerance by K (K=2048 -> 5e-2, else 1e-3).
-                    std::size_t kk = (m.scenario.shape == matbench::Shape::SsmStateUpdate) ? 256 : 2048;
+                    // N2: graded tolerance by the shape's real K (read from the
+                    // shape's own dims, not reverse-inferred from its identity).
+                    std::size_t kk = matbench::shapeK(m.scenario.shape);
                     double ta = 0, tr = 0;
                     matbench::toleranceFor(kk, ta, tr);
                     if (m.error.maxAbs > ta || m.error.maxRel > tr || m.gpuSeconds <= 0.0 || m.kernelName.empty() || m.checksum == 0) ++fails;
@@ -169,7 +166,7 @@ int main(int argc, char** argv) {
             std::printf("matbench selftest: PASS\n");
             return 0;
         }
-        return runSelftest(includeSsm, warmup, timed);
+        return runSelftest(warmup, timed);
     }
     printUsage(argv[0]);
     return 0;
