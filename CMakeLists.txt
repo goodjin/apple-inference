@@ -92,8 +92,8 @@ target_link_libraries(b05_launch_selftest PRIVATE "-framework Metal" "-framework
 
 # --- B06 matrix benchmark module ------------------------------------------
 # New, independent target for docs/engine/tasks/B.md card B06. Measures the
-# model's real matrix shapes (QKV/KV/router/expert-FFN/output projection, plus
-# an optional SSM batch) across vector / short-block / large-block M groups,
+# model's real matrix shapes (QKV/KV/router/expert-FFN/output projection) across
+# vector / short-block / large-block M groups,
 # records CPU vs GPU max abs/rel error, kernel name + GPU event timing with the
 # reduce kept outside the timed window, and reports "unknown" when the GPU path
 # cannot be proven. Reuses the bridge/ device-enumeration + runtime-MSL path.
