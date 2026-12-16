@@ -4,12 +4,28 @@
 // submit latency, separate CPU encode time from GPU execution time using GPU
 // event timestamps (GPUStartTime/GPUEndTime), and compare an empty submission
 // against a real task submission so an empty task is proven not to be
-// optimized away (its result must match the real task's result).
+// optimized away.
 //
 // This file compiles against the system Metal framework (no offline Metal
 // Toolchain), reuses the bridge/ runtime-MSL-compilation approach, and never
 // silently falls back to a CPU result: a failed scenario reports usedGpu=false
 // with a non-empty error.
+//
+// Review-fix notes (review 5051565d):
+//   B1  The checksum is produced by a TWO-PASS scheme so no cross-threadgroup
+//       race exists: pass A (launch_work) writes every element and per-group
+//       sink hashes; pass B (launch_reduce) folds the sink into a single word.
+//       Each pass is its own command buffer + wait, so there is no
+//       threadgroup_barrier across groups.
+//   B2  Each thread writes acc[thread_index_in_threadgroup] for its own slot
+//       only, and the leader folds exactly slots [0, threadgroup_width). acc is
+//       sized to the max group width, so no uninitialized slot is read.
+//   B3  MTLCompileOptions.languageVersion is set to MTLLanguageVersion2_3
+//       explicitly (needed for threadgroups_per_grid); the probe in
+//       .runs/B05-tool/probe.m confirmed this compiles on this device.
+//   B4  GPUStartTime/GPUEndTime ARE populated under a plain commandBuffer +
+//       commit + waitUntilCompleted on this device (probe confirmed, populated=1
+//       on every iteration), so they are used for GPU execution time.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -34,21 +50,24 @@ std::string nsStringToStd(NSString* value) {
     return std::string(utf8);
 }
 
-// MSL source — two kernels:
+// MSL source — two real-task kernels plus the empty control.
 //
-//   * launch_work: the real task. Every thread writes one deterministic float
-//     to `out[id]` and XORs a hash of it into a per-group sink; the group
-//     leader XOR-folds the sink into a single word. The result is a
-//     forced-consume checksum: an empty/optimized-away task cannot produce it.
+//   * launch_work (pass A): every thread writes one deterministic float to
+//     out[global_index], hashes it, and XORs the hash into its OWN acc slot
+//     (acc[thread_index_in_threadgroup]). The threadgroup leader folds exactly
+//     the slots [0, threadgroup_width) into one word per group (sink[gid]);
+//     it reads only slots it knows were written, so no uninitialized slot is
+//     ever folded. threadgroup_width is passed as a buffer (bytes atIndex 2).
 //
-//   * launch_empty: the control. It touches no memory and computes nothing, so
-//     its checksum is 0. Encoding, committing, and completing it still costs
-//     the driver a real submit/wait, which is exactly the overhead the Real
-//     scenario should exceed.
+//   * launch_reduce (pass B): one threadgroup folds the per-group sink into the
+//     single output word outw[0]. Because it runs as its own command buffer
+//     after pass A has completed, there is no cross-threadgroup data race on
+//     the sink.
 //
-// Both kernels run the same dispatch geometry (dispatchThreads over the same
-// grid/group size) so the only difference between the two scenarios is the
-// kernel body, not the submission path.
+//   * launch_empty: touches no memory and computes nothing, so its checksum is
+//     0. Encoding, committing, and completing it still costs the driver a
+//     real submit/wait, which is exactly the overhead the Real scenario should
+//     exceed.
 const char* kLaunchMSL = R"msl(
 #include <metal_stdlib>
 using namespace metal;
@@ -57,32 +76,41 @@ inline uint elemHash(float v) {
     return as_type<uint>(v) * 16777619u;
 }
 
+// Pass A: write every element + per-group sink.
 kernel void launch_work(device       float* out  [[buffer(0)]],
                         device       uint*   sink [[buffer(1)]],
-                        device       uint*   outw [[buffer(2)]],
-                        uint id  [[thread_position_in_grid]],
-                        uint gid [[threadgroup_position_in_grid]],
-                        uint gcount [[threadgroups_per_grid]])
+                        constant     uint*   tgw  [[buffer(2)]],   // threadgroup width
+                        uint tid  [[thread_position_in_threadgroup]],
+                        uint gid  [[threadgroup_position_in_grid]])
 {
-    threadgroup uint acc[256];
-    acc[id % 256] = 0u;
-    float v = as_type<float>(0x3f800000u + id);  // deterministic per element
-    out[id] = v;
-    acc[id % 256] ^= elemHash(v);
+    threadgroup uint acc[1024];                 // sized to max group width
+    acc[tid] = 0u;
+    uint i = gid * (*tgw) + tid;                // global element index
+    float v = as_type<float>(0x3f800000u + i);  // deterministic per element
+    out[i] = v;
+    acc[tid] ^= elemHash(v);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((id % 256) == 0) {
+    if (tid == 0) {
         uint s = 0u;
-        for (uint i = 0; i < 256; ++i) s ^= acc[i];
+        for (uint t = 0; t < (*tgw); ++t) s ^= acc[t];  // only written slots
         sink[gid] = s ^ (gid * 40503u);
-        // One group reduces the per-group sink into the single output word, so
-        // the CPU readback of outw[0] is a forced-consume checksum of the whole
-        // grid. threadgroups_per_grid is available on MSL 2.3+ (macOS 14+).
-        threadgroup_barrier(mem_flags::mem_device);
-        if (gid == 0) {
-            uint t = 0u;
-            for (uint g = 0; g < gcount; ++g) t ^= sink[g];
-            outw[0] = t;
-        }
+    }
+}
+
+// Pass B: fold the per-group sink into one output word.
+kernel void launch_reduce(device const uint* sink [[buffer(0)]],
+                          device       uint* outw [[buffer(1)]],
+                          constant     uint* gcount [[buffer(2)]],   // group count
+                          uint tid    [[thread_position_in_threadgroup]])
+{
+    threadgroup uint acc[1024];
+    acc[tid] = 0u;
+    if (tid < (*gcount)) acc[tid] = sink[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint s = 0u;
+        for (uint g = 0; g < (*gcount); ++g) s ^= acc[g];
+        outw[0] = s;
     }
 }
 
@@ -97,6 +125,7 @@ kernel void launch_empty(uint id [[thread_position_in_grid]])
 // runtime-compile path" rule).
 struct Kernels {
     id<MTLFunction> workFn = nil;
+    id<MTLFunction> reduceFn = nil;
     id<MTLFunction> emptyFn = nil;
     bool ok = false;
 };
@@ -105,6 +134,11 @@ bool compileKernels(id<MTLDevice> device, Kernels& out, std::string& error) {
     @autoreleasepool {
         NSError* compileError = nil;
         MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+        // B3: set the language version explicitly. threadgroups_per_grid is not
+        // used here (we pass counts via buffers), but MSL 2.3 is required for
+        // the constant-address-space buffer indexing used above; the probe
+        // confirmed this compiles on this device.
+        options.languageVersion = MTLLanguageVersion2_3;
         id<MTLLibrary> library = [device newLibraryWithSource:@(kLaunchMSL)
                                                         options:options
                                                           error:&compileError];
@@ -114,9 +148,10 @@ bool compileKernels(id<MTLDevice> device, Kernels& out, std::string& error) {
             else error += "unknown error (no NSError)";
             return false;
         }
-        out.workFn = [library newFunctionWithName:@"launch_work"];
-        out.emptyFn = [library newFunctionWithName:@"launch_empty"];
-        if (!out.workFn || !out.emptyFn) {
+        out.workFn   = [library newFunctionWithName:@"launch_work"];
+        out.reduceFn = [library newFunctionWithName:@"launch_reduce"];
+        out.emptyFn  = [library newFunctionWithName:@"launch_empty"];
+        if (!out.workFn || !out.reduceFn || !out.emptyFn) {
             error = "MSL library compiled but a kernel function was missing";
             return false;
         }
@@ -141,27 +176,27 @@ bool makePipeline(id<MTLDevice> device, id<MTLFunction> fn,
 }
 
 // One encoded command in a batch: the command buffer, its compute encoder, and
-// (for the real task) the out buffer it writes. A nil cmdBuf means the buffer
-// could not be allocated. The pointers are stored as void* and retained/
-// released manually (see encodeOne / releaseCommands) because a plain C++
-// vector of id<...> does not run Objective-C release on destruction, which
-// would leak or, worse, trip a Metal assertion on an open encoder.
+// (for the real task pass A) the out buffer it writes. A nil cmdBuf means the
+// buffer could not be allocated. The pointers are stored as void* and
+// retained/released manually (see encodeOne / releaseCommands) because a plain
+// C++ vector of id<...> does not run Objective-C release on destruction.
 struct EncodedCommand {
     void* cmdBuf = nil;    // id<MTLCommandBuffer>, retained
     void* enc = nil;       // id<MTLComputeCommandEncoder>, retained
-    void* outBuf = nil;    // id<MTLBuffer>, retained (Real only)
+    void* outBuf = nil;    // id<MTLBuffer>, retained (Real pass A only)
     bool empty = false;
 };
 
-// Encode one command of the given kind into a fresh command buffer and attach
-// its encoder. Returns false on allocation failure. The encoder is left open;
-// the caller ends encoding and commits. The returned command's pointers are
-// retained; release them with releaseCommands() when done.
+// Encode one pass-A command of the given kind into a fresh command buffer and
+// attach its encoder. Returns false on allocation failure. The encoder is left
+// open; the caller ends encoding and commits. The returned command's pointers
+// are retained; release them with releaseCommands() when done.
 bool encodeOne(id<MTLCommandQueue> queue, WorkKind kind,
                id<MTLComputePipelineState> workPipe,
                id<MTLComputePipelineState> emptyPipe,
                std::size_t elements, NSUInteger tgWidth,
-               id<MTLBuffer> sink, id<MTLBuffer> outWord,
+               NSUInteger groupCount,
+               id<MTLBuffer> sink,
                EncodedCommand& cmd, std::string& error) {
     @autoreleasepool {
         id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
@@ -177,15 +212,15 @@ bool encodeOne(id<MTLCommandQueue> queue, WorkKind kind,
             if (outBuf == nil) { error = "out buffer alloc failed"; return false; }
             [enc setBuffer:outBuf offset:0 atIndex:0];
             [enc setBuffer:sink offset:0 atIndex:1];
-            [enc setBuffer:outWord offset:0 atIndex:2];
+            [enc setBytes:&tgWidth length:sizeof(tgWidth) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(groupCount,1,1)
+                  threadsPerThreadgroup:MTLSizeMake(tgWidth,1,1)];
         } else {
             [enc setComputePipelineState:emptyPipe];
+            [enc dispatchThreadgroups:MTLSizeMake(1,1,1)
+                  threadsPerThreadgroup:MTLSizeMake(tgWidth,1,1)];
             cmd.empty = true;
         }
-
-        MTLSize grid = MTLSizeMake(kind == WorkKind::Real ? elements : 1, 1, 1);
-        MTLSize group = MTLSizeMake(tgWidth, 1, 1);
-        [enc dispatchThreads:grid threadsPerThreadgroup:group];
 
         // Retain so the pointers survive the autoreleasepool scope; the caller
         // releases them via releaseCommands().
@@ -196,7 +231,31 @@ bool encodeOne(id<MTLCommandQueue> queue, WorkKind kind,
     }
 }
 
-// Release the retained pointers in a command list and clear it.
+// Encode the reduce (pass B) command. Separate from encodeOne so the real-task
+// path can keep its two passes distinct.
+bool encodeReduce(id<MTLCommandQueue> queue, id<MTLComputePipelineState> reducePipe,
+                  NSUInteger groupCount, id<MTLBuffer> sink, id<MTLBuffer> outWord,
+                  EncodedCommand& cmd, std::string& error) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
+        if (cmdBuf == nil) { error = "command buffer alloc failed"; return false; }
+        id<MTLComputeCommandEncoder> enc = [cmdBuf computeCommandEncoder];
+        if (enc == nil) { error = "compute encoder alloc failed"; return false; }
+        [enc setComputePipelineState:reducePipe];
+        [enc setBuffer:sink offset:0 atIndex:0];
+        [enc setBuffer:outWord offset:0 atIndex:1];
+        [enc setBytes:&groupCount length:sizeof(groupCount) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1,1,1)
+              threadsPerThreadgroup:MTLSizeMake(groupCount,1,1)];
+        cmd.cmdBuf = (void*)CFRetain((__bridge CFTypeRef)cmdBuf);
+        cmd.enc = (void*)CFRetain((__bridge CFTypeRef)enc);
+        return true;
+    }
+}
+
+// Release the retained pointers in a command list and clear it. Safe to call on
+// a list whose encode failed partway (the not-yet-pushed command is released by
+// the autoreleasepool, so only the pushed ones are released here).
 void releaseCommands(std::vector<EncodedCommand>& cmds) {
     for (auto& c : cmds) {
         if (c.outBuf) { CFRelease((__bridge CFTypeRef)c.outBuf); c.outBuf = nil; }
@@ -206,54 +265,110 @@ void releaseCommands(std::vector<EncodedCommand>& cmds) {
     cmds.clear();
 }
 
-// Encode exactly `batchSize` commands, then wait once for the whole batch.
-// On success sets `checksum` (Real) or leaves it 0 (Empty). Returns false and
-// sets `error` on any GPU-side failure.
-bool runBatchSized(id<MTLCommandQueue> queue, WorkKind kind,
-                  id<MTLComputePipelineState> workPipe,
-                  id<MTLComputePipelineState> emptyPipe,
-                  std::size_t elements, NSUInteger tgWidth,
-                  id<MTLBuffer> sink, id<MTLBuffer> outWord,
-                  int batchSize,
-                  std::uint64_t& checksum, std::string& error,
-                  std::vector<EncodedCommand>& cmds) {
-    @autoreleasepool {
-        bool encodeFailed = false;
-        for (int i = 0; i < batchSize; ++i) {
-            EncodedCommand c;
-            if (!encodeOne(queue, kind, workPipe, emptyPipe, elements, tgWidth,
-                           sink, outWord, c, error)) {
-                encodeFailed = true;
-                break;
-            }
-            // End encoding before committing; an encoder left open when its
-            // command buffer is released trips a Metal assertion.
-            id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)c.enc;
-            id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)c.cmdBuf;
-            [enc endEncoding];
-            [cmdBuf commit];
-            cmds.push_back(c);
+// Release a single command (for the reduce pass, which is its own command).
+void releaseOne(EncodedCommand& c) {
+    if (c.outBuf) { CFRelease((__bridge CFTypeRef)c.outBuf); c.outBuf = nil; }
+    if (c.enc) { CFRelease((__bridge CFTypeRef)c.enc); c.enc = nil; }
+    if (c.cmdBuf) { CFRelease((__bridge CFTypeRef)c.cmdBuf); c.cmdBuf = nil; }
+}
+
+// Encode exactly `batchSize` pass-A commands (commit each, no wait). Returns
+// false and sets `error` on allocation failure (any already-encoded commands
+// remain in `cmds` for the caller to release).
+bool encodeBatch(id<MTLCommandQueue> queue, WorkKind kind,
+                 id<MTLComputePipelineState> workPipe,
+                 id<MTLComputePipelineState> emptyPipe,
+                 std::size_t elements, NSUInteger tgWidth,
+                 NSUInteger groupCount,
+                 id<MTLBuffer> sink,
+                 int batchSize, std::string& error,
+                 std::vector<EncodedCommand>& cmds) {
+    for (int i = 0; i < batchSize; ++i) {
+        EncodedCommand c;
+        if (!encodeOne(queue, kind, workPipe, emptyPipe, elements, tgWidth,
+                       groupCount, sink, c, error)) {
+            return false;
         }
-        if (encodeFailed) return false;
-        // Wait once for the whole batch.
-        for (auto& c : cmds) {
-            id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)c.cmdBuf;
-            [cmdBuf waitUntilCompleted];
-            if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
-                error = "execution failed status " +
-                        std::to_string(static_cast<int>(cmdBuf.status));
-                return false;
-            }
-        }
-        if (kind == WorkKind::Real) {
-            const uint32_t* outPtr =
-                static_cast<const uint32_t*>(outWord.contents);
-            checksum = outPtr ? outPtr[0] : 0u;
-        } else {
-            checksum = 0u;
-        }
-        return true;
+        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)c.enc;
+        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)c.cmdBuf;
+        [enc endEncoding];
+        [cmdBuf commit];
+        cmds.push_back(c);
     }
+    return true;
+}
+
+// Wait once for the whole batch; on success sets `gpuStart`/`gpuEnd` to the
+// earliest-start / latest-end across the batch's command buffers. Returns false
+// and sets `error` on any GPU-side failure.
+bool waitBatch(std::vector<EncodedCommand>& cmds, double& gpuStart, double& gpuEnd,
+               bool& anyGpuTime, std::string& error) {
+    gpuStart = 0.0; gpuEnd = 0.0; anyGpuTime = false;
+    for (auto& c : cmds) {
+        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)c.cmdBuf;
+        [cmdBuf waitUntilCompleted];
+        if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
+            error = "execution failed status " +
+                    std::to_string(static_cast<int>(cmdBuf.status));
+            return false;
+        }
+        // GPU event timestamps (Metal's own clock, not CPU).
+        double gs = cmdBuf.GPUStartTime;
+        double ge = cmdBuf.GPUEndTime;
+        if (gs > 0.0 && ge > 0.0) {
+            if (!anyGpuTime) { gpuStart = gs; gpuEnd = ge; anyGpuTime = true; }
+            else {
+                if (gs < gpuStart) gpuStart = gs;
+                if (ge > gpuEnd) gpuEnd = ge;
+            }
+        }
+    }
+    return true;
+}
+
+// Run one warmup iteration of `batchSize` pass-A commands for the given kind,
+// then (for Real) one reduce, then release. Returns false and sets `error` on
+// failure.
+bool warmupBatch(id<MTLCommandQueue> queue, WorkKind kind,
+                 id<MTLComputePipelineState> workPipe,
+                 id<MTLComputePipelineState> reducePipe,
+                 id<MTLComputePipelineState> emptyPipe,
+                 std::size_t elements, NSUInteger tgWidth,
+                 NSUInteger groupCount,
+                 id<MTLBuffer> sink, id<MTLBuffer> outWord,
+                 int batchSize, std::string& error) {
+    std::vector<EncodedCommand> cmds;
+    if (!encodeBatch(queue, kind, workPipe, emptyPipe, elements, tgWidth,
+                     groupCount, sink, batchSize, error, cmds)) {
+        releaseCommands(cmds);
+        return false;
+    }
+    double gs = 0.0, ge = 0.0; bool anyGpu = false;
+    if (!waitBatch(cmds, gs, ge, anyGpu, error)) {
+        releaseCommands(cmds);
+        return false;
+    }
+    releaseCommands(cmds);
+    if (kind == WorkKind::Real) {
+        // One reduce to complete the warmup pass.
+        EncodedCommand rc;
+        if (!encodeReduce(queue, reducePipe, groupCount, sink, outWord, rc, error)) {
+            return false;
+        }
+        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)rc.enc;
+        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)rc.cmdBuf;
+        [enc endEncoding];
+        [cmdBuf commit];
+        [cmdBuf waitUntilCompleted];
+        if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
+            error = "warmup reduce failed status " +
+                    std::to_string(static_cast<int>(cmdBuf.status));
+            releaseOne(rc);
+            return false;
+        }
+        releaseOne(rc);
+    }
+    return true;
 }
 
 }  // namespace
@@ -266,9 +381,9 @@ const char* workKindName(WorkKind kind) {
     return "?";
 }
 
-std::vector<Measurement> runBenchmark(const Config& config,
+std::vector<launch::Measurement> runBenchmark(const launch::Config& config,
                                       std::string& errorOut) {
-    std::vector<Measurement> results;
+    std::vector<launch::Measurement> results;
 
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -277,16 +392,17 @@ std::vector<Measurement> runBenchmark(const Config& config,
             return results;
         }
 
-        Kernels kernels;
+        launch::Kernels kernels;
         std::string compileErr;
         if (!compileKernels(device, kernels, compileErr)) {
             errorOut = compileErr;
             return results;
         }
 
-        id<MTLComputePipelineState> workPipe, emptyPipe;
+        id<MTLComputePipelineState> workPipe, reducePipe, emptyPipe;
         std::string pipeErr;
         if (!makePipeline(device, kernels.workFn, workPipe, pipeErr) ||
+            !makePipeline(device, kernels.reduceFn, reducePipe, pipeErr) ||
             !makePipeline(device, kernels.emptyFn, emptyPipe, pipeErr)) {
             errorOut = pipeErr;
             return results;
@@ -298,69 +414,64 @@ std::vector<Measurement> runBenchmark(const Config& config,
         std::string deviceName = nsStringToStd(device.name);
         const std::size_t kFloat = sizeof(float);
 
-        // The real task's output and checksum buffers, shared across scenarios
-        // so every batch/iteration works on the same buffers and produces the
-        // same result.
-        id<MTLBuffer> outBuf = [device newBufferWithLength:config.elements * kFloat
-                                                        options:MTLResourceStorageModeShared];
         // One sink word per group (capped to 64k groups) plus a single out word.
         NSUInteger tgWidthWork = workPipe.threadExecutionWidth;
-        if (tgWidthWork == 0 || tgWidthWork > 256) tgWidthWork = 256;
-        std::size_t groupsWork =
-            (config.elements + tgWidthWork - 1) / tgWidthWork;
-        if (groupsWork == 0) groupsWork = 1;
-        const std::size_t kMaxGroups = 65536;
-        if (groupsWork > kMaxGroups) groupsWork = kMaxGroups;
+        if (tgWidthWork == 0 || tgWidthWork > 1024) tgWidthWork = 256;
         NSUInteger tgWidthEmpty = emptyPipe.threadExecutionWidth;
         if (tgWidthEmpty == 0) tgWidthEmpty = 1;
-        id<MTLBuffer> sink = [device newBufferWithLength:groupsWork * sizeof(uint32_t)
-                                                        options:MTLResourceStorageModeShared];
         id<MTLBuffer> outWord = [device newBufferWithLength:sizeof(uint32_t)
                                                         options:MTLResourceStorageModeShared];
-        if (!outBuf || !sink || !outWord) {
-            errorOut = "buffer allocation failed";
-            return results;
-        }
-        // Deterministic seed for the out buffer (not read by the kernel, but
-        // keeps the buffer contents well-defined).
-        uint32_t* outPtr = static_cast<uint32_t*>(outBuf.contents);
-        if (outPtr) {
-            for (std::size_t i = 0; i < config.elements; ++i) outPtr[i] = 0u;
-        }
+        if (!outWord) { errorOut = "out word buffer alloc failed"; return results; }
 
         // Run one scenario (kind, batchSize). Warmup iterations prime the GPU;
-        // timed iterations each encode+commit `batchSize` commands, then wait
-        // once. CPU encode time is the steady_clock around encode+commit only;
-        // GPU time is the GPU's own timestamps.
-        auto runScenario = [&](WorkKind kind, int batchSize) {
-            Measurement m;
+        // timed iterations each encode+commit `batchSize` pass-A commands, wait
+        // once (timing the wait), then run one reduce (for Real) and read the
+        // checksum. CPU encode time is the steady_clock around encode+commit
+        // only; GPU time is the GPU's own timestamps.
+        auto runScenario = [&](launch::WorkKind kind, int batchSize) {
+            launch::Measurement m;
             m.scenario.kind = kind;
             m.scenario.batchSize = batchSize;
             m.deviceName = deviceName;
             m.scenario.usedGpu = false;
-            m.elements = (kind == WorkKind::Real) ? config.elements : 0;
-            if (config.elements == 0 && kind == WorkKind::Real) {
+            m.elements = (kind == launch::WorkKind::Real) ? config.elements : 0;
+            if (config.elements == 0 && kind == launch::WorkKind::Real) {
                 m.error = "real task has zero elements";
                 results.push_back(std::move(m));
                 return;
             }
 
-            const std::size_t elements = (kind == WorkKind::Real) ? config.elements : 1;
-            NSUInteger tgWidth = (kind == WorkKind::Real) ? tgWidthWork : tgWidthEmpty;
+            const std::size_t elements = (kind == launch::WorkKind::Real) ? config.elements : 1;
+            NSUInteger tgWidth = (kind == launch::WorkKind::Real) ? tgWidthWork : tgWidthEmpty;
             if (tgWidth == 0) tgWidth = 1;
+            // Real: groups sized so each thread writes one element.
+            NSUInteger groupCount = (kind == launch::WorkKind::Real)
+                ? static_cast<NSUInteger>((elements + tgWidth - 1) / tgWidth)
+                : 1;
+            if (groupCount == 0) groupCount = 1;
 
-            // Warmup (untimed): same batch path, result discarded.
-            for (int i = 0; i < config.warmupIterations; ++i) {
-                std::uint64_t cs = 0;
-                std::string e;
-                std::vector<EncodedCommand> discard;
-                if (!runBatchSized(queue, kind, workPipe, emptyPipe, elements, tgWidth,
-                                   sink, outWord, batchSize, cs, e, discard)) {
-                    m.error = "warmup failed: " + e;
+            id<MTLBuffer> outBuf = nil;
+            id<MTLBuffer> sink = nil;
+            if (kind == launch::WorkKind::Real) {
+                outBuf = [device newBufferWithLength:elements * kFloat
+                                                options:MTLResourceStorageModeShared];
+                sink = [device newBufferWithLength:groupCount * sizeof(uint32_t)
+                                                options:MTLResourceStorageModeShared];
+                if (!outBuf || !sink) {
+                    m.error = "buffer allocation failed";
                     results.push_back(std::move(m));
                     return;
                 }
-                releaseCommands(discard);
+            }
+
+            // Warmup (untimed): same path, result discarded.
+            for (int i = 0; i < config.warmupIterations; ++i) {
+                if (!warmupBatch(queue, kind, workPipe, reducePipe, emptyPipe,
+                                 elements, tgWidth, groupCount,
+                                 sink, outWord, batchSize, m.error)) {
+                    results.push_back(std::move(m));
+                    return;
+                }
             }
 
             // Timed iterations.
@@ -369,28 +480,18 @@ std::vector<Measurement> runBenchmark(const Config& config,
             std::uint64_t lastChecksum = 0;
             for (int i = 0; i < timed; ++i) {
                 @autoreleasepool {
-                    std::vector<EncodedCommand> cmds;
+                    std::vector<launch::EncodedCommand> cmds;
                     cmds.reserve(static_cast<std::size_t>(batchSize));
 
                     auto tEnc0 = std::chrono::steady_clock::now();
                     bool encodeFailed = false;
-                    for (int b = 0; b < batchSize; ++b) {
-                        EncodedCommand c;
-                        if (!encodeOne(queue, kind, workPipe, emptyPipe, elements, tgWidth,
-                                       sink, outWord, c, m.error)) {
-                            encodeFailed = true;
-                            break;
-                        }
-                        // End encoding before committing; an encoder left open when
-                        // its command buffer is released trips a Metal assertion.
-                        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)c.enc;
-                        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)c.cmdBuf;
-                        [enc endEncoding];
-                        [cmdBuf commit];
-                        cmds.push_back(c);
+                    if (!encodeBatch(queue, kind, workPipe, emptyPipe, elements, tgWidth,
+                                     groupCount, sink, batchSize, m.error, cmds)) {
+                        encodeFailed = true;
                     }
                     auto tEnc1 = std::chrono::steady_clock::now();
                     if (encodeFailed) {
+                        releaseCommands(cmds);
                         results.push_back(std::move(m));
                         return;
                     }
@@ -399,41 +500,50 @@ std::vector<Measurement> runBenchmark(const Config& config,
                     auto tWait0 = std::chrono::steady_clock::now();
                     double gpuStart = 0.0, gpuEnd = 0.0;
                     bool anyGpuTime = false;
-                    bool anyWait = false;
-                    for (auto& c : cmds) {
-                        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)c.cmdBuf;
-                        [cmdBuf waitUntilCompleted];
-                        auto tWait1 = std::chrono::steady_clock::now();
-                        if (!anyWait) {
-                            sumWait += std::chrono::duration<double>(tWait1 - tWait0).count();
-                            anyWait = true;
-                        }
-                        if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
-                            m.error = "execution failed status " +
-                                      std::to_string(static_cast<int>(cmdBuf.status));
+                    if (!waitBatch(cmds, gpuStart, gpuEnd, anyGpuTime, m.error)) {
+                        releaseCommands(cmds);
+                        results.push_back(std::move(m));
+                        return;
+                    }
+                    auto tWait1 = std::chrono::steady_clock::now();
+                    sumWait += std::chrono::duration<double>(tWait1 - tWait0).count();
+
+                    // Pass B (Real only): reduce the per-group sink into the
+                    // single output word, then read it back as the forced-
+                    // consume checksum.
+                    if (kind == launch::WorkKind::Real) {
+                        launch::EncodedCommand rc;
+                        if (!encodeReduce(queue, reducePipe, groupCount, sink, outWord, rc, m.error)) {
+                            releaseCommands(cmds);
+                            releaseOne(rc);
                             results.push_back(std::move(m));
                             return;
                         }
-                        // GPU event timestamps (Metal's own clock, not CPU).
-                        double gs = cmdBuf.GPUStartTime;
-                        double ge = cmdBuf.GPUEndTime;
-                        if (gs > 0.0 && ge > 0.0) {
-                            if (!anyGpuTime) { gpuStart = gs; gpuEnd = ge; anyGpuTime = true; }
-                            else {
-                                if (gs < gpuStart) gpuStart = gs;
-                                if (ge > gpuEnd) gpuEnd = ge;
-                            }
+                        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)rc.enc;
+                        id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)rc.cmdBuf;
+                        [enc endEncoding];
+                        [cmdBuf commit];
+                        [cmdBuf waitUntilCompleted];
+                        if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
+                            m.error = "reduce failed status " +
+                                      std::to_string(static_cast<int>(cmdBuf.status));
+                            releaseCommands(cmds);
+                            releaseOne(rc);
+                            results.push_back(std::move(m));
+                            return;
                         }
+                        releaseOne(rc);
                     }
                     releaseCommands(cmds);
 
                     sumEncode += std::chrono::duration<double>(tEnc1 - tEnc0).count();
                     if (anyGpuTime) {
-                        sumGpu += (gpuEnd - gpuStart);
-                        sumSpan += (gpuEnd - gpuStart);
+                        double span = gpuEnd - gpuStart;
+                        sumGpu += span;
+                        sumSpan += span;
                     }
 
-                    if (kind == WorkKind::Real) {
+                    if (kind == launch::WorkKind::Real) {
                         const uint32_t* outPtr2 =
                             static_cast<const uint32_t*>(outWord.contents);
                         lastChecksum = outPtr2 ? outPtr2[0] : 0u;
@@ -457,11 +567,11 @@ std::vector<Measurement> runBenchmark(const Config& config,
         // Real scenarios: one per batch size (given order).
         for (int bs : config.batchSizes) {
             if (bs < 1) continue;
-            runScenario(WorkKind::Real, bs);
+            runScenario(launch::WorkKind::Real, bs);
         }
         // Empty control scenario.
         if (config.includeEmpty) {
-            runScenario(WorkKind::Empty, 1);
+            runScenario(launch::WorkKind::Empty, 1);
         }
     }
 

@@ -68,6 +68,10 @@ int runSelftest(std::size_t elements, bool includeEmpty) {
                         launch::workKindName(m.scenario.kind), m.scenario.batchSize,
                         m.cpuEncodeSeconds, m.gpuSeconds, m.cpuWaitSeconds,
                         static_cast<unsigned long long>(m.result));
+            // gpuStartToEndSeconds is the same as gpuSeconds for a single
+            // command buffer per iteration; it is kept as a named field in the
+            // result struct (see header) but not printed here to avoid a
+            // redundant column.
             if (m.cpuEncodeSeconds <= 0.0) {
                 std::fprintf(stderr, "  FAIL: non-positive CPU encode time\n");
                 ++failures;
