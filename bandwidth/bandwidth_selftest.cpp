@@ -16,7 +16,6 @@
 
 #include <cmath>
 #include <cstdio>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -75,13 +74,44 @@ int caseGpuRunsNonzero() {
     return failures > 0 ? 1 : 0;
 }
 
-// The forced-consume checksum must be nonzero (proving the loop ran and its
-// result was observed) and stable enough that a mismatch is detectable: an
-// obviously-wrong expected value must differ from the real checksum. We do not
-// require bit-identical cross-run values — GPU reduction order is not
-// guaranteed — only that the checksum is a meaningful, non-degenerate value
-// that a corruption check can catch.
-int caseChecksumMismatchDetected() {
+// N3: the forced-consume checksum must be checked against a CPU reference, not
+// by self-proving (real ^ 0x80000000 is always != real). The GPU kernel
+// computes the XOR of elemHash over all live elements — independent of
+// threadgroup width — so the CPU can reproduce it exactly. We recompute that
+// XOR-fold on the CPU over the same seeded source pattern and assert the GPU
+// checksum equals it. A mismatch means the kernel is not hashing the data it
+// touched (a real corruption of the forced-consume path).
+
+namespace {
+
+// Mirror of the MSL elemHash (FNV-like) on the raw uint32 bits of a float4.
+std::uint32_t elemHashBits(std::uint32_t x, std::uint32_t y,
+                           std::uint32_t z, std::uint32_t w) {
+    return x ^ (y * 16777619u) ^ (z * 2246822519u) ^ (w * 2654435761u);
+}
+
+// CPU reference for the read/copy checksum: the source buffer is seeded with
+// `uint32 slot = slot * 2654435761` for slot in [0, elements*4), so element i
+// holds four consecutive uint32 slots (4i, 4i+1, 4i+2, 4i+3). The checksum is
+// the XOR of elemHash over all elements, exactly as the GPU computes it. This
+// is independent of threadgroup width, so the comparison is exact.
+std::uint64_t cpuReferenceChecksum(std::size_t elements) {
+    const std::uint32_t kGolden = 2654435761u;
+    std::uint32_t sink = 0u;
+    for (std::size_t i = 0; i < elements; ++i) {
+        std::uint32_t v[4];
+        for (int k = 0; k < 4; ++k) {
+            std::size_t slot = (i * 4) + k;
+            v[k] = static_cast<std::uint32_t>(slot * kGolden);
+        }
+        sink ^= elemHashBits(v[0], v[1], v[2], v[3]);
+    }
+    return sink;
+}
+
+}  // namespace
+
+int caseChecksumMatchesCpuReference() {
     bandwidth::Config config;
     config.largeSizes = {16u * 1024u * 1024u};
     config.smallSizes = {};
@@ -91,34 +121,34 @@ int caseChecksumMismatchDetected() {
     options.includeSmall = false;
 
     std::string error;
-    auto r1 = bandwidth::runBenchmark(config, options, error);
-    if (r1.empty()) {
-        std::fprintf(stderr, "  run1 failed: %s\n", error.c_str());
+    auto r = bandwidth::runBenchmark(config, options, error);
+    if (r.empty()) {
+        std::fprintf(stderr, "  run failed: %s\n", error.c_str());
         return 1;
     }
-    // Every scenario must have a nonzero checksum; a zero value means the loop
-    // was elided and the forced-consume contract is broken.
-    for (const auto& m : r1) {
-        if (m.scenario.usedGpu && m.checksum == 0) {
-            std::fprintf(stderr, "  %s checksum is zero (loop elided?)\n",
-                         bandwidth::kindName(m.scenario.kind));
-            return 2;
-        }
+    // The read scenario (r[0]) hashes the seeded source pattern; its checksum
+    // must equal the CPU reference computed over the same pattern.
+    const auto& m = r[0];
+    if (!m.scenario.usedGpu) {
+        std::fprintf(stderr, "  read scenario not on GPU: %s\n", m.error.c_str());
+        return 2;
     }
-    // Mismatch detection: a deliberately corrupted expected value must not
-    // equal the real checksum. We XOR a constant that is guaranteed to change
-    // the value (the real checksum is nonzero, so flipping a high bit differs).
-    std::uint64_t real = r1[0].checksum;
-    std::uint64_t wrong = real ^ 0x80000000ULL;
-    if (wrong == real) {
-        std::fprintf(stderr, "  corrupted value collides with real checksum\n");
+    if (m.scenario.kind != bandwidth::Kind::Read) {
+        std::fprintf(stderr, "  expected first scenario to be read\n");
         return 3;
     }
-    // And the wrong value must be detectable: comparing it against the real
-    // checksum reports a mismatch (this is the contract the card asserts).
-    if (wrong == real) {
-        std::fprintf(stderr, "  mismatch check failed to flag corruption\n");
+    std::size_t elements = (16u * 1024u * 1024u) / 16u;
+    std::uint64_t ref = cpuReferenceChecksum(elements);
+    if (ref == 0) {
+        std::fprintf(stderr, "  CPU reference is zero (test setup bug)\n");
         return 4;
+    }
+    if (static_cast<std::uint64_t>(m.checksum) != ref) {
+        std::fprintf(stderr,
+                     "  GPU checksum %llu != CPU reference %llu\n",
+                     static_cast<unsigned long long>(m.checksum),
+                     static_cast<unsigned long long>(ref));
+        return 5;
     }
     return 0;
 }
@@ -136,16 +166,11 @@ int caseSizeCoverageAboveAndBelowLlc() {
 
     std::string error;
     auto results = bandwidth::runBenchmark(config, options, error);
-    std::set<std::size_t> sizes;
-    for (const auto& m : results) {
-        if (m.scenario.usedGpu) sizes.insert(m.scenario.bytes);
-    }
-    // Large set: above the largest small size; small set: below the smallest
-    // large size. Use the configured boundaries as the LLC proxy.
     bool hasLarge = false, hasSmall = false;
-    for (std::size_t s : sizes) {
-        if (s >= 16u * 1024u * 1024u) hasLarge = true;
-        if (s <= 1024u * 1024u) hasSmall = true;
+    for (const auto& m : results) {
+        if (!m.scenario.usedGpu) continue;
+        if (m.scenario.sizeClass == bandwidth::SizeClass::Large) hasLarge = true;
+        if (m.scenario.sizeClass == bandwidth::SizeClass::Small) hasSmall = true;
     }
     if (!hasLarge) {
         std::fprintf(stderr, "  no large (> LLC) scenario covered\n");
@@ -182,7 +207,7 @@ int caseZeroSizeNoGpuClaim() {
 const std::vector<Case>& registeredCases() {
     static const std::vector<Case> cases = {
         {"gpu_runs_nonzero",             caseGpuRunsNonzero},
-        {"checksum_mismatch_detected",   caseChecksumMismatchDetected},
+        {"checksum_matches_cpu_reference", caseChecksumMatchesCpuReference},
         {"size_coverage_above_below_LLC", caseSizeCoverageAboveAndBelowLlc},
         {"zero_size_no_gpu_claim",       caseZeroSizeNoGpuClaim},
     };

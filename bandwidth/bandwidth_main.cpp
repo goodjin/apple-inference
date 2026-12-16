@@ -35,20 +35,21 @@ void printUsage(const char* prog) {
         "usage: %s [--selftest] [--read] [--write] [--copy] [--no-small]\n"
         "  Measures Metal read/write/copy bandwidth for large (> LLC) and small\n"
         "  (< LLC) working sets. Reports GB/s and GiB/s separately. This is a short\n"
-        "  self-test run, not a formal timing measurement.\n",
+        "  self-test run, not a formal timing measurement.\n"
+        "  --read / --write / --copy  select which operations to run (default: all).\n"
+        "  --no-small               skip the small (< LLC) working-set group.\n",
         prog);
 }
 
-int runSelftest() {
+int runSelftest(const bandwidth::Options& opts) {
     bandwidth::Config config;
     config.largeSizes.assign(std::begin(kDefaultLargeSizes), std::end(kDefaultLargeSizes));
     config.smallSizes.assign(std::begin(kDefaultSmallSizes), std::end(kDefaultSmallSizes));
     config.warmupIterations = 1;
     config.timedIterations = 3;
-    bandwidth::Options options;  // all on, small included
 
     std::string error;
-    auto results = bandwidth::runBenchmark(config, options, error);
+    auto results = bandwidth::runBenchmark(config, opts, error);
     if (results.empty() && !error.empty()) {
         std::fprintf(stderr, "bandwidth selftest: run failed: %s\n", error.c_str());
         return 1;
@@ -57,9 +58,10 @@ int runSelftest() {
     int failures = 0;
     std::printf("bandwidth selftest: %zu scenario(s)\n", results.size());
     for (const auto& m : results) {
+        const char* sz = (m.scenario.sizeClass == bandwidth::SizeClass::Small) ? "small" : "large";
         if (m.scenario.usedGpu) {
-            std::printf("  %-6s %8zu B  %8.3f GB/s  %8.3f GiB/s  moved=%llu B  cs=%llu\n",
-                        bandwidth::kindName(m.scenario.kind), m.scenario.bytes,
+            std::printf("  %-6s %-6s %8zu B  %8.3f GB/s  %8.3f GiB/s  moved=%llu B  cs=%llu\n",
+                        bandwidth::kindName(m.scenario.kind), sz, m.scenario.bytes,
                         m.gbps, m.gibps,
                         static_cast<unsigned long long>(m.bytesMoved),
                         static_cast<unsigned long long>(m.checksum));
@@ -93,10 +95,31 @@ int runSelftest() {
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    // Selection flags are opt-in: start with all operations off and enable only
+    // the ones named on the command line. If the user names none, default to
+    // all three (the common case) so a bare `--selftest` still exercises
+    // read/write/copy. This makes `--read` mean "only read", not "read in
+    // addition to the defaults".
+    bandwidth::Options opts;
+    opts.runRead = false;
+    opts.runWrite = false;
+    opts.runCopy = false;
+    bool anyOpSelected = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--selftest") {
             selftest = true;
+        } else if (arg == "--read") {
+            opts.runRead = true;
+            anyOpSelected = true;
+        } else if (arg == "--write") {
+            opts.runWrite = true;
+            anyOpSelected = true;
+        } else if (arg == "--copy") {
+            opts.runCopy = true;
+            anyOpSelected = true;
+        } else if (arg == "--no-small") {
+            opts.includeSmall = false;
         } else if (arg == "--help" || arg == "-h") {
             printUsage(argv[0]);
             return 0;
@@ -106,8 +129,14 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // No operation selected → default to all three.
+    if (!anyOpSelected) {
+        opts.runRead = true;
+        opts.runWrite = true;
+        opts.runCopy = true;
+    }
 
-    if (selftest) return runSelftest();
+    if (selftest) return runSelftest(opts);
     printUsage(argv[0]);
     return 0;
 }

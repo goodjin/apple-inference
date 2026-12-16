@@ -73,6 +73,18 @@ ctest --test-dir .runs/B04-tool/build --output-on-failure
 
 `ctest` 现共 5 个用例：A04 的 2 个、A05 的 2 个、B04 的 1 个。B04 工具只做实现与短自测，不锁频、不限制其他负载，也不宣称性能胜负；正式测量由后续 P 卡独占设备执行。
 
+### 计时口径
+
+计时只圈定被测 stream kernel：用命令缓冲的 GPU 硬件事件时间戳（`GPUStartTime`/`GPUEndTime`）取每次迭代的真实 GPU 时长，reduce 与提交/等待都在计时窗之外；若平台未给出 GPU 时间戳，退回 CPU 墙钟只圈 stream 的提交+等待（仍不含 reduce），测量不会退化为 0。强制消费的校验字是全部存活元素 `elemHash` 的异或（与线程组宽度、组数无关，CPU 可精确复算比对）：每个 stream kernel 把所触碰元素的哈希写进每组的 sink（assign，不跨迭代累加），reduce 再把 sink 异或成单个校验字，CPU 读回后作为「循环真的跑了」的证据。非整除线程组时尾部线程用 `id < count` 守卫，sink 从 CPU 零初始化，任意尺寸校验值确定。
+
+### 命令行
+
+```
+b04_bandwidth [--selftest] [--read] [--write] [--copy] [--no-small]
+```
+
+`--read`/`--write`/`--copy` 是筛选：指定哪个就只跑哪个；都不指定则三个全跑。`--no-small` 跳过小于 LLC 的小工作集组。未选项仍按退出码 2 拒绝。
+
 ### 退出码
 
 `b04_bandwidth` 沿用同一张退出码表（见 `src/exit_codes.h`）：`--selftest` 通过返回 0，校验值或带宽非零失败返回 4，未知选项返回 2。

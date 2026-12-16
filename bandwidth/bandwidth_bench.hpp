@@ -21,16 +21,24 @@
 namespace bandwidth {
 
 // One measured bandwidth scenario: a kind (read/write/copy), a working-set byte
-// size, and how many timed repetitions were averaged.
+// size, and how many timed repetitions were averaged. Whether the working set
+// belongs to the large (> LLC) or small (< LLC) group is carried on the
+// Scenario so the reported kind stays the operation (read/write/copy) and the
+// size class is tracked separately.
 enum class Kind {
     Read,    // load bytes from a device buffer (stream read)
     Write,   // store bytes into a device buffer (stream write)
     Copy,    // device-to-device buffer copy
-    Small,   // sub-LLC working set (grouped with the >LLC set, reported separately)
+};
+
+enum class SizeClass {
+    Large,  // greater than the LLC
+    Small,  // less than the LLC
 };
 
 struct Scenario {
     Kind kind = Kind::Read;
+    SizeClass sizeClass = SizeClass::Large;
     std::size_t bytes = 0;        // working-set size in bytes (>= 0)
     int iterations = 1;           // timed repetitions that were averaged
     bool usedGpu = false;         // true only if the work actually ran on the GPU
@@ -81,13 +89,15 @@ struct Options {
 //
 // The returned vector has one Measurement per (kind, size) scenario that ran,
 // in a stable order: all large read, large write, large copy, then small read,
-// small write, small copy. Callers that need a machine-readable summary should
-// format this; the tool prints both GB/s and GiB/s separately.
+// small write, small copy. Each Measurement carries its SizeClass so the large
+// (> LLC) and small (< LLC) groups stay distinguishable while the kind stays
+// the operation (read/write/copy). Callers that need a machine-readable summary
+// should format this; the tool prints both GB/s and GiB/s separately.
 std::vector<Measurement> runBenchmark(const Config& config,
                                       const Options& options,
                                       std::string& errorOut);
 
-// Human-readable kind name ("read", "write", "copy", "small").
+// Human-readable kind name ("read", "write", "copy").
 const char* kindName(Kind kind);
 
 }  // namespace bandwidth

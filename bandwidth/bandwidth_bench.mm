@@ -42,6 +42,10 @@ std::string nsStringToStd(NSString* value) {
 // the sink into a single checksum word that the CPU reads back. XOR is
 // associative and commutative, so the checksum is deterministic regardless of
 // GPU reduction order — a nonzero value proves the loop ran and was observed.
+//
+// The checksum is the pure XOR of elemHash over all live elements, so it is
+// independent of threadgroup width and group count — the CPU self-test can
+// reproduce it exactly. A nonzero value proves the loop ran and was observed.
 const char* kStreamMSL = R"msl(
 #include <metal_stdlib>
 using namespace metal;
@@ -57,42 +61,52 @@ inline uint elemHash(float4 v) {
 // Stream-read: load every element and XOR-hash per group.
 kernel void stream_read(device const float4* src  [[buffer(0)]],
                         device       uint*   sink [[buffer(1)]],
+                        constant     uint&   count [[buffer(2)]],
                         uint id  [[thread_position_in_grid]],
                         uint gid [[threadgroup_position_in_grid]])
 {
     threadgroup uint acc[256];
     acc[id % 256] = 0u;
-    float4 v = src[id];
-    acc[id % 256] ^= elemHash(v);
+    uint h = 0u;
+    if (id < count) {
+        float4 v = src[id];
+        h = elemHash(v);
+    }
+    acc[id % 256] ^= h;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((id % 256) == 0) {
         uint s = 0u;
         for (uint i = 0; i < 256; ++i) s ^= acc[i];
-        sink[gid] = s ^ (gid * 2654435761u);
+        sink[gid] = s;
     }
 }
 
 // Stream-write: compute and store a pattern, XOR-hash per group.
 kernel void stream_write(device       float4* dst  [[buffer(0)]],
                          device       uint*   sink [[buffer(1)]],
-                         constant     uint*   seed [[buffer(2)]],
+                         constant     uint&   count [[buffer(2)]],
+                         constant     uint&   seed [[buffer(3)]],
                          uint id  [[thread_position_in_grid]],
                          uint gid [[threadgroup_position_in_grid]])
 {
     threadgroup uint acc[256];
     acc[id % 256] = 0u;
-    float base = as_type<float>(*seed);
-    float4 v = float4(base + float(id),
-                       base + float(id) + 1.0f,
-                       base + float(id) + 2.0f,
-                       base + float(id) + 3.0f);
-    dst[id] = v;
-    acc[id % 256] ^= elemHash(v);
+    uint h = 0u;
+    if (id < count) {
+        float base = as_type<float>(seed);
+        float4 v = float4(base + float(id),
+                           base + float(id) + 1.0f,
+                           base + float(id) + 2.0f,
+                           base + float(id) + 3.0f);
+        dst[id] = v;
+        h = elemHash(v);
+    }
+    acc[id % 256] ^= h;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((id % 256) == 0) {
         uint s = 0u;
         for (uint i = 0; i < 256; ++i) s ^= acc[i];
-        sink[gid] = s ^ (gid * 40503u);
+        sink[gid] = s;
     }
 }
 
@@ -100,32 +114,43 @@ kernel void stream_write(device       float4* dst  [[buffer(0)]],
 kernel void stream_copy(device const float4* src  [[buffer(0)]],
                         device       float4* dst  [[buffer(1)]],
                         device       uint*   sink [[buffer(2)]],
+                        constant     uint&   count [[buffer(3)]],
                         uint id  [[thread_position_in_grid]],
                         uint gid [[threadgroup_position_in_grid]])
 {
     threadgroup uint acc[256];
     acc[id % 256] = 0u;
-    float4 v = src[id];
-    dst[id] = v;
-    acc[id % 256] ^= elemHash(v);
+    uint h = 0u;
+    if (id < count) {
+        float4 v = src[id];
+        dst[id] = v;
+        h = elemHash(v);
+    }
+    acc[id % 256] ^= h;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((id % 256) == 0) {
         uint s = 0u;
         for (uint i = 0; i < 256; ++i) s ^= acc[i];
-        sink[gid] = s ^ (gid * 2246822519u);
+        sink[gid] = s;
     }
 }
 
 // Reduce: XOR-fold the per-group sink into one checksum word (order-independent).
+// `groups` is the number of sink slots to fold; the CPU zero-initializes the
+// whole sink so unread slots contribute a defined 0. A single 256-thread
+// group folds `groups` slots with a grid-stride loop, so it works for any group
+// count (the stream stage can produce thousands of groups for large sizes).
 kernel void reduce_sink(device const uint* sink [[buffer(0)]],
                         device       uint* out  [[buffer(1)]],
+                        constant     uint&   groups [[buffer(2)]],
                         uint id [[thread_position_in_grid]])
 {
     threadgroup uint acc[256];
-    acc[id % 256] = 0u;
-    acc[id % 256] = sink[id];
+    uint partial = 0u;
+    for (uint i = id; i < groups; i += 256) partial ^= sink[i];
+    acc[id] = partial;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((id % 256) == 0) {
+    if (id == 0) {
         uint s = 0u;
         for (uint i = 0; i < 256; ++i) s ^= acc[i];
         out[0] = s;
@@ -185,12 +210,13 @@ bool makePipeline(id<MTLDevice> device, id<MTLFunction> fn,
     }
 }
 
-// Threadgroup width used for stream kernels (capped at 256 to match the
-// fixed-size shared memory in MSL).
-NSUInteger groupWidth(id<MTLComputePipelineState> pipeline) {
-    NSUInteger w = pipeline.threadExecutionWidth;
-    if (w == 0 || w > 256) w = 256;
-    return w;
+// Threadgroup width used for stream kernels. Fixed at 256 so every group has
+// exactly 256 threads and the full acc[256] shared-memory array is written —
+// the MSL leader sums all 256 slots, so a partial group would otherwise fold
+// uninitialized memory. 256 is within maxTotalThreadsPerThreadgroup on Apple
+// Silicon and is valid for dispatchThreads regardless of threadExecutionWidth.
+NSUInteger groupWidth(id<MTLComputePipelineState> /*pipeline*/) {
+    return 256;
 }
 
 // Per-scenario state: the buffers, the chosen stream pipeline, and the group
@@ -198,9 +224,11 @@ NSUInteger groupWidth(id<MTLComputePipelineState> pipeline) {
 struct StreamSetup {
     Kind kind = Kind::Read;
     id<MTLBuffer> bufA = nil;   // src (read/copy) or dst (write)
-    id<MTLBuffer> bufB = nil;   // dst (copy only)
-    id<MTLBuffer> sink = nil;   // one word per group
+    id<MTLBuffer> bufB = nil;   // dst (copy only; nil for read/write)
+    id<MTLBuffer> sink = nil;   // one word per group, CPU zero-initialized
     id<MTLBuffer> out = nil;    // single checksum word
+    id<MTLBuffer> countBuf = nil;  // uint: element count (bounds guard)
+    id<MTLBuffer> seedBuf = nil;   // uint: write seed (write only)
     std::size_t elements = 0;
     std::size_t groups = 0;
     NSUInteger tgWidth = 0;
@@ -215,15 +243,17 @@ void encodeStream(StreamSetup& s, id<MTLCommandBuffer> cmdBuf) {
     if (s.kind == Kind::Read) {
         [enc setBuffer:s.bufA offset:0 atIndex:0];
         [enc setBuffer:s.sink offset:0 atIndex:1];
+        [enc setBuffer:s.countBuf offset:0 atIndex:2];
     } else if (s.kind == Kind::Write) {
         [enc setBuffer:s.bufA offset:0 atIndex:0];
         [enc setBuffer:s.sink offset:0 atIndex:1];
-        static uint32_t seed = 0x3f800000u;  // 1.0f bit pattern
-        [enc setBytes:&seed length:sizeof(seed) atIndex:2];
+        [enc setBuffer:s.countBuf offset:0 atIndex:2];
+        [enc setBuffer:s.seedBuf offset:0 atIndex:3];
     } else {  // Copy
         [enc setBuffer:s.bufA offset:0 atIndex:0];
         [enc setBuffer:s.bufB offset:0 atIndex:1];
         [enc setBuffer:s.sink offset:0 atIndex:2];
+        [enc setBuffer:s.countBuf offset:0 atIndex:3];
     }
     MTLSize grid = MTLSizeMake(s.elements, 1, 1);
     MTLSize group = MTLSizeMake(s.tgWidth, 1, 1);
@@ -231,7 +261,7 @@ void encodeStream(StreamSetup& s, id<MTLCommandBuffer> cmdBuf) {
     [enc endEncoding];
 }
 
-// Encode + commit + wait the reduce (forced-consume) for this setup.
+// Encode + commit + wait the reduce (forced-consume) for this setup. Untimed.
 bool runReduce(id<MTLCommandQueue> queue, StreamSetup& s,
                id<MTLComputePipelineState> reducePipe,
                std::uint64_t& checksumOut, std::string& error) {
@@ -243,7 +273,10 @@ bool runReduce(id<MTLCommandQueue> queue, StreamSetup& s,
         [enc setComputePipelineState:reducePipe];
         [enc setBuffer:s.sink offset:0 atIndex:0];
         [enc setBuffer:s.out offset:0 atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(s.groups, 1, 1)
+        // reduce_sink takes (sink, out, groups); pass the group count as a
+        // constant so the fold covers exactly the live sink slots.
+        [enc setBytes:&s.groups length:sizeof(s.groups) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(256, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         [cmdBuf commit];
@@ -266,7 +299,6 @@ const char* kindName(Kind kind) {
         case Kind::Read:  return "read";
         case Kind::Write: return "write";
         case Kind::Copy:  return "copy";
-        case Kind::Small: return "small";
     }
     return "?";
 }
@@ -306,14 +338,17 @@ std::vector<Measurement> runBenchmark(const Config& config,
 
         std::string deviceName = nsStringToStd(device.name);
         const std::size_t kFloat4 = 16;  // bytes per element
+        const uint32_t kSeed = 0x3f800000u;  // 1.0f bit pattern
 
-        // Run one (kind, bytes) scenario. Warmup iterations prime the GPU; timed
-        // iterations each time one stream dispatch (commit+wait) and then run an
-        // untimed forced-consume reduce. We report the mean of the raw per-
-        // iteration stream times (a short self-test, not the formal P99 run).
-        auto runScenario = [&](Kind kind, std::size_t bytes) {
+        // Run one (kind, size) scenario. Warmup iterations prime the GPU; timed
+        // iterations each time ONLY the stream kernel using the command buffer's
+        // GPU hardware timestamps (GPUStartTime/GPUEndTime), so the reduce and
+        // its commit/wait never pollute the measurement. We report the mean of
+        // the raw GPU durations (a short self-test, not the formal P99 run).
+        auto runScenario = [&](Kind kind, SizeClass sizeClass, std::size_t bytes) {
             Measurement m;
             m.scenario.kind = kind;
+            m.scenario.sizeClass = sizeClass;
             m.scenario.bytes = bytes;
             m.deviceName = deviceName;
             m.scenario.usedGpu = false;
@@ -329,26 +364,40 @@ std::vector<Measurement> runBenchmark(const Config& config,
             }
             std::size_t elements = bytes / kFloat4;
 
+            // N6: only the copy path needs a second working-set buffer. Read and
+            // write allocate just the one buffer they touch.
             id<MTLBuffer> bufA = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-            id<MTLBuffer> bufB = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-            // Sink sized for the largest group count (read has the widest groups).
+            id<MTLBuffer> bufB = (kind == Kind::Copy)
+                ? [device newBufferWithLength:bytes options:MTLResourceStorageModeShared]
+                : nil;
+            // Sink sized for the group count; zero-initialized from the CPU so
+            // any slot a group leader does not write (N5 tail groups) stays a
+            // defined 0 and the reduce is well-defined for any element count.
             NSUInteger tgWidthRead = groupWidth(readPipe);
             std::size_t groupsMax = (elements + tgWidthRead - 1) / tgWidthRead;
             if (groupsMax == 0) groupsMax = 1;
             id<MTLBuffer> sink = [device newBufferWithLength:groupsMax * sizeof(uint32_t) options:MTLResourceStorageModeShared];
             id<MTLBuffer> out = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
-            if (!bufA || !bufB || !sink || !out) {
+            // Element-count and seed constant buffers.
+            id<MTLBuffer> countBuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> seedBuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            if (!bufA || (kind == Kind::Copy && !bufB) || !sink || !out || !countBuf || !seedBuf) {
                 m.error = "buffer allocation failed";
                 results.push_back(std::move(m));
                 return;
             }
-
+            // Zero-init the sink (N5).
+            std::memset(sink.contents, 0, groupsMax * sizeof(uint32_t));
+            std::memset(out.contents, 0, sizeof(uint32_t));
             // Seed source with a deterministic pattern so a read/copy has real
             // data and a mis-wired kernel is caught by the checksum.
             uint32_t* aPtr = static_cast<uint32_t*>(bufA.contents);
             if (aPtr) {
                 for (std::size_t i = 0; i < elements * 4; ++i) aPtr[i] = uint32_t(i * 2654435761u);
             }
+            // count = elements; seed = kSeed.
+            std::memcpy(countBuf.contents, &elements, sizeof(uint32_t));
+            std::memcpy(seedBuf.contents, &kSeed, sizeof(uint32_t));
 
             StreamSetup setup;
             setup.kind = kind;
@@ -356,6 +405,8 @@ std::vector<Measurement> runBenchmark(const Config& config,
             setup.bufB = bufB;
             setup.sink = sink;
             setup.out = out;
+            setup.countBuf = countBuf;
+            setup.seedBuf = seedBuf;
             setup.elements = elements;
             setup.pipe = (kind == Kind::Read) ? readPipe
                         : (kind == Kind::Write) ? writePipe : copyPipe;
@@ -389,19 +440,58 @@ std::vector<Measurement> runBenchmark(const Config& config,
                 }
             }
 
-            // Timed iterations. Each: time one steady_clock window around the
-            // stream commit+wait plus the untimed forced-consume reduce, then
-            // report the mean of the raw per-iteration windows. This is a short
-            // self-test, not the formal P99 run; a later card owns the real rig.
+            // Timed iterations. Each times ONLY the stream kernel; the forced-
+            // consume reduce runs after and is untimed. Timing uses the command
+            // buffer's GPU hardware event timestamps (GPUStartTime/GPUEndTime)
+            // when available; if the platform does not populate them we fall
+            // back to a CPU wall-clock around just the stream commit+wait (still
+            // excluding the reduce), so the measurement is never degenerate.
             int timed = config.timedIterations > 0 ? config.timedIterations : 1;
-            double totalSeconds = 0.0;
+            std::vector<double> samples;
+            samples.reserve(timed);
+            bool usedGpuTimestamps = false;
             std::uint64_t lastChecksum = 0;
-            {
-                using clock = std::chrono::steady_clock;
-                std::vector<double> samples;
+            for (int i = 0; i < timed; ++i) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
+                    if (cmdBuf == nil) { m.error = "timed command buffer alloc failed"; results.push_back(std::move(m)); return; }
+                    encodeStream(setup, cmdBuf);
+                    [cmdBuf commit];
+                    [cmdBuf waitUntilCompleted];
+                    if (cmdBuf.status != MTLCommandBufferStatusCompleted) {
+                        m.error = "timed dispatch failed status " +
+                                  std::to_string(static_cast<int>(cmdBuf.status));
+                        results.push_back(std::move(m));
+                        return;
+                    }
+                    // GPU hardware event timestamps (N2): the driver records
+                    // these on the device timeline; their difference is the
+                    // kernel's true GPU duration, free of CPU-side encode/wait.
+                    if (cmdBuf.GPUStartTime > 0.0 && cmdBuf.GPUEndTime > cmdBuf.GPUStartTime) {
+                        samples.push_back(cmdBuf.GPUEndTime - cmdBuf.GPUStartTime);
+                        usedGpuTimestamps = true;
+                    }
+                    // Forced-consume reduce (untimed, after the timed kernel).
+                    std::uint64_t cs = 0;
+                    std::string e;
+                    if (!runReduce(queue, setup, reducePipe, cs, e)) {
+                        m.error = "reduce failed: " + e;
+                        results.push_back(std::move(m));
+                        return;
+                    }
+                    lastChecksum = cs;
+                }
+            }
+
+            // If GPU timestamps were not populated, fall back to a CPU wall-clock
+            // around the stream-only commit+wait (reduce excluded) so the run
+            // still yields a usable sustained value rather than zero.
+            if (!usedGpuTimestamps) {
+                samples.clear();
                 samples.reserve(timed);
                 for (int i = 0; i < timed; ++i) {
                     @autoreleasepool {
+                        using clock = std::chrono::steady_clock;
                         auto t0 = clock::now();
                         id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
                         if (cmdBuf == nil) { m.error = "timed command buffer alloc failed"; results.push_back(std::move(m)); return; }
@@ -414,6 +504,8 @@ std::vector<Measurement> runBenchmark(const Config& config,
                             results.push_back(std::move(m));
                             return;
                         }
+                        auto t1 = clock::now();
+                        samples.push_back(std::chrono::duration<double>(t1 - t0).count());
                         std::uint64_t cs = 0;
                         std::string e;
                         if (!runReduce(queue, setup, reducePipe, cs, e)) {
@@ -422,13 +514,14 @@ std::vector<Measurement> runBenchmark(const Config& config,
                             return;
                         }
                         lastChecksum = cs;
-                        auto t1 = clock::now();
-                        samples.push_back(std::chrono::duration<double>(t1 - t0).count());
                     }
                 }
-                double sum = 0.0;
-                for (double s : samples) sum += s;
-                totalSeconds = sum / static_cast<double>(samples.size());
+            }
+
+            double totalSeconds = 0.0;
+            if (!samples.empty()) {
+                for (double s : samples) totalSeconds += s;
+                totalSeconds /= static_cast<double>(samples.size());
             }
 
             // Derive totals. Read moves `bytes`; Write moves `bytes`;
@@ -459,16 +552,16 @@ std::vector<Measurement> runBenchmark(const Config& config,
 
         // Large working-set scenarios (> LLC set).
         for (std::size_t bytes : config.largeSizes) {
-            if (options.runRead)  runScenario(Kind::Read, bytes);
-            if (options.runWrite) runScenario(Kind::Write, bytes);
-            if (options.runCopy)  runScenario(Kind::Copy, bytes);
+            if (options.runRead)  runScenario(Kind::Read, SizeClass::Large, bytes);
+            if (options.runWrite) runScenario(Kind::Write, SizeClass::Large, bytes);
+            if (options.runCopy)  runScenario(Kind::Copy, SizeClass::Large, bytes);
         }
         // Small working-set scenarios (< LLC set).
         if (options.includeSmall) {
             for (std::size_t bytes : config.smallSizes) {
-                if (options.runRead)  runScenario(Kind::Read, bytes);
-                if (options.runWrite) runScenario(Kind::Write, bytes);
-                if (options.runCopy)  runScenario(Kind::Copy, bytes);
+                if (options.runRead)  runScenario(Kind::Read, SizeClass::Small, bytes);
+                if (options.runWrite) runScenario(Kind::Write, SizeClass::Small, bytes);
+                if (options.runCopy)  runScenario(Kind::Copy, SizeClass::Small, bytes);
             }
         }
     }
