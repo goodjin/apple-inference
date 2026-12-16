@@ -54,3 +54,37 @@ cmake --build build --parallel 2
 ## 构建身份如何保证真实
 
 `src/build_info_config.hpp.in` 里的 `@A04_*@` 占位符由 CMake 在配置时用真实工具链值替换。若替换失败、或占位符残留，`CMakeLists.txt` 直接中止配置，`build_info.cpp` 也会拒绝返回空身份——宁可构建失败，也不产出一份不可核验的身份。
+
+## B04 内存带宽基准工具
+
+里程碑 [docs/engine/tasks/B.md](../../docs/engine/tasks/B.md) 的 B04 卡：一个最小的 Metal 内存带宽基准工具，分「大于缓存的读、写、复制」三组与「小于缓存」一组，强制消费校验值防止空转被优化掉，输出原始事件与持续值（GB/s 与 GiB/s 分列、读写总量分列）。
+
+- `bandwidth/bandwidth_bench.hpp` / `.mm` — 公共接口与实现。复用 bridge/ 的运行时 MSL 编译路径（`MTLCreateSystemDefaultDevice` + `newLibraryWithSource`），自带读/写/复制三个 stream kernel 与一个 reduce kernel；每个 kernel 把所触碰元素的哈希异或进每组的 sink，reduce 再把 sink 异或成单个校验字（异或可交换，校验值与归约顺序无关），CPU 读回后作为强制消费证据。
+- `bandwidth/bandwidth_main.cpp` — 工具入口，`--selftest` 跑一遍短测并打印每场景的 GB/s、GiB/s、移动字节与校验值。
+- `bandwidth/bandwidth_selftest.cpp` — 专属测试，已注册为 ctest 用例 `b04_bandwidth_selftest`；断言结果非零、校验值不匹配即失败、覆盖大于与小于 LLC 两档尺寸、零尺寸不虚报 GPU。
+
+### 构建与测试
+
+```sh
+cmake -S . -B .runs/B04-tool/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .runs/B04-tool/build --parallel 2
+ctest --test-dir .runs/B04-tool/build --output-on-failure
+```
+
+`ctest` 现共 5 个用例：A04 的 2 个、A05 的 2 个、B04 的 1 个。B04 工具只做实现与短自测，不锁频、不限制其他负载，也不宣称性能胜负；正式测量由后续 P 卡独占设备执行。
+
+### 计时口径
+
+计时只圈定被测 stream kernel：用命令缓冲的 GPU 硬件事件时间戳（`GPUStartTime`/`GPUEndTime`）取每次迭代的真实 GPU 时长，reduce 与提交/等待都在计时窗之外；若平台未给出 GPU 时间戳，退回 CPU 墙钟只圈 stream 的提交+等待（仍不含 reduce），测量不会退化为 0。强制消费的校验字是全部存活元素 `elemHash` 的异或（与线程组宽度、组数无关，CPU 可精确复算比对）：每个 stream kernel 把所触碰元素的哈希写进每组的 sink（assign，不跨迭代累加），reduce 再把 sink 异或成单个校验字，CPU 读回后作为「循环真的跑了」的证据。非整除线程组时尾部线程用 `id < count` 守卫，sink 从 CPU 零初始化，任意尺寸校验值确定。
+
+### 命令行
+
+```
+b04_bandwidth [--selftest] [--read] [--write] [--copy] [--no-small]
+```
+
+`--read`/`--write`/`--copy` 是筛选：指定哪个就只跑哪个；都不指定则三个全跑。`--no-small` 跳过小于 LLC 的小工作集组。未选项仍按退出码 2 拒绝。
+
+### 退出码
+
+`b04_bandwidth` 沿用同一张退出码表（见 `src/exit_codes.h`）：`--selftest` 通过返回 0，校验值或带宽非零失败返回 4，未知选项返回 2。

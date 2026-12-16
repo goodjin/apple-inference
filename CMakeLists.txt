@@ -53,8 +53,31 @@ target_link_libraries(a05_bridge_selftest PRIVATE a05_bridge)
 add_executable(a05_bridge_bounds_selftest bridge/bridge_bounds_selftest.cpp)
 target_link_libraries(a05_bridge_bounds_selftest PRIVATE a05_bridge)
 
+# --- B04 bandwidth benchmark module ------------------------------------------
+# New, independent target for docs/engine/tasks/B.md card B04. Measures read /
+# write / copy bandwidth for large (> LLC) and small (< LLC) working sets with a
+# forced-consume checksum. Reuses the bridge/ runtime-MSL-compilation approach
+# (its own MTLDevice + runtime-compiled MSL kernels). This target does not modify
+# any existing A04/A05 target behavior.
+add_library(b04_bandwidth_obj OBJECT bandwidth/bandwidth_bench.mm)
+target_include_directories(b04_bandwidth_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/bandwidth)
+target_link_libraries(b04_bandwidth_obj PUBLIC "-framework Metal" "-framework Foundation")
+
+add_executable(b04_bandwidth bandwidth/bandwidth_main.cpp $<TARGET_OBJECTS:b04_bandwidth_obj>)
+target_include_directories(b04_bandwidth PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bandwidth)
+target_link_libraries(b04_bandwidth PRIVATE "-framework Metal" "-framework Foundation")
+
+add_executable(b04_bandwidth_selftest bandwidth/bandwidth_selftest.cpp $<TARGET_OBJECTS:b04_bandwidth_obj>)
+target_link_libraries(b04_bandwidth_selftest PRIVATE "-framework Metal" "-framework Foundation")
+
 # The same exit-code contract is used by all binaries.
 foreach(tgt a04 a04_selftest a05_bridge_selftest a05_bridge_bounds_selftest)
+  target_compile_options(${tgt} PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+endforeach()
+
+# B04 targets get the same warning set.
+foreach(tgt b04_bandwidth_obj b04_bandwidth b04_bandwidth_selftest)
   target_compile_options(${tgt} PRIVATE
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 endforeach()
@@ -65,6 +88,7 @@ add_test(NAME a04_offline_suite COMMAND a04_selftest)
 add_test(NAME a04_cli_smoke COMMAND a04 --version)
 add_test(NAME a05_bridge_selftest COMMAND a05_bridge_selftest)
 add_test(NAME a05_bridge_bounds_selftest COMMAND a05_bridge_bounds_selftest)
+add_test(NAME b04_bandwidth_selftest COMMAND b04_bandwidth_selftest)
 
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
