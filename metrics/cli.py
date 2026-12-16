@@ -74,7 +74,12 @@ def _load_stream(path: Path) -> RequestEvents:
 
 
 def _selftest() -> int:
-    """The four hand-computed samples (same integers as the pytest suite)."""
+    """The four hand-computed samples (same integers as the pytest suite).
+
+    Prints the actual computed metrics per sample; the expected values are the
+    hand-computed table in metrics/README.md (and TestHandComputedSamples), so
+    a reader can compare the printed actuals against those expected integers.
+    """
     samples: List[tuple] = [
         ("zero-output", [
             (EventKind.REQUEST_START, 0), (EventKind.REQUEST_END, 80, Outcome.COMPLETE),
@@ -134,7 +139,7 @@ def main(argv: List[str] | None = None) -> int:
     path = Path(args.in_path)
     try:
         req = _load_stream(path)
-    except (OSError, json.JSONDecodeError, KeyError, ValueError, EventError) as exc:
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, EventError) as exc:
         sys.stderr.write(f"METRICS ERROR: {exc}\n")
         return _EXIT_BAD
     m = compute_metrics_dict(req)

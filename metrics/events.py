@@ -344,7 +344,14 @@ def validate_request(events, *, request_id: str = "") -> RequestEvents:
                 e.count >= 1,
                 f"event[{i}] (first_token): count must be >= 1, got {e.count}",
             )
-            prev_n = max(prev_n, e.count)
+            # first_token confirms token #1, so its n (if given) must be 1;
+            # a later token event must then continue from 1.
+            if e.n is not None:
+                _require(
+                    e.n == 1,
+                    f"event[{i}] (first_token): n must be 1 (first token), got {e.n}",
+                )
+            prev_n = 1
         elif e.kind is EventKind.TOKEN:
             _require(
                 isinstance(e.n, int) and e.n > 0,

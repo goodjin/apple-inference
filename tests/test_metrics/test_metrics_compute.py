@@ -254,6 +254,19 @@ class TestValidation:
                               _tok(EventKind.TOKEN, 50, n=2),
                               _tok(EventKind.TOKEN, 40, n=1)])
 
+    def test_first_token_n_must_be_one(self):
+        # first_token confirms token #1; n=2 is illegal.
+        with pytest.raises(EventError):
+            validate_request([_tok(EventKind.REQUEST_START, 0),
+                              _tok(EventKind.FIRST_TOKEN, 50, n=2)])
+
+    def test_first_token_n_one_ok(self):
+        req = validate_request([_tok(EventKind.REQUEST_START, 0),
+                                _tok(EventKind.FIRST_TOKEN, 50, n=1),
+                                _tok(EventKind.TOKEN, 60, n=2),
+                                _tok(EventKind.REQUEST_END, 70, outcome=Outcome.COMPLETE)])
+        assert req.n_confirmed == 2
+
     def test_token_n_not_increasing_rejected(self):
         with pytest.raises(EventError):
             validate_request([_tok(EventKind.REQUEST_START, 0),
@@ -382,6 +395,25 @@ class TestCliAndCtest:
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "invalid-stream correctly rejected" in proc.stdout
+
+    def test_cli_rejects_null_timestamp_nonzero(self, tmp_path):
+        """A JSON stream with t:null must be treated as invalid input (exit 2),
+        not crash with a TypeError traceback."""
+        bad = tmp_path / "stream.json"
+        bad.write_text(json.dumps({
+            "request_id": "x",
+            "events": [
+                {"kind": "request_start", "t": None},
+                {"kind": "request_end", "t": 5, "outcome": "complete"},
+            ],
+        }), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-m", "metrics.cli", "--in", str(bad)],
+            capture_output=True, text=True, cwd=str(_REPO_ROOT),
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        assert proc.returncode != 0
+        assert "METRICS ERROR" in proc.stderr
 
     def test_cli_rejects_invalid_stream_nonzero(self, tmp_path):
         bad = tmp_path / "stream.json"

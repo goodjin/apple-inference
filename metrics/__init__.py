@@ -35,7 +35,6 @@ from .compute import (
 )
 from .events import (
     TERMINAL_KINDS,
-    TERMINAL_OUTCOME,
     EventError,
     EventKind,
     Outcome,
@@ -55,7 +54,6 @@ __all__ = [
     "RequestEvents",
     "RequestMetrics",
     "TERMINAL_KINDS",
-    "TERMINAL_OUTCOME",
     "compute_metrics",
     "compute_metrics_dict",
     "make_request",
