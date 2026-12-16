@@ -180,6 +180,38 @@ else()
     LABELS "c01;python;skipped")
 endif()
 
+# --- C02 per-request metrics pytest (card C02) --------------------------------
+# The C02 deliverable is the metrics/ module (event stream + metric computation)
+# plus tests/test_metrics/test_metrics_compute.py. Register it the same way as
+# the C01 suite: locate Python and pytest; if either is missing the test is
+# registered as SKIPPED (WILL_FAIL) rather than failing configuration.
+find_program(C02_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the C02 metrics pytest suite")
+find_program(C02_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the C02 metrics suite")
+
+set(C02_METRICS_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_metrics/test_metrics_compute.py")
+
+if(C02_PYTHON_EXECUTABLE AND C02_PYTEST_EXECUTABLE)
+  add_test(NAME c02_metrics_pytest
+    COMMAND "${C02_PYTEST_EXECUTABLE}" "${C02_METRICS_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(c02_metrics_pytest PROPERTIES
+    LABELS "c02;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME c02_metrics_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "C02 metrics pytest skipped: Python/pytest not found")
+  set_tests_properties(c02_metrics_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "c02;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
