@@ -1,0 +1,21 @@
+// Toolchain identity stamped into the binary at configure time.
+//
+// The @A04_*@ placeholders are replaced by CMake from the real configure-time
+// values. This template is the only place those placeholders appear, so a build
+// that skipped substitution keeps them as literals and is rejected by the guard
+// in build_info.cpp instead of reporting an unverified identity.
+#ifndef A04_BUILD_INFO_CONFIG_HPP
+#define A04_BUILD_INFO_CONFIG_HPP
+
+#include <string_view>
+
+namespace a04::build_info {
+
+inline constexpr std::string_view kCompilerId = "@A04_COMPILER_ID@";
+inline constexpr std::string_view kCompilerVersion = "@A04_COMPILER_VERSION@";
+inline constexpr std::string_view kTargetSystem = "@A04_TARGET_SYSTEM@";
+inline constexpr std::string_view kBuildType = "@A04_BUILD_TYPE@";
+
+}  // namespace a04::build_info
+
+#endif  // A04_BUILD_INFO_CONFIG_HPP

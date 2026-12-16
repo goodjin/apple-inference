@@ -1,0 +1,94 @@
+# Minimal C++20 target for milestone card A04.
+#
+# Scope is deliberately narrow: a clean, reproducible build and an offline test
+# entry point whose exit codes distinguish a valid from an invalid invocation.
+# GPU and inference work belongs to later cards (A05+).
+
+cmake_minimum_required(VERSION 4.2)
+
+project(apple_inference_a04
+  VERSION 0.1.0
+  DESCRIPTION "Apple inference engine - minimal build and offline test entry (A04)"
+  LANGUAGES CXX)
+
+# C++20 is the floor set by the architecture baseline.
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+endif()
+
+# Reproducibility: identical flags and a fixed build path so the same source
+# tree produces the same binary fingerprint.
+set(CMAKE_BUILD_PARALLEL_LEVEL 2 CACHE STRING "Build parallelism limit (dispatch.md: max two builds)")
+
+add_library(a04_core OBJECT
+  src/build_info.cpp
+  src/cli_options.cpp)
+target_include_directories(a04_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+add_executable(a04
+  src/main.cpp
+  $<TARGET_OBJECTS:a04_core>)
+target_include_directories(a04 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+add_executable(a04_selftest
+  tests/a04_selftest.cpp
+  $<TARGET_OBJECTS:a04_core>)
+target_include_directories(a04_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# The same exit-code contract is used by both binaries.
+foreach(tgt a04 a04_selftest)
+  target_compile_options(${tgt} PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+endforeach()
+
+enable_testing()
+
+add_test(NAME a04_offline_suite COMMAND a04_selftest)
+add_test(NAME a04_cli_smoke COMMAND a04 --version)
+
+# --- Guard: refuse to configure without the required toolchain --------------
+foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
+  if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
+    message(FATAL_ERROR "A04: required toolchain variable ${var} is empty; configure aborted")
+  endif()
+endforeach()
+
+# --- Guard: every identity field must survive configuration -----------------
+# configure_file() performs the @VAR@ substitution that stamps the real toolchain
+# into the binary. The variables are set here first so the guard below can reject
+# an empty result before any source is generated.
+set(A04_COMPILER_ID "${CMAKE_CXX_COMPILER_ID}")
+set(A04_COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION}")
+set(A04_TARGET_SYSTEM "${CMAKE_SYSTEM_NAME}")
+set(A04_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+
+foreach(f A04_COMPILER_ID A04_COMPILER_VERSION A04_TARGET_SYSTEM A04_BUILD_TYPE)
+  if("${${f}}" STREQUAL "")
+    message(FATAL_ERROR "A04: identity field ${f} is empty; configure aborted")
+  endif()
+endforeach()
+
+configure_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/build_info_config.hpp.in
+  ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info_config.hpp
+  @ONLY)
+
+# The generated header must not still contain a placeholder; if it does the
+# substitution failed and configure aborts rather than emitting an unverified
+# binary.
+file(READ ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info_config.hpp A04_GENERATED_HEADER)
+foreach(marker "@A04_COMPILER_ID@" "@A04_COMPILER_VERSION@" "@A04_TARGET_SYSTEM@" "@A04_BUILD_TYPE@")
+  if(A04_GENERATED_HEADER MATCHES "${marker}")
+    message(FATAL_ERROR "A04: substitution of ${marker} failed; configure aborted")
+  endif()
+endforeach()
+
+target_include_directories(a04_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_include_directories(a04_selftest PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+
+message(STATUS "A04 toolchain: id=${A04_COMPILER_ID} version=${A04_COMPILER_VERSION} "
+               "system=${A04_TARGET_SYSTEM} build=${A04_BUILD_TYPE}")

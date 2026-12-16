@@ -1,0 +1,8 @@
+# Build output is reproducible from source; not tracked.
+/build/
+
+# Run directory holds raw logs and the canonical evidence log. Per
+# docs/engine/worker.md the raw logs live in a project-local, non-versioned
+# run directory, so nothing under .runs/ is tracked. The log is still written
+# locally on every run for inspection.
+/.runs/
