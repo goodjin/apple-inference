@@ -1,0 +1,108 @@
+// B06 matrix benchmark: real-shape Metal matrix-multiply measurement tool.
+//
+// docs/engine/tasks/B.md card B06 (with verification.md V3) requires measuring
+// the model's real matrix shapes across three size groups — vector (GEMV, M=1),
+// short block (M=4/8/16) and large block (M=256/1024) — for every K→N shape the
+// main model actually uses: QKV projection, KV projection, expert routing, the
+// expert FFN intermediate, the output projection and (optionally) the SSM batch
+// small matmul. Each size records the CPU reference result and the GPU result's
+// max absolute / relative error (fixed seed), device-path proof (whether the GPU
+// was really used, kernel name and GPU event timestamps), and timing taken from
+// the GPU's own events with the reduce helper kept OUTSIDE the timed window.
+// A size that cannot be proven to run on an accelerator reports "unknown"
+// rather than silently defaulting to GPU.
+//
+// The header is C++20 only (no ObjC types); the implementation lives in
+// matbench/matbench_bench.mm and reuses the bridge/ device-enumeration and
+// runtime-MSL-compilation path (MTLCreateSystemDefaultDevice +
+// newLibraryWithSource). This card implements the tool and a short self-test
+// only; the formal measurement run is a later card that owns the device.
+#ifndef MATBENCH_MATBENCH_BENCH_HPP
+#define MATBENCH_MATBENCH_BENCH_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace matbench {
+
+// Which real model shape a scenario exercises. The label names the module the
+// K→N pair belongs to; dims come from the B02 modelmap and B03 semantics.
+enum class Shape {
+    QkvProjection,    // K=2048 -> N=8192  (QKV, gate 半; 16 heads x (256+256+256))
+    KvProjection,     // K=2048 -> N=512   (K/V, GQA 2 kv heads x 256)
+    Router,           // K=2048 -> N=256   (expert routing gate, 256 experts)
+    ExpertFfn,        // K=2048 -> N=512   (expert SwiGLU middle, single expert)
+    OutputProjection, // K=2048 -> N=4096  (output projection, 16 heads x 256)
+    SsmBatch,         // K=256  -> N=8192  (SSM [B*32,256,256] batched small matmul)
+};
+
+// One measured (M, shape) scenario. M is the number of rows (tokens); the K and
+// N dims are fixed by the shape so the reported matrix is M×K @ K×N.
+struct Scenario {
+    Shape shape = Shape::QkvProjection;
+    int m = 1;          // rows: 1 (vector) / 4 / 8 / 16 (short block) / 256 / 1024 (large)
+    int iterations = 1; // timed repetitions that were averaged (>= 1)
+};
+
+// Max error of the GPU result against the CPU reference, elementwise.
+struct Error {
+    double maxAbs = 0.0;  // max |gpu - cpu| over all elements
+    double maxRel = 0.0;  // max |gpu - cpu| / max(|cpu|, tiny) over all elements
+    std::size_t compared = 0;  // elements compared (m*n)
+};
+
+// Raw + derived result of one scenario.
+struct Measurement {
+    Scenario scenario;
+    bool usedGpu = false;          // true only if the work actually ran on the GPU
+    std::string kernelName;        // MSL kernel that produced the result (empty if not on GPU)
+    double gpuSeconds = 0.0;       // mean GPU execution time from GPU event timestamps
+    double gpuStartToEndSeconds = 0.0;  // GPU start->end span (equals gpuSeconds for one buffer)
+    double cpuReferenceSeconds = 0.0;  // CPU reference matmul wall time (for the same work)
+    std::uint64_t checksum = 0;    // forced-consume XOR of the GPU output
+    Error error;                   // GPU vs CPU reference error
+    std::string deviceName;        // empty when no GPU was used
+    // "unknown" when the GPU path could not be proven (no device / kernel fail);
+    // empty when the GPU path was proven and timed.
+    std::string timingUnknown;
+    std::string errorReason;       // non-empty on failure
+};
+
+// Configuration for a benchmark run.
+struct Config {
+    // M ladders per the card: vector / short block / large block.
+    std::vector<int> mLadder = {1, 4, 8, 16, 256, 1024};
+    // Which shapes to run. Empty means "the required set" (QKV, KV, router,
+    // expert FFN, output projection); SSM is optional and off by default.
+    std::vector<Shape> shapes;
+    bool includeSsm = false;   // also run the SSM batched small-matmul shape
+    int warmupIterations = 2;  // untimed warmup before measuring
+    int timedIterations = 5;   // timed repetitions averaged per scenario
+};
+
+// Run the matrix benchmark on the default Metal device. Never throws and never
+// silently falls back to a CPU result: a scenario that cannot be proven on the
+// GPU has usedGpu=false and a non-empty timingUnknown ("unknown"); a failed
+// scenario has a non-empty error. The device is enumerated through the same
+// bridge path as the rest of the engine.
+//
+// Returned Measurements are in a stable order: for each shape (in the given
+// shapes order, SSM last when included) one Measurement per M (in mLadder order).
+std::vector<Measurement> runBenchmark(const Config& config, std::string& errorOut);
+
+// Human-readable names.
+const char* shapeName(Shape shape);
+const char* sizeGroupName(int m);  // "vector" / "short-block" / "large-block"
+
+// The CPU reference matmul for one scenario: out[m,n] = sum_k a[m,k]*b[k,n],
+// computed independently of the GPU kernel (verification.md V1: the reference
+// must not be generated by the kernel under test). Returns false on bad shape.
+bool cpuMatmul(const std::vector<float>& a, std::size_t m, std::size_t k,
+               const std::vector<float>& b, std::size_t n,
+               std::vector<float>& out);
+
+}  // namespace matbench
+
+#endif  // MATBENCH_MATBENCH_BENCH_HPP

@@ -90,6 +90,26 @@ add_executable(b05_launch_selftest launch/launch_selftest.cpp $<TARGET_OBJECTS:b
 target_include_directories(b05_launch_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/launch)
 target_link_libraries(b05_launch_selftest PRIVATE "-framework Metal" "-framework Foundation")
 
+# --- B06 matrix benchmark module ------------------------------------------
+# New, independent target for docs/engine/tasks/B.md card B06. Measures the
+# model's real matrix shapes (QKV/KV/router/expert-FFN/output projection, plus
+# an optional SSM batch) across vector / short-block / large-block M groups,
+# records CPU vs GPU max abs/rel error, kernel name + GPU event timing with the
+# reduce kept outside the timed window, and reports "unknown" when the GPU path
+# cannot be proven. Reuses the bridge/ device-enumeration + runtime-MSL path.
+# This target does not modify any existing A04/A05/B04/B05 target behavior.
+add_library(b06_matbench_obj OBJECT matbench/matbench_bench.mm)
+target_include_directories(b06_matbench_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/matbench)
+target_link_libraries(b06_matbench_obj PUBLIC "-framework Metal" "-framework Foundation")
+
+add_executable(matbench matbench/matbench_main.cpp $<TARGET_OBJECTS:b06_matbench_obj>)
+target_include_directories(matbench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/matbench)
+target_link_libraries(matbench PRIVATE "-framework Metal" "-framework Foundation")
+
+add_executable(matbench_selftest matbench/matbench_selftest.cpp $<TARGET_OBJECTS:b06_matbench_obj>)
+target_include_directories(matbench_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/matbench)
+target_link_libraries(matbench_selftest PRIVATE "-framework Metal" "-framework Foundation")
+
 # The same exit-code contract is used by all binaries.
 foreach(tgt a04 a04_selftest a05_bridge_selftest a05_bridge_bounds_selftest)
   target_compile_options(${tgt} PRIVATE
@@ -108,6 +128,12 @@ foreach(tgt b05_launch_obj b05_launch b05_launch_selftest)
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 endforeach()
 
+# B06 targets get the same warning set.
+foreach(tgt b06_matbench_obj matbench matbench_selftest)
+  target_compile_options(${tgt} PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+endforeach()
+
 enable_testing()
 
 add_test(NAME a04_offline_suite COMMAND a04_selftest)
@@ -116,6 +142,7 @@ add_test(NAME a05_bridge_selftest COMMAND a05_bridge_selftest)
 add_test(NAME a05_bridge_bounds_selftest COMMAND a05_bridge_bounds_selftest)
 add_test(NAME b04_bandwidth_selftest COMMAND b04_bandwidth_selftest)
 add_test(NAME b05_launch_selftest COMMAND b05_launch_selftest)
+add_test(NAME matbench_selftest COMMAND matbench_selftest)
 
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
