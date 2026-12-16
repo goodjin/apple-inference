@@ -70,6 +70,26 @@ target_link_libraries(b04_bandwidth PRIVATE "-framework Metal" "-framework Found
 add_executable(b04_bandwidth_selftest bandwidth/bandwidth_selftest.cpp $<TARGET_OBJECTS:b04_bandwidth_obj>)
 target_link_libraries(b04_bandwidth_selftest PRIVATE "-framework Metal" "-framework Foundation")
 
+# --- B05 launch benchmark module ------------------------------------------
+# New, independent target for docs/engine/tasks/B.md card B05. Measures single
+# submit+wait and batched submit latency, separates CPU encode time from GPU
+# execution time using the GPU's own timestamps, and compares an empty
+# submission against a real task so an empty task is proven not to be optimized
+# away (its result must match the real task's result). Reuses the bridge/
+# device-enumeration and runtime-MSL-compilation path. This target does not
+# modify any existing A04/A05 target behavior.
+add_library(b05_launch_obj OBJECT launch/launch_bench.mm)
+target_include_directories(b05_launch_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/launch)
+target_link_libraries(b05_launch_obj PUBLIC "-framework Metal" "-framework Foundation")
+
+add_executable(b05_launch launch/launch_main.cpp $<TARGET_OBJECTS:b05_launch_obj>)
+target_include_directories(b05_launch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/launch)
+target_link_libraries(b05_launch PRIVATE "-framework Metal" "-framework Foundation")
+
+add_executable(b05_launch_selftest launch/launch_selftest.cpp $<TARGET_OBJECTS:b05_launch_obj>)
+target_include_directories(b05_launch_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/launch)
+target_link_libraries(b05_launch_selftest PRIVATE "-framework Metal" "-framework Foundation")
+
 # The same exit-code contract is used by all binaries.
 foreach(tgt a04 a04_selftest a05_bridge_selftest a05_bridge_bounds_selftest)
   target_compile_options(${tgt} PRIVATE
@@ -82,6 +102,12 @@ foreach(tgt b04_bandwidth_obj b04_bandwidth b04_bandwidth_selftest)
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 endforeach()
 
+# B05 targets get the same warning set.
+foreach(tgt b05_launch_obj b05_launch b05_launch_selftest)
+  target_compile_options(${tgt} PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+endforeach()
+
 enable_testing()
 
 add_test(NAME a04_offline_suite COMMAND a04_selftest)
@@ -89,6 +115,7 @@ add_test(NAME a04_cli_smoke COMMAND a04 --version)
 add_test(NAME a05_bridge_selftest COMMAND a05_bridge_selftest)
 add_test(NAME a05_bridge_bounds_selftest COMMAND a05_bridge_bounds_selftest)
 add_test(NAME b04_bandwidth_selftest COMMAND b04_bandwidth_selftest)
+add_test(NAME b05_launch_selftest COMMAND b05_launch_selftest)
 
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)

@@ -63,6 +63,14 @@ cmake --build build --parallel 2
 - `bandwidth/bandwidth_main.cpp` — 工具入口，`--selftest` 跑一遍短测并打印每场景的 GB/s、GiB/s、移动字节与校验值。
 - `bandwidth/bandwidth_selftest.cpp` — 专属测试，已注册为 ctest 用例 `b04_bandwidth_selftest`；断言结果非零、校验值不匹配即失败、覆盖大于与小于 LLC 两档尺寸、零尺寸不虚报 GPU。
 
+## B05 提交/等待延迟基准工具
+
+里程碑 [docs/engine/tasks/B.md](../../docs/engine/tasks/B.md) 的 B05 卡：一个最小的 Metal 提交/等待延迟基准工具，测单次提交与等待、批量提交（1/2/4/8/16 档）、空提交与真任务提交对照（空任务不被优化掉：校验计数与结果一致），并把 CPU 编码时间与 GPU 执行时间分列（GPU 时间用 GPU 事件时间戳，不用 CPU 忙等近似）。
+
+- `launch/launch_bench.hpp` / `.mm` — 公共接口与实现。复用 bridge/ 的运行时 MSL 编译路径（`MTLCreateSystemDefaultDevice` + `newLibraryWithSource`，显式设 `MTLLanguageVersion2_3`）。真任务用两趟 kernel（`launch_work` 写每元素与逐组建 sink，`launch_reduce` 把 sink 折成单字，CPU 读回作强制消费校验字），空任务用 `launch_empty`（不碰内存、不算结果，仅作提交/等待开销对照）。相同工作量下真任务校验字非零、空任务为 0，证明真任务未被优化掉。
+- `launch/launch_main.cpp` — 工具入口，`--selftest` 跑一遍短测并打印每场景的 CPU 编码时间、GPU 时间、等待时间与校验值。
+- `launch/launch_selftest.cpp` — 专属测试，已注册为 ctest 用例 `b05_launch_selftest`；断言计时非零、批量与单次可区分、空任务有校验（真任务结果非零且各批量一致，空任务结果为 0）。
+
 ### 构建与测试
 
 ```sh
@@ -88,3 +96,25 @@ b04_bandwidth [--selftest] [--read] [--write] [--copy] [--no-small]
 ### 退出码
 
 `b04_bandwidth` 沿用同一张退出码表（见 `src/exit_codes.h`）：`--selftest` 通过返回 0，校验值或带宽非零失败返回 4，未知选项返回 2。
+
+## B05 提交/等待延迟基准工具
+
+里程碑 [docs/engine/tasks/B.md](../../docs/engine/tasks/B.md) 的 B05 卡：一个最小的 Metal 提交/等待延迟基准工具，测单次提交与等待、批量提交（1/2/4/8/16 档）、空提交与真任务提交对照（空任务不被优化掉：校验计数与结果一致），并把 CPU 编码时间与 GPU 执行时间分列（GPU 时间用 GPU 事件时间戳，不用 CPU 忙等近似）。
+
+- `launch/launch_bench.hpp` / `.mm` — 公共接口与实现。复用 bridge/ 的运行时 MSL 编译路径（`MTLCreateSystemDefaultDevice` + `newLibraryWithSource`，显式设 `MTLLanguageVersion2_3`）。真任务用两趟 kernel（`launch_work` 写每元素与逐组建 sink，`launch_reduce` 把 sink 折成单字，CPU 读回作强制消费校验字），空任务用 `launch_empty`（不碰内存、不算结果，仅作提交/等待开销对照）。相同工作量下真任务校验字非零、空任务为 0，证明真任务未被优化掉。
+- `launch/launch_main.cpp` — 工具入口，`--selftest` 跑一遍短测并打印每场景的 CPU 编码时间、GPU 时间、等待时间与校验值。
+- `launch/launch_selftest.cpp` — 专属测试，已注册为 ctest 用例 `b05_launch_selftest`；断言计时非零、批量与单次可区分、空任务有校验（真任务结果非零且各批量一致，空任务结果为 0）。
+
+### 构建与测试
+
+```sh
+cmake -S . -B .runs/B05-tool/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .runs/B05-tool/build --parallel 2
+ctest --test-dir .runs/B05-tool/build --output-on-failure
+```
+
+`ctest` 现共 6 个用例：A04 的 2 个、A05 的 2 个、B05 的 1 个。B05 工具只做实现与短自测，不锁频、不限制其他负载，也不宣称性能胜负；正式测量由后续 P 卡独占设备执行。
+
+### 退出码
+
+`b05_launch` 沿用同一张退出码表（见 `src/exit_codes.h`）：`--selftest` 通过返回 0，计时或校验失败返回 4，未知选项返回 2。
