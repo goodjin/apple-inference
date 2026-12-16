@@ -440,6 +440,7 @@ launch::MeasurementSamples runScenarioSamples(
     int timed = config.timedIterations > 0 ? config.timedIterations : 1;
     double sumEncode = 0.0, sumGpu = 0.0, sumSpan = 0.0, sumWait = 0.0;
     std::uint64_t lastChecksum = 0;
+    bool scenarioAnyGpuTime = false;  // any iteration in this scenario got GPU timestamps
     out.samples.reserve(static_cast<std::size_t>(timed));
     for (int i = 0; i < timed; ++i) {
         @autoreleasepool {
@@ -502,6 +503,7 @@ launch::MeasurementSamples runScenarioSamples(
                 span = gpuEnd - gpuStart;
                 sumGpu += span;
                 sumSpan += span;
+                scenarioAnyGpuTime = true;  // aggregate up from per-iteration
             }
 
             std::uint64_t checksum = 0u;
@@ -517,7 +519,6 @@ launch::MeasurementSamples runScenarioSamples(
             launch::Sample s;
             s.cpuEncodeSeconds = encodeS;
             s.gpuSeconds = span;
-            s.gpuStartToEndSeconds = span;
             s.cpuWaitSeconds = waitS;
             s.result = checksum;
             out.samples.push_back(s);
@@ -533,6 +534,10 @@ launch::MeasurementSamples runScenarioSamples(
     out.scenario.iterations = timed;
     out.scenario.usedGpu = true;
     out.usedGpu = true;
+    // Aggregate per-iteration GPU timestamp availability up to the scenario so
+    // runMeasure can tell whether out.gpuSeconds is trustworthy. If any
+    // iteration lacked timestamps, treat the whole scenario as unvalidated.
+    out.gpuTimestamp = scenarioAnyGpuTime;
     return out;
 }
 
@@ -567,8 +572,6 @@ std::vector<launch::Measurement> runBenchmark(const launch::Config& config,
         if (queue == nil) { errorOut = "command queue alloc failed"; return results; }
 
         std::string deviceName = nsStringToStd(device.name);
-        const std::size_t kFloat = sizeof(float);
-        (void)kFloat;
 
         NSUInteger tgWidthWork = workPipe.threadExecutionWidth;
         if (tgWidthWork == 0 || tgWidthWork > 1024) tgWidthWork = 256;

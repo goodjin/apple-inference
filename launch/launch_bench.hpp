@@ -68,8 +68,9 @@ struct Measurement {
 // tool only emits the raw values, keeping it minimal.
 struct Sample {
     double cpuEncodeSeconds = 0.0;     // CPU time to encode+commit this iteration
-    double gpuSeconds = 0.0;           // GPU execution time (GPU event timestamps)
-    double gpuStartToEndSeconds = 0.0; // GPU start -> end span
+    double gpuSeconds = 0.0;           // GPU execution time (GPU event timestamps);
+                                       // 0 when the GPU timestamps were not
+                                       // populated for this iteration
     double cpuWaitSeconds = 0.0;       // CPU time blocked in waitUntilCompleted
     std::uint64_t result = 0;          // forced-consume checksum
 };
@@ -80,6 +81,11 @@ struct Sample {
 struct MeasurementSamples {
     Scenario scenario;
     bool usedGpu = false;
+    // False when the GPU event timestamps (GPUStartTime/GPUEndTime) were not
+    // populated for this scenario's command buffers — the per-iteration
+    // gpuSeconds values are then 0 and the GPU timing is NOT trustworthy. The
+    // CPU-side measurements (encode/wait) are still valid.
+    bool gpuTimestamp = false;
     std::vector<Sample> samples;  // one per timed iteration
     // Means over samples (0 when there are no samples). Filled for convenience.
     double cpuEncodeSeconds = 0.0;

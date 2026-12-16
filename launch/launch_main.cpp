@@ -39,8 +39,6 @@ constexpr std::size_t kDefaultElements = 4096;
 constexpr int kDefaultMeasureIterations = 30;  // V3: >=30 raw samples
 constexpr int kDefaultWarmup = 2;
 
-std::string kindName(launch::WorkKind kind) { return launch::workKindName(kind); }
-
 // Escape a string for JSON. The only strings emitted are the device name and
 // kind names; escape quotes, backslashes, and control chars defensively.
 std::string jsonEscape(const std::string& s) {
@@ -94,7 +92,7 @@ int runSelftest(std::size_t elements, bool includeEmpty) {
         if (m.scenario.usedGpu) {
             std::printf("  %-5s batch=%2d  cpu_enc=%9.6f s  gpu=%9.6f s  "
                         "wait=%9.6f s  result=%llu\n",
-                        kindName(m.scenario.kind).c_str(), m.scenario.batchSize,
+                        launch::workKindName(m.scenario.kind), m.scenario.batchSize,
                         m.cpuEncodeSeconds, m.gpuSeconds, m.cpuWaitSeconds,
                         static_cast<unsigned long long>(m.result));
             if (m.cpuEncodeSeconds <= 0.0) {
@@ -127,7 +125,7 @@ int runSelftest(std::size_t elements, bool includeEmpty) {
             }
         } else {
             std::printf("  %-5s batch=%2d  (no GPU: %s)\n",
-                        kindName(m.scenario.kind).c_str(), m.scenario.batchSize,
+                        launch::workKindName(m.scenario.kind), m.scenario.batchSize,
                         m.error.empty() ? "unknown" : m.error.c_str());
             ++failures;
         }
@@ -156,9 +154,10 @@ std::string buildMeasureJson(const std::vector<launch::MeasurementSamples>& scen
         if (!firstScenario) os << ",";
         firstScenario = false;
         os << "\n    {\n";
-        os << "      \"kind\": \"" << jsonEscape(kindName(sc.scenario.kind)) << "\",\n";
+        os << "      \"kind\": \"" << jsonEscape(launch::workKindName(sc.scenario.kind)) << "\",\n";
         os << "      \"batchSize\": " << sc.scenario.batchSize << ",\n";
         os << "      \"usedGpu\": " << (sc.scenario.usedGpu ? "true" : "false") << ",\n";
+        os << "      \"gpuTimestamp\": " << (sc.gpuTimestamp ? "true" : "false") << ",\n";
         os << "      \"elements\": " << sc.elements << ",\n";
         os << "      \"result\": " << static_cast<unsigned long long>(sc.result) << ",\n";
         if (!sc.error.empty()) {
@@ -226,15 +225,23 @@ int runMeasure(std::size_t elements, int warmup, int timed, bool includeEmpty,
     for (const auto& sc : scenarios) {
         if (!sc.scenario.usedGpu) {
             std::fprintf(stderr, "launch measure: scenario kind=%s batch=%d did not use GPU: %s\n",
-                         kindName(sc.scenario.kind).c_str(), sc.scenario.batchSize,
+                         launch::workKindName(sc.scenario.kind), sc.scenario.batchSize,
                          sc.error.empty() ? "unknown" : sc.error.c_str());
             ++failures;
             continue;
         }
         if (static_cast<int>(sc.samples.size()) != timed) {
             std::fprintf(stderr, "launch measure: scenario kind=%s batch=%d has %zu samples, expected %d\n",
-                         kindName(sc.scenario.kind).c_str(), sc.scenario.batchSize,
+                         launch::workKindName(sc.scenario.kind), sc.scenario.batchSize,
                          sc.samples.size(), timed);
+            ++failures;
+        }
+        // GPU timestamp validation (conservative): a scenario that used the
+        // GPU but whose timestamps were never populated has an untrustworthy
+        // gpuSeconds. Fail the run rather than emit a bogus zero.
+        if (sc.gpuTimestamp != true) {
+            std::fprintf(stderr, "launch measure: scenario kind=%s batch=%d lacks GPU timestamps; gpuSeconds untrustworthy\n",
+                         launch::workKindName(sc.scenario.kind), sc.scenario.batchSize);
             ++failures;
         }
         // Checksum contract: real nonzero, empty 0.
