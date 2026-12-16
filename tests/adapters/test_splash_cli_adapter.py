@@ -687,6 +687,29 @@ class TestStreamingTimestamps:
         # The streamed error body is consumed and attached to stderr.
         assert "internal error" in ei.value.stderr
 
+    def test_stream_mid_body_timeout_classified_as_timeout_error(self, tmp_path):
+        # N1R: a socket timeout / OSError MID-STREAM (the body stalls partway)
+        # must classify as the adapter's TimeoutError_, not leak a builtin
+        # exception. The fake transport yields one good chunk then raises a
+        # builtin TimeoutError on the next __next__.
+        proc = _FakeProc(["x"], alive=True)
+        seen = {}
+
+        def http_post(url, body, headers, timeout_s):
+            def _gen():
+                yield 'data: {"choices":[{"delta":{"content":"a"}}]}\n'
+                seen["after_first"] = True
+                raise TimeoutError("read timed out")
+            return 200, _gen(), ""
+
+        adapter, factory = _make_adapter(tmp_path, proc=proc, http_post=http_post)
+        with pytest.raises(TimeoutError_) as ei:
+            adapter.generate("hi", n_predict=4)
+        assert seen.get("after_first") is True  # it really streamed first
+        assert "mid-body" in str(ei.value)
+        # The adapter's TimeoutError_ still kills the server (no orphan).
+        assert factory.last_proc.killed is True
+
 
 class TestModelsDirContained:
     """N2: prepare_local_model writes under run_dir, never the shared model dir."""

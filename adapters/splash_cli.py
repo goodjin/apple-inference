@@ -776,20 +776,31 @@ class SplashCliAdapter:
             chunk_iter: Any = iter([chunks])
         else:
             chunk_iter = chunks
-        for piece in chunk_iter:
-            raw_parts.append(piece)
-            # Stamp at chunk ARRIVAL, before parsing this piece's lines.
-            ts = self.deps.clock()
-            for line in piece.splitlines():
-                frag = parse_sse_chunk(line)
-                if frag is None:
-                    continue
-                # An empty-content delta is a keep-alive/role-only chunk:
-                # record the timestamp (the server emitted something) but no
-                # token text.
-                timestamps.append(ts)
-                if frag:
-                    tokens.append(frag)
+        try:
+            for piece in chunk_iter:
+                raw_parts.append(piece)
+                # Stamp at chunk ARRIVAL, before parsing this piece's lines.
+                ts = self.deps.clock()
+                for line in piece.splitlines():
+                    frag = parse_sse_chunk(line)
+                    if frag is None:
+                        continue
+                    # An empty-content delta is a keep-alive/role-only chunk:
+                    # record the timestamp (the server emitted something) but no
+                    # token text.
+                    timestamps.append(ts)
+                    if frag:
+                        tokens.append(frag)
+        except (TimeoutError, OSError) as exc:
+            # A socket timeout / connection reset MID-STREAM (the body stalls
+            # partway) must classify as the adapter's TimeoutError_, not leak a
+            # builtin exception -- otherwise the error three-way classification
+            # (StartupError / NonZeroExitError / TimeoutError_) regresses for a
+            # mid-body stall. generate()'s ``except BaseException`` still kills
+            # the server, so no orphan is left.
+            raise TimeoutError_(
+                f"Splash stream stalled mid-body: {exc}",
+            ) from exc
         return tokens, timestamps, "".join(raw_parts)
 
     def _stop_server(self, proc: subprocess.Popen) -> int:
