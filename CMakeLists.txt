@@ -247,6 +247,41 @@ else()
     LABELS "c03;python;skipped")
 endif()
 
+# --- C03 Splash server adapter pytest test (card C03, second instance) -------
+# The C03 deliverable also includes the Splash 1.7.6 server adapter
+# (adapters/splash_cli.py) plus a pytest suite
+# (tests/adapters/test_splash_cli_adapter.py) that drives it through a fake
+# server + fake HTTP transport (no real model, no real socket). Register it with
+# ctest the same way as the llama.cpp adapter suite.
+find_program(C03_SPLASH_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the C03 Splash adapter pytest suite")
+find_program(C03_SPLASH_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the C03 Splash suite")
+
+set(C03_SPLASH_ADAPTERS_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/adapters/test_splash_cli_adapter.py")
+
+if(C03_SPLASH_PYTHON_EXECUTABLE AND C03_SPLASH_PYTEST_EXECUTABLE)
+  add_test(NAME c03_splash_pytest
+    COMMAND "${C03_SPLASH_PYTEST_EXECUTABLE}" "${C03_SPLASH_ADAPTERS_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(c03_splash_pytest PROPERTIES
+    LABELS "c03;python;splash"
+    TIMEOUT 600)
+else()
+  # Placeholder that exits non-zero so a missing Python/pytest is visible in
+  # `ctest` output but never silently passes.
+  add_test(NAME c03_splash_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "C03 Splash pytest skipped: Python/pytest not found")
+  set_tests_properties(c03_splash_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "c03;python;splash;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
