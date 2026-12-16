@@ -9,7 +9,7 @@ cmake_minimum_required(VERSION 4.2)
 project(apple_inference_a04
   VERSION 0.1.0
   DESCRIPTION "Apple inference engine - minimal build and offline test entry (A04)"
-  LANGUAGES CXX)
+  LANGUAGES CXX OBJCXX)
 
 # C++20 is the floor set by the architecture baseline.
 set(CMAKE_CXX_STANDARD 20)
@@ -39,8 +39,16 @@ add_executable(a04_selftest
   $<TARGET_OBJECTS:a04_core>)
 target_include_directories(a04_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-# The same exit-code contract is used by both binaries.
-foreach(tgt a04 a04_selftest)
+# --- A05 bridge module (Objective-C++, links system Metal framework) ---------
+add_library(a05_bridge STATIC bridge/metal_bridge.mm)
+target_include_directories(a05_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/bridge)
+target_link_libraries(a05_bridge PUBLIC "-framework Metal" "-framework Foundation")
+
+add_executable(a05_bridge_selftest bridge/bridge_selftest.cpp)
+target_link_libraries(a05_bridge_selftest PRIVATE a05_bridge)
+
+# The same exit-code contract is used by all binaries.
+foreach(tgt a04 a04_selftest a05_bridge_selftest)
   target_compile_options(${tgt} PRIVATE
     $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 endforeach()
@@ -49,6 +57,7 @@ enable_testing()
 
 add_test(NAME a04_offline_suite COMMAND a04_selftest)
 add_test(NAME a04_cli_smoke COMMAND a04 --version)
+add_test(NAME a05_bridge_selftest COMMAND a05_bridge_selftest)
 
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
