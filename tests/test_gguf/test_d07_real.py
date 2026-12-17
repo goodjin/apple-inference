@@ -5,7 +5,7 @@
 （``sys.executable -m gguf.imports <路径>``，工作目录为仓库根），不导入内部
 函数走捷径。只用标准库；临时文件只写 pytest 的 ``tmp_path``，模型目录只读。
 
-覆盖（对照 D07b 卡）：
+覆盖：
 
 1. 主模型目录 ``qwen4-35b-a3b-gguf/``：退出 0；``spec.required_total ==
    spec.bound == 882``、``spec.unbound == []``；``model.tensor_count == 882``、
@@ -17,12 +17,14 @@
    ``message`` 非空：同目录 mmproj 文件（3 / spec /
    UNSUPPORTED_ARCHITECTURE）、mtp 文件（3 / spec / MTP_SIDECAR_NOT_A_MODEL）、
    README.md（3 / view / GGUF_FORMAT）、不存在的路径（2 / input /
-   PATH_NOT_FOUND）、命名管道（2 / input / NOT_A_FILE_OR_DIRECTORY）、截断的
-   第一分片副本（3 / view / GGUF_ 前缀，实际码见断言注释）。
-3. 报告不泄漏私有文本：成功报告里任何字符串值的长度都 ≤ 500。
-4. 小模型 ``mnn-pocket-0.3b-gguf/``：目录不存在则整份文件跳过并写明原因，
-   不写任何断言。
-5. 副作用为零：用例只读模型目录，不在其中写任何东西。
+   PATH_NOT_FOUND）、命名管道（2 / input / NOT_A_FILE_OR_DIRECTORY）、单文件
+   形态的截断副本（3 / view / GGUF_TRUNCATED）、分片组缺片（2 / input /
+   SHARD_GROUP_INCOMPLETE）。
+3. 报告不泄漏私有文本：成功报告里任何字符串值的长度都 ≤ 500；真模型的
+   ``tokenizer.chat_template``（约 1.17 万字符）按 40 字符切窗，任何一窗都不
+   出现在报告的任何字符串里。小模型不在本文件范围（现有规格只认 qwen4exp），
+   放回后另补用例。
+4. 副作用为零：用例只读模型目录，不在其中写任何东西。
 """
 from __future__ import annotations
 
@@ -51,8 +53,7 @@ MMPROJ = MODEL_DIR / "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
 MTP = MODEL_DIR / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
 README = MODEL_DIR / "README.md"
 FIRST_SHARD = MODEL_DIR / MAIN_SHARDS[0]
-
-SMALL_MODEL_DIR = Path("/Users/good/local-ai/models/mnn-pocket-0.3b-gguf")
+FIRST_SHARD_NAME = FIRST_SHARD.name
 
 ERROR_KEYS = {"task", "stage", "code", "object", "retryable", "message"}
 
@@ -191,66 +192,65 @@ def test_named_pipe_rejected(tmp_path):
     assert error["code"] == "NOT_A_FILE_OR_DIRECTORY"
 
 
-def test_truncated_shard_copy_rejected(tmp_path):
-    """第一分片的前 4096 字节放进临时目录的同名文件，再把这个目录传给入口。
-
-    卡面预期：退出 3、stage=view、code 以 ``GGUF_`` 开头（截断副本会走到
-    view 解析）。**实测**：目录形态下入口先做分片组完整性检查，缺片即报
-    ``input / SHARD_GROUP_INCOMPLETE``（退出 2），根本走不到 view 解析——
-    分片组缺片不猜是 docstring 写死的 input 段规则。断言按实测写，卡面与
-    实现的这处口径差异已报告 lead，由其在「改卡」与「改实现」之间裁定。
-    """
+def test_truncated_single_file_rejected(tmp_path):
+    """截断副本走单文件形态：文件头不完整，view 解析报 GGUF_TRUNCATED。"""
     _require([FIRST_SHARD])
-    trunc = tmp_path / FIRST_SHARD.name
+    trunc = tmp_path / "truncated-copy.gguf"
+    trunc.write_bytes(FIRST_SHARD.read_bytes()[:4096])
+    proc = _run_imports(trunc)
+    error = _error_json(proc)
+    assert proc.returncode == 3, proc.stdout
+    assert error["stage"] == "view"
+    assert error["code"] == "GGUF_TRUNCATED"
+
+
+def test_incomplete_shard_group_directory_rejected(tmp_path):
+    """目录里只有分片组的第一片（截断的同名副本）：input 段先判缺片。"""
+    _require([FIRST_SHARD])
+    trunc = tmp_path / FIRST_SHARD_NAME
     trunc.write_bytes(FIRST_SHARD.read_bytes()[:4096])
     proc = _run_imports(tmp_path)
     error = _error_json(proc)
     assert proc.returncode == 2, proc.stdout
     assert error["stage"] == "input"
     assert error["code"] == "SHARD_GROUP_INCOMPLETE"
-    # 卡面口径留痕：若实现改为让截断副本直接进 view 解析，下面这组断言
-    # 会接住差异（退出 3 / view / GGUF_ 前缀）。
-    view_reject = (
-        proc.returncode == 3
-        and error["stage"] == "view"
-        and error["code"].startswith("GGUF_")
-    )
-    assert view_reject or error["code"] == "SHARD_GROUP_INCOMPLETE", (
-        f"截断副本既不是 view/GGUF_ 拒绝也不是已知的 SHARD_GROUP_INCOMPLETE："
-        f"{error}"
-    )
 
 
 # ---------------------------------------------------------------------------
-# 3. 报告不泄漏私有文本：任何字符串值长度 ≤ 500。
+# 3. 报告不泄漏私有文本：长度上限 + 聊天模板逐窗比对。
 # ---------------------------------------------------------------------------
 
 def test_success_report_leaks_no_long_private_text():
     _require([MODEL_DIR] + [MODEL_DIR / s for s in MAIN_SHARDS])
     proc = _run_imports(MODEL_DIR)
     report = _ok_json(proc)
-    longest = max(_iter_strings(report), key=len)
+    report_strings = list(_iter_strings(report))
+    longest = max(report_strings, key=len)
     assert len(longest) <= 500, (len(longest), longest[:120])
 
 
-# ---------------------------------------------------------------------------
-# 4. 小模型：目录不存在则整份文件跳过，不写任何断言。
-# ---------------------------------------------------------------------------
+def test_success_report_omits_chat_template_text():
+    _require([MODEL_DIR] + [MODEL_DIR / s for s in MAIN_SHARDS])
+    proc = _run_imports(MODEL_DIR)
+    report = _ok_json(proc)
 
-def test_small_model_directory():
-    if not SMALL_MODEL_DIR.is_dir():
-        pytest.skip(
-            f"小模型目录不存在（{SMALL_MODEL_DIR}），按卡不写断言；"
-            "存在时现有规格也认不了它（只支持 qwen4exp）"
-        )
-    pytest.skip(
-        f"小模型目录已存在（{SMALL_MODEL_DIR}），但现有规格认不了它；"
-        "按卡不写任何断言"
-    )
+    from gguf.view import build_sharded_view
+
+    sv = build_sharded_view([MODEL_DIR / s for s in MAIN_SHARDS])
+    try:
+        template = sv.views[0].kv_get("tokenizer.chat_template")
+    finally:
+        sv.close()
+    assert isinstance(template, str) and template
+
+    windows = [template[i:i + 40] for i in range(0, len(template), 40)]
+    report_strings = list(_iter_strings(report))
+    hits = [w for w in windows if any(w in s for s in report_strings)]
+    assert not hits, (len(hits), hits[:3])
 
 
 # ---------------------------------------------------------------------------
-# 5. 副作用为零：模型目录在用例前后逐字节一致，临时文件只落 tmp_path。
+# 4. 副作用为零：模型目录在用例前后逐字节一致，临时文件只落 tmp_path。
 # ---------------------------------------------------------------------------
 
 def test_model_directory_untouched():
