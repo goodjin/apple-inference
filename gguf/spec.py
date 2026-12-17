@@ -147,9 +147,10 @@ def read_u64(buf: bytes, off: int):
 # **重要**：本模块的期望张量名一律用真 GGUF 文件里的实际名（.weight 后缀、
 # hc_attn_down_inject 这类名字）。llama-arch.cpp 的映射表里
 # LLM_TENSOR_HC_ATTN_DOWN 写作 "blk.%d.hc_attn_down"（不含 .weight、不含
-# _inject），但真 GGUF 转换器把 LLM_TENSOR_HC_ATTN_INJECT
-# （"blk.%d.hc_attn_inject"）另存为 hc_attn_down_inject.weight；
-# LLM_TENSOR_HC_FFN_INJECT 另存为 hc_ffn_down_inject.weight。
+# _inject），真 GGUF 文件里这两对张量则各存成一张
+# hc_attn_down_inject.weight / hc_ffn_down_inject.weight（实测）；源码树的
+# 映射表里没有这个融合名，本机 gguf-py 转换器也只登记两张独立张量，
+# 融合规则未在源码中体现。
 # spec 常量按真名书写，并在来源串里同时记录映射表行号与实测名，便于复核。
 #
 # **已知局限（N1，主管裁定接受为已声明局限）**：误转置检出依赖「符号维度在
@@ -311,14 +312,14 @@ _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
                          "qwen4exp.cpp:207; llama-arch.cpp:541 hc_attn_norm"),
         # 真名 hc_attn_down_inject.weight：源码是两张独立张量——
         # hc_attn_down {hc_dim, hc_lr}（qwen4exp.cpp:208）与
-        # hc_attn_inject {hc_dim, hc}（qwen4exp.cpp:210）；真 GGUF 转换器
-        # 把二者融成一张，第二维 = low_rank + hc数。名字映射：
+        # hc_attn_inject {hc_dim, hc}（qwen4exp.cpp:210）；真 GGUF 里
+        # 二者存成一张（实测），第二维 = low_rank + hc数。名字映射：
         # llama-arch.cpp:542（hc_attn_down）/544（hc_attn_inject）。
         "hc_attn_down_inject": ("blk.{il}.hc_attn_down_inject.weight",
                                 ("hc_dim", "hc_fused"),
                                 "源码两张量 down {hc_dim,hc_lr}（qwen4exp.cpp:208）"
                                 "+ inject {hc_dim,hc}（qwen4exp.cpp:210），真 GGUF "
-                                "融成一张、第二维=low_rank+hc数; "
+                                "实测为一张、第二维=low_rank+hc数; "
                                 "llama-arch.cpp:542/544"),
         "hc_attn_up": ("blk.{il}.hc_attn_up.weight", ("hc_lr", "hc_dim"),
                        "qwen4exp.cpp:209; llama-arch.cpp:543 hc_attn_up"),
@@ -326,14 +327,14 @@ _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
                         "qwen4exp.cpp:211; llama-arch.cpp:545 hc_ffn_norm"),
         # 真名 hc_ffn_down_inject.weight：源码是两张独立张量——
         # hc_ffn_down {hc_dim, hc_lr}（qwen4exp.cpp:212）与
-        # hc_ffn_inject {hc_dim, hc}（qwen4exp.cpp:214）；真 GGUF 转换器
-        # 把二者融成一张，第二维 = low_rank + hc数。名字映射：
+        # hc_ffn_inject {hc_dim, hc}（qwen4exp.cpp:214）；真 GGUF 里
+        # 二者存成一张（实测），第二维 = low_rank + hc数。名字映射：
         # llama-arch.cpp:546（hc_ffn_down）/548（hc_ffn_inject）。
         "hc_ffn_down_inject": ("blk.{il}.hc_ffn_down_inject.weight",
                                ("hc_dim", "hc_fused"),
                                "源码两张量 down {hc_dim,hc_lr}（qwen4exp.cpp:212）"
                                "+ inject {hc_dim,hc}（qwen4exp.cpp:214），真 GGUF "
-                               "融成一张、第二维=low_rank+hc数; "
+                               "实测为一张、第二维=low_rank+hc数; "
                                "llama-arch.cpp:546/548"),
         "hc_ffn_up": ("blk.{il}.hc_ffn_up.weight", ("hc_lr", "hc_dim"),
                       "qwen4exp.cpp:213; llama-arch.cpp:547 hc_ffn_up"),
