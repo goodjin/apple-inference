@@ -68,12 +68,22 @@ def _ref_moe_route(logits, top_k=8, norm_w=True):
 # 辅助函数
 # ============================================================
 
-def _close(a, b, atol=1e-9, rtol=1e-6):
+# 默认限值：f64 精度（被测实现与 f64 参照的差约 1e-16）
+# 与 D06.softmax.01、D06.rmsnorm.01 一致
+_DEFAULT_ATOL = 1e-12
+_DEFAULT_RTOL = 1e-9
+
+# 给 f32 内核对照用的宽限值（显式命名，不做默认）
+_F32_KERNEL_ATOL = 1e-6
+_F32_KERNEL_RTOL = 1e-5
+
+
+def _close(a, b, atol=_DEFAULT_ATOL, rtol=_DEFAULT_RTOL):
     """浮点近似比较。"""
     return abs(a - b) <= atol + rtol * abs(b)
 
 
-def _assert_weights_close(actual, expected, atol=1e-9, rtol=1e-6):
+def _assert_weights_close(actual, expected, atol=_DEFAULT_ATOL, rtol=_DEFAULT_RTOL):
     """比较权重列表，报告首个偏差位置。"""
     assert len(actual) == len(expected), (
         f"权重数量不等: actual={len(actual)}, expected={len(expected)}"
@@ -215,45 +225,88 @@ class TestClamp:
     """clamp 生效测试。"""
 
     def test_clamp_effective(self):
-        """clamp 生效的样例：选中权重里有小于 6.1e-5 的。
+        """clamp 生效：选中 top-8 的未归一权重之和 < 6.103515625e-5。
 
-        构造：让 top-8 权重之和 < 6.103515625e-5。
-        方法：大量极大值 + 少量极小值，使 softmax 后 top-8 权重和 < clamp_min。
-        实际上 softmax 输出之和 = 1，top-8 权重之和 ≤ 1。
-        要让 top-8 权重和 < 6.1e-5，需要前 8 名的 prob 之和 < 6.1e-5。
-        由于 softmax 是概率分布，这需要至少 1/6.1e-5 ≈ 16393 个专家。
-        用 16384 个专家，让前 8 名的 prob 之和 < 6.1e-5。
+        构造：131073 个专家，所有 logit = 0（均匀）。
+        softmax 后每个 prob = 1/131073，top-8 之和 = 8/131073 ≈ 6.10347e-5 < _CLAMP_MIN。
+        clamp 生效后 sum 被提升到 _CLAMP_MIN，各权重等比缩小，
+        归一后权重和 = (8/131073) / _CLAMP_MIN ≈ 0.999992 < 1。
+
+        若 clamp 逻辑被拿掉，权重和 = raw_sum / raw_sum = 1.0，本用例会失败。
         """
-        # 构造：16384 个专家，前 8 名 prob 之和 < 6.1e-5
-        # 让其余 16376 个专家的 prob 之和 > 1 - 6.1e-5
-        # 即前 8 名 logits 比其余低很多
-        n = 16384
-        # 前 8 名 logits 相同且较低
-        # 其余 logits 较高且分散，使它们的 prob 之和 ≈ 1
-        base = 0.0
-        logits = [base] * 8  # 前 8 名相同
-        # 其余专家 logits 递增，使 prob 之和 ≈ 1
-        for i in range(n - 8):
-            logits.append(base + 20.0 + i * 0.001)
+        n = 131073  # 8/n < _CLAMP_MIN 的最小 n
+        k = 8
+        logits = [0.0] * n
 
-        ref_indices, ref_weights = _ref_moe_route(logits, top_k=8, norm_w=True)
+        # 闭式独立计算期望值
+        p_sel = 1.0 / n  # 均匀 softmax
+        raw_sum = k * p_sel
+        assert raw_sum < _CLAMP_MIN, (
+            f"构造错误：选中权重和 {raw_sum:.6e} 应 < clamp_min {_CLAMP_MIN:.6e}"
+        )
+
+        expected_weight = p_sel / _CLAMP_MIN
+        expected_sum = k * expected_weight
+        assert expected_sum < 1.0, f"clamp 后权重和应 < 1，实际 {expected_sum}"
+
         act_indices, act_weights = moe_route(logits, top_k=8, norm_w=True)
 
-        assert act_indices == ref_indices
-        # 验证 clamp 生效：权重和应 < 1（被 clamp_min 提升后等比缩小）
-        weight_sum = sum(act_weights)
-        # clamp 后权重和 = original_sum / max(original_sum, CLAMP_MIN)
-        # 如果 original_sum < CLAMP_MIN，则 sum = original_sum / CLAMP_MIN < 1
-        # 至少验证权重和 ≤ 1
-        assert weight_sum <= 1.0 + 1e-9, f"权重和应 ≤ 1，实际 {weight_sum}"
-        _assert_weights_close(act_weights, ref_weights)
+        # 均匀 logits 下，按冻结规则（索引小者优先）选中 0..7
+        assert act_indices == list(range(8)), f"应选中索引 0..7，实际 {act_indices}"
+
+        actual_sum = sum(act_weights)
+        assert actual_sum < 1.0, (
+            f"clamp 生效时权重和应 < 1.0，实际 {actual_sum}"
+        )
+        assert _close(actual_sum, expected_sum, atol=_DEFAULT_ATOL, rtol=_DEFAULT_RTOL), (
+            f"权重和 {actual_sum} 与期望 {expected_sum} 不符"
+        )
+
+        for i, w in enumerate(act_weights):
+            assert _close(w, expected_weight, atol=_DEFAULT_ATOL, rtol=_DEFAULT_RTOL), (
+                f"weights[{i}]: 期望 {expected_weight}，实际 {w}"
+            )
+
+    def test_clamp_boundary_above(self):
+        """边界：选中权重和略高于下限，clamp 不应生效，权重和 = 1。"""
+        # 131080 个专家，8 个 logit=0，131072 个 logit=b_above
+        # 使 top-8 之和 = _CLAMP_MIN * 1.01
+        n = 131080
+        k = 8
+        target = _CLAMP_MIN * 1.01
+        eb = (k / target - k) / (n - k)
+        b = math.log(eb)  # 负值
+        logits = [0.0] * k + [b] * (n - k)
+
+        _, weights = moe_route(logits, top_k=8, norm_w=True)
+        weight_sum = sum(weights)
+        assert _close(weight_sum, 1.0, atol=_DEFAULT_ATOL, rtol=_DEFAULT_RTOL), (
+            f"clamp 不应生效，权重和应为 1.0，实际 {weight_sum}"
+        )
+
+    def test_clamp_boundary_below(self):
+        """边界：选中权重和略低于下限，clamp 应生效，权重和 < 1。"""
+        # 131080 个专家，8 个 logit=0，131072 个 logit=b_below
+        # 使 top-8 之和 = _CLAMP_MIN * 0.99
+        n = 131080
+        k = 8
+        target = _CLAMP_MIN * 0.99
+        eb = (k / target - k) / (n - k)
+        b = math.log(eb)  # 负值
+        logits = [0.0] * k + [b] * (n - k)
+
+        _, weights = moe_route(logits, top_k=8, norm_w=True)
+        weight_sum = sum(weights)
+        assert weight_sum < 1.0, (
+            f"clamp 应生效，权重和应 < 1.0，实际 {weight_sum}"
+        )
 
     def test_clamp_not_effective(self):
         """clamp 未生效时，权重和 = 1。"""
         logits = [100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 0.0, 0.0]
         _, weights = moe_route(logits, top_k=8, norm_w=True)
         weight_sum = sum(weights)
-        assert _close(weight_sum, 1.0, atol=1e-9), (
+        assert _close(weight_sum, 1.0, atol=_DEFAULT_ATOL, rtol=_DEFAULT_RTOL), (
             f"clamp 未生效时权重和应为 1.0，实际 {weight_sum}"
         )
 

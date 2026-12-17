@@ -24,8 +24,9 @@
 冻结规则（本参照与 C 端可能不一致处）：
 
 1. **clamp 位置与常量**：在重归一之后（weights/sum）、返回之前。
-   常量 6.103515625e-5 = 2^-16 / (1-2^-16)，即 F16 最小正规数 6.103515625e-5 本身。
-   源码注释写 "smallest number representable by F16"，但实际值取的是 F16 min normal。
+   常量 6.103515625e-5 = 2^-14，即 F16 的最小正规数（min normal）。
+   源码注释写 "smallest number representable by F16" 不精确——F16 还有更小的
+   次正规数（min subnormal = 2^-24 = 5.96e-8），该常量取的是 min normal。
    影响：当所有选中权重之和 < 6.103515625e-5 时，sum 被提升到该值，
    导致各权重被等比例缩小（权重和 < 1）。正常使用中不会发生（softmax 输出
    之和 ≥ 1，top-k 选中后权重之和 ≤ 1 但通常远大于该阈值）。
