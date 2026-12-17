@@ -10,15 +10,20 @@
 - 非法形状：x 为空、x 与 weight 长度不符、eps <= 0（报错带位置）。
 
 容差（V1.1 先冻结再测候选）：
-- 候选 = 被测实现（f64 计算，与源码同顺序）；参照 = 测试内独立转写。
-- 参照重复误差：两套独立写法（正序 / 倒序累加）在样例集上的最大差 = 0
-  （f64 求和顺序差在本样例集下 < 1e-13，实测 4.6e-14，取 0 作展示性下界，
-  实际冻结值见下）。
-- 舍入依据：被测实现用 f64 累加（比源码 f32 累加更精确），与「源码 f32 顺序
-  仿真」的差 = f32 舍入量级（实测 3.7e-7，量级 ~1e-7）。
-- 冻结容差：ATOL = 1e-6，RTOL = 1e-5（按 |实际-参照| <= atol + rtol*|参照|
-  逐元素比较）。该值覆盖 f64/f32 两路径差异（~1e-7）并留一个数量级余量，
-  取自 D06-prep.01 §3 容差提案（f32 候选 vs f64 参照）。
+- 候选 = 被测实现（f64 计算，与源码同顺序）；参照 = 测试内独立转写（同为 f64）。
+- 本卡交付的是 **f64 高精度参照**，其测试应能把「f64 参照」与「f32 近似」区分
+  开；若限值放得过松（如 1e-6/1e-5），参照自身出 1e-7 量级的问题将查不出来。
+- 参照重复误差（f64）：两套独立写法（正序 / 倒序累加）在本样例集上最大差 = 0
+  （被测实现与独立参照用同一 f64 顺序，逐位相同；更保守的跨写法估计 < 1e-13，
+  实测 4.6e-14，远小于下列限值）。
+- 舍入依据（区分性）：本限值下 f32 近似必然超差——源码 f32 顺序仿真与 f64
+  实现实测最大差 3.606e-7（44574 元素中 43826 个超 ATOL=1e-12/RTOL=1e-9），
+  见 probe_f32。即新限值确实能区分 f64 参照与 f32 近似。
+- 冻结容差：ATOL = 1e-12，RTOL = 1e-9（按 |实际-参照| <= atol + rtol*|参照|
+  逐元素比较；与 D06.softmax.01 一致）。f64 实现在本限值下全部用例最大绝对/
+  相对差 = 0，零超差。
+- f32 候选的容差另在 f32 内核卡里按 f32 舍入依据（本批复核实测约 3.6e-7）
+  单独冻结，本测试不覆盖。
 """
 from __future__ import annotations
 
@@ -37,10 +42,12 @@ if str(_REPO_ROOT) not in sys.path:
 from gguf.scalar.rmsnorm import RMSNORM_EPS, rms_norm  # noqa: E402
 
 # --- 冻结容差（V1.1：先量参照重复误差与舍入依据，冻结后再测候选） -------------
-# 依据：见模块 docstring。f64 实现 vs f32 源码顺序仿真实测最大差 3.7e-7，
-# 取 ATOL=1e-6 / RTOL=1e-5 覆盖并留一个数量级余量。
-ATOL = 1e-6
-RTOL = 1e-5
+# 依据：见模块 docstring。本卡交付 f64 高精度参照，限值取能区分 f64 参照与 f32
+# 近似的最紧值：ATOL=1e-12 / RTOL=1e-9（与 D06.softmax.01 一致）。f64 实现在该
+# 限值下全部用例零超差（最大绝对/相对差 = 0）；f32 近似在此限值下 43826/44574
+# 元素超差（最大差 3.606e-7），见 probe_f32。
+ATOL = 1e-12
+RTOL = 1e-9
 
 
 # --- 独立参照：源码公式的另一种转写（不调用被测实现） -----------------------
@@ -107,12 +114,12 @@ def _assert_close(actual, expected, ctx=""):
 
 # --- 闭式解析样例 ----------------------------------------------------------
 
-def test_analytic_constant_vector_all_zero_weight():
+def test_analytic_constant_vector_unit_weight():
     """全相等向量 x=c、weight 全 1 → y = c/sqrt(c²+eps)，与 n 无关（解析样例）。
 
-    weight 全 1 = 单位权重（即折叠后 delta=0 的常态），此时 y = x * scale * 1
-    = c/sqrt(c²+eps)，与闭式一致。weight 全 0 的情形另由
-    test_weight_all_zero_equals_pure_norm 覆盖（结果为全 0）。
+    注意：weight 用全 1（单位权重，即折叠后 delta=0 的常态），不用全 0——
+    weight 全 0 会把结果压成全 0（另由 test_weight_all_zero_equals_pure_norm
+    覆盖），无法验证解析式 y = c/sqrt(c²+eps)。函数名如实反映「单位权重」。
     """
     for c in [1.0, -2.5, 0.0, 1e-8, -1e8]:
         for n in [1, 2, 127, 128, 129, 255, 256, 257, 8192]:
@@ -198,7 +205,7 @@ def test_all_zero_vector():
 
 
 def test_all_equal_vector_nonzero():
-    """全相等非零向量：与闭式解析一致（已在 test_analytic_constant_vector_all_zero_weight
+    """全相等非零向量：与闭式解析一致（已在 test_analytic_constant_vector_unit_weight
     覆盖 weight=None 的纯归一情形，这里补 weight 非全 0）。"""
     c = 7.5
     n = 256
@@ -257,14 +264,18 @@ def test_weight_none_is_pure_norm():
 # --- 容差依据：f64 实现 vs f32 源码顺序仿真的舍入量级（冻结 ATOL/RTOL 的依据） -
 
 def test_tolerance_basis_f64_vs_f32_rounding():
-    """实测 f64 实现与 f32 源码顺序仿真的最大差 <= 1e-6（ATOL 取值依据）。
+    """记录 f64 实现与 f32 源码顺序仿真的舍入差（约 3.6e-7），供 f32 内核卡冻结
+    f32 容差时参考。
 
-    此用例不直接放宽容差，而是固定记录「f64 vs f32 舍入差 <= 1e-6」这一依据，
-    供 ATOL=1e-6 的冻结值回溯。
+    本测试按 ATOL=1e-12/RTOL=1e-9（f64 参照限值）断言该差**超限**——即新限值
+    确实能区分 f64 参照与 f32 近似：f32 近似在此限值下必然超差，不会被当作
+    f64 参照通过。
     """
     import random
     rng = random.Random(20261217)
     max_diff = 0.0
+    over = 0
+    total = 0
     for _ in range(50):
         n = rng.choice([1, 2, 127, 128, 256, 8192])
         x = [rng.uniform(-1e3, 1e3) for _ in range(n)]
@@ -273,9 +284,14 @@ def test_tolerance_basis_f64_vs_f32_rounding():
         ref32 = _ref_rms_norm_f32(x, RMSNORM_EPS, w)
         for a, b in zip(got, ref32):
             d = abs(a - b)
+            total += 1
             if d > max_diff:
                 max_diff = d
-    assert max_diff <= 1e-6, f"f64 vs f32 舍入差 {max_diff:.3e} 超过 1e-6"
+            if d > ATOL + RTOL * abs(b):
+                over += 1
+    # f32 近似在新限值下应大面积超差（区分性证据）。
+    assert over > 0, f"f32 近似未超差，无法区分 f64/f32：max_diff={max_diff:.3e}"
+    assert max_diff <= 1e-6, f"f64 vs f32 舍入差 {max_diff:.3e} 超过 1e-6 量级"
 
 
 # --- 非法形状与越界（报错带位置） -------------------------------------------
