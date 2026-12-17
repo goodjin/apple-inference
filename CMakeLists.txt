@@ -571,3 +571,38 @@ target_include_directories(a04_selftest PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gene
 
 message(STATUS "A04 toolchain: id=${A04_COMPILER_ID} version=${A04_COMPILER_VERSION} "
                "system=${A04_TARGET_SYSTEM} build=${A04_BUILD_TYPE}")
+
+# --- D05 embedding row lookup pytest (card D05) ---------------------------
+# The D05 deliverable is the gguf/lookup/ package (per-row lookup into a big
+# GGUF table; this instance is token_embd.weight) plus a pytest suite under
+# tests/test_gguf/ (test_lookup_embd.py). Register it the same way as D01/D04:
+# locate Python and pytest, run the suite if both are present, otherwise
+# register a WILL_FAIL placeholder so the absence is visible but never silent.
+# The real-model spot check is gated behind D05_RUN_REAL and is not part of the
+# default ctest run (it needs multi-GB model files on disk).
+find_program(D05_EMBD_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D05 embedding lookup pytest suite")
+find_program(D05_EMBD_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D05 embedding lookup suite")
+
+set(D05_EMBD_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_lookup_embd.py")
+
+if(D05_EMBD_PYTHON_EXECUTABLE AND D05_EMBD_PYTEST_EXECUTABLE)
+  add_test(NAME d05_embd_pytest
+    COMMAND "${D05_EMBD_PYTEST_EXECUTABLE}" "${D05_EMBD_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d05_embd_pytest PROPERTIES
+    LABELS "d05;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d05_embd_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D05 embedding lookup pytest skipped: Python/pytest not found")
+  set_tests_properties(d05_embd_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d05;python;skipped")
+endif()
