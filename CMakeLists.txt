@@ -428,6 +428,39 @@ else()
     LABELS "d04;python;skipped")
 endif()
 
+# --- D06 RMSNorm scalar reference pytest (card D06) ---------------------------
+# The D06 deliverable (instance D06.rmsnorm.01) is the RMSNorm CPU numerical
+# reference in gguf/scalar/rmsnorm.py plus a pytest suite under
+# tests/test_gguf/ (test_d06_rmsnorm.py). Register it the same way as D04:
+# locate Python and pytest, run the suite if both are present, otherwise
+# register a WILL_FAIL placeholder so the absence is visible.
+find_program(D06_RMSNORM_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 rmsnorm pytest suite")
+find_program(D06_RMSNORM_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 rmsnorm suite")
+
+set(D06_RMSNORM_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_rmsnorm.py")
+
+if(D06_RMSNORM_PYTHON_EXECUTABLE AND D06_RMSNORM_PYTEST_EXECUTABLE)
+  add_test(NAME d06_rmsnorm_pytest
+    COMMAND "${D06_RMSNORM_PYTEST_EXECUTABLE}" "${D06_RMSNORM_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_rmsnorm_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d06_rmsnorm_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 rmsnorm pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_rmsnorm_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
