@@ -1,10 +1,12 @@
-"""标量小算子（卡 D06）的高精度 CPU 参照。
+"""标量小算子（卡 D06）的高精度 CPU 参照：L2 归一。
 
-每个算子一个纯函数：输入输出都是 ``list[float]``（Python ``float`` 即 IEEE
-双精度），只用标准库实现，给后续的低精度内核做对照参照。
+布局：``gguf/scalar/`` 是命名空间目录，每个算子一个模块文件（本文件是
+l2norm），由 rmsnorm 卡提供 ``gguf/scalar/__init__.py`` 合成正式包。
 
-本文件的算子都只对标量、单张量、无状态的计算；GGUF 结构 / 类型 / 绑定相关的
-逻辑在 ``gguf.spec`` 与 ``gguf.types`` 里，不在这里重复实现。
+本文件只放 L2 归一这一个纯函数：输入输出都是 ``list[float]``（Python
+``float`` 即 IEEE 双精度），只用标准库实现，给后续的低精度内核做对照参照。
+GGUF 结构 / 类型 / 绑定相关的逻辑在 ``gguf.spec`` 与 ``gguf.types`` 里，不
+在这里重复实现。
 """
 from __future__ import annotations
 
