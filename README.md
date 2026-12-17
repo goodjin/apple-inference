@@ -1,10 +1,54 @@
-# A04 · 最小 C++20 目标与离线测试入口
+# apple-inference · Apple Silicon 本地推理引擎
 
-里程碑 [docs/engine/tasks/A.md](../../docs/engine/tasks/A.md) 的 A04 卡：建立最小可构建目标和离线测试入口，登记实际构建与测试命令，并让一正一负输入产生可区分的退出码。
+面向 Apple Silicon（M5 Max）的本地 GGUF 推理引擎，只在本地仓库开发（无远端）。项目按 [docs/engine/phases.md](../../../docs/engine/phases.md) 的 A→L 阶段推进，每张卡的定义见 [docs/engine/tasks/](../../../docs/engine/tasks/)。
 
-范围只到「干净构建 + 可复现离线测试」。设备枚举、Metal 向量相加等属于 A05，推理更靠后，本卡不实现。
+当前状态：
 
-## 构建
+- `main` @ `80bfcfb`：A、B、C 三个阶段已合入。
+- `integration` 分支 @ `79f69f3`（本工作区 `.worktrees/integration`）：在 main 之上新增 D 阶段全部交付，2026-12-18 独立验收通过（报告在非版本化目录 `.runs/D-accept/report.md`）。
+- E 阶段起尚未开始：仓库里没有运行时、生成或服务入口，也没有任何性能结论。
+
+## 仓库里有什么
+
+### A 阶段（环境与隔离）
+
+- **A04 最小 C++20 目标与离线测试入口**：`src/`（`build_info` 构建身份、`cli_options` 参数解析、`exit_codes` 退出码表、`main`）、`tests/a04_selftest.cpp`、`scripts/run_offline_tests.sh`。
+- **A05 Metal 桥**：`bridge/`（`metal_bridge.mm` 等）——设备枚举与最小 Metal 向量相加；两个自测目标 `a05_bridge_selftest`、`a05_bridge_bounds_selftest`（边界与错误路径）。
+- **A06 资源限额**：`limits/`（`cli`、`collector`、`policy`）——内存/磁盘/交换记录与准入判定，测试在 `tests/test_limits/`。
+
+### B 阶段（参考实现与硬件测量）
+
+三个 Metal 基准工具，均只做实现与短自测，不宣称性能胜负：
+
+- **B04 内存带宽**：`bandwidth/`——大于/小于缓存的读、写、复制，强制消费校验值防空转。
+- **B05 提交/等待延迟**：`launch/`——单次与批量提交、CPU 编码时间与 GPU 时间分列（GPU 硬件事件时间戳），空提交对照；`--measure` 输出逐次原始值 JSON。
+- **B06 真实矩阵形状**：`matbench/`——按目标模型真实矩阵形状测向量/短块/大块计算，GPU 路径无法证明时标 unknown。
+
+### C 阶段（测试平台与基线）
+
+- **C01 合成语料**：`cases/`（中文、代码、JSON、多轮、重复前缀等输入生成），语料测试在 `tests/test_limits/test_cases_corpus.py`。
+- **C02 逐请求指标**：`metrics/`（事件流与首字、吞吐、间隔分位数计算），测试在 `tests/test_metrics/`。
+- **C03 参考引擎适配器**：`adapters/`（llama.cpp CLI 与 Splash 服务器适配器，仅封装本地启动/生成/退出/错误捕捉），测试在 `tests/adapters/`。
+- **C04 逐层导出与对照**：`oracle/`（`compare.py`、`run_export.sh`）。
+- **C05/C06**：基线测量与独立复算审计，运行产物在非版本化目录 `.runs/`（不入版本库）。
+
+### D 阶段（模型导入与 CPU 参照，当前在 integration）
+
+Python 参照链，核心包 `gguf/`：
+
+- **D01 只读视图**：`gguf/view.py`——GGUF 头、键值、分片与张量目录的只读解析，截断/重复名/超长字段/偏移溢出均拒绝。
+- **D02 量化类型 CPU 解码**：`gguf/types/`（`q8_0`、`q4_k`、`iq4_nl`、`bf16`、`q4_1`）。
+- **D03 分词器**：`tokenizer/`（字节级 BPE + Qwen2 预分词 + 特殊符号 + 增量反分词），测试在 `tests/test_tokenizer/`。
+- **D04 ModelSpec 绑定**：`gguf/spec.py`——qwen4exp 层结构的必需张量集与逐张量形状绑定，缺层或形状不符执行前报错。
+- **D05 逐行取数**：`gguf/lookup/`（`embd` 输入嵌入、`ple` per_layer_token_embd）。
+- **D06 CPU 数值参照**：`gguf/scalar/`（`activation`、`softmax`、`rmsnorm`、`l2norm`、`rope`、`matmul`、`mul_mat_id`、`moe_route`、`hc`）。
+- **D07 inspect 入口**：`gguf/imports.py`——接到两模型导入链，成功出结构报告，失败出带 `error.stage`/`error.code` 的 JSON 并非零退出。
+
+测试在 `tests/test_gguf/`。
+
+## 构建与测试
+
+### 构建（A04 起）
 
 工具链（构建时实测，记录在 `.runs/a04_test_run.log`）：
 
@@ -19,7 +63,9 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
 ```
 
-## 一键离线测试
+`src/build_info_config.hpp.in` 里的 `@A04_*@` 占位符由 CMake 在配置时用真实工具链值替换。若替换失败、或占位符残留，`CMakeLists.txt` 直接中止配置，`build_info.cpp` 也会拒绝返回空身份——宁可构建失败，也不产出一份不可核验的身份。
+
+### 一键离线测试（A04 入口）
 
 ```sh
 ./scripts/run_offline_tests.sh
@@ -29,7 +75,7 @@ cmake --build build --parallel 2
 
 每次运行使用一个本次专属的新构建目录（`build/a04-offline-<pid>`），不删固定目录、不 `rm -rf` 固定路径；若该路径已存在且不是本工作区内的真实目录，脚本直接拒绝，避免符号链接被跟随覆盖外部文件。`.runs/` 整个目录为非版本化运行目录，不入版本库，复跑不会弄脏工作区。
 
-## 退出码约定
+### 退出码约定
 
 定义在 `src/exit_codes.h`，CLI 与测试共用同一张表：
 
@@ -44,77 +90,55 @@ cmake --build build --parallel 2
 
 一正一负：`a04` 无参 → 退出 0；`a04 --definitely-not-an-option` → 退出 2。两者不同，可区分。
 
-## 目录
-
-- `src/` — `build_info`（构建身份）、`cli_options`（唯一参数解析）、`exit_codes`、`main`
-- `tests/a04_selftest.cpp` — 离线单测，直接调用生产解析器
-- `scripts/run_offline_tests.sh` — 可复现入口
-- `.runs/` — 非版本化运行目录（整目录忽略，日志不入版本库）
-
-## 构建身份如何保证真实
-
-`src/build_info_config.hpp.in` 里的 `@A04_*@` 占位符由 CMake 在配置时用真实工具链值替换。若替换失败、或占位符残留，`CMakeLists.txt` 直接中止配置，`build_info.cpp` 也会拒绝返回空身份——宁可构建失败，也不产出一份不可核验的身份。
-
-## B04 内存带宽基准工具
-
-里程碑 [docs/engine/tasks/B.md](../../docs/engine/tasks/B.md) 的 B04 卡：一个最小的 Metal 内存带宽基准工具，分「大于缓存的读、写、复制」三组与「小于缓存」一组，强制消费校验值防止空转被优化掉，输出原始事件与持续值（GB/s 与 GiB/s 分列、读写总量分列）。
-
-- `bandwidth/bandwidth_bench.hpp` / `.mm` — 公共接口与实现。复用 bridge/ 的运行时 MSL 编译路径（`MTLCreateSystemDefaultDevice` + `newLibraryWithSource`），自带读/写/复制三个 stream kernel 与一个 reduce kernel；每个 kernel 把所触碰元素的哈希异或进每组的 sink，reduce 再把 sink 异或成单个校验字（异或可交换，校验值与归约顺序无关），CPU 读回后作为强制消费证据。
-- `bandwidth/bandwidth_main.cpp` — 工具入口，`--selftest` 跑一遍短测并打印每场景的 GB/s、GiB/s、移动字节与校验值。
-- `bandwidth/bandwidth_selftest.cpp` — 专属测试，已注册为 ctest 用例 `b04_bandwidth_selftest`；断言结果非零、校验值不匹配即失败、覆盖大于与小于 LLC 两档尺寸、零尺寸不虚报 GPU。
-
-## B05 提交/等待延迟基准工具
-
-里程碑 [docs/engine/tasks/B.md](../../docs/engine/tasks/B.md) 的 B05 卡：一个最小的 Metal 提交/等待延迟基准工具，测单次提交与等待、批量提交（1/2/4/8/16 档）、空提交与真任务提交对照（空任务不被优化掉：校验计数与结果一致），并把 CPU 编码时间与 GPU 执行时间分列（GPU 时间用 GPU 事件时间戳，不用 CPU 忙等近似）。
-
-- `launch/launch_bench.hpp` / `.mm` — 公共接口与实现。复用 bridge/ 的运行时 MSL 编译路径（`MTLCreateSystemDefaultDevice` + `newLibraryWithSource`，显式设 `MTLLanguageVersion2_3`）。真任务用两趟 kernel（`launch_work` 写每元素与逐组建 sink，`launch_reduce` 把 sink 折成单字，CPU 读回作强制消费校验字），空任务用 `launch_empty`（不碰内存、不算结果，仅作提交/等待开销对照）。相同工作量下真任务校验字非零、空任务为 0，证明真任务未被优化掉。
-- `launch/launch_main.cpp` — 工具入口，`--selftest` 跑一遍短测并打印每场景的 CPU 编码时间、GPU 时间、等待时间与校验值。
-- `launch/launch_selftest.cpp` — 专属测试，已注册为 ctest 用例 `b05_launch_selftest`；断言计时非零、批量与单次可区分、空任务有校验（真任务结果非零且各批量一致，空任务结果为 0）。
-
-### 构建与测试
+### ctest（C++ 与离线套件）
 
 ```sh
-cmake -S . -B .runs/B04-tool/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build .runs/B04-tool/build --parallel 2
-ctest --test-dir .runs/B04-tool/build --output-on-failure
+cmake -S . -B .runs/full-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .runs/full-build --parallel 2
+ctest --test-dir .runs/full-build -E matbench --output-on-failure
 ```
 
-`ctest` 现共 5 个用例：A04 的 2 个、A05 的 2 个、B04 的 1 个。B04 工具只做实现与短自测，不锁频、不限制其他负载，也不宣称性能胜负；正式测量由后续 P 卡独占设备执行。
+`-E matbench` 排除 B06 的 GPU 基准自测；其余 30 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件）应全部通过。
 
-### 计时口径
+### Python 测试
 
-计时只圈定被测 stream kernel：用命令缓冲的 GPU 硬件事件时间戳（`GPUStartTime`/`GPUEndTime`）取每次迭代的真实 GPU 时长，reduce 与提交/等待都在计时窗之外；若平台未给出 GPU 时间戳，退回 CPU 墙钟只圈 stream 的提交+等待（仍不含 reduce），测量不会退化为 0。强制消费的校验字是全部存活元素 `elemHash` 的异或（与线程组宽度、组数无关，CPU 可精确复算比对）：每个 stream kernel 把所触碰元素的哈希写进每组的 sink（assign，不跨迭代累加），reduce 再把 sink 异或成单个校验字，CPU 读回后作为「循环真的跑了」的证据。非整除线程组时尾部线程用 `id < count` 守卫，sink 从 CPU 零初始化，任意尺寸校验值确定。
-
-### 命令行
-
-```
-b04_bandwidth [--selftest] [--read] [--write] [--copy] [--no-small]
-```
-
-`--read`/`--write`/`--copy` 是筛选：指定哪个就只跑哪个；都不指定则三个全跑。`--no-small` 跳过小于 LLC 的小工作集组。未选项仍按退出码 2 拒绝。
-
-### 退出码
-
-`b04_bandwidth` 沿用同一张退出码表（见 `src/exit_codes.h`）：`--selftest` 通过返回 0，校验值或带宽非零失败返回 4，未知选项返回 2。
-
-## B05 提交/等待延迟基准工具
-
-里程碑 [docs/engine/tasks/B.md](../../docs/engine/tasks/B.md) 的 B05 卡：一个最小的 Metal 提交/等待延迟基准工具，测单次提交与等待、批量提交（1/2/4/8/16 档）、空提交与真任务提交对照（空任务不被优化掉：校验计数与结果一致），并把 CPU 编码时间与 GPU 执行时间分列（GPU 时间用 GPU 事件时间戳，不用 CPU 忙等近似）。
-
-- `launch/launch_bench.hpp` / `.mm` — 公共接口与实现。复用 bridge/ 的运行时 MSL 编译路径（`MTLCreateSystemDefaultDevice` + `newLibraryWithSource`，显式设 `MTLLanguageVersion2_3`）。真任务用两趟 kernel（`launch_work` 写每元素与逐组建 sink，`launch_reduce` 把 sink 折成单字，CPU 读回作强制消费校验字），空任务用 `launch_empty`（不碰内存、不算结果，仅作提交/等待开销对照）。相同工作量下真任务校验字非零、空任务为 0，证明真任务未被优化掉。
-- `launch/launch_main.cpp` — 工具入口，两个入口：`--selftest` 跑一遍短测并打印每场景的 CPU 编码时间、GPU 时间、等待时间与校验值；`--measure` 正式测量入口，默认 30 次迭代（V3 要求 ≥30 个逐次原始值），输出结构化 JSON（每场景含 per-iteration 的 cpuEncodeSeconds/gpuSeconds/cpuWaitSeconds/校验值）到 stdout 或 `--out PATH`。聚合统计（mean/P50/P99）由测量方算，工具只负责逐次原始值，保持工具最小。
-- `launch/launch_selftest.cpp` — 专属测试，已注册为 ctest 用例 `b05_launch_selftest`；断言计时非零、批量与单次可区分、空任务有校验（真任务结果非零且各批量一致，空任务结果为 0）。
-
-### 构建与测试
+本机 PATH 上没有 `python`，一律写全路径 `/Users/good/local-ai/envs/qwen3.8/bin/python`：
 
 ```sh
-cmake -S . -B .runs/B05-tool/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build .runs/B05-tool/build --parallel 2
-ctest --test-dir .runs/B05-tool/build --output-on-failure
+# D 阶段套件（2026-12-18 实测：584 passed, 26 skipped；26 条是默认跳过的真模型用例）
+/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+
+# C 阶段与 D03 套件（2026-12-18 实测：214 passed, 2 skipped）
+/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/adapters tests/test_metrics tests/test_limits tests/test_tokenizer -q
 ```
 
-`ctest` 现共 6 个用例：A04 的 2 个、A05 的 2 个、B05 的 1 个。B05 工具只做实现与短自测，不锁频、不限制其他负载，也不宣称性能胜负；正式测量由后续 P 卡独占设备执行。
+## 真模型用例怎么开
 
-### 退出码
+真模型用例默认跳过，按卡设环境变量后才会跑（缺模型文件仍会跳过，不联网、不装、不加载权重之外的东西）：
 
-`b05_launch` 沿用同一张退出码表（见 `src/exit_codes.h`）：`--selftest` 通过返回 0，计时或校验失败返回 4，未知选项返回 2。
+| 环境变量 | 覆盖内容 |
+|---|---|
+| `D01_RUN_REAL=1` | 真模型只读解析冒烟（主模型三分片 + mtp sidecar） |
+| `D02_RUN_REAL=1` | 各量化类型真模型首块抽查 |
+| `D03_RUN_REAL=1` | 真模型词表只读冒烟 |
+| `D04_RUN_REAL=1` | ModelSpec 真模型绑定 |
+| `D05_RUN_REAL=1` | 输入嵌入 / PLE 逐行取数真模型抽查 |
+| `D07_RUN_REAL=1` | inspect 接真模型导入链 |
+
+模型路径写在用例里（`/Users/good/local-ai/models/qwen4-35b-a3b-gguf`），示例：
+
+```sh
+D04_RUN_REAL=1 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf/test_spec_real.py -q
+```
+
+五个真模型门控全开（D01/D02/D04/D05/D07_RUN_REAL）时 `tests/test_gguf` 为 609 passed, 1 skipped（缺的是 Q4_1 小模型，见下）。
+
+## 还没有什么
+
+- 运行时、生成、服务入口——E 阶段起的内容，尚未开始。
+- 性能结论——B 阶段的复测与正式测量欠账等机器空闲，仓库里只有基准工具，没有测量结论。
+
+## 已知局限
+
+- D04 独有张量的转置查不出（形状绑定不校验独有张量的转置）。
+- 小模型 `MNN-Pocket-0.3B-Instruct-Q4_1.gguf` 未放回：`/Users/good/local-ai/models/mnn-pocket-0.3b-gguf/` 目前不存在。它是 qwen3 架构，现有规格层只认 qwen4exp；放回后需补 spec 与用例。
