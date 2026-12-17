@@ -3,11 +3,20 @@
 
 For each (tag, case) compares run r1 vs r2:
   - logits: .bin float32 vector (n_vocab) -> bitwise diff, max abs/rel error
+    (full float32 .bin, element-by-element)
   - tensor dumps: tensors.log -> per-tensor numeric block -> bitwise + max abs/rel error
+    (ONLY the printed values in tensors.log; the log truncates large tensors
+    with '...', so the comparison covers the visible printed values, NOT the
+    whole tensor. The 0/1458, 0/3012 counts are VISIBLE-value counts.)
 
 Run directory defaults to <repo>/.runs/C04; override with RUN_DIR env var or
 the first CLI argument. Markdown is written to <RUN_DIR>/determinism.md unless
 --out PATH is given. The comparison logic is unchanged from the .runs original.
+
+Exit codes (B1):
+  0  success (all compared logits/tensors are bit-identical)
+  1  failure: missing run dir / missing logits .bin / bit_diff>0 / max_abs>0
+  2  usage error
 """
 import glob, os, re, struct, sys
 
@@ -19,6 +28,10 @@ if _args and not _args[0].startswith("--"):
     _args = _args[1:]
 if "--out" in _args:
     OUT = _args[_args.index("--out") + 1]
+
+def fail(msg):
+    print("FAIL:", msg, file=sys.stderr)
+    sys.exit(1)
 
 def find_one(d, pat):
     g = glob.glob(os.path.join(d, pat))
@@ -148,11 +161,14 @@ def main():
     md.append("")
     md.append("## 口径说明")
     md.append("")
-    md.append("- **logits**：`--save-logits` 导出的 `.bin`（float32，n_vocab 个）。经核实该向量")
-    md.append("  恒为**最后一个位置**的 logits（与 n_predict 无关，n_predict=1 与 2 的 .bin 同样大小）。")
-    md.append("  视为「选定位置（末 token）分数」。")
+    md.append("- **logits**：`--save-logits` 导出的 `.bin`（float32，n_vocab 个，**完整逐位比对**）。")
+    md.append("  经核实该向量恒为**最后一个位置**的 logits（与 n_predict 无关，n_predict=1 与 2 的 .bin 同样大小）。")
+    md.append("  视为「选定位置（末 token）分数」。比对覆盖 .bin 的全部 float32 元素。")
     md.append("- **逐层张量**：`--tensor-filter` 匹配层边界张量（计算图短名 attn_norm-N / ffn_norm-N /")
-    md.append("  ffn_out-N / embd / result_norm / result_output），比对两次运行的数值块。")
+    md.append("  ffn_out-N / embd / result_norm / result_output），比对两次运行 tensors.log 里的**已打印可见数值块**。")
+    md.append("  **注意口径**：tensors.log 对大张量用 `...` 截断，只打印部分数值；本比对**只覆盖已打印的可见值**，")
+    md.append("  **不是整张量逐位验证**。下表与逐条里的 `0/1458`、`0/3012` 是**可见值计数**（matched 张量里实际打印出来参与比对的浮点个数），")
+    md.append("  不是张量元素总数。")
     md.append("- 比对指标：逐位 diff（IEEE754 位不一致计数）、最大绝对误差、最大相对误差。")
     md.append("")
     md.append("## 结果")
@@ -184,5 +200,74 @@ def main():
     print("\n".join(md))
     print("\nWROTE", out)
 
+    # B1: exit code reflects determinism. 0 only if every compared logits/tensor
+    # is bit-identical (bit_diff==0 and max_abs==0). Any non-determinism -> 1.
+    if not rows:
+        fail("no (tag, case) runs found under %s (need oracle-main/oracle-small with r1/r2)" % RUN)
+    nondet = []
+    for r in rows:
+        lr = r["lres"]
+        if lr is None:
+            nondet.append("%s/%s: logits missing or shape mismatch" % (r["tag"], r["case"]))
+        else:
+            if lr["bit_diff"] != 0 or lr["max_abs"] != 0.0:
+                nondet.append("%s/%s: logits bit_diff=%d max_abs=%s" % (r["tag"], r["case"], lr["bit_diff"], fmt(lr["max_abs"])))
+        if r["t_bit"] != 0 or r["t_max_abs"] != 0.0:
+            nondet.append("%s/%s: tensors bit_diff=%d/%d max_abs=%s" % (r["tag"], r["case"], r["t_bit"], r["t_n"], fmt(r["t_max_abs"])))
+    if nondet:
+        fail("non-deterministic: " + "; ".join(nondet))
+    print("OK: all compared logits/tensors bit-identical (exit 0)")
+
+def _selftest():
+    """Minimal self-test for the exit-code path (B1). Runs compare in-process
+    against a temp run dir; checks exit 0 on good data and exit 1 when a file
+    is missing. Returns 0 on pass, 1 on fail. Does not touch the real .runs."""
+    import tempfile, shutil, subprocess
+    tmp = tempfile.mkdtemp(prefix="c04-selftest-", dir=os.environ.get("TMPDIR") or None)
+    try:
+        # build a minimal good run: 1 tag/case/r1+r2, each with a tensors.log
+        # containing one matched tensor with identical values, and a logits .bin.
+        good = os.path.join(tmp, "oracle-main", "c", "r1")
+        os.makedirs(good)
+        open(os.path.join(good, "tensors.log"), "w").write(
+            "common_debug_cb_eval:   x = (f32) MUL(...) = {2, 1, 1, 1}\n    [ [ 0.5, -0.25 ] ]\n    sum = 0.25\n")
+        import struct as _s
+        open(os.path.join(good, "llamacpp-m.bin"), "wb").write(_s.pack("<4f", 1.0, 2.0, 3.0, 4.0))
+        good2 = os.path.join(tmp, "oracle-main", "c", "r2")
+        os.makedirs(good2)
+        open(os.path.join(good2, "tensors.log"), "w").write(
+            "common_debug_cb_eval:   x = (f32) MUL(...) = {2, 1, 1, 1}\n    [ [ 0.5, -0.25 ] ]\n    sum = 0.25\n")
+        open(os.path.join(good2, "llamacpp-m.bin"), "wb").write(_s.pack("<4f", 1.0, 2.0, 3.0, 4.0))
+
+        here = os.path.dirname(os.path.abspath(__file__))
+        cmp_ = os.path.join(here, "compare.py")
+
+        # good -> exit 0
+        r = subprocess.run([sys.executable, cmp_, tmp, "--out", os.path.join(tmp, "out.md")],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print("selftest: expected exit 0 on good data, got %d\n%s" % (r.returncode, r.stderr), file=sys.stderr)
+            return 1
+        # missing logits .bin -> exit 1
+        os.remove(os.path.join(good2, "llamacpp-m.bin"))
+        r = subprocess.run([sys.executable, cmp_, tmp, "--out", os.path.join(tmp, "out2.md")],
+                           capture_output=True, text=True)
+        if r.returncode != 1:
+            print("selftest: expected exit 1 on missing logits, got %d\n%s" % (r.returncode, r.stderr), file=sys.stderr)
+            return 1
+        # non-empty dir but no runs -> exit 1
+        empty = os.path.join(tmp, "empty"); os.makedirs(empty)
+        r = subprocess.run([sys.executable, cmp_, empty, "--out", os.path.join(tmp, "out3.md")],
+                           capture_output=True, text=True)
+        if r.returncode != 1:
+            print("selftest: expected exit 1 on no runs, got %d\n%s" % (r.returncode, r.stderr), file=sys.stderr)
+            return 1
+        print("selftest: exit-code paths OK (0 on good, 1 on missing file / no runs)")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(_selftest())
     main()

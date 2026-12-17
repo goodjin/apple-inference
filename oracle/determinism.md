@@ -5,11 +5,14 @@
 
 ## 口径说明
 
-- **logits**：`--save-logits` 导出的 `.bin`（float32，n_vocab 个）。经核实该向量
+- **logits**：`--save-logits` 导出的 `.bin`（float32，n_vocab 个，**完整逐位比对**）。经核实该向量
   恒为**最后一个位置**的 logits（与 n_predict 无关，n_predict=1 与 2 的 .bin 同样大小）。
-  视为「选定位置（末 token）分数」。
+  视为「选定位置（末 token）分数」。比对覆盖 .bin 的全部 float32 元素。
 - **逐层张量**：`--tensor-filter` 匹配层边界张量（计算图短名 attn_norm-N / ffn_norm-N /
-  ffn_out-N / embd / result_norm / result_output），比对两次运行的数值块。
+  ffn_out-N / embd / result_norm / result_output），比对两次运行 tensors.log 里的**已打印可见数值块**。
+  **注意口径**：tensors.log 对大张量用 `...` 截断，只打印部分数值；本比对**只覆盖已打印的可见值**，
+  **不是整张量逐位验证**。下表的 `0/1458`、`0/3012` 是**可见值计数**（matched 张量里实际打印出来参与比对的
+  浮点个数），不是张量元素总数。
 - 比对指标：逐位 diff（IEEE754 位不一致计数）、最大绝对误差、最大相对误差。
 
 ## 结果

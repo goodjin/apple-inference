@@ -1,6 +1,6 @@
 # C04 — oracle 参考导出（oracle/）
 
-里程碑 [docs/engine/tasks/C.md](../../docs/engine/tasks/C.md) 的 C04 卡的 oracle 参考资产。用 Homebrew
+里程碑 C 卡的 C04 卡（任务说明在仓库外 `/Users/good/local-ai/docs/engine/tasks/C.md`，docs/engine 不在本仓库内，故此处不连相对链接）。oracle 参考资产用 Homebrew
 llama.cpp 1.1.1 的 `llama-debug` 对主模型（qwen4exp Q4_K_M 三分片）与小模型（MNN-Pocket-0.3B Q4_1）
 各 2 个 C01 短样例做确定性导出，作为后续 E/F 阶段对比的参考基线。
 
@@ -19,8 +19,16 @@ llama.cpp 1.1.1 的 `llama-debug` 对主模型（qwen4exp Q4_K_M 三分片）与
 | small | C01-zh_short-short-04 | 65536 | 0 | 87 | 0/3012 | 0 | 0 |
 | small | C01-code-short-02 | 65536 | 0 | 87 | 0/3012 | 0 | 0 |
 
-完整报告见 [MANIFEST.md](MANIFEST.md)（同目录另含 determinism.md 结论副本）。逐文件 SHA-256 见
-[MANIFEST.md](MANIFEST.md)，确定性结论见 [determinism.md](determinism.md)。
+**比对口径（不可误读为整张量逐位验证）**：
+- **logits 侧**是完整 float32 `.bin` 的**逐位**比对（每个元素都比，bit_diff=0 即全等）。
+- **逐层张量侧**：`tensors.log` 对大张量用 `...` 截断，只打印部分数值；比对脚本**只覆盖已打印的可见值**，
+  **不是整张量逐位验证**。上表 `0/1458`、`0/3012` 是**可见值计数**（matched 张量里实际打印出来参与比对的
+  浮点个数），不是张量元素总数。bit_diff=0 表示「两次运行打印出来的可见值彼此逐位一致」，不能推出被截断
+  的张量其余位也一致。
+
+完整报告见 [MANIFEST.md](MANIFEST.md)。逐文件 SHA-256 见 [MANIFEST.md](MANIFEST.md)，确定性结论见 [determinism.md](determinism.md)。
+**两份 determinism.md 并存**：`oracle/determinism.md` 为策展超集（含机制说明、mtp 结果、C01 token 对照与结论表），
+`.runs/C04/determinism.md` 为 `compare.py` 的原始输出（仅结果表）；二者内容一致，原始输出那份在 gitignore 的 .runs 下不入库。
 
 ## 关键机制：logits 与逐层张量互斥（双趟法）
 
