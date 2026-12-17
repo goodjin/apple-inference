@@ -461,3 +461,38 @@ class TestRegression:
         assert indices == list(range(8))
         for w in weights:
             assert _close(w, 0.125, atol=1e-9)
+
+
+class TestContainerTypes:
+    """容器类型拒绝（D06.route-container 追加，口径同已合入 matmul/rope）。
+
+    logits 只接受 list/tuple；dict 用 0..n-1 整数键（最像真向量、修复前会
+    静默算出结果），set 迭代出元素，bytes/range 迭代出整数。
+    """
+
+    # 各给 8 个元素：默认 top_k=8 下修复前这些容器会被静默算出路由结果。
+    _BAD = [
+        ("dict", dict(enumerate([float(i) for i in range(8)]))),
+        ("set", {0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5}),
+        ("bytes", bytes(range(8))),
+        ("str", "01234567"),
+        ("NoneType", None),
+        ("generator", (float(i) for i in range(8))),
+        ("range", range(8)),
+    ]
+
+    @pytest.mark.parametrize("kind,bad", _BAD, ids=[k for k, _ in _BAD])
+    def test_non_list_tuple_container_rejected(self, kind, bad):
+        """非 list/tuple 容器一律 ValueError，消息带参数名与实际类型名。"""
+        with pytest.raises(
+            ValueError, match=rf"logits 必须是 list 或 tuple，实际是 {kind}"
+        ):
+            moe_route(bad, top_k=8)
+
+    def test_tuple_input_matches_list(self):
+        """tuple 输入与 list 输入逐值相同（容器口径接受 tuple，结果不变）。"""
+        vals = [3.0, 1.0, 4.0, 1.5, 2.5, 0.5, 5.0, 2.0]
+        li, lw = moe_route(list(vals), top_k=3, norm_w=True)
+        ti, tw = moe_route(tuple(vals), top_k=3, norm_w=True)
+        assert li == ti
+        assert lw == tw

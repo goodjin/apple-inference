@@ -82,12 +82,23 @@ def softmax(logits: List[float]) -> List[float]:
         有限输入下和为 1（双精度）。
 
     失败方式：
+        - ``logits`` 只接受 ``list`` 或 ``tuple``（与已合入 matmul/rope 的容器
+          口径一致）：dict/set/bytes/str/生成器/None 等其它容器一律抛
+          ``ValueError``，消息带参数名与实际类型名（如 ``softmax: logits 必须
+          是 list 或 tuple，实际是 dict``）——dict 迭代出键、bytes 迭代出整数，
+          放行会被当成数据静默算错。
         - 空列表：抛 ``ValueError``（归约轴长度 0 非法）。
         - 非有限输入（+inf/−inf/NaN/全 −inf）按 ggml C 实现推演传播，见模块
           docstring；不主动抛错。
 
     副作用：无（纯计算，不落盘、不联网）。
     """
+    # 容器口径（与已合入 matmul/rope 一致）：logits 只接受 list/tuple，其余
+    # 容器（dict/set/bytes/str/生成器/None）在空向量检查之前拒绝。
+    if not isinstance(logits, (list, tuple)):
+        raise ValueError(
+            f"softmax: logits 必须是 list 或 tuple，实际是 {type(logits).__name__}"
+        )
     n = len(logits)
     if n == 0:
         raise ValueError("softmax: empty logits (reduction axis length 0)")

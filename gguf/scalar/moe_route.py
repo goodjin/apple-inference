@@ -53,6 +53,8 @@
       weights:        list[float]，对应权重（norm_w=True 时已重归一并 clamp）。
 
     异常：
+      容器口径（与 matmul/rope 一致）：logits 只接受 list/tuple，dict/set/
+      bytes/str/生成器/None 等其它容器 → ValueError（消息带参数名与实际类型名）；
       空 logits、top_k <= 0、top_k > 专家数、非数值元素 → ValueError。
 """
 from __future__ import annotations
@@ -84,9 +86,21 @@ def moe_route(
         expert_indices 按权重降序，并列按索引升序。
 
     Raises:
-        ValueError: 输入非法。
+        ValueError: 输入非法。容器口径（与已合入 matmul/rope 一致）：
+            ``logits`` 只接受 ``list`` 或 ``tuple``，dict/set/bytes/str/生成器/
+            None 等其它容器一律 ``ValueError``，消息带参数名与实际类型名（如
+            ``moe_route: logits 必须是 list 或 tuple，实际是 dict``）——
+            dict 迭代出键、bytes 迭代出整数，放行会被当成数据静默算错。
+            其余（空 logits、top_k 非法、非数值元素）同原口径。
     """
     # --- 输入校验 ---
+    # 容器口径（与已合入 matmul/rope/mul_mat_id 一致）：logits 只接受
+    # list/tuple；dict（迭代出键）、bytes（迭代出整数）、set 等容器放行会被
+    # 当成数据静默算错，在 len/元素校验之前拒绝。
+    if not isinstance(logits, (list, tuple)):
+        raise ValueError(
+            f"moe_route: logits 必须是 list 或 tuple，实际是 {type(logits).__name__}"
+        )
     n = len(logits)
     if n == 0:
         raise ValueError("logits 不能为空")
