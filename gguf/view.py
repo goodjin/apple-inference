@@ -210,7 +210,6 @@ class TensorReader:
         last_elem = start_elem + n - 1
         last_block = last_elem // block_size
         n_blocks = last_block - first_block + 1
-        block_bytes = block_size * (type_size // block_size)  # = type_size
         return self.read_block(entry, first_block, n_blocks * type_size)
 
 
@@ -405,6 +404,13 @@ def _parse(path: Path) -> GgufView:
         shard_count = kv.get("split.count")
         shard_no = kv.get("split.no")
 
+        # data_offset 说明（N3）：GGUF 规范允许在张量目录之后、数据区之前插入
+        # general.alignment 字节的对齐填充；本视图不做这段 padding——直接把
+        # data_offset 记到 header_end（张量目录末尾）。原因：①只读视图只做目录/
+        # 类型/层数这类结构统计，不解释权重；②真模型的张量 offset 是转换器按
+        # 实际（含 padding）布局写好的绝对值，按它算 end<=file_size 的越界判断仍
+        # 精确；③若后续读取层（D05 lookup 等）要按张量取数，应在那里按
+        # general.alignment 处理 base offset，而不是在目录视图里假设无 padding。
         return GgufView(
             path=path, mm=mm, version=version, n_tensors=n_tensors, n_kv=n_kv,
             kv=kv, tensors=tensors, header_end=header_end, data_offset=header_end,
@@ -435,6 +441,9 @@ def build_sharded_view(paths, label: str = "model") -> ShardedGgufView:
     规则：
     - 若某个文件自报 ``split.count>1``，则按 ``split.no`` 排序并认定它们是
       同一个分片模型的成员；否则每个文件各自独立（单分片模型）。
+    - 分片完整性校验（N2）：同一组内 split.count 必须等于该组实际文件数、
+      split.no 无重复、且编号集合恰好等于 ``range(0, count)``；任一不满足
+      即抛 ``GgufFormatError`` 并带可定位信息（哪些编号缺/重/多）。
     - 跨文件重复张量名一律拒绝（合并视图要求张量名唯一）。
     返回：``ShardedGgufView``，``tensors`` 各项带 ``shard`` / ``shard_index``。
     """
@@ -451,6 +460,26 @@ def build_sharded_view(paths, label: str = "model") -> ShardedGgufView:
 
     ordered: List[GgufView] = []
     for count, members in grouped.items():
+        # N2：分片完整性校验。count 必须与实际文件数一致，编号必须恰好覆盖
+        # 0..count-1（无重复、无跳号、无越界）。
+        nos = [m.shard_no for m in members]
+        if len(members) != count:
+            raise GgufFormatError(
+                f"{label}: 分片数不符——split.count={count}，但实到 {len(members)} 个分片 "
+                f"（编号 {sorted(n for n in nos if n is not None)}）"
+            )
+        if len(set(nos)) != len(nos):
+            raise GgufFormatError(
+                f"{label}: split.no 重复——split.count={count}，编号 {sorted(n for n in nos if n is not None)} 有重复"
+            )
+        expected = set(range(count))
+        got = set(n for n in nos if n is not None)
+        if got != expected:
+            missing = sorted(expected - got)
+            extra = sorted(got - expected)
+            raise GgufFormatError(
+                f"{label}: split.no 编号不连续——split.count={count}，缺失 {missing}，多余 {extra}"
+            )
         members.sort(key=lambda x: (x.shard_no if x.shard_no is not None else 0))
         ordered.extend(members)
     ordered.extend(singles)

@@ -33,8 +33,18 @@ GGML_TYPES = {
     27: "I64", 28: "F64", 29: "IQ1_M", 30: "BF16",
 }
 
-# GGML 类型码 -> (block_size, type_size_in_bytes)，来自 ggml.c type_traits。
-# 用于按张量维度估算字节数，判断 offset+size 是否越过文件末尾。
+# GGML 类型码 -> (blck_size, type_size_in_bytes)，逐项对照权威源
+# llama.cpp ggml/src/ggml.c type_traits[].blck_size/.type_size（其字节数又
+# 由 ggml-common.h 各 block 的 static_assert 固定）。用于按张量维度估算字节
+# 数，判断 offset+size 是否越过文件末尾。复核记录（block_size, type_size）：
+#   F32/I8/I16/I32/I64/F64/F16/BF16 均 blck=1，type_size=sizeof(对应标量)。
+#   Q4_0(32,18) Q4_1(32,20) Q5_0(32,22) Q5_1(32,24) Q8_0(32,34)（32 元素块，
+#   half 标度 + nibble/字节载荷，见 ggml-common.h QK4_0=32 等）。
+#   Q2_K(256,84) Q3_K(256,110) Q4_K(256,144) Q5_K(256,176) Q6_K(256,210)
+#   （QK_K=256 超块；Q4_K=half+K_SCALE_SIZE(12)+QK_K/2=144）。
+#   IQ4_NL(32,18)：QK4_NL=32，block_iq4_nl=half(2)+qs[QK4_NL/2](16)=18。
+#   IQ4_XS(256,136)：QK_K=256，block_iq4_xs=half(2)+u16(2)+QK_K/64(4)+QK_K/2(128)=136。
+# 仅登记两模型实际出现的类型；未知类型返回 None（溢出检查标注"未校验"）。
 _BLOCK_TABLE = {
     0: (1, 4),      # F32
     1: (1, 2),      # F16
@@ -48,8 +58,8 @@ _BLOCK_TABLE = {
     12: (256, 144),  # Q4_K
     13: (256, 176),  # Q5_K
     14: (256, 210),  # Q6_K
-    20: (256, 132),  # IQ4_NL
-    23: (256, 144),  # IQ4_XS
+    20: (32, 18),    # IQ4_NL
+    23: (256, 136),  # IQ4_XS
     24: (1, 1),     # I8
     25: (1, 2),     # I16
     26: (1, 4),     # I32

@@ -73,6 +73,29 @@ def test_tensor_nbytes_known_and_unknown():
     assert tensor_nbytes([4], 999) is None
 
 
+def test_tensor_nbytes_block_sizes_match_ggml_source():
+    """复核 _BLOCK_TABLE 与权威源 ggml.c type_traits 逐项一致（Q1 返修回归）。
+
+    block_size/type_size 来自 llama.cpp ggml-common.h 各 block 的 static_assert：
+      IQ4_NL(20)=(32,18)——QK4_NL=32，half(2)+qs[16]=18（此前错记为 (256,132)）。
+      IQ4_XS(23)=(256,136)——half(2)+u16(2)+QK_K/64(4)+QK_K/2(128)=136（此前 144）。
+      Q4_0(2)=(32,18)、Q8_0(8)=(32,34)、Q4_K(12)=(256,144) 等逐项核对无误。
+    """
+    # (type_id, numel, 期望字节)
+    cases = [
+        (20, 32, 18),        # IQ4_NL 一个块
+        (20, 64, 36),        # IQ4_NL 两个块
+        (23, 256, 136),      # IQ4_XS 一个超块
+        (2, 32, 18),         # Q4_0
+        (8, 32, 34),         # Q8_0
+        (12, 256, 144),      # Q4_K
+        (0, 4, 16),          # F32
+        (30, 2, 4),          # BF16
+    ]
+    for tid, numel, nbytes in cases:
+        assert tensor_nbytes([numel], tid) == nbytes, (tid, numel)
+
+
 def test_bad_magic_and_version(tmp_path):
     from gguf.view import _parse
     bad_magic = build_gguf(tmp_path / "bad.gguf", [], magic=b"XXXX")
@@ -259,6 +282,46 @@ def test_shard_count_one_is_single(tmp_path):
         assert sv.n_shards == 1
     finally:
         sv.close()
+
+
+# --- 分片完整性校验（N1） ---------------------------------------------------
+
+def test_shard_missing_file_rejected(tmp_path):
+    # split.count=3 但只给 2 个分片 -> 数量不符，报可定位错误
+    s0 = build_gguf(tmp_path / "s0.gguf", [("a", [4], "F32", 0)], split_no=0, split_count=3)
+    s1 = build_gguf(tmp_path / "s1.gguf", [("b", [4], "F32", 0)], split_no=1, split_count=3)
+    with pytest.raises(GgufFormatError) as ei:
+        build_sharded_view([s0, s1], label="main")
+    assert "分片数不符" in str(ei.value) and "split.count=3" in str(ei.value)
+
+
+def test_shard_duplicate_no_rejected(tmp_path):
+    # 两个分片都标 split.no=0 -> 编号重复
+    a = build_gguf(tmp_path / "a.gguf", [("a", [4], "F32", 0)], split_no=0, split_count=2)
+    b = build_gguf(tmp_path / "b.gguf", [("b", [4], "F32", 0)], split_no=0, split_count=2)
+    with pytest.raises(GgufFormatError) as ei:
+        build_sharded_view([a, b], label="main")
+    assert "split.no 重复" in str(ei.value)
+
+
+def test_shard_noncontiguous_no_rejected(tmp_path):
+    # 3 个文件但编号 {0,1,3} 缺 2 -> 数量够、编号不连续
+    s0 = build_gguf(tmp_path / "s0.gguf", [("a", [4], "F32", 0)], split_no=0, split_count=3)
+    s1 = build_gguf(tmp_path / "s1.gguf", [("b", [4], "F32", 0)], split_no=1, split_count=3)
+    s3 = build_gguf(tmp_path / "s3.gguf", [("c", [4], "F32", 0)], split_no=3, split_count=3)
+    with pytest.raises(GgufFormatError) as ei:
+        build_sharded_view([s0, s1, s3], label="main")
+    assert "不连续" in str(ei.value) and "缺失 [2]" in str(ei.value)
+
+
+def test_shard_out_of_range_no_rejected(tmp_path):
+    # 3 个文件编号 {0,1,3}：3 越出 0..2，多余 [3]
+    s0 = build_gguf(tmp_path / "s0.gguf", [("a", [4], "F32", 0)], split_no=0, split_count=3)
+    s1 = build_gguf(tmp_path / "s1.gguf", [("b", [4], "F32", 0)], split_no=1, split_count=3)
+    s3 = build_gguf(tmp_path / "s3.gguf", [("c", [4], "F32", 0)], split_no=3, split_count=3)
+    with pytest.raises(GgufFormatError) as ei:
+        build_sharded_view([s0, s1, s3], label="main")
+    assert "多余 [3]" in str(ei.value)
 
 
 # --- 只读字节块读取（按需，不整表载入） -----------------------------------
