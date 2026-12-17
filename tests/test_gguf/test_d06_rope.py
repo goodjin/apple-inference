@@ -107,11 +107,6 @@ def _reference_half_split(x, pos, n_dims_rot, freq_base, sections=None):
     return out
 
 
-def _reference_exp_log(x, pos, n_dims_rot, freq_base, sections=None):
-    """第二套独立写法：频率项用 exp/log，候选之外、也不同于闭式同源。"""
-    return _reference_half_split(x, pos, n_dims_rot, freq_base, sections)
-
-
 def _reference_pairwise_product(x, pos, n_dims_rot, freq_base, sections=None):
     """第三套独立写法：预生成 cos/sin 列表，显式半分对写回。"""
     out = list(x)
@@ -147,7 +142,7 @@ def _all_close(a, b, atol, rtol):
 # --- 参照重复性审计（先于候选）----------------------------------------------
 
 def test_reference_repeatability_audit():
-    """两套独立写法（pow 与 exp/log）在样例集上的相对差须低于审计上限 1e-9。"""
+    """闭式 pow 写法与预计算 cos/sin 乘积表写法在样例集上的相对差须低于审计上限 1e-9。"""
     x = _sample_head(256)
     samples = [
         ([1.0, 0.0, 0.0, 1.0], 1, 4, 1.0, (2, 0, 0, 0)),
@@ -162,11 +157,10 @@ def test_reference_repeatability_audit():
     max_rel = 0.0
     for x, pos, n_rot, base, sec in samples:
         a = _reference_half_split(x, pos, n_rot, base, sec)
-        b = _reference_exp_log(x, pos, n_rot, base, sec)
         c = _reference_pairwise_product(x, pos, n_rot, base, sec)
-        for u, v, w in zip(a, b, c):
-            scale = max(abs(u), abs(v), abs(w), 1.0)
-            max_rel = max(max_rel, abs(u - v) / scale, abs(u - w) / scale)
+        for u, w in zip(a, c):
+            scale = max(abs(u), abs(w), 1.0)
+            max_rel = max(max_rel, abs(u - w) / scale)
     assert max_rel < REF_REPEAT_MAX, f"参照相对重复误差 {max_rel:.3e} 超过审计上限"
 
 
@@ -181,10 +175,16 @@ def test_half_split_pairing_explicit_90_deg():
 
 
 def test_adjacent_pair_would_fail_this_case():
-    """若错误地按相邻对 (2j,2j+1) 旋转，本断言给出的期望会不同。"""
+    """拦相邻对错误：若实现按相邻对 (2j,2j+1) 旋转，输出会与半分对结果不同。
+
+    输入 x=[1,0,0,1]、pos=pi/2、base=1、sections=[2,0,0,0] 下，半分对实现
+    输出 [0,-1,1,0]；真实相邻对实现输出 [0,1,-1,0]（pair0 把 (x0,x1) 当一对
+    转 90 得 (0,1)，pair1 把 (x2,x3) 当一对转 90 得 (-1,0)）。两种期望逐位
+    不同，故断言 out != [0,1,-1,0] 能抓住相邻对错误。
+    """
     x = [1.0, 0.0, 0.0, 1.0]
     out = rope(x, math.pi / 2, n_dims_rot=4, freq_base=1.0, sections=[2, 0, 0, 0])
-    adjacent_wrong = [0.0, 1.0, 0.0, 1.0]
+    adjacent_wrong = [0.0, 1.0, -1.0, 0.0]
     assert not _all_close(out, adjacent_wrong, ATOL_EXACT, RTOL_EXACT)
 
 
@@ -231,12 +231,38 @@ def test_four_axes_axis_selection_hand_computed():
     _assert_close(out, [0.0, 0.0, 1.0, -1.0], ATOL_EXACT, RTOL_EXACT, "axis selection")
 
 
-def test_four_axes_w_and_extra_hand_computed():
-    """sections=[1,0,1,0] 让 sector2 走 w 轴；sector3 落 extra 轴。"""
-    x = [1.0, 0.0, 0.0, 1.0]
-    # j=0 sector0 -> t 90; j=1 sector1: %3==1 但 sec1=0 不满足，落 extra 轴 0 -> 不转
-    out = rope(x, [math.pi / 2, 0, 0, 0], n_dims_rot=4, freq_base=1.0, sections=[1, 0, 1, 0])
-    _assert_close(out, [0.0, 0.0, 1.0, 1.0], ATOL_EXACT, RTOL_EXACT, "w/extra selection")
+def test_four_axes_w_axis_hand_computed():
+    """sections=[1,1,1,0], base=1, pos=[0,0,theta,0]：j=2 落 w 轴。
+
+    n_dims_rot=6 → n_pairs=3；sector=j%3：j=0→t、j=1→h、j=2→w。只 w 轴给
+    pos_w=theta，t/h 为 0 故 pair0/pair1 恒等。取 theta=pi/2，则 pair2
+    (x2,x5)=(0,1) 转 90 度 → (-1,0)，输出 [x0,x1,-1,x3,x4,~0]。
+    """
+    x = [3.0, 4.0, 0.0, 5.0, 6.0, 1.0]
+    out = rope(
+        x, [0.0, 0.0, math.pi / 2, 0.0],
+        n_dims_rot=6, freq_base=1.0, sections=[1, 1, 1, 0],
+    )
+    # pair0 (x0,x3)=(3,5) pos_t=0 恒等；pair1 (x1,x4)=(4,6) pos_h=0 恒等；
+    # pair2 (x2,x5)=(0,1) pos_w=pi/2 转90 -> (0*cos-1*sin, 0*sin+1*cos)=(-1,0)
+    _assert_close(out, [3.0, 4.0, -1.0, 5.0, 6.0, 0.0], ATOL_F64, RTOL_F64, "w-axis selection")
+
+
+def test_four_axes_extra_axis_hand_computed():
+    """sections=[1,0,1,0], base=1, pos=[0,0,0,theta]：j=1 落 extra 轴。
+
+    n_dims_rot=4 → n_pairs=2；sector=j%2：j=0→t、j=1→h。但 sec[1]=0，
+    sector1%3==1 但 1 >= 3*sec[1]=0 不满足，落 extra 轴（轴3）。只 extra
+    轴给 pos_e=theta，t 轴为 0 故 pair0 恒等。取 theta=pi，pair1 (x1,x3)
+    =(0,1) 转 180 度 → (0,-1)，输出 [x0,0,x2,-1]。
+    """
+    x = [2.0, 0.0, 7.0, 1.0]
+    out = rope(
+        x, [0.0, 0.0, 0.0, math.pi],
+        n_dims_rot=4, freq_base=1.0, sections=[1, 0, 1, 0],
+    )
+    # pair0 (x0,x2)=(2,7) pos_t=0 恒等；pair1 (x1,x3)=(0,1) 落 extra 轴 pos_e=pi 转180 -> (0,-1)
+    _assert_close(out, [2.0, 0.0, 7.0, -1.0], ATOL_EXACT, RTOL_EXACT, "extra-axis selection")
 
 
 # --- 主路径：单头 256 维、n_dims_rot=64、模型 sections ----------------------

@@ -12,18 +12,19 @@
 - 位置轴数：``n_pos_per_embd()`` 对 IMROPE 返回 4
   （``src/llama-hparams.cpp:285-287``）；``build_inp_pos`` 生成
   ``n_tokens * 4`` 的 I32 位置张量（``src/llama-graph.cpp:2447-2453``）。
-  文本流是否四轴同值由运行时输入填充决定，是运行时行为；本参照不预设，调用方
-  显式给位置。
+  文本 batch 四轴广播同一位置（``llama-batch.cpp:775-781``：广播同一位置给所有
+  RoPE section），图像 batch 才逐轴复制。本参照不预设文本流四轴同值，调用方显式
+  给位置。
 - 配对：CPU kernel 对 NEOX/MROPE/IMROPE 使用半分对，配对 ``(j, j+n_dims/2)``
   （``ggml/src/ggml-cpu/ops.cpp:6209-6213`` 的 ``rotate_pairs(n_dims,
   n_dims/2, ...)``；``:6062-6080`` 中 ``ic=i0/2``、``x1=src[ic+n_dims/2]``）。
   相邻对 ``(2j, 2j+1)`` 只属于 NORMAL 分支（``:6206-6207``），本模块不提供。
 - 四轴位置与 sections：sect_dims = sum(sections)，sector = pair_index %
   sect_dims（``ops.cpp:6000-6008``）。IMROPE 不启用 indep_sects 的独立 theta
-  重置（``is_vision`` 才传 true；``:6195``），按 sector % 3 选轴：
+  重置（``is_vision`` 才传 true；``:6195`` 的 indep_sects 分支），按 sector % 3 选轴：
   sector%3==0 取时间轴、==1 取高度轴、==2 取宽度轴、否则取额外轴
   （``ops.cpp:6026-6040``）。四个轴位置按 ``pos_t, pos_h, pos_w, pos_e`` 读取
-  （``ops.cpp:6190-6196``）。
+  （``ops.cpp:6199-6203``）。
 - 角度频率：``theta_j = freq_scale * pos[axis(j)] * freq_base **
   (-2*j/n_dims_rot)``。源码 CPU kernel 用 ``theta_scale=pow(freq_base,
   -2/n_dims)`` 从 ``theta=pos`` 开始逐对累乘（``ops.cpp:5975-5989``、:6143），
@@ -181,11 +182,12 @@ def rope(
     if n_pairs == 0 or (p_t == 0 and p_h == 0 and p_w == 0 and p_e == 0):
         return out
 
-    sec = _validate_sections(sections, n_pairs)
+    sec = _validate_sections(sections, n_pairs)  # 与 _validate 内校验合并为同一份
     positions = (p_t, p_h, p_w, p_e)
     half = n_pairs
+    sect_total = sum(sec)
     for j in range(half):
-        sector = j % sum(sec)
+        sector = j % sect_total
         axis = _axis_for_sector(sector, sec)
         theta = positions[axis] * math.pow(freq_base, -2.0 * j / n_dims_rot)
         c = math.cos(theta)
