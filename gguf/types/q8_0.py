@@ -1,17 +1,28 @@
 """Q8_0 量化块的 CPU 解码（卡 D02）。
 
-Q8_0 块布局（对照权威源 llama.cpp ``ggml/src/ggml-quants.c`` ``dequantize_row_q8_0``
-与其 ``block_q8_0`` 定义，ggml-common.h 的 ``static_assert(sizeof(block_q8_0)==34)``）：
+权威源（本机本地源码树，已逐行核对）：
+``/Users/good/local-ai/runtime/strata/install/third_party/llama.cpp/ggml/src/ggml-quants.c``
+的 ``dequantize_row_q8_0``，第 553–566 行::
+
+    void dequantize_row_q8_0(const block_q8_0 * x, float * y, int64_t k) {
+        static const int qk = QK8_0;          // = 32
+        assert(k % qk == 0);
+        const int nb = k / qk;
+        for (int i = 0; i < nb; i++) {
+            const float d = GGML_FP16_TO_FP32(x[i].d);
+            for (int j = 0; j < qk; ++j)
+                y[i*qk + j] = x[i].qs[j]*d;
+        }
+    }
+
+Q8_0 块布局（与该源 ``block_q8_0`` 定义一致；字节数另由 ggml-common.h
+``static_assert(sizeof(block_q8_0)==34)`` 固定）：
 
     每块 32 个元素、34 字节：
       - 字节 [0:2]  —— ``ggml_half``（IEEE-754 binary16，小端）标度 ``d``
       - 字节 [2:34] —— ``int8_t qs[32]``，32 个量化整数值
 
-反量化（与权威源逐字对应）::
-
-    const float d = GGML_FP16_TO_FP32(x[i].d);
-    for j in range(32):
-        y[i*32 + j] = qs[j] * d        # int8 × float32 -> float32
+反量化（与权威源逐字对应）：``v = qs[i] * d``（int8 × float32 -> float32）。
 
 步长（stride）= 34 字节/块，与 D01 块表 ``_BLOCK_TABLE[8] = (32, 34)`` 交叉一致。
 
@@ -48,13 +59,19 @@ def dequantize_row_q8_0(data: bytes, n: int) -> List[float]:
     副作用：无（纯计算，不读写文件、不联网）。
 
     非整块形状的说明（如实声明）：
-        权威源 ``dequantize_row_q8_0`` 以 ``assert(k % QK8_0 == 0)`` 为前提，
-        即只定义「元素数为 32 整数倍」的情形；尾部不足一块的部分在参考实现里
-        是未定义行为。本实现按最忠实且可用的口径处理：对 ``n`` 个完整块正常解码，
-        若末尾存在不足 32 的残余元素，则用该残余块的标度 ``d`` 解码**实际存在**
-        的那些 int8 值（读到残余块实际可用的字节为止），不越界读取、不臆造缺失值。
-        因此当 ``n`` 不是 32 的整数倍时，返回值仍为 length ``n``，但末块只覆盖
-        输入中真实存在的元素——这是与参考实现契约的偏离点，调用方应知悉。
+        权威源 ``dequantize_row_q8_0`` 以 ``assert(k % QK8_0 == 0)`` 为前提，只
+        定义「元素数为 32 整数倍」的情形；尾部不足一块的部分在参考实现里是未定义
+        行为。本实现按下述口径处理，与参考契约有一处偏离，调用方应知悉：
+
+        - 字节完整性优先：解码 ``n`` 个元素需要 ``ceil(n/32)`` 个**完整**块字节
+          （每块 34 字节，含末块）。只要 ``data`` 含这些字节，末块就按整块 34 字节
+          读入，不存在「只读末块部分字节」的分支。
+        - 元素数可非整块：当 ``n`` 不是 32 的整数倍时，最后一个整块的 34 字节仍
+          必须齐全，只是只取其前 ``n % 32`` 个 int8 参与解码（用该块标度 ``d``），
+          块内其余 int8 被忽略，返回值长度为 ``n``。
+        - 字节不足即拒绝：若 ``data`` 连末块的 34 字节都不够（不是「元素数」而是
+          「字节数」不足），直接抛 ``ValueError``（见失败方式），不会去读「残余
+          可用字节」——那种容错不存在。
     """
     if n < 0:
         raise ValueError(f"Q8_0: 元素个数 n={n} 不能为负")
@@ -75,7 +92,8 @@ def dequantize_row_q8_0(data: bytes, n: int) -> List[float]:
         d = _HALF.unpack_from(data, base)[0]        # 块标度：fp16 -> float32
         qs = array("b")
         qs.frombytes(data[base + 2: base + Q8_0_BLOCK_SIZE])  # 32 个 int8
-        # 末块可能不足 32 个元素：只产出实际落在 n 内的那些。
+        # 末块可能落在 n 的边界之外（元素数非 32 整数倍）：只产出实际落在
+        # n 内的那些 int8；块字节仍齐全（上方已校验），此处只裁剪元素数。
         elem_start = b * Q8_0_BLOCK_ELEMS
         take = min(Q8_0_BLOCK_ELEMS, n - elem_start)
         out.extend(q * d for q in qs[:take])

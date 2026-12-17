@@ -28,6 +28,8 @@ MAIN_SHARDS = [
     "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
     "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
 ]
+# mmproj sidecar 是纯 Q8_0 量化，授权抽查优先用它（只读 mmap 首块 ≤34 字节）。
+MMProj = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
 
 TOL = 1e-6
 
@@ -45,28 +47,39 @@ def _hand_decode_first_block(raw: bytes):
     return [q * d for q in qs]
 
 
+def _pick_first_q8_0(view):
+    for t in view.tensors:
+        if t.type == "Q8_0" and t.numel >= Q8_0_BLOCK_ELEMS:
+            return t
+    return None
+
+
 def test_real_first_q8_0_tensor_first_block():
     from gguf.view import _parse, TensorReader
 
-    _require([MODEL_DIR / s for s in MAIN_SHARDS])
-    picked = None
-    for shard in MAIN_SHARDS:
-        view = _parse(MODEL_DIR / shard)
-        try:
-            for t in view.tensors:
-                if t.type == "Q8_0" and t.numel >= Q8_0_BLOCK_ELEMS:
-                    picked = (view, t)
-                    break
-        finally:
-            if picked is None:
-                view.close()
-        if picked is not None:
-            break
-    if picked is None:
-        pytest.skip("主模型三分片中未找到 Q8_0 张量（结构可能已变）")
+    # 优先 mmproj Q8_0（授权抽查目标）；缺则回退主模型三分片里的 Q8_0 张量。
+    mmproj_path = MODEL_DIR / MMProj
+    if mmproj_path.exists():
+        view = _parse(mmproj_path)
+        src = MMProj
+    else:
+        _require([MODEL_DIR / s for s in MAIN_SHARDS])
+        view = None
+        src = None
+        for shard in MAIN_SHARDS:
+            v = _parse(MODEL_DIR / shard)
+            t = _pick_first_q8_0(v)
+            if t is not None:
+                view, src = v, shard
+                break
+            v.close()
+        if view is None:
+            pytest.skip("主模型三分片中未找到 Q8_0 张量（结构可能已变）")
 
-    view, t = picked
     try:
+        t = _pick_first_q8_0(view)
+        if t is None:
+            pytest.skip(f"{src} 中未找到 Q8_0 张量（结构可能已变）")
         assert t.type_id == 8
         tr = TensorReader(view)
         raw = tr.read_block(t, 0, Q8_0_BLOCK_SIZE)  # 首块 34 字节
@@ -75,7 +88,7 @@ def test_real_first_q8_0_tensor_first_block():
         expected = _hand_decode_first_block(raw)
         assert len(decoded) == Q8_0_BLOCK_ELEMS
         for i, (got, want) in enumerate(zip(decoded, expected)):
-            assert abs(got - want) <= TOL, (t.name, shard_name(t), i, got, want)
+            assert abs(got - want) <= TOL, (src, t.name, i, got, want)
     finally:
         view.close()
 
