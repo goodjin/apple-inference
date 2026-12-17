@@ -558,5 +558,19 @@ class TestInvalidUtf8Byte:
         # The valid neighbours survive; the illegal byte became U+FFFD.
         assert "通" in res.text and "定" in res.text, f"got {res.text!r}"
         assert "�" in res.text, f"expected a replacement marker, got {res.text!r}"
+        # The substitution is OBSERVABLE, not silent: the counter recorded it.
+        assert adapter.utf8_replacements >= 1, (
+            f"expected >=1 U+FFFD counted, got {adapter.utf8_replacements}")
+
+    def test_clean_run_counts_zero_replacements(self, deps_factory):
+        # A clean UTF-8 run must record zero substitutions (counter is not sticky
+        # and not spuriously non-zero).
+        deps, cli_name, model_path = deps_factory("ok")
+        adapter = LlamaCliAdapter(cli=cli_name, model=model_path, deps=deps,
+                                  list_devices=False)
+        adapter.generate("hi", n_predict=4, timeout_s=30)
+        assert adapter.utf8_replacements == 0, (
+            f"clean run should count 0, got {adapter.utf8_replacements}")
+
 
 
