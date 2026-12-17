@@ -40,18 +40,18 @@ if str(_REPO_ROOT) not in sys.path:
 from gguf.scalar.matmul import matmul  # noqa: E402
 
 # --- 冻结限值（依据见下方 _freeze_note；不得见到失败再放宽） ----------------
-# 冻结依据（V1.1）：
+# 冻结依据（V1.1，实测数字）：
 #   1) 参照重复误差——两套独立 f64 写法（被测正序累加 vs 测试内 math.fsum
 #      逆序累加）在本样例集（固定种子随机样例 + 极值集，逐元素对比）上最大
-#      差 = 0（f64 累加在良态小尺寸下与 fsum 逆序逐位相同）。
+#      差 1.6e-14（f64 累加在良态小尺寸下与 fsum 逆序近乎逐位相同，非严格 0）。
 #   2) 跨实现差（f64 vs f32）——见 test_tolerance_basis_f32_differs：源码
 #      f32 逐步舍入仿真（每步乘在 f32、累加在 f64、输出截 f32）与 f64 实现
-#      实测最大差在 1e-8 量级（in=256、out=7、n_tokens=2 批），抵消锚点
-#      （1e8+1）上 f32 差 0.5 而 f64 差 0。
-#   因此取 ATOL=1e-12、RTOL=1e-9：远高于 f64 噪声底（≈0），远低于任何真实
-#   f32 算法误差（≥1e-8），冻结后测候选。
+#      实测最大差 1.257e-06（20 批 in=256、out=7、n_tokens=2 良态随机），
+#      抵消锚点（1e8+1）上 f32 差 1.0 而 f64 差 0。
+#   因此取 ATOL=1e-12、RTOL=1e-9：远高于 f64 噪声底（≈1.6e-14），远低于
+#     真实 f32 算法误差（≥1e-6），冻结后测候选。
 # 自证（f32 自证）：test_tolerance_basis_f32_differs 断言 f32 仿真在冻结
-# 限值下超差（抵消锚点差 0.5 >> ATOL），证明限值确实能区分 f64 参照与
+# 限值下超差（抵消锚点差 1.0 >> ATOL），证明限值确实能区分 f64 参照与
 # f32 近似。
 ATOL = 1e-12
 RTOL = 1e-9
@@ -92,7 +92,7 @@ def _f32(v):
 def _ref_matmul_f32(x, W):
     """源码 f32 逐步舍入的精确仿真：每步 x·W 在 f32 算、累加在 f64、输出截 f32。
 
-    对应 ggml_vec_dot_f32 标量回退（vec.cpp:120-122）的「每步 f32 乘、
+    对应 ggml_vec_dot_f32 标量回退（vec.cpp:129-133）的「每步 f32 乘、
     f64 累加」语义，再对输出做 f32 截尾（模拟内核把点积结果写成 f32 张量）。
     用于量度 f64 实现与 f32 内核路径的舍入差（冻结 ATOL/RTOL 的依据）。
     """
@@ -112,13 +112,26 @@ def _ref_matmul_f32(x, W):
 
 
 def _assert_close(actual, expected, ctx=""):
-    """逐元素 |actual−expected| ≤ ATOL + RTOL×|expected|；失败带首个偏差位置与最大误差。"""
+    """逐元素 |actual−expected| ≤ ATOL + RTOL×|expected|；失败带首个偏差位置与最大误差。
+
+    NaN 处理：任一侧为 NaN 时断言双方同为 NaN（避免期望 NaN 而实现返回有限值时
+    静默通过——abs(finite−NaN)=NaN，NaN>tolerance 为假，旧逻辑会漏过）。
+    Inf 仍按相等比较（|Inf−Inf|=NaN 也会被 NaN 分支捕获）。
+    """
     assert len(actual) == len(expected), f"{ctx} 行数 {len(actual)} != {len(expected)}"
     for t, (ar, er) in enumerate(zip(actual, expected)):
         assert len(ar) == len(er), f"{ctx} 第 {t} 行列数 {len(ar)} != {len(er)}"
         max_abs = 0.0
         first_bad = None
         for o, (a, e) in enumerate(zip(ar, er)):
+            a_nan = math.isnan(a)
+            e_nan = math.isnan(e)
+            if a_nan or e_nan:
+                # 任一侧 NaN：必须双方同为 NaN，否则记为偏差
+                if not (a_nan and e_nan):
+                    if first_bad is None:
+                        first_bad = (o, a, e, float("nan"))
+                continue
             d = abs(a - e)
             if d > max_abs:
                 max_abs = d
@@ -169,7 +182,6 @@ def test_integer_exact():
 def test_identity_weight():
     """W 为单位阵（in=out）：y = x（恒等）。"""
     for n in (1, 2, 3):
-        x = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         x = [[float(i + 1) for i in range(3)] for _ in range(n)]
         W = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
         got = matmul(x, W)

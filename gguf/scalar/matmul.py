@@ -6,8 +6,8 @@ IEEE-754 binary64（Python ``float``）下做，与 ggml CPU 实现的 MUL_MAT �
 
 权威源（本机本地源码树，已逐行核对）：
 
-1. 图侧语义——``ggml/src/ggml.c:3333-3345``（``ggml_can_mul_mat``）与
-   ``:3347-3365``（``ggml_mul_mat``）::
+1. 图侧语义——``ggml/src/ggml.c:3333-3339``（``ggml_can_mul_mat``）与
+   ``:3341-3356``（``ggml_mul_mat``）::
 
        return (t0->ne[0] == t1->ne[0]) &&          // 收缩维（in）相等
               (t1->ne[2]%t0->ne[2] == 0) &&          // src0 高维可广播
@@ -19,8 +19,9 @@ IEEE-754 binary64（Python ``float``）下做，与 ggml CPU 实现的 MUL_MAT �
    ``[out, in]``（``ne0=in`` 是收缩维、``ne1=out``），src1（输入 x）是
    ``[n_tokens, in]``，结果 ``[n_tokens, out]``。小模型张量趟实证
    （D06-prep.01 §1.2 M2）：MUL_MAT(ffn_down.weight{2560,896}, ffn_swiglu)
-   ={896,17}——ffn_down.weight 是 [out=2560, in=896]，乘 896 个 token 得
-   [2560, 896]ᵀ 形状 {896, 17}。
+   ={896,17}——ffn_down.weight 是 [out=896, in=2560]，乘 17 个 token 得
+   [17, 896] 形状 {896, 17}（GGUF 的 {2560,896} 记法是 [ne0=896, ne1=2560]
+   即 [in=2560, out=896]；ggml 结果 ne={a->ne[1]=896, b->ne[1]=17}）。
 
 2. CPU 计算核——``ggml/src/ggml-cpu/ggml-cpu.c:1165-1253``
    （``ggml_compute_forward_mul_mat_one_chunk``）::
@@ -35,8 +36,8 @@ IEEE-754 binary64（Python ``float``）下做，与 ggml CPU 实现的 MUL_MAT �
 
    每个输出元是「权重的一行」与「输入的一行」在收缩维上的点积。
 
-3. 点积实现——``ggml/src/ggml-cpu/vec.cpp:11-122``
-   （``ggml_vec_dot_f32``）。标量回退（无 SIMD）::
+3. 点积实现——``ggml/src/ggml-cpu/vec.cpp:11-135``
+   （``ggml_vec_dot_f32``）。标量回退（无 SIMD，vec.cpp:129-133）::
 
        ggml_float sumf = 0.0;                             // ggml_float = double
        for (int i = 0; i < n; ++i) {
@@ -124,8 +125,10 @@ def matmul(x: Sequence[Sequence[float]], W: Sequence[Sequence[float]]) -> List[L
 
     副作用：无。
     """
-    if x is None or W is None:
-        raise ValueError("matmul: x 与 W 不能为 None")
+    if x is None:
+        raise ValueError("matmul: x 不能为 None")
+    if W is None:
+        raise ValueError("matmul: W 不能为 None")
     x_rows = list(x)
     w_rows = list(W)
     if len(x_rows) == 0:
@@ -140,7 +143,7 @@ def matmul(x: Sequence[Sequence[float]], W: Sequence[Sequence[float]]) -> List[L
         if w0_len is None:
             w0_len = len(row)
             if w0_len == 0:
-                raise ValueError(f"matmul: W[0] 不能为空（in 必须 >= 1）")
+                raise ValueError("matmul: W[0] 不能为空（in 必须 >= 1）")
         elif len(row) != w0_len:
             raise ValueError(
                 f"matmul: W 各行长度不一致：W[0] 长 {w0_len}，W[{o}] 长 {len(row)}"
@@ -156,7 +159,7 @@ def matmul(x: Sequence[Sequence[float]], W: Sequence[Sequence[float]]) -> List[L
         if x0_len is None:
             x0_len = len(row)
             if x0_len == 0:
-                raise ValueError(f"matmul: x[0] 不能为空（in 必须 >= 1）")
+                raise ValueError("matmul: x[0] 不能为空（in 必须 >= 1）")
         elif len(row) != x0_len:
             raise ValueError(
                 f"matmul: x 各行长度不一致：x[0] 长 {x0_len}，x[{t}] 长 {len(row)}"
@@ -169,7 +172,7 @@ def matmul(x: Sequence[Sequence[float]], W: Sequence[Sequence[float]]) -> List[L
 
     # --- 计算：y[t][o] = Σ_i x[t][i] * W[o][i]（f64 顺序累加）------------
     # 先按 o 展开权重行，再按 t 累加；顺序与 ggml_vec_dot_f32 的标量回退
-    # （vec.cpp:120-122）一致：收缩维 i 从 0 到 in-1。
+    # （vec.cpp:129-133）一致：收缩维 i 从 0 到 in-1。
     out: List[List[float]] = []
     for x_row in x_rows:
         y_row: List[float] = []
