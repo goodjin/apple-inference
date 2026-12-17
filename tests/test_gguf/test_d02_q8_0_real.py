@@ -91,7 +91,3 @@ def test_real_first_q8_0_tensor_first_block():
             assert abs(got - want) <= TOL, (src, t.name, i, got, want)
     finally:
         view.close()
-
-
-def shard_name(t):
-    return t.shard or "?"
