@@ -6,3 +6,7 @@
 # run directory, so nothing under .runs/ is tracked. The log is still written
 # locally on every run for inspection.
 /.runs/
+
+# Python bytecode caches must never be tracked.
+__pycache__/
+*.pyc
