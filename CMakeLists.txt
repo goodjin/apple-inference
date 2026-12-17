@@ -429,7 +429,7 @@ else()
 endif()
 
 # --- D06 L2-norm scalar pytest (card D06) ------------------------------------
-# The D06 deliverable is the L2-norm scalar reference in gguf/scalar.py
+# The D06 deliverable is the L2-norm scalar reference in gguf/scalar/l2norm.py
 # (CPU high-precision reference for the f32 kernel) plus a pytest suite under
 # tests/test_gguf/ (test_d06_l2norm.py, always run). Register it the same way
 # as D04: locate Python and pytest, run the suite if both are present,

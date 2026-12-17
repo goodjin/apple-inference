@@ -1,6 +1,6 @@
 """L2 归一标量（卡 D06）的专属单测。
 
-被测：``gguf.scalar.l2_norm(x, eps) -> list[float]``，对应 llama.cpp
+被测：``gguf.scalar.l2norm.l2_norm(x, eps) -> list[float]``，对应 llama.cpp
 ``build_gdn_l2_norm``（``src/models/models.h``）展开后的闭式：
 ``y = x / sqrt(sum(x_i^2) + eps)``，eps 加到平方和上（源码层 RMS eps，
 ``LLM_KV_ATTENTION_LAYERNORM_RMS_EPS``，见 qwen4exp.cpp:29 的取值路径）。
@@ -16,7 +16,7 @@ import random
 
 import pytest
 
-from gguf.scalar import l2_norm
+from gguf.scalar.l2norm import l2_norm
 
 
 # --- 容差（冻结依据见文件末「容差冻结依据」注释） --------------------------
