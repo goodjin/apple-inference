@@ -1,26 +1,36 @@
 """Q4_K CPU 解码（卡 D02 之 Q4_K 类型卡）。
 
-权威公式对照：本机 llama.cpp ``ggml/src/ggml-quants.c`` 的
-``dequantize_row_q4_K``（只读参考其公式，逐字段照实现，不凭记忆）：
+权威源（本机本地源码树，已逐行核对）：
+``/Users/good/local-ai/runtime/strata/install/third_party/llama.cpp/ggml/src/ggml-quants.c``
+``dequantize_row_q4_K``（第 1529-1551 行）与 ``get_scale_min_k4``（第 880 行）。
 
-- 块长 256 元素 / 144 字节（``QK_K=256``，``block_q4_K`` 布局，与
-  ``gguf/spec.py`` 的 (256, 144) 块表一致）；
-- ``d`` / ``dmin`` 是 half 标度，作用于 6-bit 量化的块内缩放索引；
-- ``scales[12]`` 拆成 8 个 6-bit 值：低 4 位在 ``scales[j] & 0x3F``（j<8），
-  高 2 位在第 9、10 字节的 bit6/bit7；
-- 每子块 32 元素：``scale = d * sc[m]``，``min = dmin * m[m]``，
-  ``w = scale * nibble - min``，nibble 取 ``qs`` 的 4-bit 两个一组；
-- ``qs`` 前 128 字节用子块 0..3 的刻度，后 128 字节用子块 4..7。
+块长 256 元素 / 144 字节（``QK_K=256``，``block_q4_K`` 布局，与
+``gguf/spec.py`` 的 (256, 144) 块表一致）。反量化循环（逐字对照源码 1539-1549）：
+
+    int is = 0;
+    for (int j = 0; j < QK_K; j += 64) {        // 4 个 64 元素大组
+        get_scale_min_k4(is + 0, scales, &sc, &m);  // d1 = d*sc, m1 = min*m
+        get_scale_min_k4(is + 1, scales, &sc, &m);  // d2 = d*sc, m2 = min*m
+        for l in 0..32:  y = d1 * (q[l] & 0xF) - m1;   // 前 32 元素取低 nibble
+        for l in 0..32:  y = d2 * (q[l] >> 4)   - m2;   // 后 32 元素取高 nibble
+        q += 32; is += 2;
+    }
+
+即：每个 64 元素大组里，``q[0:32]`` 的低 nibble 共用刻度 scales[is]，
+高 nibble 共用刻度 scales[is+1]；``q`` 每次前进 32 字节、``is`` 前进 2。
+
+``get_scale_min_k4`` 位布局（源码 880-890）：scales[12] 拆 8 个 6-bit
+值，``j<4`` 时 sc=scales[j]&0x3F、m=scales[j+4]&0x3F；``j>=4`` 时
+sc=(scales[j+4]&0x0F)|((scales[j-4]>>6)<<4)、m=(scales[j+4]>>4)|((scales[j]>>6)<<4)。
 
 只做 CPU 解码：输入是张量原始字节（``TensorReader.read_block`` 给出的
-定长块），输出 float32。不读文件、不联网、不装依赖（标准库 ``struct``
-解 half，复用 ``gguf/view.py`` 的 mmap 只读视图）。
+定长块），输出 float32。不读文件、不联网、不装依赖（numpy 为仓库已装依赖）。
 """
 from __future__ import annotations
 
 import numpy as np
 
-from .spec import Q4_K_BLOCK_BYTES, Q4_K_BLOCK_SIZE
+from ..spec import Q4_K_BLOCK_BYTES, Q4_K_BLOCK_SIZE
 
 __all__ = [
     "Q4_K_BLOCK_SIZE",
@@ -36,6 +46,15 @@ __all__ = [
 def _half_to_float(arr: np.ndarray) -> np.ndarray:
     """half（f16）字节 -> float32，走 numpy 原生转换。"""
     return arr.view(np.float16).astype(np.float32)
+
+
+def _scale_min(is_idx: int, sc, m):
+    """取第 is_idx（0..7）个 6-bit 刻度/极小值（源码 get_scale_min_k4 的 Python 对应）。
+
+    sc/m 是 ``_unpack_scales`` 返回的 float32 数组，这里只按下标取，
+   位布局已在 ``_unpack_scales`` 里按源码 880-890 拆好。
+    """
+    return float(sc[is_idx]), float(m[is_idx])
 
 
 def _unpack_scales(scales: bytes) -> tuple[np.ndarray, np.ndarray]:
@@ -76,23 +95,24 @@ def dequantize_q4_k_block(block: bytes) -> np.ndarray:
     sc, m = _unpack_scales(bytes(b[4:16]))
 
     out = np.empty(Q4_K_BLOCK_SIZE, dtype=np.float32)
-    # qs 从块内第 16 字节起（前 4 字节是 d/dmin，接下来 12 字节是 scales）。
-    # qs[0:128] 按 64 字节一段切成两半：前半用子块 0..3 的刻度，后半用子块 4..7。
-    # 每段内子块 k 占 16 字节 = 32 个 4-bit nibble（低 nibble 在前）。
+    # 逐字对照源码 1539-1549：4 个 64 元素大组，is 从 0 起每次 +2。
+    # 每组 q[0:32] 低 nibble 用 scales[is]，高 nibble 用 scales[is+1]；
+    # q 每次前进 32 字节。qs 从块内第 16 字节起（前 4 字节 d/dmin + 12 字节 scales）。
     qs = b[16:144]
-    for half in range(2):
-        base = half * 64
-        for sub in range(4):
-            idx = half * 4 + sub
-            scale = d * sc[idx]
-            minv = dmin * m[idx]
-            q = qs[base + sub * 16: base + sub * 16 + 16]
-            lo = (q & 0x0F).astype(np.float32)
-            hi = (q >> 4).astype(np.float32)
-            nib = np.empty(32, dtype=np.float32)
-            nib[0::2] = lo
-            nib[1::2] = hi
-            out[idx * 32:(idx + 1) * 32] = scale * nib - minv
+    is_idx = 0
+    for j in range(0, Q4_K_BLOCK_SIZE, 64):
+        q = qs[is_idx // 2 * 32: is_idx // 2 * 32 + 32]
+        sc_lo, m_lo = _scale_min(is_idx, sc, m)
+        sc_hi, m_hi = _scale_min(is_idx + 1, sc, m)
+        d1 = d * sc_lo
+        m1 = dmin * m_lo
+        d2 = d * sc_hi
+        m2 = dmin * m_hi
+        lo = (q & 0x0F).astype(np.float32)
+        hi = (q >> 4).astype(np.float32)
+        out[j:j + 32] = d1 * lo - m1
+        out[j + 32:j + 64] = d2 * hi - m2
+        is_idx += 2
     return out
 
 

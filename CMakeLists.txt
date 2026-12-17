@@ -354,7 +354,7 @@ else()
 endif()
 
 # --- D02 Q4_K decode pytest (card D02, Q4_K type card) -----------------------
-# The D02-Q4_K deliverable is the Q4_K CPU decoder in gguf/q4_k.py plus a
+# The D02-Q4_K deliverable is the Q4_K CPU decoder in gguf/types/q4_k.py plus a
 # pytest suite under tests/test_gguf/. Register it with ctest the same way as
 # D01/D03: locate Python and pytest, run the synthetic suite if both are
 # present, otherwise register a WILL_FAIL placeholder so the absence is

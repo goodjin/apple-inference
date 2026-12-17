@@ -7,7 +7,7 @@
 - ``errors``   — 带定位信息的解析错误类型。
 - ``spec``     — GGUF/GGML 类型表与张量字节估算。
 - ``view``     — 单文件视图 ``GgufView`` 与分片合并 ``build_sharded_view``。
-- ``q4_k``     — Q4_K CPU 解码（D02 类型卡）。
+- ``types``    — 各量化类型 CPU 解码（D02 类型卡，当前 Q4_K）。
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from .spec import (
     type_name,
 )
 from .view import GgufView, TensorEntry, TensorReader, ShardedGgufView, build_sharded_view
-from .q4_k import (
+from .types import (
     Q4_K_BLOCK_SIZE,
     Q4_K_BLOCK_BYTES,
     dequantize_q4_k_block,
