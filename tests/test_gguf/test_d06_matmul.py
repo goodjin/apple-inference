@@ -633,3 +633,44 @@ def test_matches_reference_extremes():
         got = matmul(x, W_unit)
         ref = _ref_matmul(x, W_unit)
         _assert_close(got, ref, ctx=f"extreme x {x[0][:3]}...")
+
+
+# --- 9. 容器形状校验（D06.matmul/2）：x/W 整体及每行只接受 list/tuple ------
+# 背景：旧实现用 list() 把任意可迭代对象转成行，dict 迭代出键、bytes 迭代出
+# 整数，都会被当成数值静默算错（如 matmul([{0: 5.0}], [[1.0]]) 得 [[0.0]]）。
+# 现按 rope.py 同口径拒绝非法容器；tuple 仍接受。
+
+def test_x_row_container_rejected():
+    """x 某行是 dict/set/bytes：抛 ValueError，信息带行号与实际类型。"""
+    with pytest.raises(ValueError, match=r"matmul: x\[1\] 必须是 list 或 tuple，实际是 dict"):
+        matmul([[1.0, 1.0], {0: 5.0}], [[1.0, 1.0]])
+    with pytest.raises(ValueError, match=r"matmul: x\[1\] 必须是 list 或 tuple，实际是 set"):
+        matmul([[1.0, 1.0], {1.0}], [[1.0, 1.0]])
+    with pytest.raises(ValueError, match=r"matmul: x\[1\] 必须是 list 或 tuple，实际是 bytes"):
+        matmul([[1.0, 1.0], b"ab"], [[1.0, 1.0]])
+
+
+def test_W_row_container_rejected():
+    """W 某行是 dict/bytes：抛 ValueError，信息带行号与实际类型。"""
+    with pytest.raises(ValueError, match=r"matmul: W\[1\] 必须是 list 或 tuple，实际是 dict"):
+        matmul([[1.0, 1.0]], [[1.0, 1.0], {0: 1.0}])
+    with pytest.raises(ValueError, match=r"matmul: W\[1\] 必须是 list 或 tuple，实际是 bytes"):
+        matmul([[1.0, 1.0]], [[1.0, 1.0], b"ab"])
+
+
+def test_x_whole_container_rejected():
+    """x 整体是 dict：抛 ValueError（dict 会按键迭代，旧行为静默得 [[0.0]]）。"""
+    with pytest.raises(ValueError, match=r"matmul: x 必须是 list 或 tuple，实际是 dict"):
+        matmul({0: [5.0]}, [[1.0]])
+
+
+def test_W_whole_container_rejected():
+    """W 整体是 dict：抛 ValueError，信息带 W 与实际类型。"""
+    with pytest.raises(ValueError, match=r"matmul: W 必须是 list 或 tuple，实际是 dict"):
+        matmul([[5.0]], {0: [1.0]})
+
+
+def test_tuple_input_still_accepted():
+    """tuple 输入（整体与每行）仍正常工作，结果与 list 一致。"""
+    got = matmul(((1.0, 2.0),), ((1.0, 0.0), (0.0, 1.0)))
+    assert got == [[1.0, 2.0]]

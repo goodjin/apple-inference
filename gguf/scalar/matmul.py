@@ -78,10 +78,16 @@ MUL_MAT 本身。专家权重的解码与行选择由调用方（MoE 路由卡�
 失败方式（均抛 ``ValueError``，信息带位置）：
 
 - ``x`` 或 ``W`` 为空；
+- ``x`` 与 ``W``（整体及每一行）必须是 ``list``/``tuple``，其它容器
+  （dict/set/bytes/str/生成器等）按非法容器拒绝——否则 ``list()`` 会把
+  dict 的键、bytes 的字节静默当行/元素算错；
 - ``x`` 各行长度必须一致且等于 ``W`` 每行长度（in）；``W`` 各行长度
   必须一致；
 - 元素非数值（含 ``bool``——``bool`` 是 ``int`` 子类，但语义上不是
   浮点输入，按非法拒绝）。
+
+例外：元素是超出 ``float`` 范围的 ``int``（如 ``10**400``）时，
+``float()`` 抛 ``OverflowError``（现状，不做拦截）。
 
 副作用：无（纯计算，不读写文件、不联网、不改全局状态）。
 """
@@ -119,9 +125,14 @@ def matmul(x: Sequence[Sequence[float]], W: Sequence[Sequence[float]]) -> List[L
 
     失败方式（均抛 ``ValueError``，信息带位置）：
         - ``x`` 或 ``W`` 为空；
+        - ``x`` 与 ``W``（整体及每一行）必须是 ``list``/``tuple``，其它容器
+          （dict/set/bytes/str/生成器等）按非法容器拒绝；
         - ``x`` 各行长度不一致，或与 ``W`` 的行长度（in）不符；
         - ``W`` 各行长度不一致；
         - 元素非数值（含 ``bool``）。
+
+        例外：元素是超出 ``float`` 范围的 ``int``（如 ``10**400``）时
+        ``float()`` 抛 ``OverflowError``（现状，不改行为）。
 
     副作用：无。
     """
@@ -129,6 +140,14 @@ def matmul(x: Sequence[Sequence[float]], W: Sequence[Sequence[float]]) -> List[L
         raise ValueError("matmul: x 不能为 None")
     if W is None:
         raise ValueError("matmul: W 不能为 None")
+    if not isinstance(x, (list, tuple)):
+        raise ValueError(
+            f"matmul: x 必须是 list 或 tuple，实际是 {type(x).__name__}"
+        )
+    if not isinstance(W, (list, tuple)):
+        raise ValueError(
+            f"matmul: W 必须是 list 或 tuple，实际是 {type(W).__name__}"
+        )
     x_rows = list(x)
     w_rows = list(W)
     if len(x_rows) == 0:
@@ -136,9 +155,13 @@ def matmul(x: Sequence[Sequence[float]], W: Sequence[Sequence[float]]) -> List[L
     if len(w_rows) == 0:
         raise ValueError("matmul: W 不能为空（out 必须 >= 1）")
 
-    # --- 校验 W（[out, in]）：各行长度必须一致 ---------------------------
+    # --- 校验 W（[out, in]）：整体与每行必须是 list/tuple，行长一致 -------
     w0_len = None
     for o, w_row in enumerate(w_rows):
+        if not isinstance(w_row, (list, tuple)):
+            raise ValueError(
+                f"matmul: W[{o}] 必须是 list 或 tuple，实际是 {type(w_row).__name__}"
+            )
         row = list(w_row)
         if w0_len is None:
             w0_len = len(row)
@@ -152,9 +175,13 @@ def matmul(x: Sequence[Sequence[float]], W: Sequence[Sequence[float]]) -> List[L
 
     in_dim = w0_len
 
-    # --- 校验 x（[n_tokens, in]）：各行长度必须一致且等于 in --------------
+    # --- 校验 x（[n_tokens, in]）：整体与每行必须是 list/tuple，行长一致 --
     x0_len = None
     for t, x_row in enumerate(x_rows):
+        if not isinstance(x_row, (list, tuple)):
+            raise ValueError(
+                f"matmul: x[{t}] 必须是 list 或 tuple，实际是 {type(x_row).__name__}"
+            )
         row = list(x_row)
         if x0_len is None:
             x0_len = len(row)
