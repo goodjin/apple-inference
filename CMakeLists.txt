@@ -317,6 +317,42 @@ else()
     LABELS "d01;python;skipped")
 endif()
 
+# --- D04 ModelSpec binding pytest (card D04) --------------------------------
+# The D04 deliverable is the ModelSpec binding layer in gguf/spec.py (required
+# tensor set + per-tensor shape binding for the qwen4exp layer structure) plus
+# a pytest suite under tests/test_gguf/ (test_spec.py synthetic, always run;
+# test_spec_real.py gated behind D04_RUN_REAL). Register it the same way as
+# D01: locate Python and pytest, run the synthetic suite if both are present,
+# otherwise register a WILL_FAIL placeholder so the absence is visible.
+# The real-model spec binding smoke test is gated behind D04_RUN_REAL and is not
+# part of the default ctest run (it needs multi-GB model files on disk).
+find_program(D04_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D04 spec pytest suite")
+find_program(D04_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D04 spec suite")
+
+set(D04_SPEC_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_spec.py")
+
+if(D04_PYTHON_EXECUTABLE AND D04_PYTEST_EXECUTABLE)
+  add_test(NAME d04_spec_pytest
+    COMMAND "${D04_PYTEST_EXECUTABLE}" "${D04_SPEC_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d04_spec_pytest PROPERTIES
+    LABELS "d04;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d04_spec_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D04 spec pytest skipped: Python/pytest not found")
+  set_tests_properties(d04_spec_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d04;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
