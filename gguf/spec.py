@@ -45,6 +45,25 @@ GGML_TYPES = {
 #   IQ4_NL(32,18)：QK4_NL=32，block_iq4_nl=half(2)+qs[QK4_NL/2](16)=18。
 #   IQ4_XS(256,136)：QK_K=256，block_iq4_xs=half(2)+u16(2)+QK_K/64(4)+QK_K/2(128)=136。
 # 仅登记两模型实际出现的类型；未知类型返回 None（溢出检查标注"未校验"）。
+
+# --- K 系量化超块尺寸（D02 类型卡用，对照 ggml-common.h / ggml-quants.c）----
+# QK_K=256 是所有 K 系量化（Q2_K..Q6_K）的超块长度。
+QK_K = 256
+
+# Q4_K 块布局（ggml-common.h block_q4_K，144 字节）：
+#   d     : half  块主刻度（2 字节）
+#   dmin  : half  块次刻度（2 字节）
+#   scales: u8[12] 8 个子块各 6-bit 刻度 + 6-bit 极小值
+#   qs    : u8[128] 4-bit 两个一组的量化值
+Q4_K_TYPE_ID = 12
+Q4_K_BLOCK_SIZE = 256
+Q4_K_BLOCK_BYTES = 144
+
+# Q4_0（QK4_0=32）块布局：d: half + qs: u8[16]，共 18 字节。
+Q4_0_TYPE_ID = 2
+Q4_0_BLOCK_SIZE = 32
+Q4_0_BLOCK_BYTES = 18
+
 _BLOCK_TABLE = {
     0: (1, 4),      # F32
     1: (1, 2),      # F16

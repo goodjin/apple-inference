@@ -353,6 +353,40 @@ else()
     LABELS "d03;python;skipped")
 endif()
 
+# --- D02 Q4_K decode pytest (card D02, Q4_K type card) -----------------------
+# The D02-Q4_K deliverable is the Q4_K CPU decoder in gguf/q4_k.py plus a
+# pytest suite under tests/test_gguf/. Register it with ctest the same way as
+# D01/D03: locate Python and pytest, run the synthetic suite if both are
+# present, otherwise register a WILL_FAIL placeholder so the absence is
+# visible but never silent. The real-model smoke test is gated behind
+# D02_RUN_REAL and is not part of the default ctest run.
+find_program(D02_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D02 Q4_K pytest suite")
+find_program(D02_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D02 Q4_K suite")
+
+set(D02_Q4K_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_q4_k_decode.py")
+
+if(D02_PYTHON_EXECUTABLE AND D02_PYTEST_EXECUTABLE)
+  add_test(NAME d02_q4k_pytest
+    COMMAND "${D02_PYTEST_EXECUTABLE}" "${D02_Q4K_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d02_q4k_pytest PROPERTIES
+    LABELS "d02;python;q4k"
+    TIMEOUT 600)
+else()
+  add_test(NAME d02_q4k_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D02 Q4_K pytest skipped: Python/pytest not found")
+  set_tests_properties(d02_q4k_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d02;python;q4k;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")

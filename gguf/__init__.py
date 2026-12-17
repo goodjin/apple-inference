@@ -7,6 +7,7 @@
 - ``errors``   — 带定位信息的解析错误类型。
 - ``spec``     — GGUF/GGML 类型表与张量字节估算。
 - ``view``     — 单文件视图 ``GgufView`` 与分片合并 ``build_sharded_view``。
+- ``q4_k``     — Q4_K CPU 解码（D02 类型卡）。
 """
 from __future__ import annotations
 
@@ -27,6 +28,15 @@ from .spec import (
     type_name,
 )
 from .view import GgufView, TensorEntry, TensorReader, ShardedGgufView, build_sharded_view
+from .q4_k import (
+    Q4_K_BLOCK_SIZE,
+    Q4_K_BLOCK_BYTES,
+    dequantize_q4_k_block,
+    dequantize_q4_k,
+    dequantize_q4_k_tensor,
+    q4_k_num_blocks,
+    q4_k_nbytes,
+)
 
 __all__ = [
     "GgufError",
@@ -46,4 +56,11 @@ __all__ = [
     "TensorReader",
     "ShardedGgufView",
     "build_sharded_view",
+    "Q4_K_BLOCK_SIZE",
+    "Q4_K_BLOCK_BYTES",
+    "dequantize_q4_k_block",
+    "dequantize_q4_k",
+    "dequantize_q4_k_tensor",
+    "q4_k_num_blocks",
+    "q4_k_nbytes",
 ]
