@@ -430,6 +430,44 @@ else()
     LABELS "d02;python;skipped")
 endif()
 
+# --- D02 BF16 type-card pytest (card D02) ----------------------------------
+# BF16 type card (D02): CPU dequantize for the bfloat16 type (type code 30,
+# gguf/types/bf16.py), with tests in tests/test_gguf/:
+#   - test_bf16_decode.py — hand-computed bit-pattern golden table (IEEE-754
+#     binary32 high-16-bits definition), sequential bit patterns, length and
+#     boundary cases, illegal inputs, official gguf-py cross-check (self-skips
+#     without numpy or the vendored gguf-py source), and a real-model per-tensor
+#     spot check gated behind D02_RUN_REAL (self-skips without the env var).
+# Registered the same way as D02 Q8_0 / IQ4_NL: locate Python and pytest, run
+# if both are present, otherwise register a WILL_FAIL placeholder so the
+# absence is visible but never silent.
+find_program(D02_BF16_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D02 BF16 pytest suite")
+find_program(D02_BF16_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D02 BF16 suite")
+
+set(D02_BF16_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_bf16_decode.py")
+
+if(D02_BF16_PYTHON_EXECUTABLE AND D02_BF16_PYTEST_EXECUTABLE)
+  add_test(NAME d02_bf16_pytest
+    COMMAND "${D02_BF16_PYTEST_EXECUTABLE}" "${D02_BF16_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d02_bf16_pytest PROPERTIES
+    LABELS "d02;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d02_bf16_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D02 BF16 pytest skipped: Python/pytest not found")
+  set_tests_properties(d02_bf16_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d02;python;skipped")
+endif()
+
 # --- D04 ModelSpec binding pytest (card D04) --------------------------------
 # The D04 deliverable is the ModelSpec binding layer in gguf/spec.py (required
 # tensor set + per-tensor shape binding for the qwen4exp layer structure) plus
