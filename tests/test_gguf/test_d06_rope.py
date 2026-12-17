@@ -222,15 +222,6 @@ def test_four_axes_different_hand_computed():
     _assert_close(out, [0.0, 0.0, 1.0, -1.0], ATOL_EXACT, RTOL_EXACT, "axis selection")
 
 
-def test_four_axes_axis_selection_hand_computed():
-    """sections=[1,1,0,0], n_dims_rot=4, base=1, pos=[pi/2, pi, 0, 0]。
-    j=0: sector0 -> t 轴 90 度；j=1: sector1 -> h 轴 180 度。"""
-    x = [1.0, 0.0, 0.0, 1.0]
-    out = rope(x, [math.pi / 2, math.pi, 5, 9], n_dims_rot=4, freq_base=1.0, sections=[1, 1, 0, 0])
-    # pair0 (x0,x2)=(1,0) 转90 -> (0,1); pair1 (x1,x3)=(0,1) 转180 -> (0,-1)
-    _assert_close(out, [0.0, 0.0, 1.0, -1.0], ATOL_EXACT, RTOL_EXACT, "axis selection")
-
-
 def test_four_axes_w_axis_hand_computed():
     """sections=[1,1,1,0], base=1, pos=[0,0,theta,0]：j=2 落 w 轴。
 

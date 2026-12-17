@@ -12,7 +12,7 @@
 - 位置轴数：``n_pos_per_embd()`` 对 IMROPE 返回 4
   （``src/llama-hparams.cpp:285-287``）；``build_inp_pos`` 生成
   ``n_tokens * 4`` 的 I32 位置张量（``src/llama-graph.cpp:2447-2453``）。
-  文本 batch 四轴广播同一位置（``llama-batch.cpp:775-781``：广播同一位置给所有
+  文本 batch 四轴广播同一位置（``llama-batch.cpp:780-785``：广播同一位置给所有
   RoPE section），图像 batch 才逐轴复制。本参照不预设文本流四轴同值，调用方显式
   给位置。
 - 配对：CPU kernel 对 NEOX/MROPE/IMROPE 使用半分对，配对 ``(j, j+n_dims/2)``
@@ -24,7 +24,7 @@
   重置（``is_vision`` 才传 true；``:6195`` 的 indep_sects 分支），按 sector % 3 选轴：
   sector%3==0 取时间轴、==1 取高度轴、==2 取宽度轴、否则取额外轴
   （``ops.cpp:6026-6040``）。四个轴位置按 ``pos_t, pos_h, pos_w, pos_e`` 读取
-  （``ops.cpp:6199-6203``）。
+  （``ops.cpp:6190-6196``）。
 - 角度频率：``theta_j = freq_scale * pos[axis(j)] * freq_base **
   (-2*j/n_dims_rot)``。源码 CPU kernel 用 ``theta_scale=pow(freq_base,
   -2/n_dims)`` 从 ``theta=pos`` 开始逐对累乘（``ops.cpp:5975-5989``、:6143），
@@ -83,7 +83,7 @@ def _validate(
     n_dims_rot: int,
     freq_base: float,
     sections: Optional[Sequence[int]],
-) -> Tuple[float, float, float, float]:
+) -> Tuple[Tuple[float, float, float, float], Tuple[int, ...]]:
     if not isinstance(x, (list, tuple)):
         raise ValueError(f"x 必须是序列（list/tuple），收到 {type(x).__name__}")
     n = len(x)
@@ -109,7 +109,7 @@ def _validate(
             raise ValueError(f"pos 必须是有限数，收到 {pos}")
         if pos < 0:
             raise ValueError(f"pos 不能为负，收到 {pos}")
-        return float(pos), float(pos), float(pos), float(pos)
+        return (float(pos), float(pos), float(pos), float(pos)), sec
 
     if isinstance(pos, (str, bytes)) or not hasattr(pos, "__len__"):
         raise ValueError(f"pos 必须是数值或长度 4 的位置序列，收到 {type(pos).__name__}")
@@ -125,7 +125,7 @@ def _validate(
         if v < 0:
             raise ValueError(f"pos[{i}] 不能为负，收到 {v}")
         vals.append(float(v))
-    return vals[0], vals[1], vals[2], vals[3]
+    return (vals[0], vals[1], vals[2], vals[3]), sec
 
 
 def _axis_for_sector(sector: int, sections: Sequence[int]) -> int:
@@ -176,13 +176,12 @@ def rope(
         freq_base**(-2*j/n_dims_rot)``。``freq_scale=1``、``ext_factor=0``
         的依据见模块 docstring 的模型 KV 实测。
     """
-    p_t, p_h, p_w, p_e = _validate(x, pos, n_dims_rot, freq_base, sections)
+    (p_t, p_h, p_w, p_e), sec = _validate(x, pos, n_dims_rot, freq_base, sections)
     out: List[float] = list(x)
     n_pairs = n_dims_rot // 2
     if n_pairs == 0 or (p_t == 0 and p_h == 0 and p_w == 0 and p_e == 0):
         return out
 
-    sec = _validate_sections(sections, n_pairs)  # 与 _validate 内校验合并为同一份
     positions = (p_t, p_h, p_w, p_e)
     half = n_pairs
     sect_total = sum(sec)
