@@ -17,6 +17,9 @@ build_hc_combine（:323-351）。本测试**独立转写**源码公式作参照�
 ④ 极值 ±1e30、±1e4、denormal、全零、NaN/Inf 传播；eps<=0 抛 ValueError；
 ⑤ 非法形状报错（ValueError，带位置）；非数值元素抛 TypeError；
 ⑥ hc=4 有效用例（钉 combine 的分流缩放）。
+⑦ 容器口径（D06.hc-container）：容器参数整体与每一行只收 list/tuple，
+   dict/set/bytes/None/生成器一律 ValueError 且消息带参数路径；tuple 与
+   list 输入结果逐值相同。
 
 只用标准库，不依赖真实模型、不联网、可复现。
 """
@@ -545,3 +548,168 @@ def test_rms_norm_reuse_via_hc_mix():
     flat, _ = _flatten(mixed)
     assert any(v != 0.0 for v in flat)
     assert all(math.isfinite(v) for v in flat)
+
+
+# ===========================================================================
+# 验收⑦：容器口径（D06.hc-container）——容器参数（整体与每一行）只收
+# list/tuple，与已合入的 matmul / mul_mat_id / rope 一致；容器检查先于
+# 空值/形状检查，所以 None / dict 报的是容器类型错（ValueError），不会再
+# 报成「为空」或形状不符。既有独立参照实现（_ref_hc_mix 等）不受影响。
+# ===========================================================================
+
+_BAD_KINDS = ("dict", "set", "bytes", "none", "generator")
+# 每种非法容器在报错消息里应出现的实际类型名
+_BAD_TYPE_NAME = {
+    "dict": "dict",
+    "set": "set",
+    "bytes": "bytes",
+    "none": "NoneType",
+    "generator": "generator",
+}
+
+
+def _to_hashable(v):
+    """set 版张量用：嵌套 list 转嵌套 tuple（set 元素须可哈希）。"""
+    if isinstance(v, (list, tuple)):
+        return tuple(_to_hashable(u) for u in v)
+    return v
+
+
+def _bad_container(good, kind):
+    """把 list 版张量换成同外层长度的非法容器版本。
+
+    dict 用整数键 0..n-1（最像真张量、原来能混过 len()/下标的形状检查）；
+    set 外层长度不变；bytes 同长度全 0 字节；generator 逐元素产出同序数据。
+    """
+    if kind == "dict":
+        return {i: v for i, v in enumerate(good)}
+    if kind == "set":
+        return {_to_hashable(v) for v in good}
+    if kind == "bytes":
+        return bytes(len(good))
+    if kind == "none":
+        return None
+    if kind == "generator":
+        return (v for v in good)
+    raise AssertionError(f"未知 kind: {kind}")
+
+
+@pytest.mark.parametrize("kind", _BAD_KINDS)
+@pytest.mark.parametrize("param", ("x", "w_norm", "w_down", "w_up", "w_inject"))
+def test_hc_mix_rejects_non_list_container(param, kind):
+    """hc_mix 每个容器参数整体换成非法容器 → ValueError，消息带参数名与类型名。"""
+    x, w_norm, w_down, w_up, w_inject = _make_inputs(T=2)
+    args = {
+        "x": x,
+        "w_norm": w_norm,
+        "w_down": w_down,
+        "w_up": w_up,
+        "w_inject": w_inject,
+    }
+    args[param] = _bad_container(args[param], kind)
+    with pytest.raises(ValueError) as ei:
+        hc_mod.hc_mix(
+            args["x"], args["w_norm"], args["w_down"], args["w_up"],
+            args["w_inject"], 1e-5, HC,
+        )
+    msg = str(ei.value)
+    assert f"{param} 必须是" in msg        # 参数路径在消息里
+    assert _BAD_TYPE_NAME[kind] in msg     # 实际类型名在消息里
+
+
+@pytest.mark.parametrize("kind", _BAD_KINDS)
+@pytest.mark.parametrize("param", ("residual", "block_out", "inject"))
+def test_hc_combine_rejects_non_list_container(param, kind):
+    """hc_combine 每个容器参数整体换成非法容器 → ValueError，消息带参数名与类型名。"""
+    n_embd, hc, T = N_EMBD, HC, 2
+    residual = [
+        [[float(e * 100 + c * 10 + t) for t in range(T)] for c in range(hc)]
+        for e in range(n_embd)
+    ]
+    block_out = [[1.0] * T for _ in range(n_embd)]
+    inject = [[0.5] * T for _ in range(hc)]
+    args = {"residual": residual, "block_out": block_out, "inject": inject}
+    args[param] = _bad_container(args[param], kind)
+    with pytest.raises(ValueError) as ei:
+        hc_mod.hc_combine(args["residual"], args["block_out"], args["inject"], hc)
+    msg = str(ei.value)
+    assert f"{param} 必须是" in msg
+    assert _BAD_TYPE_NAME[kind] in msg
+
+
+def test_hc_mix_rejects_dict_inner_x0():
+    """内层：x[0] 是 dict（键 0..hc-1）→ ValueError，消息带 x[0] 与 dict。"""
+    x, w_norm, w_down, w_up, w_inject = _make_inputs(T=2)
+    x = [{i: row for i, row in enumerate(x[0])}] + x[1:]
+    with pytest.raises(ValueError) as ei:
+        hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, HC)
+    msg = str(ei.value)
+    assert "x[0] 必须是" in msg
+    assert "dict" in msg
+
+
+def test_hc_mix_rejects_dict_inner_w_down0():
+    """内层：w_down[0] 是 dict（键 0..r-1）→ ValueError，消息带 w_down[0] 与 dict。"""
+    x, w_norm, w_down, w_up, w_inject = _make_inputs(T=2)
+    w_down = [{i: v for i, v in enumerate(w_down[0])}] + w_down[1:]
+    with pytest.raises(ValueError) as ei:
+        hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, HC)
+    msg = str(ei.value)
+    assert "w_down[0] 必须是" in msg
+    assert "dict" in msg
+
+
+def test_hc_combine_rejects_dict_inner_residual_row():
+    """内层：residual[0][0] 是 dict（键 0..T-1）→ ValueError，消息带 residual[0][0]。"""
+    n_embd, hc, T = N_EMBD, HC, 2
+    residual = [
+        [[float(e * 100 + c * 10 + t) for t in range(T)] for c in range(hc)]
+        for e in range(n_embd)
+    ]
+    residual = [
+        [{i: v for i, v in enumerate(residual[0][0])}] + residual[0][1:]
+    ] + residual[1:]
+    block_out = [[1.0] * T for _ in range(n_embd)]
+    inject = [[0.5] * T for _ in range(hc)]
+    with pytest.raises(ValueError) as ei:
+        hc_mod.hc_combine(residual, block_out, inject, hc)
+    msg = str(ei.value)
+    assert "residual[0][0] 必须是" in msg
+    assert "dict" in msg
+
+
+def test_hc_combine_rejects_dict_inner_block_out0():
+    """内层：block_out[0] 是 dict（键 0..T-1）→ ValueError，消息带 block_out[0]。"""
+    n_embd, hc, T = N_EMBD, HC, 2
+    residual = [
+        [[float(e * 100 + c * 10 + t) for t in range(T)] for c in range(hc)]
+        for e in range(n_embd)
+    ]
+    block_out = [[float(e * 10 + t) for t in range(T)] for e in range(n_embd)]
+    block_out = [{i: v for i, v in enumerate(block_out[0])}] + block_out[1:]
+    inject = [[0.5] * T for _ in range(hc)]
+    with pytest.raises(ValueError) as ei:
+        hc_mod.hc_combine(residual, block_out, inject, hc)
+    msg = str(ei.value)
+    assert "block_out[0] 必须是" in msg
+    assert "dict" in msg
+
+
+def test_tuple_inputs_match_list_results():
+    """tuple 输入与 list 输入结果逐值相同（容器口径放行 tuple，不改数值）。"""
+    x, w_norm, w_down, w_up, w_inject = _make_inputs(seed=7, T=3)
+    mixed_l, inject_l = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, HC)
+    cur_l = hc_mod.hc_combine(x, mixed_l, inject_l, HC)
+
+    def _tup(v):
+        if isinstance(v, list):
+            return tuple(_tup(u) for u in v)
+        return v
+
+    mixed_t, inject_t = hc_mod.hc_mix(
+        _tup(x), _tup(w_norm), _tup(w_down), _tup(w_up), _tup(w_inject), 1e-5, HC
+    )
+    cur_t = hc_mod.hc_combine(_tup(x), mixed_t, inject_t, HC)
+    assert mixed_t == mixed_l
+    assert inject_t == inject_l
+    assert cur_t == cur_l

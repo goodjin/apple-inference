@@ -70,8 +70,11 @@ low_rank(256) 列是 down、后 hc(4) 列是 inject。残差来源没有复算�
 hc 的流数不限于 2：源码只要求 ``hc > 1``（qwen4exp.cpp:49），本模块对任意
 ``hc >= 2`` 都按同一套公式生效（测试用 hc=2/3/4 验证）。
 
-本模块只做数值参照：形状类错误抛 ``ValueError``、非数值元素在算术处自然抛
-``TypeError``（与已合入的 softmax、l2norm 一致），不读写文件、不联网。
+本模块只做数值参照：容器参数（整体与每一行）只接受 ``list``/``tuple``，其它
+容器（dict/set/bytes/生成器等）在容器层一律抛 ``ValueError``（与已合入的
+matmul、mul_mat_id、rope 的容器口径一致）；形状类错误抛 ``ValueError``、
+非数值元素在算术处自然抛 ``TypeError``（与已合入的 softmax、l2norm 一致），
+不读写文件、不联网。
 """
 from __future__ import annotations
 
@@ -143,6 +146,21 @@ def scale(x: Tensor2, s: Scalar) -> Tensor2:
 # ---------------------------------------------------------------------------
 # HC 块的两个阶段
 # ---------------------------------------------------------------------------
+
+def _check_container(obj: object, func: str, where: str) -> None:
+    """容器层校验：``obj`` 必须是 ``list`` 或 ``tuple``（与已合入 matmul /
+    mul_mat_id / rope 的容器口径一致），否则 ``ValueError``。
+
+    必须在空值/形状检查之前调用：整数键 ``0..n-1`` 的 dict 能混过 ``len()`` /
+    下标的形状检查后被当成数据行静默算出「结果」，bytes 迭代出整数、set 顺序
+    不定、生成器只能迭代一次，都必须在容器层拒绝。消息带函数名、参数路径与
+    实际类型名（如 ``hc_mix: x[0] 必须是 list 或 tuple，实际是 dict``）。
+    """
+    if not isinstance(obj, (list, tuple)):
+        raise ValueError(
+            f"{func}: {where} 必须是 list 或 tuple，实际是 {type(obj).__name__}"
+        )
+
 
 def _check_x(x: Tensor3, hc: int) -> Tuple[int, int]:
     """校验输入流张量 ``x``=[n_embd, hc, T] 的形状，返回 (n_embd, nt)。"""
@@ -222,6 +240,10 @@ def hc_mix(
         inject — scatter 注入权重 [hc, T]（供后续 hc_combine 用）。
 
     失败方式：
+        - 容器类错误抛 ``ValueError``（先于空值/形状检查）：``x``（三层）、
+          ``w_norm``、``w_down`` / ``w_up`` / ``w_inject``（整体与每一行）只接受
+          ``list`` 或 ``tuple``，其它容器（dict/set/bytes/生成器等）一律拒绝，
+          消息带参数路径与实际类型名（与 matmul / mul_mat_id / rope 的容器口径一致）。
         - 形状类错误抛 ``ValueError``（带位置）：``x`` 流数 / 序列长度不一致、
           ``w_norm`` 长度 != hc_dim、``w_down`` / ``w_up`` / ``w_inject`` 的低秩维
           或 hc_dim 与输入不符、``hc <= 1``、``eps <= 0``（透传自 rmsnorm.rms_norm）。
@@ -233,6 +255,17 @@ def hc_mix(
         raise ValueError(f"hc_mix: hc={hc} 非法——源码要求流数 >1（qwen4exp.cpp:49）")
     if not isinstance(eps, (int, float)) or isinstance(eps, bool):
         raise ValueError(f"hc_mix: eps 必须是数值，收到 {type(eps).__name__}")
+    # 容器层校验（先于空值/形状检查）：整体与每一行只接受 list/tuple
+    _check_container(x, "hc_mix", "x")
+    for i, plane in enumerate(x):
+        _check_container(plane, "hc_mix", f"x[{i}]")
+        for j, row in enumerate(plane):
+            _check_container(row, "hc_mix", f"x[{i}][{j}]")
+    _check_container(w_norm, "hc_mix", "w_norm")
+    for name, mat in (("w_down", w_down), ("w_up", w_up), ("w_inject", w_inject)):
+        _check_container(mat, "hc_mix", name)
+        for i, row in enumerate(mat):
+            _check_container(row, "hc_mix", f"{name}[{i}]")
     n_embd, nt = _check_x(x, hc)
     hc_dim = n_embd * hc
 
@@ -306,10 +339,26 @@ def hc_combine(
     返回：
         cur [n_embd, hc, T]——每流 = residual + block_out * (2*sigmoid(inject/hc))。
 
-    失败方式：形状不符抛 ``ValueError``（带位置）；非数值元素抛 ``TypeError``。
+    失败方式：
+        - 容器类错误抛 ``ValueError``（先于空值/形状检查）：``residual``（三层）、
+          ``block_out`` / ``inject``（整体与每一行）只接受 ``list`` 或 ``tuple``，
+          其它容器（dict/set/bytes/生成器等）一律拒绝，消息带参数路径与实际
+          类型名（与 matmul / mul_mat_id / rope 的容器口径一致）。
+        - 形状不符抛 ``ValueError``（带位置）。
+        - 非数值元素在算术处自然抛 ``TypeError``。
 
     副作用：无。
     """
+    # 容器层校验（先于空值/形状检查）：整体与每一行只接受 list/tuple
+    _check_container(residual, "hc_combine", "residual")
+    for i, plane in enumerate(residual):
+        _check_container(plane, "hc_combine", f"residual[{i}]")
+        for j, row in enumerate(plane):
+            _check_container(row, "hc_combine", f"residual[{i}][{j}]")
+    for name, mat in (("block_out", block_out), ("inject", inject)):
+        _check_container(mat, "hc_combine", name)
+        for i, row in enumerate(mat):
+            _check_container(row, "hc_combine", f"{name}[{i}]")
     if not residual or not residual[0] or not residual[0][0]:
         raise ValueError("hc_combine: 残差流张量为空")
     n_embd = len(residual)
