@@ -468,6 +468,44 @@ else()
     LABELS "d02;python;skipped")
 endif()
 
+# --- D02 Q4_1 type-card pytest (card D02) ------------------------------------
+# Q4_1 type card (D02): CPU dequantize for the linear 4-bit type with fp16
+# delta + min headers in gguf/types/q4_1.py, with tests in tests/test_gguf/:
+#   - test_q4_1_decode.py — synthetic hand-computed / multi-block / error-path
+#     unit tests, an official gguf-py cross-check (self-skips without numpy or
+#     the vendored gguf-py source), and a real-model spot check gated behind
+#     D02_RUN_REAL (self-skips without the env var, so wiring it here would
+#     only add noise).
+# Registered the same way as D01/D02 Q8_0/IQ4_NL: locate Python and pytest,
+# run if both are present, otherwise register a WILL_FAIL placeholder so the
+# absence is visible but never silent.
+find_program(D02_Q41_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D02 Q4_1 pytest suite")
+find_program(D02_Q41_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D02 Q4_1 suite")
+
+set(D02_Q41_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_q4_1_decode.py")
+
+if(D02_Q41_PYTHON_EXECUTABLE AND D02_Q41_PYTEST_EXECUTABLE)
+  add_test(NAME d02_q4_1_pytest
+    COMMAND "${D02_Q41_PYTEST_EXECUTABLE}" "${D02_Q41_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d02_q4_1_pytest PROPERTIES
+    LABELS "d02;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d02_q4_1_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D02 Q4_1 pytest skipped: Python/pytest not found")
+  set_tests_properties(d02_q4_1_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d02;python;q4_1;skipped")
+endif()
+
 # --- D04 ModelSpec binding pytest (card D04) --------------------------------
 # The D04 deliverable is the ModelSpec binding layer in gguf/spec.py (required
 # tensor set + per-tensor shape binding for the qwen4exp layer structure) plus
