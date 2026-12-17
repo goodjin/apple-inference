@@ -37,6 +37,10 @@ kv_full ``attention.layer_norm_rms_epsilon = 9.999999974752427e-07``）。
     - eps    — 加到 mean 上的小正数（> 0）；与源码同位置（mean+eps）。
     - weight — 与 x 等长的「已折叠」权重（w = 1 + delta）；None 表示纯归一。
     失败方式（均抛 ``ValueError``，信息带位置）：
+    - x 不是 list/tuple、或 weight 不是 None/list/tuple 时按非法容器拒绝
+      （信息带参数名与实际类型名）——否则 dict 的键、bytes 的字节、set 的
+      元素会被静默当向量/权重算错；容器检查在「x 为空」之前，x=None 报
+      类型错而不是空向量。
     - x 为空；x 与 weight 长度不符；eps <= 0。
 """
 from __future__ import annotations
@@ -61,10 +65,12 @@ def rms_norm(
     除以 n 得 mean，加 eps 后开方取倒数得 scale，再逐元素 x*scale(*w)。
 
     参数：
-        x      — 待归约向量；空列表抛 ``ValueError``。
+        x      — 待归约向量（只接受 list/tuple，其它容器抛 ``ValueError``）；
+                 空列表抛 ``ValueError``。
         eps    — 加到 mean 上的小正数；<= 0 抛 ``ValueError``（源码要求 eps>=0，
                  本参照任务口径取 eps>0，0 也拒绝以避免除零歧义）。
-        weight — 与 x 等长的已折叠权重；None 为纯归一。长度不符抛 ``ValueError``。
+        weight — 与 x 等长的已折叠权重（None 或 list/tuple，其它容器抛
+                 ``ValueError``）；None 为纯归一。长度不符抛 ``ValueError``。
 
     返回：
         ``list[float]``，长度 = len(x)；``weight`` 为 None 时 y_i = x_i * scale，
@@ -76,9 +82,21 @@ def rms_norm(
         raise ValueError(f"eps 必须是数值，收到 {type(eps).__name__}")
     if eps <= 0.0:
         raise ValueError(f"eps 必须大于 0，收到 eps={eps!r}")
+    # 容器口径（与 matmul/mul_mat_id 一致）：x 只接受 list/tuple，其它容器
+    # （dict/set/bytes/str/生成器等）会被迭代出键/字节/字符静默算错，必须
+    # 在「空向量」之前拒绝（x=None 报类型错而不是 empty）。
+    if not isinstance(x, (list, tuple)):
+        raise ValueError(
+            f"rms_norm: x 必须是 list 或 tuple，实际是 {type(x).__name__}"
+        )
     n = len(x)
     if n == 0:
         raise ValueError("x 不能为空（归约轴长度 n 必须 >= 1）")
+    if weight is not None and not isinstance(weight, (list, tuple)):
+        raise ValueError(
+            f"rms_norm: weight 必须是 None 或 list/tuple，"
+            f"实际是 {type(weight).__name__}"
+        )
     if weight is not None and len(weight) != n:
         raise ValueError(
             f"weight 长度 {len(weight)} 与 x 长度 {n} 不符（两者必须等长）"

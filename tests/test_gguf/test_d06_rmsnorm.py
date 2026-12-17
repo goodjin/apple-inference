@@ -326,3 +326,61 @@ def test_eps_non_numeric_raises():
     """eps 非数值抛 ValueError。"""
     with pytest.raises(ValueError, match="eps"):
         rms_norm([1.0], "1e-6")  # type: ignore[arg-type]
+
+
+# --- 容器类型口径（D06.norm-container）：x/weight 只接受 None/list/tuple ----
+# 与已合入的 matmul / mul_mat_id / rope 同一口径：非 list/tuple 容器一律
+# ValueError（消息带参数名与实际类型名）。x 的容器检查在「x 为空」之前，
+# 所以 x=None 报类型错而不是「不能为空」；weight 仅接受 None 与 list/tuple。
+
+
+@pytest.mark.parametrize(
+    "bad_x",
+    [
+        {0: 3.0, 1: 4.0},          # dict：0..n-1 整数键最像真向量，修复前会静默算
+        {3.0, 4.0},                # set：去重后当 2 维向量
+        b"\x03\x04",               # bytes：字节当数值
+        "34",                      # str：字符当元素
+        None,                      # 修复前报 TypeError（len(None)）
+        (v for v in [3.0, 4.0]),   # 生成器
+        range(2),                  # range：整数序列
+    ],
+    ids=["dict", "set", "bytes", "str", "None", "generator", "range"],
+)
+def test_x_non_list_tuple_container_rejected(bad_x):
+    """拦：x 是非 list/tuple 容器时抛 ValueError，消息带参数名 x 与实际类型名。"""
+    with pytest.raises(ValueError) as ei:
+        rms_norm(bad_x, RMSNORM_EPS)
+    msg = str(ei.value)
+    assert "rms_norm: x 必须是 list 或 tuple，实际是" in msg, msg
+    assert type(bad_x).__name__ in msg, msg  # None 的类型名是 NoneType
+
+
+@pytest.mark.parametrize(
+    "bad_w",
+    [
+        {0: 1.0, 1: 2.0},          # dict：键当权重
+        {1.0, 2.0},                # set：元素当权重
+        b"\x03\x04",               # bytes：长度恰与 x 相同，修复前会通过长度检查静默算
+        "12",                      # str：字符当权重
+        (v for v in [1.0, 2.0]),   # 生成器
+        range(2),                  # range：整数当权重
+    ],
+    ids=["dict", "set", "bytes", "str", "generator", "range"],
+)
+def test_weight_non_list_tuple_container_rejected(bad_w):
+    """拦：weight 非 None 非 list/tuple 时抛 ValueError，消息带参数名 weight。"""
+    with pytest.raises(ValueError) as ei:
+        rms_norm([3.0, 4.0], RMSNORM_EPS, bad_w)
+    msg = str(ei.value)
+    assert "rms_norm: weight 必须是 None 或 list/tuple，实际是" in msg, msg
+    assert type(bad_w).__name__ in msg, msg
+
+
+def test_tuple_input_matches_list_input():
+    """tuple 与 list 输入（x 与 weight）结果逐值相同；weight=None 纯归一同理。"""
+    x = [3.0, 4.0, -5.0]
+    w = [1.0, 2.0, -1.0]
+    got_list = rms_norm(x, RMSNORM_EPS, w)
+    assert rms_norm(tuple(x), RMSNORM_EPS, tuple(w)) == got_list
+    assert rms_norm(tuple(x), RMSNORM_EPS, None) == rms_norm(x, RMSNORM_EPS, None)

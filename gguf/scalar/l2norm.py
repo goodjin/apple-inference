@@ -32,10 +32,18 @@ def l2_norm(x, eps):
       list[float] —— 与 x 等长的归一结果。
 
     失败：
+      x 不是 list/tuple -> ValueError（信息带实际类型名；dict/set/bytes/str/
+        None/生成器/range 等一律拒绝——否则迭代会把 dict 的键、bytes 的
+        字节静默当向量元素算错。检查在「空向量」之前，None 报的是类型错
+        而不是 empty）。
       x 为空        -> ValueError（信息带 "empty"）。
       eps <= 0      -> ValueError（信息带 "eps must be positive"）。
       不修改入参；无副作用。
     """
+    if not isinstance(x, (list, tuple)):
+        raise ValueError(
+            "l2_norm: x 必须是 list 或 tuple，实际是 %s" % (type(x).__name__,)
+        )
     if not x:
         raise ValueError("l2_norm: input vector is empty (len(x) must be >= 1)")
     if eps <= 0.0:
