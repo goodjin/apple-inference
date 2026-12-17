@@ -20,9 +20,10 @@ Qwen4-35B-A3B 主模型里该表为 ``per_layer_token_embd.weight``：IQ4_NL、
   ``mixed = ctx[0]*ple_layer_multipliers[0] XOR ctx[j]*ple_layer_multipliers[j]``
   混合（1113–1117 行），每头 ``row = mixed % ple_head_vocab_sizes[h] +
   ple_head_offsets[h]``（1120–1121 行）。
-- 因此本函数的第二个参数（沿用任务口径命名为 ``token_id``）实际是**已经按
-  上述模型图规则算出的行号**：本函数只保证「按行号取数」，行号由调用方按
-  模型图给定；本函数不重算 n-gram 混合哈希。
+- 因此本函数的参数叫 **``row_index``**：它是已经按上述模型图规则算出的
+  **行号**，不是原始 token id。传 token id 会静默取错行（只要它碰巧落在
+  ``[0, 行数)`` 内就没有任何报错）——所以参数按行号命名，由调用方按模型图
+  规则算好传入；本函数不重算 n-gram 混合哈希，只按行号取数。
 
 分片的找法（与 ``embd.py`` 同一约定）：模型分片后，调用方自己找持有该表的
 那个分片——逐分片打开 D01 只读视图，``view.tensor(PER_LAYER_TOKEN_EMBD_NAME)``
@@ -42,9 +43,9 @@ Qwen4-35B-A3B 主模型里该表为 ``per_layer_token_embd.weight``：IQ4_NL、
 
 失败方式：
 
-- ``GgufLookupError`` —— 输入非法（``token_id`` 不是整数 / ``bool`` / 越界）
+- ``GgufLookupError`` —— 输入非法（``row_index`` 不是整数 / ``bool`` / 越界）
   或布局不自洽（量化类型不是 IQ4_NL、``n_embd`` 不是 32 的倍数、字节数除不尽
-  行数、行宽与块布局不符、视图里没有该张量）。错误信息带 ``token_id`` 与
+  行数、行宽与块布局不符、视图里没有该张量）。错误信息带 ``row_index`` 与
   合法行号范围。
 - ``GgufOffsetOverflowError``（D01）—— 该行的绝对区间越过文件末尾
   （文件被截断）。
@@ -69,25 +70,26 @@ from .errors import GgufLookupError
 PER_LAYER_TOKEN_EMBD_NAME = "per_layer_token_embd.weight"
 
 
-def lookup_ple_embedding(view: GgufView, token_id: int) -> List[float]:
-    """取出 PLE 表里 ``token_id``（即行号）那一行的解码值。
+def lookup_ple_embedding(view: GgufView, row_index: int) -> List[float]:
+    """取出 PLE 表里 ``row_index``（行号）那一行的解码值。
 
     参数：
-        view    — 持有该表的**单个分片**视图（``gguf.view.GgufView``）。
-                  分片找法见模块 docstring（逐分片试 ``view.tensor``）。
-        token_id — 行号。按 qwen4exp.cpp ``build_inp_ple`` /
-                  ``llm_graph_input_ple::set_input`` 的口径（见模块 docstring，
-                  1066–1122、1185–1201 行），模型图里的行号由 token id 经
-                  n-gram 混合哈希算出，**不等于 token id 本身**；本函数不重算
-                  该哈希，只把传入值当行号用。合法范围 ``[0, 行数)``，行数 =
-                  ``dims[1]``（主模型 160003584）。
+        view      — 持有该表的**单个分片**视图（``gguf.view.GgufView``）。
+                    分片找法见模块 docstring（逐分片试 ``view.tensor``）。
+        row_index — 行号，不是原始 token id。按 qwen4exp.cpp ``build_inp_ple`` /
+                    ``llm_graph_input_ple::set_input`` 的口径（见模块 docstring，
+                    1066–1122、1185–1201 行），模型图里的行号由 token id 经
+                    n-gram 混合哈希取模加偏移算出；直接传 token id 会静默取错
+                    行（落在 ``[0, 行数)`` 内不报错），所以参数按行号命名。
+                    本函数不重算该哈希，只把传入值当行号用。合法范围
+                    ``[0, 行数)``，行数 = ``dims[1]``（主模型 160003584）。
 
     返回：
         长度 ``n_embd`` 的 ``list[float]``：该行 IQ4_NL 量化字节解码后的值。
         只读该行字节（主模型 72 字节），不读整表、不分配整表浮点副本。
 
     失败方式：
-        ``GgufLookupError`` —— ``token_id`` 不是整数（``bool`` 也不算）、越界、
+        ``GgufLookupError`` —— ``row_index`` 不是整数（``bool`` 也不算）、越界、
         视图里没有 ``per_layer_token_embd.weight``、张量类型不是 IQ4_NL、
         字节数除不尽行数、行内元素数不是 32 的倍数、行宽与 IQ4_NL 块布局
         不自洽。``GgufOffsetOverflowError``（D01）—— 该行绝对区间越过文件末尾。
@@ -96,7 +98,7 @@ def lookup_ple_embedding(view: GgufView, token_id: int) -> List[float]:
     """
     entry = _ple_entry(view)
     n_embd, n_rows = _shape(entry, view)
-    _check_token_id(token_id, n_rows, view)
+    _check_row_index(row_index, n_rows, view)
 
     if entry.type_id != IQ4_NL_TYPE_ID:
         raise GgufLookupError(
@@ -134,7 +136,7 @@ def lookup_ple_embedding(view: GgufView, token_id: int) -> List[float]:
         )
 
     base = tensor_data_base(view)
-    abs_offset = base + entry.offset + token_id * row_bytes
+    abs_offset = base + entry.offset + row_index * row_bytes
     raw = view.read_bytes(abs_offset, row_bytes)
     return dequantize_row_iq4_nl(raw, n_embd)
 
@@ -168,16 +170,17 @@ def _shape(entry: TensorEntry, view: GgufView):
     return n_embd, n_rows
 
 
-def _check_token_id(token_id, n_rows: int, view: GgufView) -> None:
+def _check_row_index(row_index, n_rows: int, view: GgufView) -> None:
     """校验行号：必须是整数（``bool`` 不算）且落在 ``[0, n_rows)``。"""
-    if isinstance(token_id, bool) or not isinstance(token_id, int):
+    if isinstance(row_index, bool) or not isinstance(row_index, int):
         raise GgufLookupError(
-            f"{view.path.name}: 张量 {PER_LAYER_TOKEN_EMBD_NAME} 的 token_id "
-            f"必须是整数，实际是 {token_id!r}（合法范围 [0, {n_rows})）"
+            f"{view.path.name}: 张量 {PER_LAYER_TOKEN_EMBD_NAME} 的 row_index "
+            f"必须是整数（模型图算好的行号，不是原始 token id），"
+            f"实际是 {row_index!r}（合法范围 [0, {n_rows})）"
         )
-    if token_id < 0 or token_id >= n_rows:
+    if row_index < 0 or row_index >= n_rows:
         raise GgufLookupError(
             f"{view.path.name}: 张量 {PER_LAYER_TOKEN_EMBD_NAME} 的 "
-            f"token_id={token_id} 越界（合法范围 [0, {n_rows})，"
+            f"row_index={row_index} 越界（合法范围 [0, {n_rows})，"
             f"行数 n_rows={n_rows}）"
         )

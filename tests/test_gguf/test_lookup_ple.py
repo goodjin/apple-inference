@@ -10,7 +10,8 @@
 2. **对齐口径** —— 目录末尾刻意不对齐（默认 32，或 ``general.alignment=64``），
    数据真正落在对齐后的起点上；若实现按未对齐 ``data_offset`` 取数，取到的
    将是填充字节，值对照必然失败。
-3. **非法输入** —— ``token_id`` 为 bool / float / 负数 / 等于行数 / 极大值；
+3. **非法输入** —— ``row_index``（行号；旧参数名 token_id，真实语义是模型图
+   算好的行号而非原始 token id）为 bool / float / 负数 / 等于行数 / 极大值；
    张量不存在；同名张量但类型是 Q8_0；nbytes 除不尽行数；n_embd 不是 32 的
    倍数；文件截断导致该行越界（``GgufOffsetOverflowError``）。
 4. **只读一行** —— monkeypatch 统计 ``view.read_bytes`` 的调用与字节数
@@ -381,14 +382,14 @@ def test_row_scales_cover_all_four_d_values(synth_narrow):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("bad_id", [True, False, 1.5, "3", None, -1, 64, 65, 2 ** 40])
-def test_bad_token_id_raises_lookup_error(synth_narrow, bad_id):
+def test_bad_row_index_raises_lookup_error(synth_narrow, bad_id):
     view = _open_view(synth_narrow)
     try:
         with pytest.raises(GgufLookupError) as exc:
             lookup_ple_embedding(view, bad_id)
         msg = str(exc.value)
         assert "[0, 64)" in msg, f"错误信息须含合法范围：{msg}"
-        assert repr(bad_id) in msg, f"错误信息须含出错的 token_id：{msg}"
+        assert repr(bad_id) in msg, f"错误信息须含出错的 row_index：{msg}"
     finally:
         view.close()
 
@@ -467,16 +468,34 @@ def test_reads_exactly_one_row_of_72_bytes(synth_wide, monkeypatch):
 
         monkeypatch.setattr(view, "read_bytes", counted)
 
-        token_id = 3
-        got = lookup_ple_embedding(view, token_id)
+        got = lookup_ple_embedding(view, row_index=3)
 
-        want_abs = synth_wide["base"] + token_id * synth_wide["row_bytes"]
+        want_abs = synth_wide["base"] + 3 * synth_wide["row_bytes"]
         assert calls == [(want_abs, 72)], (
             f"只应读该行 72 字节，实际读取区间={calls}"
         )
         assert sum(n for _, n in calls) == 72 == synth_wide["row_bytes"]
         assert synth_wide["row_bytes"] * synth_wide["n_rows"] == len(synth_wide["data"])
         assert len(got) == synth_wide["n_embd"]
+    finally:
+        view.close()
+
+
+def test_row_index_keyword_argument_is_wired(synth_wide):
+    """防回归：按关键字 ``row_index=…`` 传参能正常取数；旧参数名 token_id 已不存在。
+
+    语义（照源码结论）：row_index 是模型图算好的行号（n-gram 混合哈希取模加
+    偏移），不是原始 token id；传 token id 会静默取错行，所以参数按行号命名。
+    """
+    view = _open_view(synth_wide)
+    try:
+        got = lookup_ple_embedding(view, row_index=5)
+        raw = synth_wide["data"][5 * synth_wide["row_bytes"]:6 * synth_wide["row_bytes"]]
+        _assert_same(got, _expected_row(raw, synth_wide["n_embd"]), "row_index=5 关键字传参")
+        # 旧参数名必须直接被 Python 拒掉（多/未知关键字 → TypeError），
+        # 防止调用方按旧签名 token_id=… 传参还能跑。
+        with pytest.raises(TypeError):
+            lookup_ple_embedding(view, token_id=0)
     finally:
         view.close()
 
