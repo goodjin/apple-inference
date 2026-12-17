@@ -392,6 +392,44 @@ else()
     LABELS "d02;python;skipped")
 endif()
 
+# --- D02 IQ4_NL type-card pytest (card D02) ---------------------------------
+# IQ4_NL type card (D02): CPU dequantize for the 4-bit non-linear lookup-table
+# type in gguf/types/iq4_nl.py, with tests in tests/test_gguf/:
+#   - test_iq4_nl_decode.py — synthetic LUT / multi-block / error-path unit
+#     tests, an official gguf-py cross-check (self-skips without numpy or the
+#     vendored gguf-py source), and a real-model per_layer_token_embd row
+#     spot check gated behind D02_RUN_REAL (self-skips without the env var, so
+#     wiring it here would only add noise).
+# Registered the same way as D01/D02 Q8_0: locate Python and pytest, run if
+# both are present, otherwise register a WILL_FAIL placeholder so the absence
+# is visible but never silent.
+find_program(D02_IQ4NL_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D02 IQ4_NL pytest suite")
+find_program(D02_IQ4NL_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D02 IQ4_NL suite")
+
+set(D02_IQ4NL_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_iq4_nl_decode.py")
+
+if(D02_IQ4NL_PYTHON_EXECUTABLE AND D02_IQ4NL_PYTEST_EXECUTABLE)
+  add_test(NAME d02_iq4nl_pytest
+    COMMAND "${D02_IQ4NL_PYTEST_EXECUTABLE}" "${D02_IQ4NL_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d02_iq4nl_pytest PROPERTIES
+    LABELS "d02;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d02_iq4nl_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D02 IQ4_NL pytest skipped: Python/pytest not found")
+  set_tests_properties(d02_iq4nl_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d02;python;skipped")
+endif()
+
 # --- D04 ModelSpec binding pytest (card D04) --------------------------------
 # The D04 deliverable is the ModelSpec binding layer in gguf/spec.py (required
 # tensor set + per-tensor shape binding for the qwen4exp layer structure) plus
