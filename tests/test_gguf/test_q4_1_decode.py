@@ -44,7 +44,7 @@ from gguf.types import (
 
 # --- 权威源公式（测试内独立抄录，不 import 被测模块） -------------------------
 # ggml-quants.c:479-497 dequantize_row_q4_1：y[i*qk+j] = (qs[j]&0xF)*d + m，
-# y[i*qk+j+qk/2] = (qs[j]>>4)*d + m；块布局 ggml-common.h:203-212（d、m 各
+# y[i*qk+j+qk/2] = (qs[j]>>4)*d + m；块布局 ggml-common.h:202-211（d、m 各
 # 2 字节 fp16 小端 + qs[16]）。
 INDEPENDENT_TOL = 1e-12
 

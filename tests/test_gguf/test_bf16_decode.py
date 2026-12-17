@@ -252,7 +252,7 @@ def _load_official_bf16():
     import subprocess
 
     try:
-        proc = subprocess.run(  # noqa: F841
+        proc = subprocess.run(
             [sys.executable, "-c", code],
             capture_output=True, text=True, timeout=60,
             cwd=str(root),  # 在源码树内解析，避免仓库根遮蔽
