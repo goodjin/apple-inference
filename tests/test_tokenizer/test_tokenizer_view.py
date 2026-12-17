@@ -168,8 +168,61 @@ def test_incremental_detokenize_equals_one_shot(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 真模型只读冒烟（D03_RUN_REAL 门控）：对比 C01 manifest 的 token_ids
+# 评审返修（N1/N2/N4）：词表/merges 的静默失败收口为带定位信息的抛错
 # ---------------------------------------------------------------------------
+def test_bpe_multi_step_merge_priority(tmp_path):
+    """N4：多步 merge 按 rank 升序逐步合并（低 rank 先合，高 rank 后合）。
+
+    构造 "a b c"，merges = ["a b", "ab c"]（rank 0 先合 a+b->ab，rank 1 再合
+    ab+c->abc），最终应合并成单个 token "abc"，id 为其下标。
+    """
+    from tokenizer.bpe import ByteLevelBPE
+
+    tokens = ["a", "b", "c", "ab", "abc"]
+    merges = ["a b", "ab c"]
+    b = ByteLevelBPE(tokens, merges, source="multi-step")
+    ids = b.encode("abc")
+    assert ids == [4]  # "abc" 的下标是 4
+    assert b.decode_ids(ids) == "abc"
+
+
+def test_bpe_rejects_duplicate_token_text():
+    """N1：同一 token 文本出现在两个 id 时抛 TokenizerDataError（不静默压掉）。"""
+    from tokenizer.bpe import ByteLevelBPE
+    from tokenizer.errors import TokenizerDataError
+
+    with pytest.raises(TokenizerDataError) as ei:
+        ByteLevelBPE(["a", "b", "a"], [], source="dup-ctx")
+    assert "重复 token 文本" in str(ei.value)
+    assert "'a'" in str(ei.value)
+    assert "id 0" in str(ei.value) and "id 2" in str(ei.value)
+
+
+def test_bpe_rejects_malformed_merge_not_two_segments():
+    """N2：merge 行不是恰好两段即抛错（非两段 / 空段分别覆盖）。"""
+    from tokenizer.bpe import ByteLevelBPE
+    from tokenizer.errors import TokenizerDataError
+
+    tokens = ["a", "b"]
+    with pytest.raises(TokenizerDataError) as ei:
+        ByteLevelBPE(tokens, ["a b c"], source="bad-seg")  # 三段
+    assert "第 0 行非法" in str(ei.value)
+    with pytest.raises(TokenizerDataError) as ei2:
+        ByteLevelBPE(tokens, [" "], source="empty-seg")  # 两段但都为空
+    assert "非法" in str(ei2.value)
+
+
+def test_bpe_rejects_merge_referencing_unknown_symbol():
+    """N2：merge 引用词表里不存在的符号时抛错（不静默跳过该 merge）。"""
+    from tokenizer.bpe import ByteLevelBPE
+    from tokenizer.errors import TokenizerDataError
+
+    tokens = ["a", "b"]
+    with pytest.raises(TokenizerDataError) as ei:
+        ByteLevelBPE(tokens, ["a z"], source="unknown-sym")  # z 不在词表
+    assert "未知符号" in str(ei.value)
+    assert "['z']" in str(ei.value)
+
 @_REAL_SKIP
 def test_real_matches_c01_manifest():
     """真模型词表分词与 C01 manifest 全部 token_ids 逐 token 相等。"""

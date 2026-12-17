@@ -78,7 +78,7 @@ class Vocab:
             )
         self._view = view
         self.model_name: str = model
-        self.bpe: ByteLevelBPE = ByteLevelBPE(tokens, merges)
+        self.bpe: ByteLevelBPE = ByteLevelBPE(tokens, merges, source=view.path.name)
 
         # 特殊符号：全部按 KV 读，缺失则 None / False。
         self.special: SpecialTokens = SpecialTokens(
@@ -103,12 +103,14 @@ class Vocab:
     def encode(self, text: str, *, add_bos: bool = False, add_eos: bool = False) -> list[int]:
         """分词：文本 -> token id 列表。
 
-        入参 ``text`` 为待分词文本；``add_bos`` / ``add_eos`` 为 True 时按 KV
-        声明在首尾补相应 special id（KV 未声明该符号则补入无效——见下）。默认
-        不自动补任何 special，忠实反映 ``tokenizer.ggml.add_*_token`` 由调用方
+        入参 ``text`` 为待分词文本；``add_bos`` / ``add_eos`` 为 True 且 KV 已声明
+        对应 special 时，才在首尾补该 id（KV 未声明则该端不补，不报错、不伪造）。
+        默认不自动补任何 special，忠实反映 ``tokenizer.ggml.add_*_token`` 由调用方
         决定。空串返回空列表。
 
-        副作用：无（纯读 vocab/merges）。失败方式：片段不在词表抛 ``KeyError``。
+        副作用：无（纯读 vocab/merges）。失败方式：预分词片段合并后仍不在词表
+        抛 ``KeyError`` 带出该片段；词表本身重复/merges 非法在构造 ``Vocab`` 时
+        即抛 ``TokenizerDataError``（见 ``ByteLevelBPE``）。
         """
         ids = self.bpe.encode(text)
         if add_bos and self.special.bos is not None:
