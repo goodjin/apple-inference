@@ -13,8 +13,10 @@ D06 按操作分卡，每卡实现一类算子的**小尺寸 CPU 高精度参照
 from __future__ import annotations
 
 from .rmsnorm import RMSNORM_EPS, rms_norm
+from .mul_mat_id import mul_mat_id
 
 __all__ = [
     "rms_norm",
     "RMSNORM_EPS",
+    "mul_mat_id",
 ]

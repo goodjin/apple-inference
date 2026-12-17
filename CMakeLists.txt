@@ -956,3 +956,39 @@ else()
     WILL_FAIL TRUE
     LABELS "d05;python;skipped")
 endif()
+
+# --- D06 MUL_MAT_ID CPU reference pytest (card D06, instance D06.mul_mat_id.01) ---
+# The D06.mul_mat_id.01 deliverable is the gguf/scalar/mul_mat_id.py module
+# (small-size MoE MUL_MAT_ID CPU numerical reference, f64; reuses the merged
+# gguf/scalar/matmul.py per (token, used-expert)) plus a pytest suite under
+# tests/test_gguf/ (test_d06_mul_mat_id.py). Register it the same way as
+# D06.matmul.01: locate Python and pytest, run the suite if both are present,
+# otherwise register a WILL_FAIL placeholder so the absence is visible but
+# never silent. The suite is pure-stdlib (no numpy), so it never skips on a
+# numpy-less Python.
+find_program(D06_MUL_MAT_ID_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 mul_mat_id pytest suite")
+find_program(D06_MUL_MAT_ID_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 mul_mat_id suite")
+
+set(D06_MUL_MAT_ID_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_mul_mat_id.py")
+
+if(D06_MUL_MAT_ID_PYTHON_EXECUTABLE AND D06_MUL_MAT_ID_PYTEST_EXECUTABLE)
+  add_test(NAME d06_mul_mat_id_pytest
+    COMMAND "${D06_MUL_MAT_ID_PYTEST_EXECUTABLE}" "${D06_MUL_MAT_ID_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_mul_mat_id_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d06_mul_mat_id_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 mul_mat_id pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_mul_mat_id_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
