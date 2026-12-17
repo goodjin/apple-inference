@@ -191,3 +191,41 @@ def test__measure_repeatability_documented():
         worst = max(worst, d)
     # 断言量测上界仍在我们冻结的容差之内（防回归时容差被悄悄改松）。
     assert worst <= ATOL, "reference repeat drift %.3e exceeds ATOL %g" % (worst, ATOL)
+
+
+# --- 5. 容器类型口径（D06.norm-container）：x 只接受 list/tuple -------------
+# 与已合入的 matmul / mul_mat_id / rope 同一口径：非 list/tuple 容器一律
+# ValueError（消息带函数名、参数名与实际类型名），否则 dict 的键、bytes 的
+# 字节、set 的元素会被静默当向量元素算错。容器检查在「空向量」之前，所以
+# None 报类型错而不是 empty。
+
+
+@pytest.mark.parametrize(
+    "bad_x",
+    [
+        {0: 3.0, 1: 4.0},          # dict：0..n-1 整数键最像真向量，修复前会静默算
+        {3.0, 4.0},                # set：去重后当 2 维向量
+        b"\x03\x04",               # bytes：字节当数值
+        "34",                      # str：字符当元素
+        None,                      # 修复前报误导性的 "empty"
+        (v for v in [3.0, 4.0]),   # 生成器
+        range(2),                  # range：整数序列
+    ],
+    ids=["dict", "set", "bytes", "str", "None", "generator", "range"],
+)
+def test_non_list_tuple_container_rejected(bad_x):
+    """拦：非 list/tuple 容器抛 ValueError，消息带函数名、参数名与实际类型名。"""
+    with pytest.raises(ValueError) as ei:
+        l2_norm(bad_x, EPS_SAMPLE)
+    msg = str(ei.value)
+    assert "l2_norm: x 必须是 list 或 tuple，实际是" in msg, msg
+    assert type(bad_x).__name__ in msg, msg  # None 的类型名是 NoneType
+
+
+def test_tuple_input_matches_list_input():
+    """tuple 与 list 输入走同一计算顺序，结果逐值相同；空 tuple 仍报 empty。"""
+    x_list = [3.0, 4.0, -5.0]
+    got_list = l2_norm(x_list, EPS_SAMPLE)
+    assert l2_norm((3.0, 4.0, -5.0), EPS_SAMPLE) == got_list
+    with pytest.raises(ValueError, match="empty"):
+        l2_norm((), EPS_SAMPLE)
