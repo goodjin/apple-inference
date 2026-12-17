@@ -3,23 +3,38 @@
 权威源（本机本地源码树，已逐行核对）：
 ``/Users/good/local-ai/runtime/strata/install/third_party/llama.cpp/src/models/qwen4exp.cpp``
 的 ``build_hc_mix``（第 267-321 行）与 ``build_hc_combine``（第 323-351 行），
-主模型层循环在第 394-443 行。融合算子 ``ggml_dsv4_hc_pre_gated`` /
-``ggml_dsv4_hc_post`` 的 CPU 实现在 ``ggml/src/ggml-cpu/ops.cpp:11326`` 与
-``ggml/src/ggml.c:6555``，与非融合参考路径数值等价。
+主模型层循环在第 394-443 行。融合算子 ``ggml_dsv4_hc_pre_gated`` 定义在
+``ggml/src/ggml.c:6555``、``ggml_dsv4_hc_post`` 定义在 ``ggml/src/ggml.c:6565``；
+``dsv4_hc_post`` 的 CPU 内核在 ``ggml/src/ggml-cpu/ops.cpp:11326-11400``。
+融合算子与非融合参考路径数值等价，本模块按非融合路径转写。
 
 HC（hyper-connection）把 ``[n_embd, hc, T]`` 的并行残差流就地保留，替代普通
 LayerNorm。本模块给出**小尺寸 CPU 数值参照**：用 Python 标准库按源码公式逐步
 转写，供后续 f32 内核对照。只依赖标准库，不引入 numpy。
 
+复用与同包模块的关系（为什么复用、避免漂移）：本卡的阻断项正是「同一个
+silu / rms_norm 公式在 hc.py 里又写了一份、只有一份修过上溢」。所以本模块
+**不再自带 silu / rms_norm 实现**，改为复用同包已合入的标量参照：
+
+- ``gguf/scalar/activation.py`` 的 ``silu``（逐元素，``x/(1+exp(-x))``，上溢
+  按 IEEE 返回 ``-0.0``，与 ggml 的 ``ggml_silu_f32`` 对齐）；
+- ``gguf/scalar/rmsnorm.py`` 的 ``rms_norm``（按段归一，``eps<=0`` 抛
+  ``ValueError``，与 ggml 的 ``ggml_compute_forward_rms_norm_f32`` 对齐）。
+
+HC 的 grouped RMSNorm 对每条流、每个 token 位置沿 ``n_embd`` 归一，因此本
+模块对每个 (流 c, token t) 取出长度 ``n_embd`` 的向量，调 ``rms_norm(vec, eps,
+weight=gamma_c)``（gamma 取自折叠的 ``w_norm``），与源码 ``ggml_rms_norm`` 后
+乘 ``w_norm`` 的语义一致。归一之外的低秩 down/silu/up、门控、沿 hc 均值、
+scatter 注入、combine 仍是 HC 独有，本模块就地实现。
+
 公式（与源码逐行对应，记 hc=流数, hc_dim=hc*n_embd, r=低秩=hc_lr, eps=rms 的 eps）：
 
   门控归一（qwen4exp.cpp:281-283，grouped RMSNorm）：
-    xn0 = rms_norm(x, eps)                 # 逐流归一，x/sqrt(mean(x^2)+eps)
-    xn  = xn0 * w_norm                     # w_norm=hc_*_norm.weight [hc_dim]（折叠 gamma）
+    xn[c][e][t] = rms_norm(x[c,:,t], eps, weight=w_norm[c*n_embd:(c+1)*n_embd])[e]
 
   SiLU 门 + 低秩混合器（:285-288）：
     lo   = mul_mat(w_down, xn)             # w_down=[hc_dim, r], xn=[hc_dim, T] -> [r, T]
-    lo   = silu(lo * (1/hc))               # :286 先乘 1/hc 再 silu
+    lo   = silu(lo * (1/hc))               # :286 先乘 1/hc 再过 silu（复用 activation.silu）
     gate = mul_mat(w_up, lo)               # w_up=[r, hc_dim], lo=[r, T] -> [hc_dim, T]
 
   混合器：门控 + 沿 hc 均值（:298-311，非融合参考路径）：
@@ -34,14 +49,24 @@ LayerNorm。本模块给出**小尺寸 CPU 数值参照**：用 Python 标准库
     cur = residual + block_out * w         # block_out=[n_embd, T] 广播到各流
 
 ``ggml_mul_mat(a, b)`` 的语义是 ``a^T @ b``（a=[K, M], b=[K, N] -> [M, N]），
-本模块用 ``mul_mat`` 复刻该语义（见 :func:`mul_mat`）。
+本模块用 ``mul_mat`` 复刻该语义（见 :func:`mul_mat`）。``sigmoid`` 没有可复用的
+同包模块，就地实现为不溢出的写法（``v<0`` 用 ``exp(v)``，``v>=0`` 用
+``1/(1+exp(-v))``），使 ``sigmoid(-inf)=0``、``sigmoid(+inf)=1``、
+``sigmoid(NaN)=NaN``，与 ggml f32 的 ``expf`` 上溢给 ``+inf`` 语义对齐。
 
-本模块只做数值参照：非法形状抛 ``ValueError``（带位置），不读写文件、不联网。
+hc 的流数不限于 2：源码只要求 ``hc > 1``（qwen4exp.cpp:49），本模块对任意
+``hc >= 2`` 都按同一套公式生效（测试用 hc=2/3/4 验证）。
+
+本模块只做数值参照：形状类错误抛 ``ValueError``、非数值元素在算术处自然抛
+``TypeError``（与已合入的 softmax、l2norm 一致），不读写文件、不联网。
 """
 from __future__ import annotations
 
 import math
 from typing import List, Tuple
+
+from .activation import silu as _silu_vec
+from .rmsnorm import rms_norm as _rms_norm
 
 # 标量 = float；张量用「行优先嵌套 list」（外层第 0 维）。
 Scalar = float
@@ -51,41 +76,21 @@ Tensor3 = List[List[List[Scalar]]]           # [d0][d1][d2]
 
 
 # ---------------------------------------------------------------------------
-# 基础逐元素 / 归约算子（纯标准库，数值语义对齐 ggml 的 f32 路径）
+# 就地基础算子（无可复用的同包模块才在本模块实现）
 # ---------------------------------------------------------------------------
 
-def _silu(v: Scalar) -> Scalar:
-    """SiLU（swish）：v * sigmoid(v)。对应 ggml_silu（ggml.c:2824）。"""
-    return v / (1.0 + math.exp(-v))
-
-
 def _sigmoid(v: Scalar) -> Scalar:
-    """sigmoid：1/(1+exp(-v))。对应 ggml_sigmoid（ggml.c:2768）。"""
-    return 1.0 / (1.0 + math.exp(-v))
+    """不溢出的 sigmoid：``v<0`` 用 ``exp(v)/(1+exp(v))``，``v>=0`` 用
+    ``1/(1+exp(-v))``。
 
-
-def rms_norm(x: Tensor3, eps: Scalar) -> Tensor3:
-    """逐流 RMSNorm：对最后一维（n_embd）求均方，x/sqrt(mean(x^2)+eps)。
-
-    对应 ggml_rms_norm（ggml.c:3167）——eps 在根号内。``x`` 为 [n_embd, hc, T]，
-    对每个 (hc, T) 列沿 n_embd 归一。返回与 ``x`` 同形状的新张量。
+    与 ggml f32 的 ``expf`` 上溢给 ``+inf`` 对齐：``sigmoid(-大)=0.0``、
+    ``sigmoid(+大)=1.0``、``sigmoid(-inf)=0.0``、``sigmoid(+inf)=1.0``、
+    ``sigmoid(NaN)=NaN``。不抛 ``OverflowError``。
     """
-    if not x or not x[0] or not x[0][0]:
-        raise ValueError("rms_norm: 输入张量为空")
-    n_embd = len(x)
-    hc = len(x[0])
-    nt = len(x[0][0])
-    out: Tensor3 = [[[0.0] * nt for _ in range(hc)] for _ in range(n_embd)]
-    for c in range(hc):
-        for t in range(nt):
-            ss = 0.0
-            for e in range(n_embd):
-                v = x[e][c][t]
-                ss += v * v
-            inv = 1.0 / math.sqrt(ss / n_embd + eps)
-            for e in range(n_embd):
-                out[e][c][t] = x[e][c][t] * inv
-    return out
+    if v < 0.0:
+        e = math.exp(v)          # v<0 时 exp(v) 在 (0,1)，不会上溢
+        return e / (1.0 + e)
+    return 1.0 / (1.0 + math.exp(-v))  # v>=0 时 exp(-v) 在 (0,1]，不会上溢
 
 
 def mul_mat(a: Tensor2, b: Tensor2) -> Tensor2:
@@ -94,7 +99,7 @@ def mul_mat(a: Tensor2, b: Tensor2) -> Tensor2:
     ``a``=[K, M]（K=hc_dim 行、M 列），``b``=[K, N]，结果=[M, N]，
     结果[i][j] = sum_k a[k][i] * b[k][j]。对应 ggml.c:3341 的 mul_mat 语义
     （权重矩阵按列存，左操作数转置后乘右操作数）。要求 ``a`` 与 ``b`` 第 0 维
-    （K）相等。
+    （K）相等；非数值元素在乘法处自然抛 ``TypeError``。
     """
     if not a or not b:
         raise ValueError("mul_mat: 输入张量为空")
@@ -112,7 +117,7 @@ def mul_mat(a: Tensor2, b: Tensor2) -> Tensor2:
         for j in range(n):
             s = 0.0
             for k in range(k_a):
-                s += a[k][i] * b[k][j]   # a[k][i]：a 的第 k 行第 i 列（a=[K,M] 行优先）
+                s += a[k][i] * b[k][j]
             oi[j] = s
     return out
 
@@ -149,26 +154,6 @@ def _check_x(x: Tensor3, hc: int) -> Tuple[int, int]:
     return n_embd, nt
 
 
-def _apply_w_norm(xn0: Tensor3, w_norm: Tensor1, n_embd: int, hc: int) -> Tensor3:
-    """``xn = xn0 * w_norm``：折叠 gamma [hc_dim] 逐元素乘 [n_embd, hc, T]。
-
-    hc_dim 的第 k 个分量对应 (c = k // n_embd, e = k % n_embd)，即第 c 流的第 e
-    个嵌入通道。返回 [n_embd, hc, T]。
-    """
-    hc_dim = n_embd * hc
-    if len(w_norm) != hc_dim:
-        raise ValueError(
-            f"hc_mix: w_norm 长度 {len(w_norm)} != hc_dim={hc_dim}（n_embd*hc）"
-        )
-    nt = len(xn0[0][0])
-    out: Tensor3 = [[[0.0] * nt for _ in range(hc)] for _ in range(n_embd)]
-    for c in range(hc):
-        for t in range(nt):
-            for e in range(n_embd):
-                out[e][c][t] = xn0[e][c][t] * w_norm[c * n_embd + e]
-    return out
-
-
 def _flatten_xn(xn: Tensor3, n_embd: int, hc: int, nt: int) -> Tensor2:
     """[n_embd, hc, T] -> [hc_dim, T]（行 = c*n_embd+e，列 = token），供 mul_mat 用。"""
     flat: Tensor2 = [[0.0] * nt for _ in range(n_embd * hc)]
@@ -177,6 +162,16 @@ def _flatten_xn(xn: Tensor3, n_embd: int, hc: int, nt: int) -> Tensor2:
             for e in range(n_embd):
                 flat[c * n_embd + e][t] = xn[e][c][t]
     return flat
+
+
+def _unflatten_xn(flat: Tensor2, n_embd: int, hc: int, nt: int) -> Tensor3:
+    """[hc_dim, T] -> [n_embd, hc, T]（行 = c*n_embd+e）。"""
+    out: Tensor3 = [[[0.0] * nt for _ in range(hc)] for _ in range(n_embd)]
+    for c in range(hc):
+        for t in range(nt):
+            for e in range(n_embd):
+                out[e][c][t] = flat[c * n_embd + e][t]
+    return out
 
 
 def hc_mix(
@@ -197,7 +192,7 @@ def hc_mix(
         w_up     — 低秩上投影 [r, hc_dim]。对应 hc_*_up.weight。
         w_inject — scatter 权重 [hc_dim, hc]。对应 hc_*_down_inject.weight
                    （GGUF 转换器对源码 hc_attn_inject / hc_ffn_inject 的改名）。
-        eps      — RMSNorm 的 eps（f_norm_rms_epsilon）。
+        eps      — RMSNorm 的 eps（f_norm_rms_epsilon），透传给 rmsnorm.rms_norm。
         hc       — 流数（dsv4_hc_mult），须 > 1（源码 qwen4exp.cpp:49 强制 >1）。
 
     返回：
@@ -205,30 +200,46 @@ def hc_mix(
         mixed  — 混合后的单流 [n_embd, T]（沿 hc 求过均值）。
         inject — scatter 注入权重 [hc, T]（供后续 hc_combine 用）。
 
-    失败方式（非法形状抛 ValueError，带位置）：
-        - ``x`` 的流数 / 序列长度不一致；
-        - ``w_norm`` 长度 != hc_dim；
-        - ``w_down`` / ``w_up`` / ``w_inject`` 的低秩维或 hc_dim 与输入不符；
-        - ``hc <= 1``（源码要求 >1，无混合意义）。
+    失败方式：
+        - 形状类错误抛 ``ValueError``（带位置）：``x`` 流数 / 序列长度不一致、
+          ``w_norm`` 长度 != hc_dim、``w_down`` / ``w_up`` / ``w_inject`` 的低秩维
+          或 hc_dim 与输入不符、``hc <= 1``、``eps <= 0``（透传自 rmsnorm.rms_norm）。
+        - 非数值元素在算术处自然抛 ``TypeError``（与 softmax、l2norm 一致）。
 
     副作用：无（纯计算，不读写文件、不联网）。
     """
     if hc <= 1:
         raise ValueError(f"hc_mix: hc={hc} 非法——源码要求流数 >1（qwen4exp.cpp:49）")
+    if not isinstance(eps, (int, float)) or isinstance(eps, bool):
+        raise ValueError(f"hc_mix: eps 必须是数值，收到 {type(eps).__name__}")
     n_embd, nt = _check_x(x, hc)
     hc_dim = n_embd * hc
 
-    # 门控归一（:281-283）：rms_norm 后逐元素乘折叠 gamma
-    xn0 = rms_norm(x, eps)
-    xn = _apply_w_norm(xn0, w_norm, n_embd, hc)          # [n_embd, hc, T]
-    xn_flat = _flatten_xn(xn, n_embd, hc, nt)            # [hc_dim, T]
+    # 门控归一（:281-283）：逐 (流,token) 沿 n_embd 调 rms_norm，再乘 gamma 段
+    xn: Tensor3 = [[[0.0] * nt for _ in range(hc)] for _ in range(n_embd)]
+    for c in range(hc):
+        gamma_c = w_norm[c * n_embd:(c + 1) * n_embd] if len(w_norm) == hc_dim else None
+        if gamma_c is None:
+            raise ValueError(
+                f"hc_mix: w_norm 长度 {len(w_norm)} != hc_dim={hc_dim}（n_embd*hc）"
+            )
+        for t in range(nt):
+            vec = [x[e][c][t] for e in range(n_embd)]
+            normed = _rms_norm(vec, eps=eps, weight=gamma_c)
+            for e in range(n_embd):
+                xn[e][c][t] = normed[e]
 
     # 低秩混合器（:285-288）：down -> silu(1/hc) -> up
+    xn_flat = _flatten_xn(xn, n_embd, hc, nt)            # [hc_dim, T]
     lo = mul_mat(w_down, xn_flat)                        # [r, T]
     lo = scale(lo, 1.0 / hc)
-    lo = [[_silu(v) for v in row] for row in lo]         # silu(lo/hc)
+    # silu 逐元素（复用 activation.silu，按 flat 喂入再reshape 回 [r, T]）
+    r_dim = len(lo)
+    lo_flat = [v for row in lo for v in row]
+    lo_silu = _silu_vec(lo_flat)                         # silu(lo/hc)
+    lo = [lo_silu[i * nt:(i + 1) * nt] for i in range(r_dim)]
     gate = mul_mat(w_up, lo)                             # [hc_dim, T]
-    gate3 = _unflatten(gate, n_embd, hc, nt)             # [n_embd, hc, T]
+    gate3 = _unflatten_xn(gate, n_embd, hc, nt)          # [n_embd, hc, T]
 
     # 混合器：门控 + 沿 hc 均值（:298-311）
     mixed: Tensor2 = [[0.0] * nt for _ in range(n_embd)]
@@ -257,16 +268,6 @@ def hc_mix(
     return mixed, inject
 
 
-def _unflatten(flat: Tensor2, n_embd: int, hc: int, nt: int) -> Tensor3:
-    """[hc_dim, T] -> [n_embd, hc, T]（行 = c*n_embd+e）。"""
-    out: Tensor3 = [[[0.0] * nt for _ in range(hc)] for _ in range(n_embd)]
-    for c in range(hc):
-        for t in range(nt):
-            for e in range(n_embd):
-                out[e][c][t] = flat[c * n_embd + e][t]
-    return out
-
-
 def hc_combine(
     residual: Tensor3,
     block_out: Tensor2,
@@ -284,7 +285,7 @@ def hc_combine(
     返回：
         cur [n_embd, hc, T]——每流 = residual + block_out * (2*sigmoid(inject/hc))。
 
-    失败方式：形状不符抛 ValueError（带位置）。
+    失败方式：形状不符抛 ``ValueError``（带位置）；非数值元素抛 ``TypeError``。
 
     副作用：无。
     """
@@ -320,10 +321,4 @@ def hc_combine(
     return out
 
 
-__all__ = [
-    "rms_norm",
-    "mul_mat",
-    "scale",
-    "hc_mix",
-    "hc_combine",
-]
+__all__ = ["hc_mix", "hc_combine"]

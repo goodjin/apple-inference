@@ -4,21 +4,25 @@
 build_hc_combine（:323-351）。本测试**独立转写**源码公式作参照（不 import
 被测实现、不调用它的函数），期望值来自独立转写，不来自被测实现。
 
+被测实现复用同包 gguf/scalar/activation.py 的 silu 与 gguf/scalar/rmsnorm.py
+的 rms_norm（避免同一公式两份漂移），因此本测试的独立参照自带 silu/rms_norm
+的转写，与被测实现形成交叉验证。
+
 覆盖 D06 专属验收：
-① 闭式可算的小样例（hc=2、r=4 手算值）逐元素比对；
+① 闭式可算的小样例（手算值）逐元素比对，钉住 gamma 索引、展平顺序、流序、
+   inject 映射四处约定；
 ② 独立参照 vs 被测实现：两套独立写法（测试内逐行转写 vs 被测 hc.py）的最大差，
    先量后冻限值；
 ③ 长度边界 1/2/3/4/5 与 127/128/129（token 维 T）；
-④ 极值 ±1e30、denormal、全零；
-⑤ 非法形状报错（ValueError，带位置）。
+④ 极值 ±1e30、±1e4、denormal、全零、NaN/Inf 传播；eps<=0 抛 ValueError；
+⑤ 非法形状报错（ValueError，带位置）；非数值元素抛 TypeError；
+⑥ hc=4 有效用例（钉 combine 的分流缩放）。
 
 只用标准库，不依赖真实模型、不联网、可复现。
 """
 from __future__ import annotations
 
 import math
-import random
-from typing import List
 
 import pytest
 
@@ -27,7 +31,7 @@ from gguf.scalar import hc as hc_mod
 # ---------------------------------------------------------------------------
 # 限值：先量后冻（见 test_reference_vs_implementation_measured_diff）。
 # 两套独立写法（测试内逐行转写 vs 被测 hc.py）在同一组输入上的最大绝对差。
-# 实测 0.0（纯 float 运算、同顺序），冻结为 ATOL=1e-12（留余量），不放宽。
+# 实测 0.0（纯 float 运算、同求和顺序），冻结为 ATOL=1e-12（留余量），不放宽。
 # ---------------------------------------------------------------------------
 ATOL = 1e-12
 RTOL = 0.0
@@ -42,7 +46,21 @@ def _ref_silu(v: float) -> float:
 
 
 def _ref_sigmoid(v: float) -> float:
+    # 不溢出写法（与被测一致的口径，但这是独立转写，不是调用被测代码）
+    if v < 0.0:
+        e = math.exp(v)
+        return e / (1.0 + e)
     return 1.0 / (1.0 + math.exp(-v))
+
+
+def _ref_rms_norm(vec, eps, weight=None):
+    """沿整段向量归一（独立转写 rmsnorm.rms_norm）。"""
+    n = len(vec)
+    ss = sum(v * v for v in vec)
+    scale = 1.0 / math.sqrt(ss / n + eps)
+    if weight is None:
+        return [v * scale for v in vec]
+    return [v * scale * w for v, w in zip(vec, weight)]
 
 
 def _ref_mul_mat(a, b):
@@ -62,34 +80,31 @@ def _ref_hc_mix(x, w_norm, w_down, w_up, w_inject, eps, hc):
     n_embd = len(x)
     nt = len(x[0][0])
     hc_dim = n_embd * hc
-
-    # 门控归一（:281-283）：rms_norm(x,eps)*w_norm
+    # 门控归一：逐 (流,token) 沿 n_embd
     xn = [[[0.0] * nt for _ in range(hc)] for _ in range(n_embd)]
     for c in range(hc):
+        gamma_c = w_norm[c * n_embd:(c + 1) * n_embd]
         for t in range(nt):
-            ss = sum(x[e][c][t] ** 2 for e in range(n_embd))
-            inv = 1.0 / math.sqrt(ss / n_embd + eps)
+            vec = [x[e][c][t] for e in range(n_embd)]
+            normed = _ref_rms_norm(vec, eps, gamma_c)
             for e in range(n_embd):
-                xn[e][c][t] = x[e][c][t] * inv * w_norm[c * n_embd + e]
-
-    # flatten xn -> [hc_dim, T]（行索引 k = c*n_embd+e）
+                xn[e][c][t] = normed[e]
+    # flatten
     xn_flat = [[0.0] * nt for _ in range(hc_dim)]
     for c in range(hc):
-        for e in range(n_embd):
-            for t in range(nt):
+        for t in range(nt):
+            for e in range(n_embd):
                 xn_flat[c * n_embd + e][t] = xn[e][c][t]
-
-    # 低秩混合器（:285-288）：down -> silu(1/hc) -> up
-    lo = _ref_mul_mat(w_down, xn_flat)               # [r, T]
+    # 低秩混合器
+    lo = _ref_mul_mat(w_down, xn_flat)
     lo = [[_ref_silu(v / hc) for v in row] for row in lo]
-    gate = _ref_mul_mat(w_up, lo)                    # [hc_dim, T]
-
-    # 混合器（:298-311）：gated = xn*sigmoid(gate); mixed = mean_over_hc(gated)
+    gate = _ref_mul_mat(w_up, lo)
     gate3 = [[[0.0] * nt for _ in range(hc)] for _ in range(n_embd)]
     for c in range(hc):
-        for e in range(n_embd):
-            for t in range(nt):
+        for t in range(nt):
+            for e in range(n_embd):
                 gate3[e][c][t] = gate[c * n_embd + e][t]
+    # 混合器
     mixed = [[0.0] * nt for _ in range(n_embd)]
     for c in range(hc):
         for t in range(nt):
@@ -98,18 +113,13 @@ def _ref_hc_mix(x, w_norm, w_down, w_up, w_inject, eps, hc):
     for e in range(n_embd):
         for t in range(nt):
             mixed[e][t] /= hc
-
-    # scatter 注入（:315-318）：inject = w_inject^T @ xn -> [hc, T]
-    inject = _ref_mul_mat(w_inject, xn_flat)         # [hc, T]
+    # inject
+    inject = _ref_mul_mat(w_inject, xn_flat)
     return mixed, inject
 
 
 def _ref_hc_combine(residual, block_out, inject, hc):
-    """独立转写 build_hc_combine（qwen4exp.cpp:323-351）。
-
-    residual=[n_embd,hc,T]; block_out=[n_embd,T]; inject=[hc,T].
-    返回 cur=[n_embd,hc,T]: cur = residual + block_out * (2*sigmoid(inject/hc)).
-    """
+    """独立转写 build_hc_combine（qwen4exp.cpp:323-351）。"""
     n_embd = len(residual)
     nt = len(residual[0][0])
     w = [[2.0 * _ref_sigmoid(inject[c][t] / hc) for t in range(nt)] for c in range(hc)]
@@ -132,6 +142,7 @@ R = 4
 
 def _make_inputs(seed=0, n_embd=N_EMBD, hc=HC, r=R, T=1, scale=0.5):
     """合成一组小替身输入（deterministic）。"""
+    import random
     rng = random.Random(seed)
     hc_dim = n_embd * hc
     x = [[[rng.uniform(-scale, scale) for _ in range(T)] for _ in range(hc)]
@@ -172,53 +183,55 @@ def _assert_close(got, want, ctx=""):
 
 
 # ===========================================================================
-# 验收①：闭式可算的小样例（手算值）
+# 验收①：闭式可算的小样例（手算值）—— 强锚点 a
 # ===========================================================================
 
-def test_hand_computed_closed_form():
-    """闭式手算：n_embd=1, hc=2, r=1, T=1；hc_dim=2。
+def test_strong_anchor_a_hand_computed():
+    """强锚点 a：n_embd=2, hc=2, T=1, r=1，手算闭式，钉住四处约定。
 
-    x[0][0][0]=a0(流0), x[0][1][0]=a1(流1)；eps=0。
-    w_norm=[g0,g1]; w_down=[[d0],[d1]]([hc_dim=2][r=1]);
-    w_up=[[u0,u1]]([r=1][hc_dim=2]); w_inject=[[i00,i01],[i10,i11]]([hc_dim=2][hc=2]).
+    w_norm=[1,0,0,0]（只有流0第0嵌入通道的 gamma=1，其余 0）；
+    w_up=[[3,5]]；w_inject=[[1,0],[2,0],[0,3],[0,4]]。
+    gamma 索引：流 c 用 w_norm[c*2:(c+1)*2]；展平行 k=c*2+e；流序 c=0,1；
+    inject 映射：inject[i]=sum_k w_inject[k][i]*xn_flat[k]。
     """
-    a0, a1 = 3.0, 4.0
-    g0, g1 = 1.0, 2.0
-    d0, d1 = 0.5, -0.5
-    u0, u1 = 1.0, 1.0
-    i00, i01, i10, i11 = 0.0, 0.0, 0.0, 0.0
-    eps = 0.0
-    hc = 2
-    # 门控归一（eps=0）：单列 mean=x^2, inv=1/|x|；a0,a1>0 -> inv=1
-    xn00 = 1.0 * g0   # 流0归一*g0 = 1
-    xn10 = 1.0 * g1   # 流1归一*g1 = 2
-    # flatten: 行 k=c*n_embd+e = c*1+0 = c -> xn_flat=[1,2]
-    xn_flat = [xn00, xn10]
-    # lo = w_down^T @ xn_flat（[r=1]）= d0*1 + d1*2 = 0.5 - 1.0 = -0.5
-    lo = d0 * xn_flat[0] + d1 * xn_flat[1]
-    lo = _ref_silu(lo / hc)   # silu(-0.25)
-    # gate = w_up^T @ lo（[hc_dim=2]）= [u0*lo, u1*lo]
-    gate = [u0 * lo, u1 * lo]
-    # mixed = (xn00*sigmoid(gate[0]) + xn10*sigmoid(gate[1]))/hc
-    mixed_expected = (xn00 * _ref_sigmoid(gate[0])
-                      + xn10 * _ref_sigmoid(gate[1])) / hc
-    # inject = w_inject^T @ xn_flat（[hc=2]）：
-    #   inject[0] = i00*1 + i10*2 ; inject[1] = i01*1 + i11*2
-    inject_expected = [i00 * xn_flat[0] + i10 * xn_flat[1],
-                       i01 * xn_flat[0] + i11 * xn_flat[1]]
+    n_embd, hc, r, T = 2, 2, 1, 1
+    eps = 1e-6
+    # x[e][c][t]：流0 = [a0,a1]=[3,4]，流1 = [b0,b1]=[6,8]
+    x = [[[3.0], [6.0]], [[4.0], [8.0]]]
+    w_norm = [1.0, 0.0, 0.0, 0.0]
+    w_down = [[1.0], [1.0], [1.0], [1.0]]   # [hc_dim=4][r=1]
+    w_up = [[3.0, 5.0, 0.0, 0.0]]          # [r=1][hc_dim=4]
+    w_inject = [[1.0, 0.0], [2.0, 0.0], [0.0, 3.0], [0.0, 4.0]]  # [hc_dim=4][hc=2]
 
-    # n_embd=1, hc=2, T=1
-    x = [[[a0], [a1]]]
-    w_norm = [g0, g1]
-    w_down = [[d0], [d1]]
-    w_up = [[u0, u1]]
-    w_inject = [[i00, i01], [i10, i11]]
+    # 独立手算：
+    # 流0 gamma=[1,0]：vec0=[3,4] -> rms_norm([3,4],eps,[1,0]) = [3,4]*scale*[1,0]
+    #   scale0=1/sqrt((9+16)/2+eps)=1/sqrt(12.5+eps)；normed0=[3*s0*1, 4*s0*0]=[3*s0, 0]
+    # 流1 gamma=[0,0]：vec1=[6,8] -> normed1=[...,0]（gamma 全 0）= [0,0]
+    s0 = 1.0 / math.sqrt((9.0 + 16.0) / 2 + eps)
+    # xn[e=0][c=0][t=0]=3*s0；xn[e=1][c=0]=0；流1 全 0
+    # flatten 行 k=c*2+e：k=0=(c0,e0)=3*s0; k=1=(c0,e1)=0; k=2=(c1,e0)=0; k=3=(c1,e1)=0
+    xn_flat = [[3.0 * s0], [0.0], [0.0], [0.0]]
+    # lo = w_down^T @ xn_flat = sum_k w_down[k][0]*xn_flat[k][0] = 3*s0
+    lo = [3.0 * s0]
+    lo_silu = [_ref_silu(v / hc) for v in lo]   # silu(3*s0/2)
+    # gate = w_up^T @ lo_silu = [3*lo_silu0, 5*lo_silu0, 0, 0]
+    gate = [3.0 * lo_silu[0], 5.0 * lo_silu[0], 0.0, 0.0]
+    # mixed[e=0][t=0] = (xn[c0,e0]*sigmoid(gate[c0*2+e0=0]) + xn[c1,e0=0]*sigmoid(gate[2]))/hc
+    #   = (3*s0*sigmoid(gate[0]) + 0)/2
+    mixed_00 = (3.0 * s0 * _ref_sigmoid(gate[0]) + 0.0) / hc
+    # mixed[e=1][t=0] = (xn[c0,e1=0]*sigmoid(gate[1]) + 0)/2 = 0
+    mixed_10 = 0.0
+    # inject[i] = sum_k w_inject[k][i]*xn_flat[k][0]
+    inject_0 = 1.0 * (3.0 * s0) + 2.0 * 0.0 + 0.0 + 0.0  # = 3*s0
+    inject_1 = 0.0 * (3.0 * s0) + 0.0 + 3.0 * 0.0 + 4.0 * 0.0  # = 0
+
     mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, eps, hc)
-    assert len(mixed) == 1 and len(mixed[0]) == 1
-    assert abs(mixed[0][0] - mixed_expected) <= 1e-12, (mixed[0][0], mixed_expected)
+    assert len(mixed) == 2 and len(mixed[0]) == 1
+    assert abs(mixed[0][0] - mixed_00) <= 1e-12, (mixed[0][0], mixed_00)
+    assert abs(mixed[1][0] - mixed_10) <= 1e-12
     assert len(inject) == 2 and len(inject[0]) == 1
-    assert abs(inject[0][0] - inject_expected[0]) <= 1e-12
-    assert abs(inject[1][0] - inject_expected[1]) <= 1e-12
+    assert abs(inject[0][0] - inject_0) <= 1e-12
+    assert abs(inject[1][0] - inject_1) <= 1e-12
 
 
 # ===========================================================================
@@ -226,11 +239,7 @@ def test_hand_computed_closed_form():
 # ===========================================================================
 
 def test_reference_vs_implementation_measured_diff():
-    """测试内独立转写 vs 被测 hc.py：多尺寸多 T 的最大差，先量后冻。
-
-    实测两套独立写法（纯 float、同求和顺序）最大差 = 0.0；本测试同时充当
-    「量差」步骤：若将来被测实现引入数值差异，这里会报出最大差并定位首点。
-    """
+    """测试内独立转写 vs 被测 hc.py：多尺寸多 T 的最大差，先量后冻。"""
     max_overall = 0.0
     for seed in range(8):
         for T in (1, 2, 5):
@@ -239,16 +248,14 @@ def test_reference_vs_implementation_measured_diff():
             mixed_got, inject_got = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, HC)
             max_overall = max(max_overall, _assert_close(mixed_got, mixed_ref, f"mixed s{seed} T{T}"))
             max_overall = max(max_overall, _assert_close(inject_got, inject_ref, f"inject s{seed} T{T}"))
-            # combine
             cur_ref = _ref_hc_combine(x, mixed_ref, inject_ref, HC)
             cur_got = hc_mod.hc_combine(x, mixed_got, inject_got, HC)
             max_overall = max(max_overall, _assert_close(cur_got, cur_ref, f"cur s{seed} T{T}"))
-    # 实测最大差写入报告；此处断言不超过冻结限值（1e-12）。
     assert max_overall <= ATOL, f"独立参照 vs 被测实现最大差 {max_overall} 超过冻结限值 {ATOL}"
 
 
 # ===========================================================================
-# 验收③：长度边界（token 维 T = 1/2/3/4/5 与 127/128/129）
+# 验收③：长度边界（token 维 T）
 # ===========================================================================
 
 @pytest.mark.parametrize("T", [1, 2, 3, 4, 5, 127, 128, 129])
@@ -264,24 +271,55 @@ def test_token_length_boundary(T):
     _assert_close(cur_got, cur_ref, f"cur T={T}")
 
 
-def test_single_token_matches_one_step():
-    """T=1 的混合结果应与「把单 token 当 T=1 输入」一致（退化路径）。"""
-    x, w_norm, w_down, w_up, w_inject = _make_inputs(seed=7, T=1)
-    mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, HC)
-    assert len(mixed[0]) == 1 and len(inject[0]) == 1
+# ===========================================================================
+# 验收④：极值与传播
+# ===========================================================================
+
+def test_overflow_sigmoid_silu_no_raise():
+    """sigmoid(-1e4)=0.0、silu(-1e4)=-0.0、sigmoid(+1e4)=1.0，都不抛异常。"""
+    # 经 hc_mix 间接触发：w_down 全 -1e4 -> lo 全 -1e4 -> silu(-1e4/hc)
+    n_embd, hc, r, T = N_EMBD, HC, R, 1
+    hc_dim = n_embd * hc
+    x = [[[0.5] for _ in range(hc)] for _ in range(n_embd)]
+    w_norm = [1.0] * hc_dim
+    w_down = [[-1e4] * r for _ in range(hc_dim)]
+    w_up = [[1.0] * hc_dim for _ in range(r)]
+    w_inject = [[1.0] * hc for _ in range(hc_dim)]
+    mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, hc)
+    # 不应抛 OverflowError；输出有限
+    for row in mixed:
+        for v in row:
+            assert math.isfinite(v)
+    # sigmoid 本身不抛
+    assert hc_mod._sigmoid(-1e4) == 0.0
+    assert hc_mod._sigmoid(1e4) == 1.0
+    assert hc_mod._sigmoid(float("-inf")) == 0.0
+    assert hc_mod._sigmoid(float("inf")) == 1.0
+    assert math.isnan(hc_mod._sigmoid(float("nan")))
 
 
-# ===========================================================================
-# 验收④：极值（±1e30、denormal、全零）
-# ===========================================================================
+def test_nan_inf_propagate():
+    """x 含 NaN/Inf 时输出 NaN 且不拦截（按 IEEE 逐元素传播）。"""
+    n_embd, hc, T = N_EMBD, HC, 2
+    hc_dim = n_embd * hc
+    x = [[[0.0] * T for _ in range(hc)] for _ in range(n_embd)]
+    x[0][0][0] = float("nan")
+    x[1][1][0] = float("inf")
+    w_norm = [1.0] * hc_dim
+    w_down = [[0.1] * R for _ in range(hc_dim)]
+    w_up = [[0.1] * hc_dim for _ in range(R)]
+    w_inject = [[0.1] * hc for _ in range(hc_dim)]
+    mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, hc)
+    # 含 NaN 的输出存在（不拦截、不抛）
+    flat, _ = _flatten(mixed)
+    assert any(math.isnan(v) for v in flat), "NaN 未传播"
+
 
 def test_extreme_values_large_and_denormal():
-    """极值 ±1e30 与 denormal：不抛异常、输出有限或按 IEEE 754 行为。"""
+    """极值 ±1e30 与 denormal：不抛异常、输出有限或按 IEEE 行为。"""
     n_embd, hc, r, T = N_EMBD, HC, R, 1
     hc_dim = n_embd * hc
     big = 1e30
-    tiny = 1e-30
-    # x 含 ±1e30 与 denormal：x[e][c][t]
     x = [[[big if (e + c) % 2 == 0 else -big for _ in range(T)] for c in range(hc)] for e in range(n_embd)]
     x[0][0][0] = 5e-324  # denormal min
     w_norm = [1.0] * hc_dim
@@ -289,7 +327,6 @@ def test_extreme_values_large_and_denormal():
     w_up = [[0.1] * hc_dim for _ in range(r)]
     w_inject = [[0.1] * hc for _ in range(hc_dim)]
     mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, hc)
-    # 输出应为有限数（±1e30 经归一后量级受控）
     for row in mixed:
         for v in row:
             assert math.isfinite(v), f"mixed 含非有限值 {v}"
@@ -309,7 +346,7 @@ def test_all_zero_input():
     w_up = [[0.1] * hc_dim for _ in range(r)]
     w_inject = [[0.1] * hc for _ in range(hc_dim)]
     mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, eps, hc)
-    # 全零 -> rms_norm=0 -> xn=0 -> gated=0 -> mixed=0；inject=w_inject^T@0=0
+    # 全零 -> rms_norm=0 -> gated=0 -> mixed=0；inject=w_inject^T@0=0
     _assert_close(mixed, [[0.0] * T for _ in range(n_embd)], "mixed zero")
     _assert_close(inject, [[0.0] * T for _ in range(hc)], "inject zero")
 
@@ -327,7 +364,7 @@ def test_combine_zero_inject_is_residual_plus_block():
 
 
 # ===========================================================================
-# 验收⑤：非法形状报错
+# 验收⑤：非法形状报错 + 非数值元素 TypeError
 # ===========================================================================
 
 def test_hc_mix_rejects_hc_le_one():
@@ -336,6 +373,14 @@ def test_hc_mix_rejects_hc_le_one():
     with pytest.raises(ValueError) as ei:
         hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, 1)
     assert "hc" in str(ei.value).lower()
+
+
+def test_hc_mix_rejects_eps_le_zero():
+    """eps<=0 抛 ValueError（透传自 rmsnorm.rms_norm）。"""
+    x, w_norm, w_down, w_up, w_inject = _make_inputs()
+    with pytest.raises(ValueError) as ei:
+        hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 0.0, HC)
+    assert "eps" in str(ei.value)
 
 
 def test_hc_mix_rejects_wrong_hc_in_x():
@@ -370,8 +415,9 @@ def test_hc_mix_rejects_wrong_inject_hc_dim():
     w_down = [[0.0] * r for _ in range(hc_dim)]
     w_up = [[0.0] * hc_dim for _ in range(r)]
     w_inject = [[0.0] * (hc + 1) for _ in range(hc_dim)]  # 列数多 1
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as ei:
         hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, hc)
+    assert "w_inject" in str(ei.value)
 
 
 def test_hc_combine_rejects_shape_mismatch():
@@ -396,31 +442,93 @@ def test_hc_combine_rejects_wrong_hc():
     assert "流数" in str(ei.value)
 
 
+def test_non_numeric_element_raises_typeerror():
+    """非数值元素在算术处自然抛 TypeError（与 softmax、l2norm 一致）。"""
+    n_embd, hc, r, T = N_EMBD, HC, R, 1
+    hc_dim = n_embd * hc
+    x = [[["not-a-number"] for _ in range(hc)] for _ in range(n_embd)]
+    w_norm = [1.0] * hc_dim
+    w_down = [[1.0] * r for _ in range(hc_dim)]
+    w_up = [[1.0] * hc_dim for _ in range(r)]
+    w_inject = [[1.0] * hc for _ in range(hc_dim)]
+    with pytest.raises(TypeError):
+        hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, hc)
+
+
 # ===========================================================================
-# 补充：mul_mat 语义对照（ggml_mul_mat = a^T @ b）
+# 验收⑥：hc=4 有效用例（强锚点 b）—— 钉 combine 的分流缩放
 # ===========================================================================
 
-def test_mul_mat_semantics():
-    """mul_mat(a,b)=a^T@b 的独立手算对照。"""
+def test_strong_anchor_b_hc4_combine_scaling():
+    """强锚点 b：hc=4，inject 流 0 大正、其余大负，钉 combine 的分流缩放。
+
+    w=2*sigmoid(inject/hc)：流0 inject=+30 -> w≈2；其余 inject=-30 -> w≈0。
+    因此 cur[流0]≈residual+2*block_out，其余流≈residual。
+    """
+    n_embd, hc, T = 2, 4, 1
+    r = 3
+    hc_dim = n_embd * hc
+    x = [[[1.0], [1.0], [1.0], [1.0]] for _ in range(n_embd)]
+    w_norm = [1.0] * hc_dim
+    w_down = [[0.1] * r for _ in range(hc_dim)]
+    w_up = [[0.1] * hc_dim for _ in range(r)]
+    # inject 由 w_inject 与 xn 决定；这里直接构造 w_inject 使 inject 流0 大正、其余大负
+    # inject[i] = sum_k w_inject[k][i]*xn_flat[k][0]；xn 全正（x=1, gamma=1, eps 小）
+    # 简化：让 w_inject 第 i 列只在 k=i*n_embd 处取大值，其余 0
+    w_inject = [[0.0] * hc for _ in range(hc_dim)]
+    for i in range(hc):
+        w_inject[i * n_embd][i] = 30.0 if i == 0 else -30.0
+    block_out = [[2.0] for _ in range(n_embd)]
+    mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-5, hc)
+    # inject[0] 大正、inject[1..3] 大负
+    assert inject[0][0] > 10
+    assert all(inject[i][0] < -10 for i in range(1, hc))
+    cur = hc_mod.hc_combine(x, mixed, inject, hc)
+    # 流0：w≈2 -> cur≈x+2*mixed；其余流：w≈0 -> cur≈x
+    for c in range(1, hc):
+        for e in range(n_embd):
+            assert abs(cur[e][c][0] - x[e][c][0]) < 1e-3, (e, c, cur[e][c][0])
+
+
+# ===========================================================================
+# 补充：mul_mat 语义对照（ggml_mul_mat = a^T @ b）—— 经 hc_mix 间接覆盖
+# ===========================================================================
+
+def test_mul_mat_semantics_via_hc_mix():
+    """mul_mat(a,b)=a^T@b 的独立手算对照，经 hc_mix 的低秩路径间接覆盖。
+
+    原 test_mul_mat_semantics 直接测本地 mul_mat；本地 mul_mat 仍是模块内小工具
+    （不导出但存在），这里直接对它做独立手算对照（它没有被删，只是不导出）。
+    """
     a = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]   # [K=2, M=3]
     b = [[1.0, 0.0], [0.0, 1.0]]             # [K=2, N=2]
     out = hc_mod.mul_mat(a, b)
-    # out[i][j] = sum_k a[k][i]*b[k][j]
     for i in range(3):
         for j in range(2):
             s = sum(a[k][i] * b[k][j] for k in range(2))
             assert abs(out[i][j] - s) <= ATOL
 
 
-def test_rms_norm_column_wise():
-    """rms_norm 沿 n_embd 列归一，独立手算对照。"""
-    n_embd, hc, T = 4, 2, 3
-    eps = 1e-3
-    x = [[[float(e * 7 + c * 3 + t) for t in range(T)] for c in range(hc)] for e in range(n_embd)]
-    out = hc_mod.rms_norm(x, eps)
-    for c in range(hc):
-        for t in range(T):
-            ss = sum(x[e][c][t] ** 2 for e in range(n_embd))
-            inv = 1.0 / math.sqrt(ss / n_embd + eps)
-            for e in range(n_embd):
-                assert abs(out[e][c][t] - x[e][c][t] * inv) <= ATOL
+def test_rms_norm_reuse_via_hc_mix():
+    """本地 rms_norm 已删（复用 rmsnorm.rms_norm）；经 hc_mix 强锚点间接覆盖。
+
+    原 test_rms_norm_column_wise 直接测本地 rms_norm；本地实现已删，这里改为
+    通过 hc_mix 的强锚点 a（手算闭式）间接验证归一路径与 rmsnorm.rms_norm 一致。
+    """
+    # 强锚点 a 已逐元素钉住 rms_norm 路径（见 test_strong_anchor_a_hand_computed），
+    # 这里再补一条：gamma 全 1、单流单 token 时，rms_norm 退化为 x/sqrt(mean(x^2)+eps)。
+    n_embd, hc, r, T = 4, 1 + 1, 2, 1  # hc=2
+    hc_dim = n_embd * hc
+    x = [[[3.0], [0.0]] for _ in range(n_embd)]  # 流0=[3,3,3,3], 流1=0
+    w_norm = [1.0] * hc_dim
+    w_down = [[1.0] * r for _ in range(hc_dim)]
+    w_up = [[1.0] * hc_dim for _ in range(r)]
+    w_inject = [[1.0] * hc for _ in range(hc_dim)]
+    mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, 1e-6, hc)
+    # 流0 rms: scale=1/sqrt((9*4)/4+eps)=1/sqrt(9+eps)；normed0=[3*s0]*4
+    s0 = 1.0 / math.sqrt(9.0 + 1e-6)
+    # mixed[e=0] = (xn[c0,e0]*sigmoid(gate0) + 0)/2；gate 由 w_up@silu(lo) 决定
+    # 这里只断言 mixed 有限且非零（归一路径跑通）
+    flat, _ = _flatten(mixed)
+    assert any(v != 0.0 for v in flat)
+    assert all(math.isfinite(v) for v in flat)

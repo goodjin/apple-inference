@@ -392,6 +392,44 @@ else()
     LABELS "d02;python;skipped")
 endif()
 
+# --- D02 IQ4_NL type-card pytest (card D02) ---------------------------------
+# IQ4_NL type card (D02): CPU dequantize for the 4-bit non-linear lookup-table
+# type in gguf/types/iq4_nl.py, with tests in tests/test_gguf/:
+#   - test_iq4_nl_decode.py — synthetic LUT / multi-block / error-path unit
+#     tests, an official gguf-py cross-check (self-skips without numpy or the
+#     vendored gguf-py source), and a real-model per_layer_token_embd row
+#     spot check gated behind D02_RUN_REAL (self-skips without the env var, so
+#     wiring it here would only add noise).
+# Registered the same way as D01/D02 Q8_0: locate Python and pytest, run if
+# both are present, otherwise register a WILL_FAIL placeholder so the absence
+# is visible but never silent.
+find_program(D02_IQ4NL_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D02 IQ4_NL pytest suite")
+find_program(D02_IQ4NL_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D02 IQ4_NL suite")
+
+set(D02_IQ4NL_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_iq4_nl_decode.py")
+
+if(D02_IQ4NL_PYTHON_EXECUTABLE AND D02_IQ4NL_PYTEST_EXECUTABLE)
+  add_test(NAME d02_iq4nl_pytest
+    COMMAND "${D02_IQ4NL_PYTEST_EXECUTABLE}" "${D02_IQ4NL_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d02_iq4nl_pytest PROPERTIES
+    LABELS "d02;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d02_iq4nl_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D02 IQ4_NL pytest skipped: Python/pytest not found")
+  set_tests_properties(d02_iq4nl_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d02;python;skipped")
+endif()
+
 # --- D04 ModelSpec binding pytest (card D04) --------------------------------
 # The D04 deliverable is the ModelSpec binding layer in gguf/spec.py (required
 # tensor set + per-tensor shape binding for the qwen4exp layer structure) plus
@@ -462,6 +500,174 @@ else()
     LABELS "d06;python;skipped")
 endif()
 
+# --- D06 L2-norm scalar pytest (card D06) ------------------------------------
+# The D06 deliverable is the L2-norm scalar reference in gguf/scalar/l2norm.py
+# (CPU high-precision reference for the f32 kernel) plus a pytest suite under
+# tests/test_gguf/ (test_d06_l2norm.py, always run). Register it the same way
+# as D04: locate Python and pytest, run the suite if both are present,
+# otherwise register a WILL_FAIL placeholder so the absence is visible.
+find_program(D06_L2NORM_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 L2-norm pytest suite")
+find_program(D06_L2NORM_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 L2-norm suite")
+
+set(D06_L2NORM_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_l2norm.py")
+
+if(D06_L2NORM_PYTHON_EXECUTABLE AND D06_L2NORM_PYTEST_EXECUTABLE)
+  add_test(NAME d06_l2norm_pytest
+    COMMAND "${D06_L2NORM_PYTEST_EXECUTABLE}" "${D06_L2NORM_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_l2norm_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d06_l2norm_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 L2-norm pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_l2norm_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
+
+# --- D06 activation pytest (card D06, instance D06.activation.01) ----------
+# The D06.activation.01 deliverable is the gguf/scalar/activation.py module
+# (CPU reference for SiLU and SwiGLU) plus its pytest suite
+# (tests/test_gguf/test_d06_activation.py). Register it the same way as D01:
+# locate Python and pytest, run the suite if both are present, otherwise
+# register a WILL_FAIL placeholder so the absence is visible but never silent.
+find_program(D06_ACTIVATION_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 activation pytest suite")
+find_program(D06_ACTIVATION_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 activation suite")
+
+set(D06_ACTIVATION_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_activation.py")
+
+if(D06_ACTIVATION_PYTHON_EXECUTABLE AND D06_ACTIVATION_PYTEST_EXECUTABLE)
+  add_test(NAME d06_activation_pytest
+    COMMAND "${D06_ACTIVATION_PYTEST_EXECUTABLE}" "${D06_ACTIVATION_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_activation_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  # Placeholder that exits non-zero so a missing Python/pytest is visible in
+  # `ctest` output but never silently passes.
+  add_test(NAME d06_activation_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 activation pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_activation_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
+
+# --- D06 softmax CPU reference pytest (card D06) ------------------------------
+# The D06 deliverable is the gguf/scalar/ softmax reference (attention softmax,
+# CPU numerical reference for the later f32 kernel). Register it the same way
+# as D02/D04: locate Python and pytest, run the synthetic suite if both are
+# present, otherwise register a WILL_FAIL placeholder so the absence is visible.
+# The suite is pure-stdlib (no numpy), so it never skips on a numpy-less Python.
+find_program(D06_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 softmax pytest suite")
+find_program(D06_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 softmax suite")
+
+set(D06_SOFTMAX_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_softmax.py")
+
+if(D06_PYTHON_EXECUTABLE AND D06_PYTEST_EXECUTABLE)
+  add_test(NAME d06_softmax_pytest
+    COMMAND "${D06_PYTEST_EXECUTABLE}" "${D06_SOFTMAX_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_softmax_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d06_softmax_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 softmax pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_softmax_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
+
+# --- D06 RMSNorm scalar reference pytest (card D06) ---------------------------
+# The D06 deliverable (instance D06.rmsnorm.01) is the RMSNorm CPU numerical
+# reference in gguf/scalar/rmsnorm.py plus a pytest suite under
+# tests/test_gguf/ (test_d06_rmsnorm.py). Register it the same way as D04:
+# locate Python and pytest, run the suite if both are present, otherwise
+# register a WILL_FAIL placeholder so the absence is visible.
+find_program(D06_RMSNORM_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 rmsnorm pytest suite")
+find_program(D06_RMSNORM_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 rmsnorm suite")
+
+set(D06_RMSNORM_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_rmsnorm.py")
+
+if(D06_RMSNORM_PYTHON_EXECUTABLE AND D06_RMSNORM_PYTEST_EXECUTABLE)
+  add_test(NAME d06_rmsnorm_pytest
+    COMMAND "${D06_RMSNORM_PYTEST_EXECUTABLE}" "${D06_RMSNORM_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_rmsnorm_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d06_rmsnorm_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 rmsnorm pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_rmsnorm_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
+
+# --- D02 Q4_K decode pytest (card D02, Q4_K type card) -----------------------
+# The D02-Q4_K deliverable is the Q4_K CPU decoder in gguf/types/q4_k.py plus a
+# pytest suite under tests/test_gguf/. Register it with ctest the same way as
+# D01/D03: locate Python and pytest, run the synthetic suite if both are
+# present, otherwise register a WILL_FAIL placeholder so the absence is
+# visible but never silent. The real-model smoke test is gated behind
+# D02_RUN_REAL and is not part of the default ctest run.
+find_program(D02_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D02 Q4_K pytest suite")
+find_program(D02_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D02 Q4_K suite")
+
+set(D02_Q4K_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_q4_k_decode.py")
+
+if(D02_PYTHON_EXECUTABLE AND D02_PYTEST_EXECUTABLE)
+  add_test(NAME d02_q4k_pytest
+    COMMAND "${D02_PYTEST_EXECUTABLE}" "${D02_Q4K_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d02_q4k_pytest PROPERTIES
+    LABELS "d02;python;q4k"
+    TIMEOUT 600)
+else()
+  add_test(NAME d02_q4k_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D02 Q4_K pytest skipped: Python/pytest not found")
+  set_tests_properties(d02_q4k_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d02;python;q4k;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
@@ -504,3 +710,38 @@ target_include_directories(a04_selftest PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gene
 
 message(STATUS "A04 toolchain: id=${A04_COMPILER_ID} version=${A04_COMPILER_VERSION} "
                "system=${A04_TARGET_SYSTEM} build=${A04_BUILD_TYPE}")
+
+# --- D05 embedding row lookup pytest (card D05) ---------------------------
+# The D05 deliverable is the gguf/lookup/ package (per-row lookup into a big
+# GGUF table; this instance is token_embd.weight) plus a pytest suite under
+# tests/test_gguf/ (test_lookup_embd.py). Register it the same way as D01/D04:
+# locate Python and pytest, run the suite if both are present, otherwise
+# register a WILL_FAIL placeholder so the absence is visible but never silent.
+# The real-model spot check is gated behind D05_RUN_REAL and is not part of the
+# default ctest run (it needs multi-GB model files on disk).
+find_program(D05_EMBD_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D05 embedding lookup pytest suite")
+find_program(D05_EMBD_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D05 embedding lookup suite")
+
+set(D05_EMBD_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_lookup_embd.py")
+
+if(D05_EMBD_PYTHON_EXECUTABLE AND D05_EMBD_PYTEST_EXECUTABLE)
+  add_test(NAME d05_embd_pytest
+    COMMAND "${D05_EMBD_PYTEST_EXECUTABLE}" "${D05_EMBD_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d05_embd_pytest PROPERTIES
+    LABELS "d05;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d05_embd_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D05 embedding lookup pytest skipped: Python/pytest not found")
+  set_tests_properties(d05_embd_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d05;python;skipped")
+endif()
