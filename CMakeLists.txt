@@ -711,3 +711,38 @@ else()
     WILL_FAIL TRUE
     LABELS "d05;python;skipped")
 endif()
+
+# --- D05 PLE table row lookup pytest (card D05) ----------------------------
+# The D05 PLE deliverable is gguf/lookup/ple.py (per-row lookup into
+# per_layer_token_embd.weight, IQ4_NL) plus a pytest suite under
+# tests/test_gguf/ (test_lookup_ple.py). Registered the same way as the D05
+# embedding block above: locate Python and pytest, run the suite if both are
+# present, otherwise register a WILL_FAIL placeholder so the absence is
+# visible but never silent. The real-model spot check is gated behind
+# D05_RUN_REAL and is not part of the default ctest run.
+find_program(D05_PLE_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D05 PLE lookup pytest suite")
+find_program(D05_PLE_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D05 PLE lookup suite")
+
+set(D05_PLE_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_lookup_ple.py")
+
+if(D05_PLE_PYTHON_EXECUTABLE AND D05_PLE_PYTEST_EXECUTABLE)
+  add_test(NAME d05_ple_pytest
+    COMMAND "${D05_PLE_PYTEST_EXECUTABLE}" "${D05_PLE_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d05_ple_pytest PROPERTIES
+    LABELS "d05;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d05_ple_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D05 PLE lookup pytest skipped: Python/pytest not found")
+  set_tests_properties(d05_ple_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d05;python;skipped")
+endif()
