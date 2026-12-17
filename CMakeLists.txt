@@ -282,6 +282,25 @@ else()
     LABELS "c03;python;splash;skipped")
 endif()
 
+# --- D-suite pytest override (optional) ---------------------------------------
+# Default (variable unset): every D block's find_program(... NAMES pytest)
+# resolves exactly as before — typically /opt/homebrew/bin/pytest on this
+# machine, which has no numpy — so the official gguf-py cross-check tests keep
+# self-skipping and behavior is unchanged. To run those cross-checks with a
+# numpy-capable pytest, point this cache variable at a bin directory that
+# contains pytest at configure time:
+#   cmake -DD_TEST_PYTEST_BIN_DIR=/path/to/venv/bin ...
+# When set, that directory is prepended to CMAKE_PROGRAM_PATH, which
+# find_program searches before the standard PATH environment variable, so each
+# D block below prefers the pytest from there. No per-block find_program line
+# is modified; the C-suite blocks above configure before this point and are
+# unaffected.
+set(D_TEST_PYTEST_BIN_DIR "" CACHE PATH
+  "Optional bin dir holding a numpy-capable pytest; when set, D-suite find_program(pytest) lookups prefer it")
+if(D_TEST_PYTEST_BIN_DIR)
+  list(PREPEND CMAKE_PROGRAM_PATH "${D_TEST_PYTEST_BIN_DIR}")
+endif()
+
 # --- D01 GGUF read-only view pytest (card D01) --------------------------------
 # The D01 deliverable is the gguf/ module (read-only GGUF header / metadata /
 # shard / tensor-directory views) plus a pytest suite under
@@ -503,7 +522,7 @@ else()
     COMMENT "D02 Q4_1 pytest skipped: Python/pytest not found")
   set_tests_properties(d02_q4_1_pytest PROPERTIES
     WILL_FAIL TRUE
-    LABELS "d02;python;q4_1;skipped")
+    LABELS "d02;python;skipped")
 endif()
 
 # --- D04 ModelSpec binding pytest (card D04) --------------------------------
@@ -782,19 +801,19 @@ endif()
 # (test_d06_rope.py). Register it with ctest the same way as D04: locate
 # Python and pytest, run the suite if both are present, otherwise register a
 # WILL_FAIL placeholder so the absence is visible but never silent.
-find_program(D06_PYTHON_EXECUTABLE
+find_program(D06_ROPE_PYTHON_EXECUTABLE
   NAMES python3 python
   DOC "Python interpreter for the D06 RoPE pytest suite")
-find_program(D06_PYTEST_EXECUTABLE
+find_program(D06_ROPE_PYTEST_EXECUTABLE
   NAMES pytest
   DOC "pytest console script for the D06 RoPE suite")
 
 set(D06_ROPE_TEST_FILE
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_rope.py")
 
-if(D06_PYTHON_EXECUTABLE AND D06_PYTEST_EXECUTABLE)
+if(D06_ROPE_PYTHON_EXECUTABLE AND D06_ROPE_PYTEST_EXECUTABLE)
   add_test(NAME d06_rope_pytest
-    COMMAND "${D06_PYTEST_EXECUTABLE}" "${D06_ROPE_TEST_FILE}" -q
+    COMMAND "${D06_ROPE_PYTEST_EXECUTABLE}" "${D06_ROPE_TEST_FILE}" -q
             "--no-header" "-p" "no:cacheprovider"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
   set_tests_properties(d06_rope_pytest PROPERTIES
