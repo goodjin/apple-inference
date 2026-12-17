@@ -37,10 +37,10 @@ kv_full ``attention.layer_norm_rms_epsilon = 9.999999974752427e-07``）。
     - eps    — 加到 mean 上的小正数（> 0）；与源码同位置（mean+eps）。
     - weight — 与 x 等长的「已折叠」权重（w = 1 + delta）；None 表示纯归一。
     失败方式（均抛 ``ValueError``，信息带位置）：
-    - x 不是 list/tuple、或 weight 不是 None/list/tuple 时按非法容器拒绝
-      （信息带参数名与实际类型名）——否则 dict 的键、bytes 的字节、set 的
-      元素会被静默当向量/权重算错；容器检查在「x 为空」之前，x=None 报
-      类型错而不是空向量。
+    - 检查顺序：eps（类型 → >0）→ x 容器 → x 空向量 → weight 容器 → weight
+      长度。x 不是 list/tuple、或 weight 不是 None/list/tuple 时按非法容器
+      拒绝（信息带参数名与实际类型名）——否则 dict 的键、bytes 的字节、
+      set 的元素会被静默当向量/权重算错；x=None 报类型错而不是空向量。
     - x 为空；x 与 weight 长度不符；eps <= 0。
 """
 from __future__ import annotations
