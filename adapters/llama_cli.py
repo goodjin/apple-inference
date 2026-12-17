@@ -45,6 +45,7 @@ outside the given run directory, and the child process is always cleaned up.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -129,6 +130,7 @@ class AdapterDeps:
     open_stream: Optional[Callable[[object], object]] = None  # default: obj.stdout
     clock: Callable[[], float] = time.monotonic
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run
+    open_stdout_bytes: Optional[Callable[[object], object]] = None  # default: obj.stdout
 
 
 @dataclass
@@ -517,6 +519,13 @@ class LlamaCliAdapter:
 
     # -- subprocess lifecycle ------------------------------------------------
     def _start(self, cmd: Sequence[str]) -> subprocess.Popen:
+        # NB: stdout is read in BYTE mode (text=False). The generation stream can
+        # split a multi-byte UTF-8 character across two stdout chunks; a strict
+        # text-mode decoder would raise UnicodeDecodeError on the truncated half.
+        # We decode incrementally in the reader instead (half a char stays in the
+        # decoder buffer until the rest arrives). stderr stays text-mode: it is
+        # only drained for volume and its tail recorded, and mixing modes would
+        # complicate that path for no benefit.
         try:
             return self.deps.popen(
                 list(cmd),
@@ -552,13 +561,42 @@ class LlamaCliAdapter:
         (the pipe closes) and lets the thread exit -- no orphan.
         """
         assert proc.stdout is not None
-        stream = self.deps.open_stream(proc) if self.deps.open_stream else proc.stdout
+        # Prefer a byte stream: we decode incrementally so a multi-byte UTF-8
+        # character split across two stdout chunks is reassembled instead of
+        # raising UnicodeDecodeError (the C05 defect). Falls back to the legacy
+        # text stream when a test injects ``open_stream`` or no byte reader.
+        byte_stream = (
+            self.deps.open_stdout_bytes(proc)
+            if self.deps.open_stdout_bytes else proc.stdout
+        )
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
         collected: List[Tuple[str, float]] = []
         reader_error: List[BaseException] = []
 
         def _reader() -> None:
             try:
-                for line in stream:  # type: ignore[union-attr]
+                if byte_stream is None:
+                    return
+                # Binary buffer: ``readline`` returns bytes (split-safe, since we
+                # decode AFTER the newline is found); text streams yield str.
+                readline = byte_stream.readline  # type: ignore[union-attr]
+                while True:
+                    raw = readline()
+                    if not raw:
+                        # Flush any partial char left buffered; a clean EOF has
+                        # none, but a truncated final chunk surfaces here.
+                        tail = decoder.decode(b"", final=True)
+                        if tail:
+                            tok = parse_generation_line(tail)
+                            if tok is not None:
+                                collected.append((tok, self.deps.clock()))
+                        break
+                    if isinstance(raw, (bytes, bytearray)):
+                        line = decoder.decode(bytes(raw))
+                    else:
+                        line = raw
+                    if not line:
+                        continue
                     tok = parse_generation_line(line)
                     if tok is not None:
                         collected.append((tok, self.deps.clock()))

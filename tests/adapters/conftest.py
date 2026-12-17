@@ -62,6 +62,27 @@ if "--list-devices" in args:
 # path is covered by the which->None test, and a 127-with-stdout would be
 # reclassified as a non-zero exit by the adapter. Startup failure is about the
 # process never launching, which the fake (a working script) cannot represent.
+if "splitchar" in name:
+    # C05 defect regression: emit a multi-byte UTF-8 char whose bytes straddle a
+    # stdout CHUNK boundary. We flush after the first 2 of a 4-byte emoji so the
+    # reader receives a half-character, then the remaining bytes. A strict
+    # text-mode decoder would raise UnicodeDecodeError here -> false failure;
+    # the incremental decoder must reassemble it into the whole glyph.
+    import sys as _sys
+    emoji = "😀"  # U+1F600, 4 UTF-8 bytes: f0 9f 98 80
+    b = emoji.encode("utf-8")
+    _sys.stdout.buffer.write(b"prefix-")
+    _sys.stdout.buffer.flush()
+    _sys.stdout.buffer.write(b[:2])  # first half of the emoji, flushed alone
+    _sys.stdout.flush()
+    import time as _time
+    _time.sleep(0.2)
+    _sys.stdout.buffer.write(b[2:])  # second half completes the char
+    _sys.stdout.buffer.write(b"-suffix\n")
+    _sys.stdout.buffer.flush()
+    _sys.stdout.write("[ Prompt: 14.8 t/s | Generation: 11.6 t/s ]\n")
+    _sys.stdout.flush()
+    _sys.exit(0)
 if "bigstderr" in name:
     # N1 regression: emit a stderr volume far larger than the ~64KB pipe
     # buffer, WHILE slowly trickling stdout. Without a dedicated stderr-drain
@@ -170,6 +191,7 @@ def deps_factory(fake_cli, tmp_path):
         return AdapterDeps(
             which=_Which({cli_name: str(resolved)}),
             open_stream=None,  # default: read from proc.stdout
+            open_stdout_bytes=None,  # default: read from proc.stdout (bytes)
         ), cli_name, str(model_path)
 
     return _make

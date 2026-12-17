@@ -533,3 +533,26 @@ class TestVersionDeviceUnavailable:
         assert "--device" not in captured["cmd"], (
             f"UNAVAILABLE leaked into argv: {captured['cmd']}")
 
+
+# ---------------------------------------------------------------------------
+# 11. C05 defect: multi-byte UTF-8 char split across stdout chunks.
+# ---------------------------------------------------------------------------
+class TestSplitMultibyteChar:
+    """C05: a multi-byte UTF-8 character split across two stdout chunks must be
+    reassembled, not raise UnicodeDecodeError (which the C05 baseline showed
+    fails the 3 longest samples 3/3 cold runs)."""
+
+    def test_split_across_chunk_boundary(self, deps_factory):
+        # The splitchar fake emits a 4-byte emoji with its first 2 bytes flushed
+        # alone (a half character), then the remaining 2 bytes. A strict text
+        # decoder would raise; the incremental decoder must yield the whole glyph.
+        deps, cli_name, model_path = deps_factory("splitchar")
+        adapter = LlamaCliAdapter(cli=cli_name, model=model_path, deps=deps,
+                                  list_devices=False)
+        res = adapter.generate("hi", n_predict=4, timeout_s=30)
+        assert res.returncode == 0
+        # The reassembled emoji must appear intact in the reconstructed text.
+        assert "😀" in res.text, f"emoji not reassembled: {res.text!r}"
+        assert "prefix" in res.text and "suffix" in res.text
+
+
