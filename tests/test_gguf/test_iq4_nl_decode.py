@@ -5,13 +5,14 @@ numpy 与官方 gguf-py（本机 llama.cpp 源码树自带，只读导入、不�
 缺任一即 pytest.skip 并写明原因；真模型抽查由 D02_RUN_REAL 门控（缺文件跳过）。
 
 覆盖 D02 IQ4_NL 专属验收：
-① LUT 在测试里按源码独立抄录（ggml-common.h:1120-1123），16 个下标分别在
+① LUT 在测试里按源码独立抄录（ggml-common.h:1120-1122），16 个下标分别在
    低 nibble 与高 nibble 位置逐一命中；d 取 1.0、-1.0、0、fp16 最大值 65504、
    fp16 次正规数，期望值独立手算逐元素比对；
 ② 多块行：首块、末块、中间块逐值对照；
 ③ 错误口径：块长不符、data 长度非整块（字节不足）、n 越界（含负 n），
    错误信息带首个出问题的位置；n 非 32 整数倍与 Q8_0 同口径（末块只产出
-   实际存在的元素，块字节必须齐全）；
+   实际存在的元素，块字节必须齐全）；边界 n=1/31/33/127/129 有专项用例，
+   期望由测试内独立手算生成，不调用被测实现；
 ④ 与 D01 一致：``gguf.spec._BLOCK_TABLE[20] == (32, 18)``；
 ⑤ 官方对拍：合成若干块与官方 dequantize 逐值比较
    （|实际−参照| ≤ atol + rtol×|参照|，限值为文件顶部常量）；
@@ -39,7 +40,7 @@ from gguf.types import (
     dequantize_row_iq4_nl,
 )
 
-# --- 权威源 LUT（ggml-common.h:1120-1123，kvalues_iq4nl，16 项 int8）---------
+# --- 权威源 LUT（ggml-common.h:1120-1122，kvalues_iq4nl，16 项 int8）---------
 # 测试里独立抄录，不 import 被测模块的表，避免同源错误互相掩盖。
 LUT_IQ4_NL = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
 
@@ -222,6 +223,42 @@ def test_partial_trailing_block_uses_present_elements():
     assert out[:32] == pytest.approx(dequantize_row_iq4_nl(data[:18], 32), abs=TOL)
     for i, (g, w) in enumerate(zip(out[32:], exp_tail)):
         assert abs(g - w) <= TOL, (i, g, w)
+
+
+@pytest.mark.parametrize("n", [1, 31, 33, 127, 129])
+def test_partial_n_boundaries_independent_expectation(n):
+    """n=1/31/33/127/129 边界：期望取自测试内独立手算完整解码的前 n 个元素，
+    不调用被测实现生成期望。
+
+    n=1/31 落在首块内；n=33 跨到第 2 块；n=127 需 4 块（末块产出 31 个元素）；
+    n=129 需 5 块（末块产出 1 个元素）。「末块按整块 18 字节读、只产出落在 n
+    内的元素」在跨块时同样成立：被测输出应等于完整解码序列的前 n 个元素；
+    且末块缺 1 字节即拒绝（需要 need 字节、块序号 blocks-1）。"""
+    # 5 个块：标度逐块不同，nibble 模式逐块可预测，总字节 90 ≥ 任一 n 所需
+    scales = [1.0, -0.5, 2.0, 0.25, -1.0]
+    blocks = []
+    for b, d_raw in enumerate(scales):
+        low = [(b + j) % 16 for j in range(16)]
+        high = [(15 - b - j) % 16 for j in range(16)]
+        blocks.append(_pack_block(_fp16_exact(d_raw), _qs_from_nibbles(low, high)))
+    data = b"".join(blocks)
+    n_blocks_needed = (n + IQ4_NL_BLOCK_ELEMS - 1) // IQ4_NL_BLOCK_ELEMS
+    assert n_blocks_needed * IQ4_NL_BLOCK_SIZE <= len(data) == 90
+
+    out = dequantize_row_iq4_nl(data, n)
+    assert len(out) == n
+    # 独立期望：完整解码（测试内手算，与被测实现零共享）的前 n 个元素——
+    # 「完整块全产出 + 末块只产出落在 n 内的元素」两种口径在此重合
+    full = _hand_decode_row(data)
+    for i, (g, w) in enumerate(zip(out, full[:n])):
+        assert abs(g - w) <= TOL, (n, i, g, w)
+    # 字节口径：末块 18 字节必须齐全，缺 1 字节即拒绝（信息带需要/缺与块序号）
+    need = n_blocks_needed * IQ4_NL_BLOCK_SIZE
+    with pytest.raises(ValueError) as ei:
+        dequantize_row_iq4_nl(data[:need - 1], n)
+    msg = str(ei.value)
+    assert f"需要 {need} 字节" in msg and "缺 1" in msg \
+        and f"块序号 {n_blocks_needed - 1}" in msg
 
 
 def test_zero_elements_returns_empty():

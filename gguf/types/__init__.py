@@ -13,7 +13,7 @@
 - ``q8_0``   — Q8_0（类型码 8）：每块 32 元素 / 34 字节，线性 ``v = qs[i] * d``；
 - ``iq4_nl`` — IQ4_NL（类型码 20）：每块 32 元素 / 18 字节，4-bit 非线性查表
   ``y[j] = d * LUT[qs[j] & 0xf]``、``y[j+16] = d * LUT[qs[j] >> 4]``（LUT 16 项，
-  ggml-common.h:1120-1123）。
+  ggml-common.h:1120-1122）。
 后续类型卡按需增补，互不影响。
 """
 from __future__ import annotations

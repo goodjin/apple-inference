@@ -2,7 +2,8 @@
 
 权威源（本机本地源码树，已逐行核对）：
 ``/Users/good/local-ai/runtime/strata/install/third_party/llama.cpp/ggml/src/ggml-quants.c``
-的 ``dequantize_row_iq4_nl``，第 2725–2741 行::
+的 ``dequantize_row_iq4_nl``，第 2725–2741 行。下方 C 片段为**意译**：仅签名处
+略去 ``GGML_RESTRICT`` 限定符，函数体为原文::
 
     void dequantize_row_iq4_nl(const block_iq4_nl * x, float * y, int64_t k) {
         assert(k % QK4_NL == 0);
@@ -27,7 +28,7 @@ IQ4_NL 块布局（ggml-common.h:447-452；QK4_NL=32，字节数由该处 static
       - 字节 [2:18] —— ``uint8_t qs[16]``，16 个字节，每字节装 2 个 4-bit nibble
 
 反量化（与权威源逐字对应）：非线性查表，LUT ``kvalues_iq4nl`` 16 项
-（ggml-common.h:1120-1123）::
+（ggml-common.h:1120-1122）::
 
     [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
 
@@ -59,7 +60,7 @@ IQ4_NL_BLOCK_ELEMS = 32    # 每块元素数 QK4_NL
 IQ4_NL_BLOCK_SIZE = 18     # 每块字节数 sizeof(block_iq4_nl) = 2(half) + 16(uint8)
 _HALF = struct.Struct("<e")  # 小端 IEEE-754 binary16
 
-# --- 权威源 LUT（ggml-common.h:1120-1123，kvalues_iq4nl，16 项，int8） --------
+# --- 权威源 LUT（ggml-common.h:1120-1122，kvalues_iq4nl，16 项，int8） --------
 _LUT = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
 
 
