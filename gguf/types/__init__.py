@@ -7,10 +7,19 @@
 模块与命名对照权威源 llama.cpp ``ggml/src/ggml-quants.c`` 的
 ``dequantize_row_q8_0`` 等逐字段一致（只读对照，见各模块 docstring）。
 
-当前只实现 D02 类型卡要求的 **Q8_0**；后续类型卡按需增补，互不影响。
+当前实现 D02 类型卡要求的 **Q8_0** 与 **Q4_K**；后续类型卡按需增补，互不影响。
 """
 from __future__ import annotations
 
+from .q4_k import (
+    Q4_K_BLOCK_SIZE,
+    Q4_K_BLOCK_BYTES,
+    dequantize_q4_k_block,
+    dequantize_q4_k,
+    dequantize_q4_k_tensor,
+    q4_k_num_blocks,
+    q4_k_nbytes,
+)
 from .q8_0 import (
     Q8_0_BLOCK_SIZE,
     Q8_0_BLOCK_ELEMS,
@@ -19,6 +28,13 @@ from .q8_0 import (
 )
 
 __all__ = [
+    "Q4_K_BLOCK_SIZE",
+    "Q4_K_BLOCK_BYTES",
+    "dequantize_q4_k_block",
+    "dequantize_q4_k",
+    "dequantize_q4_k_tensor",
+    "q4_k_num_blocks",
+    "q4_k_nbytes",
     "Q8_0_BLOCK_SIZE",
     "Q8_0_BLOCK_ELEMS",
     "Q8_0_TYPE_ID",
