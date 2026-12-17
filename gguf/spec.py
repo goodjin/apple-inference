@@ -313,7 +313,8 @@ _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
         # 真名 hc_attn_down_inject.weight：源码是两张独立张量——
         # hc_attn_down {hc_dim, hc_lr}（qwen4exp.cpp:208）与
         # hc_attn_inject {hc_dim, hc}（qwen4exp.cpp:210）；真 GGUF 里
-        # 二者存成一张（实测），第二维 = low_rank + hc数。名字映射：
+        # 二者存成一张（实测），第二维 = low_rank + hc数。列顺序：前 low_rank 列是
+        # down，后 hc 列是 inject（证据见 gguf/scalar/hc.py 的 hc_mix 文档）。名字映射：
         # llama-arch.cpp:542（hc_attn_down）/544（hc_attn_inject）。
         "hc_attn_down_inject": ("blk.{il}.hc_attn_down_inject.weight",
                                 ("hc_dim", "hc_fused"),
@@ -328,7 +329,8 @@ _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
         # 真名 hc_ffn_down_inject.weight：源码是两张独立张量——
         # hc_ffn_down {hc_dim, hc_lr}（qwen4exp.cpp:212）与
         # hc_ffn_inject {hc_dim, hc}（qwen4exp.cpp:214）；真 GGUF 里
-        # 二者存成一张（实测），第二维 = low_rank + hc数。名字映射：
+        # 二者存成一张（实测），第二维 = low_rank + hc数。列顺序：前 low_rank 列是
+        # down，后 hc 列是 inject（证据见 gguf/scalar/hc.py 的 hc_mix 文档）。名字映射：
         # llama-arch.cpp:546（hc_ffn_down）/548（hc_ffn_inject）。
         "hc_ffn_down_inject": ("blk.{il}.hc_ffn_down_inject.weight",
                                ("hc_dim", "hc_fused"),

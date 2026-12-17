@@ -48,6 +48,17 @@ scatter 注入、combine 仍是 HC 独有，本模块就地实现。
     w   = 2 * sigmoid(inject * (1/hc))     # :332-333，centering on 1
     cur = residual + block_out * w         # block_out=[n_embd, T] 广播到各流
 
+真模型数值核对（2026-12-18，Homebrew llama-debug 1.1.1，Qwen4-35B-A3B-Q4_K_M，第 0 层
+attn 侧，日志 ``/Users/good/local-ai/apps/apple-inference/.worktrees/D06-hc/.runs/hc-colorder/run3.log``）：
+用仓库自带的 ``gguf.types.q8_0.dequantize_row_q8_0`` 解码融合权重，xn 取每流
+RMSNorm(eps=1e-6) 再乘 gamma 段，复算 y = W_fusedᵀ·xn、node_13 = y/hc（hc=4）：token 0
+的 10 个打印值全部对上，整张量 sum(y)/4 = -19597.2 对 dump 的 -19595.1；下游最大绝对
+偏差 node_15 0.012、hc_gate-0 0.077、hc_mixed-0 0.002、ffn 侧 node_157 < 1e-3——本模块
+公式与二进制一致（lo 乘 1/hc 再 silu、inject 不缩放、combine 用 2·sigmoid(inject·1/hc)）。
+融合张量 blk.N.hc_{attn,ffn}_down_inject.weight（dims=[8192,260]）列顺序定案（H1）：前
+low_rank(256) 列是 down、后 hc(4) 列是 inject。残差来源没有复算，推测是二进制侧把 xn
+量化成 Q8_0 再做点积。
+
 ``ggml_mul_mat(a, b)`` 的语义是 ``a^T @ b``（a=[K, M], b=[K, N] -> [M, N]），
 本模块用 ``mul_mat`` 复刻该语义（见 :func:`mul_mat`）。``sigmoid`` 没有可复用的
 同包模块，就地实现为不溢出的写法（``v<0`` 用 ``exp(v)``，``v>=0`` 用
@@ -194,14 +205,14 @@ def hc_mix(
         eps      — RMSNorm 的 eps（f_norm_rms_epsilon），透传给 rmsnorm.rms_norm。
         hc       — 流数（dsv4_hc_mult），须 > 1（源码 qwen4exp.cpp:49 强制 >1）。
 
-        GGUF 张量映射（如实说明，不做任何列顺序假设）：
+        GGUF 张量映射（如实说明）：
         - 本地源码树（llama.cpp qwen4exp.cpp 的 build_hc_mix）用的是两个独立张量
           hc_*_down（[hc_dim, r]）与 hc_*_inject（[hc_dim, hc]）；本模块的 w_down /
           w_inject 参数即对应这两个独立张量。
-        - 真模型里二者融合成一个 hc_*_down_inject 张量（第二维 = low_rank + hc 数），
-          本模块**不**做「前 r 列是 down、后 hc 列是 inject」这类列顺序假设——融合张量
-          里哪几列对应 down、哪几列对应 inject，目前没有定论（由单独一张数值定案卡处理）。
-          本模块只认调用方按正确约定切好的两个独立张量。
+        - 真模型里二者融合成一个 hc_*_down_inject 张量（第二维 = low_rank + hc 数）。
+          列顺序定案（H1）：前 low_rank 列是 down、后 hc 列是 inject（数值核对证据见
+          本模块 docstring 的「真模型数值核对」段）。本模块只认调用方按正确约定
+          切好的两个独立张量。
 
     返回：
         (mixed, inject)
