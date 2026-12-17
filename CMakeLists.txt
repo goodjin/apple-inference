@@ -428,6 +428,40 @@ else()
     LABELS "d04;python;skipped")
 endif()
 
+# --- D06 HC block CPU reference pytest (card D06) ------------------------------
+# The D06 deliverable is the HC 块 CPU 数值参照模块 gguf/scalar/hc.py plus a pytest
+# suite (tests/test_gguf/test_d06_hc.py) that independently transcribes the source
+# formula (build_hc_mix / build_hc_combine in llama.cpp qwen4exp.cpp) as reference.
+# Register it with ctest the same way as D01/D04: locate Python and pytest, run if
+# both are present, otherwise register a WILL_FAIL placeholder so the absence is
+# visible but never silent.
+find_program(D06_HC_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 HC pytest suite")
+find_program(D06_HC_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 HC suite")
+
+set(D06_HC_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_hc.py")
+
+if(D06_HC_PYTHON_EXECUTABLE AND D06_HC_PYTEST_EXECUTABLE)
+  add_test(NAME d06_hc_pytest
+    COMMAND "${D06_HC_PYTEST_EXECUTABLE}" "${D06_HC_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_hc_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d06_hc_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 HC pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_hc_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
