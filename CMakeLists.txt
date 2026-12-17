@@ -428,6 +428,38 @@ else()
     LABELS "d04;python;skipped")
 endif()
 
+# --- D06 MoE routing CPU reference pytest (card D06) -------------------------
+# The D06 deliverable is the MoE routing CPU reference in gguf/scalar/moe_route.py
+# (softmax -> top-k -> renormalize with clamp). Register it the same way as
+# D04: locate Python and pytest, run the suite if both are present, otherwise
+# register a WILL_FAIL placeholder so the absence is visible.
+find_program(D06_MOE_ROUTE_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 MoE routing pytest suite")
+find_program(D06_MOE_ROUTE_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 MoE routing suite")
+
+set(D06_MOE_ROUTE_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_moe_route.py")
+
+if(D06_MOE_ROUTE_PYTHON_EXECUTABLE AND D06_MOE_ROUTE_PYTEST_EXECUTABLE)
+  add_test(NAME d06_moe_route_pytest
+    COMMAND "${D06_MOE_ROUTE_PYTEST_EXECUTABLE}" "${D06_MOE_ROUTE_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_moe_route_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d06_moe_route_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 MoE routing pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_moe_route_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
