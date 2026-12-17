@@ -1,0 +1,49 @@
+"""gguf — 只读 GGUF 头/元数据/张量目录视图（卡 D01）。
+
+本包只解析 GGUF 文件的头部与元数据区，为下游卡片建立**只读视图**：
+不载入张量数据块、不做推理、不做整文件哈希。
+
+边界与失败方式见各模块：
+- ``errors``   — 带定位信息的解析错误类型。
+- ``spec``     — GGUF/GGML 类型表与张量字节估算。
+- ``view``     — 单文件视图 ``GgufView`` 与分片合并 ``build_sharded_view``。
+"""
+from __future__ import annotations
+
+from .errors import (
+    GgufError,
+    GgufFormatError,
+    GgufTruncatedError,
+    GgufDuplicateTensorError,
+    GgufFieldTooLargeError,
+    GgufOffsetOverflowError,
+)
+from .spec import (
+    GGUF_MAGIC,
+    GGUF_VERSION,
+    VALUE_TYPES,
+    GGML_TYPES,
+    tensor_nbytes,
+    type_name,
+)
+from .view import GgufView, TensorEntry, TensorReader, ShardedGgufView, build_sharded_view
+
+__all__ = [
+    "GgufError",
+    "GgufFormatError",
+    "GgufTruncatedError",
+    "GgufDuplicateTensorError",
+    "GgufFieldTooLargeError",
+    "GgufOffsetOverflowError",
+    "GGUF_MAGIC",
+    "GGUF_VERSION",
+    "VALUE_TYPES",
+    "GGML_TYPES",
+    "tensor_nbytes",
+    "type_name",
+    "GgufView",
+    "TensorEntry",
+    "TensorReader",
+    "ShardedGgufView",
+    "build_sharded_view",
+]

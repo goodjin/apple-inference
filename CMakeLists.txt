@@ -282,6 +282,41 @@ else()
     LABELS "c03;python;splash;skipped")
 endif()
 
+# --- D01 GGUF read-only view pytest (card D01) --------------------------------
+# The D01 deliverable is the gguf/ module (read-only GGUF header / metadata /
+# shard / tensor-directory views) plus a pytest suite under
+# tests/test_gguf/. Register it with ctest the same way as C01/C02/C03: locate
+# Python and pytest, run the synthetic suite if both are present, otherwise
+# register a WILL_FAIL placeholder so the absence is visible but never silent.
+# The real-model smoke test is gated behind D01_RUN_REAL and is not part of the
+# default ctest run (it needs multi-GB model files on disk).
+find_program(D01_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D01 gguf pytest suite")
+find_program(D01_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D01 gguf suite")
+
+set(D01_GGUF_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_gguf_view.py")
+
+if(D01_PYTHON_EXECUTABLE AND D01_PYTEST_EXECUTABLE)
+  add_test(NAME d01_gguf_pytest
+    COMMAND "${D01_PYTEST_EXECUTABLE}" "${D01_GGUF_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d01_gguf_pytest PROPERTIES
+    LABELS "d01;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d01_gguf_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D01 gguf pytest skipped: Python/pytest not found")
+  set_tests_properties(d01_gguf_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d01;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
