@@ -271,7 +271,9 @@ class ModelSpec:
 
 
 # 全局（非 blk.*）张量：name -> (期望 dims 模板, 来源行号)。
-# dims 模板用符号占位：n_embd / n_vocab / hc / hc_lr / ple_head_dim / ple_rows。
+# dims 模板用符号占位：n_embd / n_vocab / hc_fused / hc_lr / ple_head_dim / ple_rows。
+# hc_fused 是融合张量（hc_*_down_inject.weight）的第二维 = low_rank + hc数，
+# 不是 hc 数本身——hc 数是模型头 KV qwen4exp.hyper_connection.count。
 # 期望维度按 GGUF dims 顺序（ne[0..n-1]，与 llama.cpp create_tensor 的 shape 一致）。
 _GLOBAL_TENSORS: Dict[str, Tuple[Tuple[str, ...], str]] = {
     # qwen4exp.cpp:158 create_tensor(tn(TOKEN_EMBD,"weight"), {n_embd, n_vocab}, 0)
@@ -283,7 +285,9 @@ _GLOBAL_TENSORS: Dict[str, Tuple[Tuple[str, ...], str]] = {
                       "qwen4exp.cpp:163; llama-arch.cpp output 映射"),
     # qwen4exp.cpp:159 hc_head_norm = create_tensor(tn(HC_HEAD_NORM,"weight"),
     #   {n_embd, hc}, ALLOW_RESHAPE)。真 GGUF 转换器把它折叠为 1D，实测
-    #   [8192]（= hc_dim，本模型 hc=260、n_embd=2048，hc_dim=8192）。
+    #   [8192]（= hc_dim = hc数×n_embd = 4×2048；hc数取自模型头 KV
+    #   qwen4exp.hyper_connection.count。融合张量第二维是 hc_fused=260 =
+    #   low_rank 256 + hc数 4，勿与 hc数混称——旧注释把 260 写成 hc 是叫法错误）。
     #   模板按真文件 1D 形态书写。
     "output_hc_norm.weight": (("hc_dim",),
                               "qwen4exp.cpp:159; llama-arch.cpp:532 output_hc_norm(真名实测折叠 1D)"),
@@ -310,8 +314,8 @@ _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
         # 把 LLM_TENSOR_HC_ATTN_INJECT（"blk.%d.hc_attn_inject",
         # llama-arch.cpp:544）另存为 hc_attn_down_inject.weight。
         "hc_attn_down_inject": ("blk.{il}.hc_attn_down_inject.weight",
-                                ("hc_dim", "hc"),
-                                "qwen4exp.cpp:210 期望{hc_dim,hc}; "
+                                ("hc_dim", "hc_fused"),
+                                "qwen4exp.cpp:210 期望{hc_dim,hc_fused}; "
                                 "真名实测 llama-arch.cpp:542/544"),
         "hc_attn_up": ("blk.{il}.hc_attn_up.weight", ("hc_lr", "hc_dim"),
                        "qwen4exp.cpp:211; llama-arch.cpp:541 hc_attn_up"),
@@ -322,8 +326,8 @@ _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
         # LLM_TENSOR_HC_FFN_INJECT（"blk.%d.hc_ffn_inject",
         # llama-arch.cpp:548）另存为 hc_ffn_down_inject.weight。
         "hc_ffn_down_inject": ("blk.{il}.hc_ffn_down_inject.weight",
-                               ("hc_dim", "hc"),
-                               "qwen4exp.cpp:213 期望{hc_dim,hc}; "
+                               ("hc_dim", "hc_fused"),
+                               "qwen4exp.cpp:213 期望{hc_dim,hc_fused}; "
                                "真名实测 llama-arch.cpp:546/548"),
         "hc_ffn_up": ("blk.{il}.hc_ffn_up.weight", ("hc_lr", "hc_dim"),
                       "qwen4exp.cpp:214; llama-arch.cpp:547 hc_ffn_up"),
@@ -357,14 +361,14 @@ _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
         "hc_attn_norm": ("blk.{il}.hc_attn_norm.weight", ("hc_dim",),
                          "qwen4exp.cpp:208; llama-arch.cpp:540"),
         "hc_attn_down_inject": ("blk.{il}.hc_attn_down_inject.weight",
-                                ("hc_dim", "hc"),
+                                ("hc_dim", "hc_fused"),
                                 "qwen4exp.cpp:210; llama-arch.cpp:542/544 真名"),
         "hc_attn_up": ("blk.{il}.hc_attn_up.weight", ("hc_lr", "hc_dim"),
                        "qwen4exp.cpp:211; llama-arch.cpp:541"),
         "hc_ffn_norm": ("blk.{il}.hc_ffn_norm.weight", ("hc_dim",),
                         "qwen4exp.cpp:212; llama-arch.cpp:545"),
         "hc_ffn_down_inject": ("blk.{il}.hc_ffn_down_inject.weight",
-                               ("hc_dim", "hc"),
+                               ("hc_dim", "hc_fused"),
                                "qwen4exp.cpp:213; llama-arch.cpp:546/548 真名"),
         "hc_ffn_up": ("blk.{il}.hc_ffn_up.weight", ("hc_lr", "hc_dim"),
                       "qwen4exp.cpp:214; llama-arch.cpp:547"),
@@ -490,13 +494,13 @@ _MTP_LAYER_TENSORS: Dict[str, Tuple[Tuple[str, ...], str, str]] = {
     # HC 模块（同主模型层）
     "blk.{il}.hc_attn_norm.weight": (("hc_dim",),
                                      "llama-arch.cpp:540; qwen4exp.cpp:208", "hc_attn_norm"),
-    "blk.{il}.hc_attn_down_inject.weight": (("hc_dim", "hc"),
+    "blk.{il}.hc_attn_down_inject.weight": (("hc_dim", "hc_fused"),
                                             "llama-arch.cpp:542/544 真名; qwen4exp.cpp:210", "hc_attn_down_inject"),
     "blk.{il}.hc_attn_up.weight": (("hc_lr", "hc_dim"),
                                    "llama-arch.cpp:541; qwen4exp.cpp:211", "hc_attn_up"),
     "blk.{il}.hc_ffn_norm.weight": (("hc_dim",),
                                     "llama-arch.cpp:545; qwen4exp.cpp:212", "hc_ffn_norm"),
-    "blk.{il}.hc_ffn_down_inject.weight": (("hc_dim", "hc"),
+    "blk.{il}.hc_ffn_down_inject.weight": (("hc_dim", "hc_fused"),
                                            "llama-arch.cpp:546/548 真名; qwen4exp.cpp:213", "hc_ffn_down_inject"),
     "blk.{il}.hc_ffn_up.weight": (("hc_lr", "hc_dim"),
                                   "llama-arch.cpp:547; qwen4exp.cpp:214", "hc_ffn_up"),
@@ -526,20 +530,20 @@ _MTP_LAYER_TENSORS: Dict[str, Tuple[Tuple[str, ...], str, str]] = {
 
 
 # 折叠形 1D 张量：llama.cpp 用 TENSOR_ALLOW_RESHAPE 把这些 gamma 在转换器
-# 里折叠成 1D（实测真 GGUF 里 output_hc_norm / ple_norm_* 都是 [n_embd*hc]
-# 单维）。这些张量的形状校验同时接受「多维模板」与「折叠 1D 连乘积」两种形态，
-# 其余张量仍严格按模板维度顺序校验（误转置必报）。
+# 里折叠成 1D（实测真 GGUF 里 output_hc_norm / ple_norm_* 都是 1D，长度
+# = hc_dim = hc数 × n_embd）。这些张量的形状校验同时接受「多维模板」与
+# 「折叠 1D 连乘积」两种形态，其余张量仍严格按模板维度顺序校验（误转置必报）。
 _FOLDED_1D = {
-    "output_hc_norm",     # [n_embd, hc] -> [n_embd*hc]
+    "output_hc_norm",     # 原 2D（qwen4exp.cpp:159）折叠为 1D，长度 = hc_dim
     "output_hc_norm.weight",
-    "ple_norm_key",       # [n_embd, hc] -> [n_embd*hc]
+    "ple_norm_key",       # 同上，折叠 1D 长度 = hc_dim
     "ple_norm_key.weight",
-    "ple_norm_query",     # [n_embd, hc] -> [n_embd*hc]
+    "ple_norm_query",     # 同上，折叠 1D 长度 = hc_dim
     "ple_norm_query.weight",
-    "ple_norm_conv",      # [n_embd, hc] -> [n_embd*hc]
+    "ple_norm_conv",      # 同上，折叠 1D 长度 = hc_dim
     "ple_norm_conv.weight",
     # MTP nextn 的 head norm（llama-arch.cpp:583 -> output_hc_norm 同族），
-    # 真 GGUF 折叠为 1D [n_embd*hc]（实测 [8192]）。
+    # 真 GGUF 折叠为 1D（实测 [8192] = hc_dim）。
     "nextn.hc_head_norm.weight",
 }
 
@@ -590,9 +594,9 @@ _INFER_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("token_embd.weight", ("n_embd", "n_vocab")),
     ("output.weight", ("n_embd", "n_vocab")),
     ("hc_attn_up.weight", ("hc_lr", "hc_dim")),
-    ("hc_attn_down_inject.weight", ("hc_dim", "hc")),
+    ("hc_attn_down_inject.weight", ("hc_dim", "hc_fused")),
     ("hc_ffn_up.weight", ("hc_lr", "hc_dim")),
-    ("hc_ffn_down_inject.weight", ("hc_dim", "hc")),
+    ("hc_ffn_down_inject.weight", ("hc_dim", "hc_fused")),
     ("attn_qkv_gate.weight", ("n_embd", "attn_value_dim")),
     ("attn_q.weight", ("n_embd", "n_embd_q")),
     ("attn_k.weight", ("n_embd", "n_embd_k")),
@@ -627,7 +631,9 @@ _INFER_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("nextn.hc_head_down.weight", ("hc_dim", "hc_lr")),
     ("nextn.hc_head_up.weight", ("hc_lr", "hc_dim")),
     ("nextn.hc_head_norm.weight", ("n_embd",)),
-    ("output_hc_norm.weight", ("n_embd", "hc")),
+    # 仅 2D 形态才参与推断；真文件把 output_hc_norm 折叠成 1D，此规则实际
+    # 不触发（1D 时 len(dims) != 2 直接跳过）。
+    ("output_hc_norm.weight", ("n_embd", "hc_fused")),
     ("output_hc_down.weight", ("hc_dim", "hc_lr")),
     ("output_hc_up.weight", ("hc_lr", "hc_dim")),
     ("per_layer_token_embd.weight", ("ple_head_dim", "ple_rows")),
@@ -639,10 +645,17 @@ def _build_dim_env(tensors: Sequence, kv: Dict[str, object],
     """从张量列表 + KV 构建符号维度环境。
 
     推断顺序：KV 直接给（block_count / expert_count / expert_feed_forward_length
-    / expert_shared_feed_forward_length 等）；其余符号从已知张量 dims 反推
-    （同一符号在多张张量里必须一致，否则 spec 报 SpecError）。
+    / expert_shared_feed_forward_length / hyper_connection.count /
+    hyper_connection.low_rank 等）；其余符号从已知张量 dims 反推（同一符号在
+    多张张量里必须一致，否则 spec 报 SpecError）。
+
+    末尾做 HC 维度交叉校验（``_cross_check_hc_dims``）：hc_dim 必须等于
+    hc数 × n_embd，融合张量第二维（hc_fused）必须等于 low_rank + hc数；
+    KV 缺 hyper_connection 键时按退路从张量反推，退路走不通即报 SpecError。
     """
     env = _DimEnv(label)
+    # 符号 -> 定值来源（KV 键或首个定值张量名）；交叉校验报错指名用。
+    provenance: Dict[str, str] = {}
 
     # 1) 从 KV 直接读（qwen4exp 的 hparams 命名）
     for key in ("qwen4exp.block_count", "block_count"):
@@ -658,6 +671,17 @@ def _build_dim_env(tensors: Sequence, kv: Dict[str, object],
         v = _int_or_none(kv.get(key))
         if v is not None:
             env.set(sym, v)
+    # hyper connection：hc 数与 low_rank（键名实测自真模型第一分片头，
+    # Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf）。low_rank 就是 hc_lr 符号，
+    # KV 优先；KV 缺失时由张量反推或走退路（见 _cross_check_hc_dims）。
+    for sym, key in (
+        ("hc_count", "qwen4exp.hyper_connection.count"),
+        ("hc_lr", "qwen4exp.hyper_connection.low_rank"),
+    ):
+        v = _int_or_none(kv.get(key))
+        if v is not None:
+            env.set(sym, v)
+            provenance[sym] = f"KV {key}={v}"
 
     # 2) 从张量 dims 反推（按 create_tensor 的 shape 顺序 = GGUF dims 顺序）
     #    同名符号可在多张张量里出现，每张都尝试填；已定值则校验一致性。
@@ -676,7 +700,92 @@ def _build_dim_env(tensors: Sequence, kv: Dict[str, object],
                 # 维度校验（SpecShapeError）来精确指出是哪张张量、期望 vs 实际。
                 if env.get(sym) is None:
                     env.set(sym, d)
+                    provenance[sym] = t.name
+
+    # 3) HC 维度交叉校验（hc_dim / 融合张量第二维 vs 模型头参数）。
+    _cross_check_hc_dims(env, label, provenance)
     return env
+
+
+# HC 交叉校验用的模型头 KV 键名（真模型第一分片头实测）：
+#   qwen4exp.hyper_connection.count   = 4   （hc 数）
+#   qwen4exp.hyper_connection.low_rank = 256（hc_lr）
+_HC_COUNT_KV = "qwen4exp.hyper_connection.count"
+_HC_LOW_RANK_KV = "qwen4exp.hyper_connection.low_rank"
+
+
+def _cross_check_hc_dims(env: _DimEnv, label: str,
+                         provenance: Dict[str, str]) -> None:
+    """HC 维度交叉校验（D04 补强）：hc 维度必须与模型头参数一致。
+
+    此前 spec 只检查「所有融合张量第二维互相一致」，并把该维记成符号 hc——
+    它其实是 low_rank + hc数 的融合宽度，不是 hc 数。这里加两条恒等式校验
+    （报错指名具体张量与期望/实际）：
+
+      ① hc_dim == hc数 × n_embd
+         （hc_dim 来源如 hc_attn_norm.weight；n_embd 来源如 token_embd.weight）
+      ② 融合张量 hc_*_down_inject.weight 第二维（hc_fused）== low_rank + hc数
+
+    hc 数与 low_rank 优先从模型头 KV 直读；KV 缺失走退路：
+      - 无 hc 数：要求 hc_dim 能被 n_embd 整除，商即 hc 数；
+      - 无 low_rank：用 hc_*_up.weight 第一维反推的 hc_lr。
+    不校验融合张量的列顺序（哪些列是 down / 哪些是 inject 未定案）。
+    """
+    def _src(sym: str) -> str:
+        return provenance.get(sym, "<来源未知>")
+
+    n_embd = env.get("n_embd")
+    hc_dim = env.get("hc_dim")
+    hc_fused = env.get("hc_fused")
+
+    # hc 数：KV 直读；缺失时退路 hc_dim // n_embd（要求整除）。
+    hc_count = env.get("hc_count")
+    if hc_count is None and (hc_fused is not None or hc_dim is not None):
+        if hc_dim is None or n_embd is None or n_embd <= 0:
+            raise SpecError(
+                f"{label}: HC 交叉校验退路失败：KV 无 {_HC_COUNT_KV!r}，且无法"
+                f"从张量（hc_dim 来源 {_src('hc_dim')!r}、n_embd 来源 "
+                f"{_src('n_embd')!r}）推出 hc 数（期望 hc_dim = hc数 × n_embd）"
+            )
+        if hc_dim % n_embd != 0:
+            raise SpecError(
+                f"{label}: HC 交叉校验退路失败：KV 无 {_HC_COUNT_KV!r}，张量 "
+                f"{_src('hc_dim')!r} 实际 hc_dim={hc_dim} 不能被张量 "
+                f"{_src('n_embd')!r} 的 n_embd={n_embd} 整除，无法推出 hc 数"
+                f"（期望 hc_dim = hc数 × n_embd）"
+            )
+        hc_count = hc_dim // n_embd
+        env.set("hc_count", hc_count)
+
+    # 校验①：hc_dim == hc数 × n_embd。
+    if hc_dim is not None and n_embd is not None and hc_count is not None:
+        expected_dim = hc_count * n_embd
+        if hc_dim != expected_dim:
+            raise SpecError(
+                f"{label}: HC 交叉校验失败（hc_dim ≠ hc数 × n_embd）：张量 "
+                f"{_src('hc_dim')!r} 实际 hc_dim={hc_dim}，按 hc数={hc_count}"
+                f" 与张量 {_src('n_embd')!r} 的 n_embd={n_embd} 期望 "
+                f"hc_dim={expected_dim}"
+            )
+
+    # 校验②：融合张量第二维（hc_fused）== low_rank + hc数。
+    if hc_fused is not None:
+        hc_lr = env.get("hc_lr")
+        if hc_lr is None:
+            raise SpecError(
+                f"{label}: HC 交叉校验失败：无法确定 low_rank——KV 无 "
+                f"{_HC_LOW_RANK_KV!r}，视图里也无 hc_attn_up.weight / "
+                f"hc_ffn_up.weight 可反推 hc_lr；张量 {_src('hc_fused')!r} "
+                f"实际第二维={hc_fused} 无从校验（期望 第二维 = low_rank + hc数）"
+            )
+        expected_fused = hc_lr + hc_count
+        if hc_fused != expected_fused:
+            raise SpecError(
+                f"{label}: HC 交叉校验失败（融合张量第二维 ≠ low_rank + hc数）："
+                f"张量 {_src('hc_fused')!r} 实际第二维={hc_fused}，按 "
+                f"low_rank={hc_lr}（来源 {_src('hc_lr')}）+ hc数={hc_count} "
+                f"期望第二维={expected_fused}"
+            )
 
 
 def _resolve_dims(template: Sequence[str], env: _DimEnv,
