@@ -39,8 +39,8 @@ def _require(paths):
         pytest.skip(f"真模型缺文件，跳过：{missing}")
 
 
-def _spec_summary(spec, label):
-    return {
+def _spec_summary(spec, label, view=None):
+    summary = {
         "label": spec.label,
         "layer_count": spec.layer_count,
         "bound_count": spec.bound_count,
@@ -50,6 +50,53 @@ def _spec_summary(spec, label):
         # 每层槽位数（可核对张量覆盖）
         "layer_slot_counts": {str(ls.layer): len(ls.slots) for ls in spec.layers},
     }
+    if view is None:
+        return summary
+
+    # HC 维度交叉校验结论：hc 数 / low_rank 直接读模型头 KV（第一分片），
+    # hc_fused / hc_dim / n_embd 从绑定张量的 dims 独立读出——期望值由测试
+    # 手算（hc_dim = hc数×n_embd；hc_fused = low_rank + hc数），不走 spec
+    # 内部推导。
+    views = getattr(view, "views", None)
+    kv0 = (views[0].kv if views else getattr(view, "kv", {})) or {}
+
+    def _kv_int(key):
+        v = kv0.get(key)
+        try:
+            return int(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _bound_dim(suffix, dim_index):
+        for name, entry in spec.bindings.items():
+            if name.endswith(suffix):
+                return int(entry.dims[dim_index])
+        return None
+
+    kv_count = _kv_int("qwen4exp.hyper_connection.count")
+    kv_low_rank = _kv_int("qwen4exp.hyper_connection.low_rank")
+    n_embd = _bound_dim("token_embd.weight", 0)
+    hc_dim = _bound_dim("hc_attn_norm.weight", 0)
+    hc_fused = _bound_dim("hc_attn_down_inject.weight", 1)
+    summary["hyper_connection"] = {
+        "kv_keys": ["qwen4exp.hyper_connection.count",
+                    "qwen4exp.hyper_connection.low_rank"],
+        "kv_count": kv_count,
+        "kv_low_rank": kv_low_rank,
+        "hc_fused": hc_fused,
+        "hc_dim": hc_dim,
+        "n_embd": n_embd,
+        "expect_hc_dim": (kv_count * n_embd
+                          if kv_count is not None and n_embd is not None else None),
+        "expect_hc_fused": (kv_low_rank + kv_count
+                            if kv_low_rank is not None and kv_count is not None
+                            else None),
+        "hc_dim_ok": (hc_dim == kv_count * n_embd
+                      if None not in (hc_dim, kv_count, n_embd) else None),
+        "hc_fused_ok": (hc_fused == kv_low_rank + kv_count
+                        if None not in (hc_fused, kv_low_rank, kv_count) else None),
+    }
+    return summary
 
 
 def test_real_main_spec_binding():
@@ -107,8 +154,8 @@ def test_write_spec_binding_report():
         ms = build_model_spec(main, label="main", expect_layer_count=40)
         ps = build_mtp_spec(mtp, label="mtp")
         report = {
-            "main": _spec_summary(ms, "main"),
-            "mtp": _spec_summary(ps, "mtp"),
+            "main": _spec_summary(ms, "main", view=main),
+            "mtp": _spec_summary(ps, "mtp", view=mtp),
             "source": "gguf/ 只读视图 + ModelSpec 绑定，基线 commit a3ff405",
         }
     finally:
@@ -119,3 +166,11 @@ def test_write_spec_binding_report():
     assert out.exists()
     assert report["main"]["bound_count"] == 882
     assert report["mtp"]["bound_count"] == 32
+    # HC 交叉校验结论（真模型实测：KV count=4、low_rank=256；手算期望
+    # hc_dim = 4×2048 = 8192、hc_fused = 256+4 = 260）
+    hc = report["main"]["hyper_connection"]
+    assert hc["kv_count"] == 4 and hc["kv_low_rank"] == 256, hc
+    assert hc["n_embd"] == 2048 and hc["hc_dim"] == 8192, hc
+    assert hc["hc_fused"] == 260, hc
+    assert hc["expect_hc_dim"] == 8192 and hc["expect_hc_fused"] == 260, hc
+    assert hc["hc_dim_ok"] is True and hc["hc_fused_ok"] is True, hc

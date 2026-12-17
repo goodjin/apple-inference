@@ -32,9 +32,10 @@ from .gguf_synth import build_gguf
 # ---------------------------------------------------------------------------
 N_EMBD = 16
 N_VOCAB = 32
-HC = 4            # dsv4_hc_mult
+HC = 4            # hc 数（模型头 KV qwen4exp.hyper_connection.count）
+HC_LR = 2         # low_rank（KV qwen4exp.hyper_connection.low_rank / hc_*_up 第一维）
+HC_FUSED = HC_LR + HC   # 融合张量第二维 = low_rank + hc数（真模型 256+4=260）
 HC_DIM = HC * N_EMBD   # 64
-HC_LR = 2
 N_EXPERT = 8
 N_FF_EXP = 4
 N_FF_SHEXP = 4
@@ -75,10 +76,10 @@ def _ssm_tensors(il):
     p = f"blk.{il}."
     return [
         _t(p + "hc_attn_norm.weight", [HC_DIM]),
-        _t(p + "hc_attn_down_inject.weight", [HC_DIM, HC], "Q8_0"),
+        _t(p + "hc_attn_down_inject.weight", [HC_DIM, HC_FUSED], "Q8_0"),
         _t(p + "hc_attn_up.weight", [HC_LR, HC_DIM], "Q8_0"),
         _t(p + "hc_ffn_norm.weight", [HC_DIM]),
-        _t(p + "hc_ffn_down_inject.weight", [HC_DIM, HC], "BF16"),
+        _t(p + "hc_ffn_down_inject.weight", [HC_DIM, HC_FUSED], "BF16"),
         _t(p + "hc_ffn_up.weight", [HC_LR, HC_DIM], "BF16"),
         _t(p + "attn_qkv_gate.weight", [N_EMBD, VALUE_DIM], "Q8_0"),
         _t(p + "ssm_conv1d.weight", [SSM_D_CONV, CONV_DIM]),
@@ -106,10 +107,10 @@ def _attn_tensors(il):
     p = f"blk.{il}."
     return [
         _t(p + "hc_attn_norm.weight", [HC_DIM]),
-        _t(p + "hc_attn_down_inject.weight", [HC_DIM, HC], "Q8_0"),
+        _t(p + "hc_attn_down_inject.weight", [HC_DIM, HC_FUSED], "Q8_0"),
         _t(p + "hc_attn_up.weight", [HC_LR, HC_DIM], "Q8_0"),
         _t(p + "hc_ffn_norm.weight", [HC_DIM]),
-        _t(p + "hc_ffn_down_inject.weight", [HC_DIM, HC], "BF16"),
+        _t(p + "hc_ffn_down_inject.weight", [HC_DIM, HC_FUSED], "BF16"),
         _t(p + "hc_ffn_up.weight", [HC_LR, HC_DIM], "BF16"),
         _t(p + "attn_q.weight", [N_EMBD, N_EMBD_HEAD_K * N_HEAD], "Q8_0"),
         _t(p + "attn_k.weight", [N_EMBD, N_EMBD_HEAD_K * N_HEAD], "Q8_0"),
@@ -145,6 +146,9 @@ def _kv():
         "qwen4exp.expert_count": N_EXPERT,
         "qwen4exp.expert_feed_forward_length": N_FF_EXP,
         "qwen4exp.expert_shared_feed_forward_length": N_FF_SHEXP,
+        # hc 数与 low_rank（与真模型头同键名，量级缩小到本合成模型）
+        "qwen4exp.hyper_connection.count": HC,
+        "qwen4exp.hyper_connection.low_rank": HC_LR,
     }
 
 
@@ -350,10 +354,10 @@ def _mtp_rows():
         _t(p + "ffn_up_shexp.weight", [N_EMBD, N_FF_SHEXP], "Q8_0"),
         _t(p + "ffn_down_shexp.weight", [N_FF_SHEXP, N_EMBD], "Q8_0"),
         _t(p + "hc_attn_norm.weight", [HC_DIM]),
-        _t(p + "hc_attn_down_inject.weight", [HC_DIM, HC], "Q8_0"),
+        _t(p + "hc_attn_down_inject.weight", [HC_DIM, HC_FUSED], "Q8_0"),
         _t(p + "hc_attn_up.weight", [HC_LR, HC_DIM], "Q8_0"),
         _t(p + "hc_ffn_norm.weight", [HC_DIM]),
-        _t(p + "hc_ffn_down_inject.weight", [HC_DIM, HC], "Q4_0"),
+        _t(p + "hc_ffn_down_inject.weight", [HC_DIM, HC_FUSED], "Q4_0"),
         _t(p + "hc_ffn_up.weight", [HC_LR, HC_DIM], "Q4_0"),
         _t(p + "indexer.q_proj.weight", [N_EMBD, IDX_Q_DIM], "BF16"),
         _t(p + "indexer.k_proj.weight", [N_EMBD, IDX_DIM], "BF16"),
@@ -394,3 +398,136 @@ def test_mtp_missing_nextn_reports():
         build_mtp_spec(view, label="mtp")
     assert ei.value.layer == 40
     assert "nextn.eh_proj.weight" in str(ei.value)
+
+
+# ---------------------------------------------------------------------------
+# HC 维度交叉校验（D04 补强）：hc_dim = hc数×n_embd、融合第二维 = low_rank+hc数
+# 期望值独立手算，不调用被测实现生成。
+# ---------------------------------------------------------------------------
+X_N_EMBD = 64
+X_HC_COUNT = 4
+X_LOW_RANK = 256
+X_HC_DIM = X_HC_COUNT * X_N_EMBD        # 手算 4×64 = 256
+X_HC_FUSED = X_LOW_RANK + X_HC_COUNT    # 手算 256+4 = 260
+
+
+def _x_hc_rows(hc_dim=X_HC_DIM, hc_fused=X_HC_FUSED, hc_lr=X_LOW_RANK):
+    """单 SSM 层 + 全局张量的小模型，HC 三个参数可注入错值。
+
+    与真模型同语义：hc_*_norm 长度 = hc_dim；hc_*_down_inject 第二维 =
+    hc_fused（= low_rank + hc数）；hc_*_up 第一维 = low_rank。
+    """
+    p = "blk.0."
+    rows = [
+        _t("token_embd.weight", [X_N_EMBD, 32], "F32"),
+        _t("output.weight", [X_N_EMBD, 32], "F32"),
+        _t("output_hc_norm.weight", [hc_dim], "F32"),
+        _t("output_hc_down.weight", [hc_dim, hc_lr], "BF16"),
+        _t("output_hc_up.weight", [hc_lr, hc_dim], "BF16"),
+        _t(p + "hc_attn_norm.weight", [hc_dim]),
+        _t(p + "hc_attn_down_inject.weight", [hc_dim, hc_fused], "Q8_0"),
+        _t(p + "hc_attn_up.weight", [hc_lr, hc_dim], "Q8_0"),
+        _t(p + "hc_ffn_norm.weight", [hc_dim]),
+        _t(p + "hc_ffn_down_inject.weight", [hc_dim, hc_fused], "BF16"),
+        _t(p + "hc_ffn_up.weight", [hc_lr, hc_dim], "BF16"),
+        _t(p + "attn_qkv_gate.weight", [X_N_EMBD, VALUE_DIM], "Q8_0"),
+        _t(p + "ssm_conv1d.weight", [SSM_D_CONV, CONV_DIM]),
+        _t(p + "ssm_dt.bias", [SSM_DT_RANK]),
+        _t(p + "ssm_a", [SSM_DT_RANK]),
+        _t(p + "ssm_beta_alpha.weight", [X_N_EMBD, SSM_N_GROUP], "BF16"),
+        _t(p + "ssm_norm.weight", [SSM_D_STATE]),
+        _t(p + "ssm_out.weight", [VALUE_DIM, X_N_EMBD], "Q8_0"),
+        _t(p + "ffn_gate_inp.weight", [X_N_EMBD, N_EXPERT]),
+        _t(p + "ffn_gate_inp_shexp.weight", [X_N_EMBD]),
+        _t(p + "ffn_gate_exps.weight", [X_N_EMBD, N_FF_EXP, N_EXPERT], "Q4_K"),
+        _t(p + "ffn_up_exps.weight", [X_N_EMBD, N_FF_EXP, N_EXPERT], "Q4_K"),
+        _t(p + "ffn_down_exps.weight", [N_FF_EXP, X_N_EMBD, N_EXPERT], "Q4_K"),
+        _t(p + "ffn_gate_shexp.weight", [X_N_EMBD, N_FF_SHEXP], "Q8_0"),
+        _t(p + "ffn_up_shexp.weight", [X_N_EMBD, N_FF_SHEXP], "Q8_0"),
+        _t(p + "ffn_down_shexp.weight", [N_FF_SHEXP, X_N_EMBD], "Q8_0"),
+    ]
+    return rows
+
+
+def _x_kv(count=X_HC_COUNT, low_rank=X_LOW_RANK):
+    """合成 KV：hyper_connection 两键可按需去掉（None=从 _kv 基础上删掉）。"""
+    kv = _kv()
+    if count is None:
+        kv.pop("qwen4exp.hyper_connection.count", None)
+    else:
+        kv["qwen4exp.hyper_connection.count"] = count
+    if low_rank is None:
+        kv.pop("qwen4exp.hyper_connection.low_rank", None)
+    else:
+        kv["qwen4exp.hyper_connection.low_rank"] = low_rank
+    return kv
+
+
+def test_hc_cross_check_synthetic_ok():
+    """hc数4 / low_rank256 / n_embd64：hc_dim=256、融合第二维=260，绑定通过。"""
+    view = _FakeView(_x_hc_rows(), _x_kv())
+    spec = build_model_spec(view, label="hc-ok")
+    assert spec.bound_count == len(_x_hc_rows())
+    assert spec.unbound == []
+    # 独立手算的期望值：hc_dim = 4×64 = 256；融合第二维 = 256+4 = 260
+    assert spec.bindings["blk.0.hc_attn_norm.weight"].dims == [256]
+    assert spec.bindings["blk.0.hc_attn_down_inject.weight"].dims == [256, 260]
+    assert spec.bindings["output_hc_norm.weight"].dims == [256]
+    env = _build_dim_env(list(view.tensors), dict(view.kv), "hc-ok")
+    assert env.get("hc_count") == X_HC_COUNT
+    assert env.get("hc_lr") == X_LOW_RANK
+    assert env.get("hc_fused") == X_HC_FUSED
+
+
+@pytest.mark.parametrize("bad_fused", [261, 256])
+def test_hc_cross_check_fused_mismatch_reports_tensor(bad_fused):
+    """融合第二维错值（261 / 256）→ SpecError，指名张量与期望/实际。"""
+    view = _FakeView(_x_hc_rows(hc_fused=bad_fused), _x_kv())
+    with pytest.raises(SpecError) as ei:
+        build_model_spec(view, label="hc-fused")
+    msg = str(ei.value)
+    assert "hc_attn_down_inject.weight" in msg
+    assert f"实际第二维={bad_fused}" in msg
+    assert "期望第二维=260" in msg
+    assert "low_rank=256" in msg and "hc数=4" in msg
+
+
+def test_hc_cross_check_hc_dim_mismatch_reports_tensor():
+    """hc_dim 改成非 hc数×n_embd（300 ≠ 4×64=256）→ SpecError，指名张量。"""
+    view = _FakeView(_x_hc_rows(hc_dim=300), _x_kv())
+    with pytest.raises(SpecError) as ei:
+        build_model_spec(view, label="hc-dim")
+    msg = str(ei.value)
+    assert "hc_dim=300" in msg
+    assert "期望 hc_dim=256" in msg
+    assert ".weight" in msg  # 报错指名了提供 hc_dim / n_embd 的具体张量
+
+
+def test_hc_fallback_no_kv_count_derives_from_hc_dim():
+    """KV 缺 hc 数：退路 hc_dim // n_embd = 256//64 = 4，绑定通过。"""
+    view = _FakeView(_x_hc_rows(), _x_kv(count=None))
+    env = _build_dim_env(list(view.tensors), dict(view.kv), "fallback-count")
+    assert env.get("hc_count") == 4  # 手算 256 // 64
+    spec = build_model_spec(view, label="fallback-count")
+    assert spec.bindings["blk.0.hc_attn_down_inject.weight"].dims == [256, 260]
+
+
+def test_hc_fallback_no_kv_low_rank_uses_up_first_dim():
+    """KV 缺 low_rank：退路用 hc_*_up.weight 第一维（256）反推，绑定通过。"""
+    view = _FakeView(_x_hc_rows(), _x_kv(low_rank=None))
+    env = _build_dim_env(list(view.tensors), dict(view.kv), "fallback-lr")
+    assert env.get("hc_lr") == 256
+    spec = build_model_spec(view, label="fallback-lr")
+    assert spec.bindings["blk.0.hc_attn_up.weight"].dims == [256, 256]
+    assert spec.bindings["blk.0.hc_attn_down_inject.weight"].dims == [256, 260]
+
+
+def test_hc_fallback_no_kv_count_divisibility_error():
+    """KV 缺 hc 数且 hc_dim 不能被 n_embd 整除 → 退路报错，指名张量与键名。"""
+    view = _FakeView(_x_hc_rows(hc_dim=300), _x_kv(count=None))
+    with pytest.raises(SpecError) as ei:
+        build_model_spec(view, label="hc-div")
+    msg = str(ei.value)
+    assert "整除" in msg
+    assert "qwen4exp.hyper_connection.count" in msg
+    assert ".weight" in msg
