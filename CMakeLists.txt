@@ -457,7 +457,7 @@ if(D02_Q41_PYTHON_EXECUTABLE AND D02_Q41_PYTEST_EXECUTABLE)
             "--no-header" "-p" "no:cacheprovider"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
   set_tests_properties(d02_q4_1_pytest PROPERTIES
-    LABELS "d02;python;q4_1"
+    LABELS "d02;python"
     TIMEOUT 600)
 else()
   add_test(NAME d02_q4_1_pytest

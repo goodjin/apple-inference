@@ -20,7 +20,9 @@
         }
     }
 
-Q4_1 块布局（与该源 ``block_q4_1`` 定义一致；ggml-common.h:203-211，QK4_1=32 由
+Q4_1 块布局（与该源 ``block_q4_1`` 定义一致；ggml-common.h:202 起的
+``typedef struct``，字段在 203-210：union 内 d/m 在 205-206、qs 在 210，
+结构体收尾 211，QK4_1=32 由
 该文件 201 行 ``#define QK4_1 32`` 给出，字节数另由 212 行
 ``static_assert(sizeof(block_q4_1)==2*sizeof(ggml_half)+QK4_1/2)`` 固定；
 ggml.c:701-707 的 type_traits 同口径：blck_size=QK4_1、type_size=sizeof(block_q4_1)）：
@@ -60,7 +62,6 @@ from typing import List
 Q4_1_TYPE_ID = 3          # GGML 类型码：Q4_1
 Q4_1_BLOCK_ELEMS = 32     # 每块元素数 QK4_1（ggml-common.h:201）
 Q4_1_BLOCK_SIZE = 20      # 每块字节数 sizeof(block_q4_1) = 2(half d) + 2(half m) + 16(uint8)
-_HALF = struct.Struct("<e")  # 小端 IEEE-754 binary16
 _HALF2 = struct.Struct("<2e")  # 一次解出块头的 d 与 m（各 2 字节，小端）
 
 
