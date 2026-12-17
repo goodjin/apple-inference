@@ -24,6 +24,7 @@ qwen4exp 行布局，同名的层槽位与 KV 键），只改两处以满足 D05
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -32,6 +33,7 @@ from pathlib import Path
 
 import pytest
 
+from gguf.imports import main
 from gguf.spec import tensor_nbytes
 
 from .gguf_synth import GGML, build_gguf
@@ -464,6 +466,59 @@ def test_fail_no_arguments():
 def test_fail_extra_arguments(tmp_path, args):
     proc = _run_cli(args)
     _assert_fail(proc, "input", "EXTRA_ARGUMENTS")
+
+
+def test_directory_unreadable_reports_errno(monkeypatch, tmp_path, capsys):
+    """目录 iterdir 抛带 errno 的 OSError → 退出 2 / input / EACCES。
+
+    monkeypatch 只在本进程生效，_run_cli 起的子进程会绕过补丁，所以这两
+    条用例走进程内 main()：patch 目标是 pathlib.Path.iterdir（imports.py
+    里 `from pathlib import Path` 用的是同一类），除目标目录外照常放行，
+    不会误伤 tmp_path 的其它文件操作。
+    """
+    guarded = tmp_path / "locked"
+    guarded.mkdir()
+    real_iterdir = Path.iterdir
+
+    def fake_iterdir(self):
+        if self == guarded:
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+    rc = main([str(guarded)])
+    assert rc == 2
+    err = json.loads(capsys.readouterr().out)["error"]
+    assert err["task"] == "D07"
+    assert err["stage"] == "input"
+    assert err["code"] == "EACCES"
+    assert err["object"]
+    assert err["retryable"] is False
+    assert err["message"]
+
+
+def test_directory_unreadable_without_errno_reports_os_error(
+        monkeypatch, tmp_path, capsys):
+    """目录 iterdir 抛不带 errno 的 OSError → 退出 2 / input / OS_ERROR。"""
+    guarded = tmp_path / "locked-no-errno"
+    guarded.mkdir()
+    real_iterdir = Path.iterdir
+
+    def fake_iterdir(self):
+        if self == guarded:
+            raise OSError("boom")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+    rc = main([str(guarded)])
+    assert rc == 2
+    err = json.loads(capsys.readouterr().out)["error"]
+    assert err["task"] == "D07"
+    assert err["stage"] == "input"
+    assert err["code"] == "OS_ERROR"
+    assert err["object"]
+    assert err["retryable"] is False
+    assert err["message"]
 
 
 # ---------------------------------------------------------------------------
