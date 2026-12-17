@@ -353,6 +353,45 @@ else()
     LABELS "d03;python;skipped")
 endif()
 
+# --- D02 Q8_0 type-card pytest (card D02) --------------------------------
+# The D02 deliverable is the gguf/types/ module (CPU dequantize for the Q8_0
+# quantization type) plus pytest suites under tests/test_gguf/:
+#   - test_d02_q8_0.py      — synthetic-byte unit tests (always run)
+#   - test_d02_q8_0_real.py — real-model first-block spot check, gated behind
+#                             D02_RUN_REAL (not part of the default ctest run;
+#                             it needs multi-GB model files on disk).
+# Register the synthetic suite with ctest the same way as D01: locate Python
+# and pytest, run if both are present, otherwise register a WILL_FAIL
+# placeholder so the absence is visible but never silent. The gated real-model
+# file is intentionally NOT passed to pytest here (it self-skips without the
+# env var, so wiring it would only add noise).
+find_program(D02_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D02 Q8_0 pytest suite")
+find_program(D02_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D02 Q8_0 suite")
+
+set(D02_Q8_0_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d02_q8_0.py")
+
+if(D02_PYTHON_EXECUTABLE AND D02_PYTEST_EXECUTABLE)
+  add_test(NAME d02_q8_0_pytest
+    COMMAND "${D02_PYTEST_EXECUTABLE}" "${D02_Q8_0_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d02_q8_0_pytest PROPERTIES
+    LABELS "d02;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d02_q8_0_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D02 Q8_0 pytest skipped: Python/pytest not found")
+  set_tests_properties(d02_q8_0_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d02;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
