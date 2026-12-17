@@ -23,6 +23,9 @@ def l2_norm(x, eps):
       eps : float        —— 加到平方和上的小正数，防止除零；源码取值为模型
             的层 RMS eps（``LLM_KV_ATTENTION_LAYERNORM_RMS_EPS``）。
 
+    非有限输入（NaN / Inf）或 eps=NaN 不做拦截，按 IEEE 754 直接传播（结果
+    为 NaN），与 D06.activation.01 对非有限值的处理口径一致。
+
     返回：
       list[float] —— 与 x 等长的归一结果。
 

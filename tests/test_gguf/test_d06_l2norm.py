@@ -136,10 +136,10 @@ def test_denormal_and_mixed():
     got = l2_norm(x, EPS_SAMPLE)
     ref = _ref_l2_norm(x, EPS_SAMPLE)
     _assert_close(got, ref, "denormal mixed")
-    # 解析：denormal 平方为 0 不贡献真值，但在 IEEE 双精度累加 sum_sq 时引入
-    # ~1 个 ulp 的舍入扰动（此处约 2.4e-8），故 y[1] 偏离理想 3/5 约 1.2e-8。
-    # 这是浮点累加的真实属性，非实现 bug；对照以独立参照为准，解析值用双精度
-    # 闭式重算（含同样舍入），断言幅度用放大后的量级，避免把舍入当误差。
+    # 解析：denormal（5e-324）平方为 0，下溢为精确 0，不贡献 norm，故 sum_sq 恰为
+    # 25.0、结果首元素恰为 0.0（实测如此，无 ulp 级扰动）。y[1]/y[2] 相对理想
+    # 3/5、4/5 的偏差仅来自 eps=1e-6 的缩放，与 denormal 无关。以独立源码转写
+    # 参照为主对照，解析值用含 eps 的双精度闭式重算，断言幅度 1e-6 覆盖 eps 缩放。
     analytic = [den / math.sqrt(25.0 + EPS_SAMPLE), 3.0 / math.sqrt(25.0 + EPS_SAMPLE),
                 -4.0 / math.sqrt(25.0 + EPS_SAMPLE)]
     assert abs(got[1] - analytic[1]) <= 1e-6
