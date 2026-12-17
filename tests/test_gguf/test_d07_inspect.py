@@ -5,11 +5,16 @@
 1. **成功路径** —— 合成 qwen4exp 形状模型（单文件与两分片各一例），
    ``inspect_model()`` 返回的 dict 满足报告字段约定：``required_total ==
    bound``、``unbound == []``、tensors 全列出且按名排序；CLI 子进程退出码
-   0 且 stdout 能 ``json.loads``。
+   0 且 stdout 能 ``json.loads``；目录里分片组与散片并存时选组，散片文件名
+   只出现在 ``model.ignored_in_directory``。
 2. **失败路径** —— 每条都断言退出码非零、stdout 是 JSON、``error.stage``
-   与 ``error.code`` 是预期值：非 GGUF 文件、截断文件、未知架构、MTP 形状、
-   缺必需张量、形状转置、必需张量带未实现解码器的类型、目录里没有 gguf、
-   目录里有多个候选、分片组缺片、路径不存在、没给参数。
+   与 ``error.code`` 是预期值（``retryable`` 为 False、``message`` 非空）。
+   退出码 2（input）：路径不存在、路径存在但既非普通文件也非目录（fifo）、
+   ``.gguf`` 后缀的子目录、目录里没有 gguf、目录里有多个候选、分片组缺片、
+   没给参数、多余参数。退出码 3（模型被拒，stage=view|spec）：非 GGUF
+   文件、截断文件、未知架构、MTP sidecar（只有 nextn 张量、以及真实形状
+   ——同层普通张量与 ``nextn.*`` 混合）、主模型文件带 nextn 预测层、缺必需
+   张量、形状转置、必需张量带未实现解码器的类型。
 
 合成模型搭法沿用 ``test_spec.py`` 的办法（``gguf_synth.build_gguf`` +
 qwen4exp 行布局，同名的层槽位与 KV 键），只改两处以满足 D05 按行取数的
@@ -459,3 +464,65 @@ def test_fail_no_arguments():
 def test_fail_extra_arguments(tmp_path, args):
     proc = _run_cli(args)
     _assert_fail(proc, "input", "EXTRA_ARGUMENTS")
+
+
+# ---------------------------------------------------------------------------
+# 返修 D07a-fix 补的盲区（input 段系统级错误 / nextn 层号集合判定 /
+# 目录选片透明度）
+# ---------------------------------------------------------------------------
+
+
+def test_fail_fifo_path(tmp_path):
+    fifo = tmp_path / "pipe.gguf"
+    os.mkfifo(str(fifo))
+    proc = _run_cli([str(fifo)])
+    _assert_fail(proc, "input", "NOT_A_FILE_OR_DIRECTORY")
+
+
+def test_fail_gguf_named_subdirectory(tmp_path):
+    (tmp_path / "subdir.gguf").mkdir()
+    proc = _run_cli([str(tmp_path)])
+    _assert_fail(proc, "input", "NOT_A_REGULAR_FILE")
+
+
+def test_shard_group_ignores_stray_gguf(tmp_path):
+    """目录里完整分片组 + 一个散片：选组，散片只进 ignored_in_directory。"""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    _write_two_shards(model_dir)
+    (model_dir / "loose.gguf").write_bytes(b"not even a gguf header")
+    proc = _run_cli([str(model_dir)])
+    assert proc.returncode == 0, proc.stdout
+    data = json.loads(proc.stdout)
+    assert data["model"]["ignored_in_directory"] == ["loose.gguf"]
+
+
+def test_fail_mtp_sidecar_mixed_layers(tmp_path):
+    """真实 sidecar 形状：blk.40 同层里既有普通张量又有 nextn.* 张量。"""
+    rows = [
+        _t("token_embd.weight", [N_EMBD, N_VOCAB]),
+        _t("output.weight", [N_EMBD, N_VOCAB]),
+        _t("blk.40.attn_q.weight", [N_EMBD, N_EMBD]),
+        _t("blk.40.hc_attn_norm.weight", [HC_DIM]),
+        _t("blk.40.hc_prev.weight", [HC_DIM, N_EMBD]),
+        _t("blk.40.hc_indexer.weight", [HC_LR, N_EMBD]),
+        _t("blk.40.nextn.eh_proj.weight", [EH_PROJ_DIM, N_EMBD]),
+        _t("blk.40.nextn.enorm.weight", [N_EMBD]),
+        _t("blk.40.nextn.hnorm.weight", [HC_DIM]),
+        _t("blk.40.nextn.hc_head_down.weight", [HC_DIM, HC_LR]),
+        _t("blk.40.nextn.hc_head_norm.weight", [HC_DIM]),
+        _t("blk.40.nextn.hc_head_up.weight", [HC_LR, HC_DIM]),
+    ]
+    kv = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 41}
+    path = _write_single(tmp_path / "sidecar.gguf", rows=rows, kv=kv)
+    proc = _run_cli([str(path)])
+    data = _assert_fail(proc, "spec", "MTP_SIDECAR_NOT_A_MODEL")
+    assert data["error"]["object"] == "blk.40.nextn.eh_proj.weight"
+
+
+def test_fail_nextn_in_main_model(tmp_path):
+    rows = _full_rows() + [_t("blk.0.nextn.enorm.weight", [N_EMBD])]
+    path = _write_single(tmp_path / "main-with-nextn.gguf", rows=rows)
+    proc = _run_cli([str(path)])
+    data = _assert_fail(proc, "spec", "NEXTN_IN_MAIN_MODEL")
+    assert data["error"]["object"] == "blk.0.nextn.enorm.weight"

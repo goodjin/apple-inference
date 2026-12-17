@@ -11,25 +11,45 @@
   时，取**同一 stem**、声明分片数一致的全部分片（文件名按 1 起编号，缺任何
   一片即报错，不猜；多出一个同名形态的编号也报错）；有多组分片组时报歧义。
   没有分片组时：目录里只有一个 ``.gguf`` 就用它；一个都没有、或多个候选时
-  报错并列出候选文件名，要求显式给文件。
+  报错并列出候选文件名，要求显式给文件。有分片组时选组，同目录其它 ``.gguf``
+  文件不参与解析，只以 ``ignored_in_directory`` 列在报告里。
 - 退出码沿用 ``src/exit_codes.h``：0 正常；2 用法错误（没给路径、路径不存在、
   多余参数，以及输入选片类问题）；3 模型被拒（view 解析 / spec 拒绝 /
   lookup / tokenizer 失败）。
 
 成功报告（stdout 一份 JSON，退出码 0）顶层键：``ok``、``model``（label、
 architecture、shards 每片文件名与字节数、tensor_count、layer_count、
-type_counts）、``spec``（required_total、bound、unbound、layer_kinds、
-decoder_types）、``tensors``（每个已绑定张量一条，按名字排序全部列出）、
-``tokenizer``（vocab_size、BOS/EOS 等特殊符号 id（没有的键不写）、
-has_chat_template、固定短串 encode→decode 往返是否一致）、``lookup``
+type_counts、ignored_in_directory：目录输入里没被选中的 .gguf 文件名，
+按名排序，单文件输入为空列表）、``spec``（required_total、bound、unbound、
+layer_kinds、decoder_types）、``tensors``（每个已绑定张量一条，按名字排序
+全部列出）、``tokenizer``（vocab_size、BOS/EOS 等特殊符号 id（没有的键不
+写）、has_chat_template、固定短串 encode→decode 往返是否一致）、``lookup``
 （token_embd 首末行前 3 个值；PLE 表存在时同样给出，没有就不写该键）。
 KV 里的长字符串（聊天模板全文等）不写进报告。
 
 失败报告（stdout 一份 JSON，退出码非零）：
 ``{"ok": false, "error": {"task": "D07", "stage": ..., "code": ..., "object": ...,
 "retryable": false, "message": ...}}``。``stage`` ∈ input|view|spec|lookup|
-tokenizer；``code`` 为稳定的机器可读码（解析类错误由错误类名转大写下划线码，
-如 ``GgufTruncatedError`` → ``GGUF_TRUNCATED``）。错误对象不带原始私有文本。
+tokenizer；``code`` 为稳定的机器可读码，失败路径清单：
+
+- input（退出 2）：``MISSING_ARGUMENT``、``EXTRA_ARGUMENTS``、
+  ``PATH_NOT_FOUND``、``NOT_A_FILE_OR_DIRECTORY``（存在但既非普通文件也非
+  目录）、目录列不出时取 errno 名（``EACCES``/``EPERM``/``ENOTDIR``…，取
+  不到则 ``OS_ERROR``）、``NOT_A_REGULAR_FILE``（``.gguf`` 后缀但非普通
+  文件）、``NO_GGUF_IN_DIRECTORY``、``AMBIGUOUS_GGUF_CANDIDATES``、
+  ``SHARD_GROUP_INCOMPLETE``。
+- view（退出 3）：解析类错误按错误类名转大写下划线码，如
+  ``GgufFormatError`` → ``GGUF_FORMAT``、``GgufTruncatedError`` →
+  ``GGUF_TRUNCATED``。
+- spec（退出 3）：``UNSUPPORTED_ARCHITECTURE``、``MTP_SIDECAR_NOT_A_MODEL``
+  （只有 nextn 层或普通层全在 nextn 层里）、``NEXTN_IN_MAIN_MODEL``（主
+  模型文件带 nextn 预测层张量）、``UNKNOWN_REQUIRED_TYPE``（必需张量用了
+  本链无解码器的类型，F32 豁免），以及 spec 绑定错误按类名转码
+  （``SPEC_MISSING_TENSOR``、``SPEC_SHAPE``、``SPEC_EXTRA_TENSOR``…）。
+- lookup / tokenizer（退出 3）：按错误类名转码。
+
+错误对象不带原始私有文本（KV 长串、张量数据），``message`` 只含定位所需
+的简短描述；目录列不出的 ``message`` 直接带系统 ``strerror``。
 
 失败方式：错误一律经 ``InspectError``（或直接异常映射）转成 JSON 错误对象；
 未预期异常也按所在 stage 转码输出，不裸退。副作用：无——只读模型文件，
@@ -37,6 +57,7 @@ tokenizer；``code`` 为稳定的机器可读码（解析类错误由错误类�
 """
 from __future__ import annotations
 
+import errno
 import json
 import pkgutil
 import re
@@ -119,8 +140,8 @@ def _has_decoder(type_name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_input(argv: Sequence[str]) -> Tuple[List[Path], str]:
-    """把命令行参数解析成模型文件列表与 label（选片规则见模块 docstring）。"""
+def _resolve_input(argv: Sequence[str]) -> Tuple[List[Path], str, List[str]]:
+    """把命令行参数解析成模型文件列表、label 与未选中文件名（选片规则见模块 docstring）。"""
     if not argv:
         raise InspectError(
             "input", "MISSING_ARGUMENT", "",
@@ -135,22 +156,40 @@ def _resolve_input(argv: Sequence[str]) -> Tuple[List[Path], str]:
             "input", "PATH_NOT_FOUND", argv[0],
             f"路径不存在：{raw}", EXIT_USAGE)
     if raw.is_file():
-        return [raw], raw.stem
+        return [raw], raw.stem, []
+    if not raw.is_dir():
+        raise InspectError(
+            "input", "NOT_A_FILE_OR_DIRECTORY", argv[0],
+            f"路径既不是普通文件也不是目录：{raw}", EXIT_USAGE)
     return _resolve_directory(raw)
 
 
-def _resolve_directory(directory: Path) -> Tuple[List[Path], str]:
-    """目录选片：分片组优先（缺片即报错），否则恰一个 .gguf，否则报歧义。"""
-    ggufs = sorted(
-        (p for p in directory.iterdir() if p.is_file() and p.suffix == ".gguf"),
-        key=lambda p: p.name,
-    )
+def _resolve_directory(directory: Path) -> Tuple[List[Path], str, List[str]]:
+    """目录选片：分片组优先（缺片即报错），否则恰一个 .gguf，否则报歧义。
+
+    目录列不出来（权限等 OSError）→ 取 errno 对应的错误码；名字以 .gguf
+    结尾但不是普通文件的条目（子目录等）→ NOT_A_REGULAR_FILE，不静默过滤。
+    """
+    try:
+        listing = sorted(directory.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        code = errno.errorcode.get(exc.errno, "OS_ERROR") if exc.errno else "OS_ERROR"
+        raise InspectError(
+            "input", code, directory.name, str(exc), EXIT_USAGE) from exc
+    ggufs = [p for p in listing if p.suffix == ".gguf"]
+    non_regular = [p.name for p in ggufs if not p.is_file()]
+    if non_regular:
+        raise InspectError(
+            "input", "NOT_A_REGULAR_FILE", non_regular[0],
+            f"目录里 .gguf 后缀的条目不是普通文件：{non_regular}", EXIT_USAGE)
+    files = ggufs
     groups: Dict[str, List[Tuple[int, int, Path]]] = {}
-    for p in ggufs:
+    for p in files:
         m = _SHARD_NAME_RE.match(p.name)
         if m:
             groups.setdefault(m.group("stem"), []).append(
                 (int(m.group("no")), int(m.group("count")), p))
+    ignored: List[str] = []
     if groups:
         if len(groups) > 1:
             raise InspectError(
@@ -171,16 +210,18 @@ def _resolve_directory(directory: Path) -> Tuple[List[Path], str]:
             raise InspectError(
                 "input", "SHARD_GROUP_INCOMPLETE", f"{stem}-*-of-{count:05d}.gguf",
                 f"分片组 {stem} 缺片即报错不猜：缺 {missing}，多出 {extra}", EXIT_USAGE)
-        return [directory / name for name in expected], stem
-    if len(ggufs) == 1:
-        return [ggufs[0]], ggufs[0].stem
-    if not ggufs:
+        selected = [directory / name for name in expected]
+        ignored = sorted(p.name for p in files if p.name not in set(expected))
+        return selected, stem, ignored
+    if len(files) == 1:
+        return [files[0]], files[0].stem, []
+    if not files:
         raise InspectError(
             "input", "NO_GGUF_IN_DIRECTORY", directory.name,
             f"目录里没有 .gguf 文件：{directory.name}", EXIT_USAGE)
     raise InspectError(
         "input", "AMBIGUOUS_GGUF_CANDIDATES", directory.name,
-        f"目录里有多个 .gguf 候选 {[p.name for p in ggufs]}，请显式给文件", EXIT_USAGE)
+        f"目录里有多个 .gguf 候选 {[p.name for p in files]}，请显式给文件", EXIT_USAGE)
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +244,10 @@ def _build_spec(view: ShardedGgufView):
     """step 2（spec）：按架构选 spec 并绑定张量。
 
     - 目前只支持 qwen4exp 主模型：其它架构一律拒绝（不猜字段硬绑）。
-    - 只有 ``blk.<n>.nextn.*`` 而无正常层 → 按 MTP sidecar 拒绝。
+    - nextn 判定按层号集合：``blk.<n>.nextn.*`` 张量所在层号与其它 ``blk.<n>.*``
+      层号比较——存在 nextn 层且普通层号都在 nextn 层号集合里（含只有 nextn
+      的文件）→ MTP sidecar 拒绝；存在 nextn 层且还有 nextn 之外的普通层 →
+      主模型文件带 nextn 预测层，拒绝（NEXTN_IN_MAIN_MODEL）。
     - ``qwen4exp.block_count`` KV 存在时作为期望层数传给 ``build_model_spec``。
     - 绑定到的必需张量里出现本链没有解码器的类型（gguf/types 无对应模块，
       F32 除外）→ 拒绝；object 给按名排序后的第一处张量名。
@@ -214,15 +258,29 @@ def _build_spec(view: ShardedGgufView):
         raise InspectError(
             "spec", "UNSUPPORTED_ARCHITECTURE", view.views[0].path.name,
             f"架构 {arch!r} 不支持，本链只支持 {SUPPORTED_ARCHITECTURE!r}")
-    names = [t.name for t in view.tensors]
-    has_nextn = any(n.startswith("blk.") and ".nextn." in n for n in names)
-    has_normal_layer = any(
-        n.startswith("blk.") and ".nextn." not in n for n in names)
-    if has_nextn and not has_normal_layer:
-        first_nextn = next(n for n in names if n.startswith("blk.") and ".nextn." in n)
+    nextn_layers: set = set()
+    normal_layers: set = set()
+    nextn_names: List[str] = []
+    for t in view.tensors:
+        if not t.name.startswith("blk."):
+            continue
+        head, _, tail = t.name[4:].partition(".")
+        if not head.isdigit():
+            continue
+        if tail.startswith("nextn."):
+            nextn_layers.add(int(head))
+            nextn_names.append(t.name)
+        else:
+            normal_layers.add(int(head))
+    if nextn_layers:
+        if normal_layers - nextn_layers:
+            raise InspectError(
+                "spec", "NEXTN_IN_MAIN_MODEL", sorted(nextn_names)[0],
+                "主模型文件里带 nextn 预测层张量，本链不支持：nextn 层号 "
+                f"{sorted(nextn_layers)}，普通层号 {sorted(normal_layers)}")
         raise InspectError(
-            "spec", "MTP_SIDECAR_NOT_A_MODEL", first_nextn,
-            "文件只有 blk.<n>.nextn.* 张量（MTP sidecar），不是主模型")
+            "spec", "MTP_SIDECAR_NOT_A_MODEL", sorted(nextn_names)[0],
+            "文件只有 MTP 预测层（blk.<n>.nextn.* 张量都在这些层里），不是主模型")
     block_count = v0.kv_get("qwen4exp.block_count")
     kwargs: Dict[str, object] = {}
     if isinstance(block_count, int) and not isinstance(block_count, bool):
@@ -321,24 +379,39 @@ def _tokenizer_section(view: ShardedGgufView) -> Dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
-def _inspect_argv(argv: Sequence[str]) -> dict:
+def _inspect_argv(argv: Sequence[str], stage_holder: Optional[List[str]] = None) -> dict:
     """走完导入链并返回 JSON 报告 dict（``argv`` 为命令行参数原样）。
 
     参数：``argv`` — 恰好一个模型路径（单个 .gguf 文件或含分片的目录，
-    选片规则见模块 docstring）。返回：模块 docstring 描述的报告 dict
-    （``ok`` 为 True）。
+    选片规则见模块 docstring）；``stage_holder`` — 可选的单元素列表，
+    每进入一步前把当前 stage（input/view/spec/lookup/tokenizer）写进
+    ``stage_holder[0]``，供 ``main`` 的兜底异常处理取「最近一次进入的
+    stage」。返回：模块 docstring 描述的报告 dict（``ok`` 为 True）。
 
     失败方式：抛 ``InspectError``（带 stage/code/object/exit_code），由
     ``main`` 转成 stdout 的 JSON 错误对象与非零退出码。副作用：无。
     """
-    files, label = _resolve_input(list(argv))
+    stage = "input"
+    if stage_holder is not None:
+        stage_holder[0] = stage
+    files, label, ignored = _resolve_input(list(argv))
+    if stage_holder is not None:
+        stage_holder[0] = "view"
     view = _open_view(files, label)
     try:
+        if stage_holder is not None:
+            stage_holder[0] = "spec"
         spec = _build_spec(view)
         required_total = len(spec.global_slots) + sum(
             len(ls.slots) for ls in spec.layers)
         layer_kinds = dict(sorted(Counter(
             ls.kind.value for ls in spec.layers).items()))
+        if stage_holder is not None:
+            stage_holder[0] = "lookup"
+        lookup_section = _lookup_section(view)
+        if stage_holder is not None:
+            stage_holder[0] = "tokenizer"
+        tokenizer_section = _tokenizer_section(view)
         report = {
             "ok": True,
             "model": {
@@ -351,6 +424,7 @@ def _inspect_argv(argv: Sequence[str]) -> dict:
                 "tensor_count": len(view.tensors),
                 "layer_count": spec.layer_count,
                 "type_counts": dict(sorted(view.type_counts().items())),
+                "ignored_in_directory": ignored,
             },
             "spec": {
                 "required_total": required_total,
@@ -372,8 +446,8 @@ def _inspect_argv(argv: Sequence[str]) -> dict:
                 }
                 for _, entry in sorted(spec.bindings.items())
             ],
-            "tokenizer": _tokenizer_section(view),
-            "lookup": _lookup_section(view),
+            "tokenizer": tokenizer_section,
+            "lookup": lookup_section,
         }
         return report
     finally:
@@ -416,14 +490,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     对象，退出码 2（input）或 3（模型被拒）。无其它副作用。
     """
     args = list(sys.argv[1:] if argv is None else argv)
+    stage_holder = ["input"]  # 最近一次进入的 stage，兜底异常按它归类
     try:
-        report = _inspect_argv(args)
+        report = _inspect_argv(args, stage_holder)
         exit_code = EXIT_OK
     except InspectError as exc:
         report = _error_report(exc.stage, exc.code, exc.object, str(exc))
         exit_code = exc.exit_code
     except Exception as exc:  # 未预期异常也按 JSON 错误对象输出，不裸退
-        report = _error_report("input", _code_from_exception(exc), "", str(exc))
+        report = _error_report(
+            stage_holder[0], _code_from_exception(exc), "", str(exc))
         exit_code = EXIT_MODEL_REJECTED
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return exit_code
