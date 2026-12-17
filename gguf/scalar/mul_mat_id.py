@@ -36,9 +36,18 @@
 - id 越界（``<0`` 或 ``>= n_expert``）→ 指明 ``(t, k, id, n_expert)``；
 - 各 token 的 id 个数不一致 → 指明 ``t``；
 - ids 的 token 数与 x 的 token 数不一致 → 指明两侧数量；
+- x/w/ids 整体与它们内部作为「行」的每一层只接受 ``list`` 或 ``tuple``
+  （与已合入 rope.py 的容器口径一致）；dict / set / frozenset / bytes /
+  bytearray / str / 生成器等一律 ValueError，信息带位置（如
+  ``x[2] 必须是 list 或 tuple，实际是 dict``）——dict 迭代出键、
+  bytes 迭代出整数，放行会被当成数据行静默算错；
 - x/w 的形状或元素类型问题沿用 ``matmul`` 的口径（ValueError 带下标）：
   x 各行长度一致且等于专家矩阵行长（in）；每个专家矩阵行长相等、行非空、
   元素为数值（含拒绝 bool）。
+
+一个例外：元素是超出 float 范围的整数（如 ``10**400``）时，Python 的
+``float()`` 抛 ``OverflowError``——与已合入的 ``matmul`` 同行为，
+本模块不把它转成 ValueError。
 
 副作用：无（纯计算，不读写文件、不联网、不改全局状态）。
 """
@@ -52,15 +61,17 @@ __all__ = ["mul_mat_id"]
 
 
 def _as_list(obj: object, name: str) -> list:
-    """把输入统一成 ``list``；不是序列时抛带名字的 ValueError（不外泄 TypeError）。"""
+    """只接受 ``list`` 或 ``tuple``（与 rope.py 的容器口径一致）。
+
+    dict/set/bytes/str/生成器等其它类型一律 ValueError：dict 迭代出键、
+    bytes 迭代出整数，会静默通过元素校验被当成数据行算出错误结果，
+    必须在容器层拒绝。tuple 照常接受并统一转成 list。
+    """
     if isinstance(obj, (list, tuple)):
         return list(obj)
-    try:
-        return list(obj)
-    except TypeError:
-        raise ValueError(
-            f"mul_mat_id: {name} 必须是序列（实际类型 {type(obj).__name__}）"
-        ) from None
+    raise ValueError(
+        f"mul_mat_id: {name} 必须是 list 或 tuple，实际是 {type(obj).__name__}"
+    )
 
 
 def _check_float(value: object, where: str) -> float:
@@ -98,7 +109,12 @@ def mul_mat_id(
         - id 不是 int 或是 bool → 指明 (t, k)；
         - id 越界（<0 或 >= n_expert）→ 指明 (t, k, id, n_expert)；
         - 各 token 的 id 个数不一致 → 指明 t；
+        - x/w/ids 整体及内部各「行」只接受 list 或 tuple，其它容器
+          （dict/set/bytes/str/生成器等）→ 指明位置与实际类型；
         - x/w 的形状或元素类型问题沿用 matmul 的口径（ValueError 带下标）。
+
+    例外：元素是超出 float 范围的整数（如 10**400）时 float() 抛
+    OverflowError，与已合入 matmul 同行为，不转成 ValueError。
 
     副作用：无。
     """
@@ -205,8 +221,8 @@ def mul_mat_id(
         token_out: List[List[float]] = []
         for k in range(n_used):
             eid = ids_rows[t][k]
-            # x_row 与 expert_rows[eid] 已在上面按 matmul 口径校验过，
-            # 这里 matmul 的内部校验只会重复通过，不会改写失败语义。
+            # w 的元素类型与整体形状已在校验段完成；matmul 内部还会再完整
+            # 校验一遍（含 x 的元素类型）并做 float 转换，直接传入结果一致。
             token_out.append(matmul([x_row], expert_rows[eid])[0])
         out.append(token_out)
     return out

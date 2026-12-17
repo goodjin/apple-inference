@@ -293,9 +293,9 @@ def test_ids_token_count_mismatch_raises():
 
 
 def test_malformed_ids_raise():
-    """拦：ids 是扁平列表（每个“token”成了 int）时被当成合法输入。"""
+    """拦：ids 是扁平列表（每个“token”成了 int）或非 list/tuple 容器时被当成合法输入。"""
     w = [[[1.0, 1.0]]]
-    with pytest.raises(ValueError, match=r"ids\[0\] 必须是序列"):
+    with pytest.raises(ValueError, match=r"ids\[0\] 必须是 list 或 tuple"):
         mul_mat_id([[1.0, 1.0]], w, [0])
 
 
@@ -385,3 +385,47 @@ def test_cross_check_min_shapes_with_matmul():
     y = mul_mat_id(x, w, ids)
     for k, eid in enumerate(ids[0]):
         assert _close(y[0][k], matmul([x[0]], w[eid])[0])
+
+
+# --- 8. 容器类型拒绝（D06.mul_mat_id/2 复核追加） ------------------------------
+
+
+def test_container_row_of_x_rejected():
+    """拦：x 的某行是 dict/set/bytes 时被静默当数据行算出错误结果。"""
+    w = [[[1.0]]]
+    # dict 行：迭代出键（0: 5.0 → 键 0），元素校验拦不住 int 键。
+    with pytest.raises(ValueError, match=r"x\[0\] 必须是 list 或 tuple，实际是 dict"):
+        mul_mat_id([{0: 5.0}], w, [[0]])
+    # set 行：迭代出元素。
+    with pytest.raises(ValueError, match=r"x\[0\] 必须是 list 或 tuple，实际是 set"):
+        mul_mat_id([{5.0}], w, [[0]])
+    # bytes 行：迭代出整数。
+    with pytest.raises(ValueError, match=r"x\[0\] 必须是 list 或 tuple，实际是 bytes"):
+        mul_mat_id([b"ab"], w, [[0]])
+
+
+def test_container_in_w_rejected():
+    """拦：w 的某个专家或专家的某行是 dict 时被静默当权重用。"""
+    with pytest.raises(ValueError, match=r"w\[1\] 必须是 list 或 tuple，实际是 dict"):
+        mul_mat_id([[1.0]], [[[1.0]], {0: 1.0}], [[0]])
+    with pytest.raises(ValueError, match=r"w\[1\]\[0\] 必须是 list 或 tuple，实际是 dict"):
+        mul_mat_id([[1.0]], [[[1.0]], [{0: 1.0}]], [[0]])
+
+
+def test_container_top_level_rejected():
+    """拦：x/w/ids 整体是 dict 时被静默迭代出键当 token/专家用。"""
+    with pytest.raises(ValueError, match=r"^mul_mat_id: x 必须是 list 或 tuple，实际是 dict"):
+        mul_mat_id({0: [1.0]}, [[[1.0]]], [[0]])
+    with pytest.raises(ValueError, match=r"^mul_mat_id: w 必须是 list 或 tuple，实际是 dict"):
+        mul_mat_id([[1.0]], {0: [1.0]}, [[0]])
+    with pytest.raises(ValueError, match=r"^mul_mat_id: ids 必须是 list 或 tuple，实际是 dict"):
+        mul_mat_id([[1.0]], [[[1.0]]], {0: [0]})
+
+
+def test_tuple_inputs_accepted():
+    """拦：容器收严后把 tuple 也误拒（口径是 list/tuple 都接受）。"""
+    x = ((1.0, 2.0),)
+    w = (((1.0, 2.0),), ((3.0, 4.0),))
+    ids = ((1, 0),)
+    # t0k0 专家1: 1·3+2·4 = 11；t0k1 专家0: 1·1+2·2 = 5
+    assert mul_mat_id(x, w, ids) == [[[11.0], [5.0]]]
