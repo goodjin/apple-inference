@@ -306,31 +306,37 @@ _GLOBAL_TENSORS: Dict[str, Tuple[Tuple[str, ...], str]] = {
 # 模板里的 "{il}" 在绑定层号时替换成层号。
 _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
     LayerKind.SSM: {
-        # HC 模块（每层都有，qwen4exp.cpp:208-214）
+        # HC 模块（每层都有，qwen4exp.cpp:207-214）
         "hc_attn_norm": ("blk.{il}.hc_attn_norm.weight", ("hc_dim",),
-                         "qwen4exp.cpp:208; llama-arch.cpp:540 hc_attn_norm"),
-        # 真名 hc_attn_down_inject.weight：映射表 LLM_TENSOR_HC_ATTN_DOWN
-        # = "blk.%d.hc_attn_down"（llama-arch.cpp:542），真 GGUF 转换器
-        # 把 LLM_TENSOR_HC_ATTN_INJECT（"blk.%d.hc_attn_inject",
-        # llama-arch.cpp:544）另存为 hc_attn_down_inject.weight。
+                         "qwen4exp.cpp:207; llama-arch.cpp:541 hc_attn_norm"),
+        # 真名 hc_attn_down_inject.weight：源码是两张独立张量——
+        # hc_attn_down {hc_dim, hc_lr}（qwen4exp.cpp:208）与
+        # hc_attn_inject {hc_dim, hc}（qwen4exp.cpp:210）；真 GGUF 转换器
+        # 把二者融成一张，第二维 = low_rank + hc数。名字映射：
+        # llama-arch.cpp:542（hc_attn_down）/544（hc_attn_inject）。
         "hc_attn_down_inject": ("blk.{il}.hc_attn_down_inject.weight",
                                 ("hc_dim", "hc_fused"),
-                                "qwen4exp.cpp:210 期望{hc_dim,hc_fused}; "
-                                "真名实测 llama-arch.cpp:542/544"),
+                                "源码两张量 down {hc_dim,hc_lr}（qwen4exp.cpp:208）"
+                                "+ inject {hc_dim,hc}（qwen4exp.cpp:210），真 GGUF "
+                                "融成一张、第二维=low_rank+hc数; "
+                                "llama-arch.cpp:542/544"),
         "hc_attn_up": ("blk.{il}.hc_attn_up.weight", ("hc_lr", "hc_dim"),
-                       "qwen4exp.cpp:211; llama-arch.cpp:541 hc_attn_up"),
+                       "qwen4exp.cpp:209; llama-arch.cpp:543 hc_attn_up"),
         "hc_ffn_norm": ("blk.{il}.hc_ffn_norm.weight", ("hc_dim",),
-                        "qwen4exp.cpp:212; llama-arch.cpp:545 hc_ffn_norm"),
-        # 真名 hc_ffn_down_inject.weight：映射表 LLM_TENSOR_HC_FFN_DOWN
-        # = "blk.%d.hc_ffn_down"（llama-arch.cpp:546），真 GGUF 里
-        # LLM_TENSOR_HC_FFN_INJECT（"blk.%d.hc_ffn_inject",
-        # llama-arch.cpp:548）另存为 hc_ffn_down_inject.weight。
+                        "qwen4exp.cpp:211; llama-arch.cpp:545 hc_ffn_norm"),
+        # 真名 hc_ffn_down_inject.weight：源码是两张独立张量——
+        # hc_ffn_down {hc_dim, hc_lr}（qwen4exp.cpp:212）与
+        # hc_ffn_inject {hc_dim, hc}（qwen4exp.cpp:214）；真 GGUF 转换器
+        # 把二者融成一张，第二维 = low_rank + hc数。名字映射：
+        # llama-arch.cpp:546（hc_ffn_down）/548（hc_ffn_inject）。
         "hc_ffn_down_inject": ("blk.{il}.hc_ffn_down_inject.weight",
                                ("hc_dim", "hc_fused"),
-                               "qwen4exp.cpp:213 期望{hc_dim,hc_fused}; "
-                               "真名实测 llama-arch.cpp:546/548"),
+                               "源码两张量 down {hc_dim,hc_lr}（qwen4exp.cpp:212）"
+                               "+ inject {hc_dim,hc}（qwen4exp.cpp:214），真 GGUF "
+                               "融成一张、第二维=low_rank+hc数; "
+                               "llama-arch.cpp:546/548"),
         "hc_ffn_up": ("blk.{il}.hc_ffn_up.weight", ("hc_lr", "hc_dim"),
-                      "qwen4exp.cpp:214; llama-arch.cpp:547 hc_ffn_up"),
+                      "qwen4exp.cpp:213; llama-arch.cpp:547 hc_ffn_up"),
         # attn_qkv_gate（SSM 层专属，qwen4exp.cpp:217）：
         # create_tensor(tn(ATTN_GATE,"weight"), {n_embd, value_dim}, 0)
         "attn_qkv_gate": ("blk.{il}.attn_qkv_gate.weight", ("n_embd", "attn_value_dim"),
@@ -357,21 +363,25 @@ _LAYER_SLOTS: Dict[LayerKind, Dict[str, Tuple[str, Tuple[str, ...], str]]] = {
                     "qwen4exp.cpp:238; llama-arch.cpp:494 ssm_out"),
     },
     LayerKind.ATTENTION: {
-        # HC 模块同 SSM（qwen4exp.cpp:208-214 在层循环外，三种层型都有）
+        # HC 模块同 SSM（qwen4exp.cpp:207-214，三种层型都有）
         "hc_attn_norm": ("blk.{il}.hc_attn_norm.weight", ("hc_dim",),
-                         "qwen4exp.cpp:208; llama-arch.cpp:540"),
+                         "qwen4exp.cpp:207; llama-arch.cpp:541"),
         "hc_attn_down_inject": ("blk.{il}.hc_attn_down_inject.weight",
                                 ("hc_dim", "hc_fused"),
-                                "qwen4exp.cpp:210; llama-arch.cpp:542/544 真名"),
+                                "源码两张量 down（qwen4exp.cpp:208）+ "
+                                "inject（qwen4exp.cpp:210）融合; "
+                                "llama-arch.cpp:542/544 真名"),
         "hc_attn_up": ("blk.{il}.hc_attn_up.weight", ("hc_lr", "hc_dim"),
-                       "qwen4exp.cpp:211; llama-arch.cpp:541"),
+                       "qwen4exp.cpp:209; llama-arch.cpp:543"),
         "hc_ffn_norm": ("blk.{il}.hc_ffn_norm.weight", ("hc_dim",),
-                        "qwen4exp.cpp:212; llama-arch.cpp:545"),
+                        "qwen4exp.cpp:211; llama-arch.cpp:545"),
         "hc_ffn_down_inject": ("blk.{il}.hc_ffn_down_inject.weight",
                                ("hc_dim", "hc_fused"),
-                               "qwen4exp.cpp:213; llama-arch.cpp:546/548 真名"),
+                               "源码两张量 down（qwen4exp.cpp:212）+ "
+                               "inject（qwen4exp.cpp:214）融合; "
+                               "llama-arch.cpp:546/548 真名"),
         "hc_ffn_up": ("blk.{il}.hc_ffn_up.weight", ("hc_lr", "hc_dim"),
-                      "qwen4exp.cpp:214; llama-arch.cpp:547"),
+                      "qwen4exp.cpp:213; llama-arch.cpp:547"),
         # 全注意力（qwen4exp.cpp:216-218, 224-229）
         # create_tensor_qkv 里 Q/K/V 分开存：{n_embd, n_embd_q/k/v}
         "attn_q": ("blk.{il}.attn_q.weight", ("n_embd", "n_embd_q"),
@@ -493,17 +503,17 @@ _MTP_LAYER_TENSORS: Dict[str, Tuple[Tuple[str, ...], str, str]] = {
                                        "llama-arch.cpp:468; qwen4exp.cpp:258", "ffn_down_shexp"),
     # HC 模块（同主模型层）
     "blk.{il}.hc_attn_norm.weight": (("hc_dim",),
-                                     "llama-arch.cpp:540; qwen4exp.cpp:208", "hc_attn_norm"),
+                                     "llama-arch.cpp:541; qwen4exp.cpp:207", "hc_attn_norm"),
     "blk.{il}.hc_attn_down_inject.weight": (("hc_dim", "hc_fused"),
-                                            "llama-arch.cpp:542/544 真名; qwen4exp.cpp:210", "hc_attn_down_inject"),
+                                            "llama-arch.cpp:542/544 真名; qwen4exp.cpp:208+210 down+inject 融合", "hc_attn_down_inject"),
     "blk.{il}.hc_attn_up.weight": (("hc_lr", "hc_dim"),
-                                   "llama-arch.cpp:541; qwen4exp.cpp:211", "hc_attn_up"),
+                                   "llama-arch.cpp:543; qwen4exp.cpp:209", "hc_attn_up"),
     "blk.{il}.hc_ffn_norm.weight": (("hc_dim",),
-                                    "llama-arch.cpp:545; qwen4exp.cpp:212", "hc_ffn_norm"),
+                                    "llama-arch.cpp:545; qwen4exp.cpp:211", "hc_ffn_norm"),
     "blk.{il}.hc_ffn_down_inject.weight": (("hc_dim", "hc_fused"),
-                                           "llama-arch.cpp:546/548 真名; qwen4exp.cpp:213", "hc_ffn_down_inject"),
+                                           "llama-arch.cpp:546/548 真名; qwen4exp.cpp:212+214 down+inject 融合", "hc_ffn_down_inject"),
     "blk.{il}.hc_ffn_up.weight": (("hc_lr", "hc_dim"),
-                                  "llama-arch.cpp:547; qwen4exp.cpp:214", "hc_ffn_up"),
+                                  "llama-arch.cpp:547; qwen4exp.cpp:213", "hc_ffn_up"),
     # indexer.*（MTP blk.40 实测带 indexer，llama-arch.cpp:681-687）
     "blk.{il}.indexer.q_proj.weight": (("n_embd", "indexer_q_dim"),
                                        "llama-arch.cpp:685 indexer.q_proj", "indexer_q_proj"),
