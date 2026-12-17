@@ -1,25 +1,29 @@
-"""Q4_K CPU 解码单测（卡 D02 之 Q4_K 类型卡，评审返修版）。
+"""Q4_K CPU 解码单测（卡 D02 之 Q4_K 类型卡，stdlib-only 返修版）。
 
-评审返修要点（评审 4e5bc34e）：
-- 期望值不再与被测代码共用同一错误假设：手算样例按权威源
-  llama.cpp ``ggml/src/ggml-quants.c`` ``dequantize_row_q4_K``（第 1529-1551 行）
-  与 ``get_scale_min_k4``（第 880 行）的公式独立算，不经被测解码器；
-- 新增对官方 ``gguf.quants.Q4_K`` 参考实现的逐块对拍（oracle 独立来源）；
-- 真模型抽查对官方参考/独立手算比对。
+返修要点（用户 2026-12-17 决定：解码器与测试核心用例只依赖 Python 标准库）：
+- 核心用例不再 import numpy：模块顶层只用标准库（struct/math/random），输入与
+  期望值不经被测解码器、按权威源 llama.cpp ``ggml/src/ggml-quants.c``
+  ``dequantize_row_q4_K``（第 1529-1551 行）与 ``get_scale_min_k4``（第 880 行）
+  的公式独立手算；
+- 比较口径：|实际 − 参照| ≤ atol + rtol×|参照|，限值为文件顶部常量（见下）；
+- 与官方 ``gguf.quants.Q4_K`` 参考实现的逐块对拍（独立 oracle）保留两项，但
+  numpy 只在测试函数内 import：缺 numpy 或官方实现不可加载时 pytest.skip 并
+  写明原因；
+- 真模型抽查保持 D02_RUN_REAL 门控，对官方参考/独立手算比对。
 
 权威 qs 排布（源码 1541-1548）：4 个 64 元素大组，每组 q[0:32] 低 nibble
 共用刻度 scales[is]、q[0:32] 高 nibble 共用刻度 scales[is+1]，随后 q+=32、is+=2。
 """
 from __future__ import annotations
 
+import math
 import os
+import random
 import struct
 import sys
 from pathlib import Path
 
 import pytest
-
-np = pytest.importorskip("numpy")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -35,7 +39,40 @@ from gguf.types.q4_k import (
 )
 from gguf.view import TensorReader, _parse
 
-# 官方参考实现（本机本地源码树，独立 oracle）。不可导入则跳过对拍用例。
+# ---------------------------------------------------------------------------
+# 比较口径（与原 float32 版测试一致）：逐元素判定
+#     |实际 − 参照| ≤ atol + rtol×|参照|
+#   RTOL=1e-5   —— 沿用原 np.allclose 的默认相对容差；
+#   ATOL=1e-6   —— 原手算用例与官方固定刻度对拍的绝对限值；
+#   ATOL_LOOSE=1e-5 —— 原官方随机块对拍与真模型抽查的绝对限值。
+#   依据：解码器现为双精度算术，参照（官方参考/手算）为 float32 语义，两者
+#   之差是 float32 单位舍入量级（相对 ~2^-24），上述限值有量级冗余。
+# ---------------------------------------------------------------------------
+ATOL = 1e-6
+ATOL_LOOSE = 1e-5
+RTOL = 1e-5
+
+
+def _assert_close(actual, expected, *, atol=ATOL, rtol=RTOL, ctx=""):
+    """逐元素断言 |actual[i] − expected[i]| ≤ atol + rtol×|expected[i]|。
+
+    返回 (最大绝对误差, 其下标)，供对拍用例打印证据。
+    """
+    assert isinstance(actual, list), f"{ctx} 返回应为 list[float]，实得 {type(actual)}"
+    assert len(actual) == len(expected), f"{ctx} 长度不符：{len(actual)} vs {len(expected)}"
+    worst, worst_i = 0.0, -1
+    for i, (a, e) in enumerate(zip(actual, expected)):
+        diff = abs(a - e)
+        if diff > worst:
+            worst, worst_i = diff, i
+        assert diff <= atol + rtol * abs(e), (
+            f"{ctx} 元素 {i}: |{a} − {e}| = {diff} 超限 {atol} + {rtol}×|{e}|"
+        )
+    return worst, worst_i
+
+
+# 官方参考实现（本机本地源码树，独立 oracle）。对拍用例内按需加载；
+# 缺 numpy 或加载失败则跳过对拍用例（不阻塞核心用例）。
 _OFFICIAL_GGUF_PY = "/Users/good/local-ai/runtime/strata/install/third_party/llama.cpp/gguf-py"
 
 
@@ -70,7 +107,17 @@ def _load_official():
     return quants.dequantize, quants.GGMLQuantizationType.Q4_K
 
 
-_OFFICIAL = _load_official()
+def _official_or_skip():
+    """对拍前置：缺 numpy 或官方 gguf.quants 不可加载即 pytest.skip（写明原因）。"""
+    try:
+        import numpy as np  # 官方参考实现与参照数组构造需要 numpy
+    except ImportError:
+        pytest.skip("官方对拍需要 numpy（本环境未安装 numpy），跳过对拍", allow_module_level=False)
+    official = _load_official()
+    if official is None:
+        pytest.skip("官方 gguf/quants.py 不可加载（文件缺失或加载失败），跳过对拍", allow_module_level=False)
+    dequantize, qtype = official
+    return np, dequantize, qtype
 
 
 # ---------------------------------------------------------------------------
@@ -119,47 +166,78 @@ def _expected_q4_k(d, dmin, scs, ms, nibbles):
     组 g（0..3）：d1=d*sc[2g], m1=dmin*ms[2g]；d2=d*sc[2g+1], m2=dmin*ms[2g+1]。
     前 32 元素 = d1*nibble - m1；后 32 元素 = d2*nibble - m2。
     """
-    out = np.empty(256, dtype=np.float32)
+    out = []
     for g in range(4):
         d1 = d * scs[2 * g]
         m1 = dmin * ms[2 * g]
         d2 = d * scs[2 * g + 1]
         m2 = dmin * ms[2 * g + 1]
         for i in range(32):
-            out[g * 64 + i] = d1 * nibbles[g * 64 + i] - m1
-            out[g * 64 + 32 + i] = d2 * nibbles[g * 64 + 32 + i] - m2
+            out.append(d1 * nibbles[g * 64 + i] - m1)
+        for i in range(32):
+            out.append(d2 * nibbles[g * 64 + 32 + i] - m2)
     return out
 
 
+def _ref_unpack_scales(scales: bytes):
+    """测试侧独立的 6-bit 刻度拆分（按权威源 get_scale_min_k4，不引用被测代码）。"""
+    sc, m = [], []
+    for j in range(8):
+        if j < 4:
+            sc.append(scales[j] & 0x3F)
+            m.append(scales[j + 4] & 0x3F)
+        else:
+            sc.append((scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4))
+            m.append((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4))
+    return sc, m
+
+
+def _ref_expected_from_raw(raw_block: bytes):
+    """测试侧独立拆整块手算期望值（官方参考不可用时的退路，不引用被测解码器）。"""
+    d = struct.unpack("<e", raw_block[0:2])[0]
+    dmin = struct.unpack("<e", raw_block[2:4])[0]
+    scs, ms = _ref_unpack_scales(raw_block[4:16])
+    nibbles = [0] * Q4_K_BLOCK_SIZE
+    qs = raw_block[16:144]
+    for g in range(4):
+        q = qs[g * 32:(g + 1) * 32]
+        for i in range(32):
+            nibbles[g * 64 + i] = q[i] & 0x0F
+            nibbles[g * 64 + 32 + i] = q[i] >> 4
+    return _expected_q4_k(d, dmin, scs, ms, nibbles)
+
+
 def _make_block(d=2.0, dmin=0.5, seed=0):
-    rng = np.random.default_rng(seed)
+    rng = random.Random(seed)
     scs = [1, 2, 3, 4, 5, 6, 7, 8]
     ms = [0, 1, 0, 2, 1, 0, 3, 2]
-    nibbles = [int(x) for x in rng.integers(0, 16, size=256)]
+    nibbles = [rng.randrange(16) for _ in range(256)]
     block = _pack_q4_k_block(d, dmin, scs, ms, nibbles)
     exp = _expected_q4_k(d, dmin, scs, ms, nibbles)
     return block, exp
 
 
 # ---------------------------------------------------------------------------
-# ① 手写小样例：独立手算逐元素比对（容差 1e-6）
+# ① 手写小样例：独立手算逐元素比对（atol=1e-6, rtol=1e-5）
 # ---------------------------------------------------------------------------
 
 def test_hand_computed_single_block():
     block, exp = _make_block()
     out = dequantize_q4_k_block(block)
-    assert out.shape == (256,)
-    assert out.dtype == np.float32
-    assert np.allclose(out, exp, atol=1e-6), float(np.max(np.abs(out - exp)))
+    assert isinstance(out, list)
+    assert len(out) == 256
+    assert all(isinstance(v, float) for v in out)
+    _assert_close(out, exp, ctx="手算单块")
 
 
 def test_hand_computed_two_blocks():
     b1, e1 = _make_block(d=2.0, dmin=0.5, seed=1)
     b2, e2 = _make_block(d=0.25, dmin=1.0, seed=2)
     out = dequantize_q4_k(b1 + b2)
-    assert out.shape == (512,)
-    assert np.allclose(out[:256], e1, atol=1e-6)
-    assert np.allclose(out[256:], e2, atol=1e-6)
+    assert isinstance(out, list)
+    assert len(out) == 512
+    _assert_close(out[:256], e1, ctx="双块前块")
+    _assert_close(out[256:], e2, ctx="双块后块")
 
 
 def test_group_scale_boundaries():
@@ -176,7 +254,7 @@ def test_group_scale_boundaries():
     block = _pack_q4_k_block(d, dmin, scs, ms, nibbles)
     out = dequantize_q4_k_block(block)
     exp = _expected_q4_k(d, dmin, scs, ms, nibbles)
-    assert np.allclose(out, exp, atol=1e-6)
+    _assert_close(out, exp, ctx="刻度边界")
     # 组 0 前段=sc[0]*1=1，后段=sc[1]*1=2；组 1 前段=3，后段=4
     assert out[0] == 1.0 and out[32] == 2.0
     assert out[64] == 3.0 and out[96] == 4.0
@@ -189,13 +267,13 @@ def test_negative_values_present():
     nibbles = [0] * 256  # w = d*1*0 - dmin*1 = -10
     block = _pack_q4_k_block(d, dmin, scs, ms, nibbles)
     out = dequantize_q4_k_block(block)
-    assert np.allclose(out, -10.0, atol=1e-6)
+    _assert_close(out, [-10.0] * 256, ctx="负值")
 
 
 def test_zero_block_decodes_to_zero():
     block = _pack_q4_k_block(0.0, 0.0, [0] * 8, [0] * 8, [0] * 256)
     out = dequantize_q4_k_block(block)
-    assert np.allclose(out, 0.0, atol=1e-6)
+    _assert_close(out, [0.0] * 256, ctx="零块")
 
 
 def test_block_length_mismatch_raises():
@@ -221,11 +299,11 @@ def test_first_last_middle_block_slices():
         blocks.append(b)
         exps.append(e)
     full = dequantize_q4_k(b"".join(blocks))
-    assert np.allclose(full[:256], exps[0], atol=1e-6)
-    assert np.allclose(full[-256:], exps[-1], atol=1e-6)
-    assert np.allclose(full[2 * 256:3 * 256], exps[2], atol=1e-6)
+    _assert_close(full[:256], exps[0], ctx="首块")
+    _assert_close(full[-256:], exps[-1], ctx="末块")
+    _assert_close(full[2 * 256:3 * 256], exps[2], ctx="中块")
     for i, e in enumerate(exps):
-        assert np.allclose(full[i * 256:(i + 1) * 256], e, atol=1e-6)
+        _assert_close(full[i * 256:(i + 1) * 256], e, ctx=f"块 {i}")
 
 
 # ---------------------------------------------------------------------------
@@ -243,12 +321,12 @@ def test_non_multiple_of_block_shape():
     e3 = _expected_q4_k(1.0, 0.0, [1] * 8, [0] * 8, tail_nibbles)
     raw = b1 + b2 + b3
     full = dequantize_q4_k(raw)
-    assert full.shape == (256 * 3,)
+    assert len(full) == 256 * 3
     out = full[:full_elems]
-    assert out.shape == (full_elems,)
-    assert np.allclose(out[:256], e1, atol=1e-6)
-    assert np.allclose(out[256:512], e2, atol=1e-6)
-    assert np.allclose(out[512:], e3[:100], atol=1e-6)
+    assert len(out) == full_elems
+    _assert_close(out[:256], e1, ctx="非整块 块1")
+    _assert_close(out[256:512], e2, ctx="非整块 块2")
+    _assert_close(out[512:], e3[:100], ctx="非整块 尾块")
 
 
 # ---------------------------------------------------------------------------
@@ -273,38 +351,42 @@ def test_num_blocks_rounds_up():
 
 
 # ---------------------------------------------------------------------------
-# 对拍官方 gguf.quants.Q4_K 参考实现（独立 oracle，非被测代码）
+# 对拍官方 gguf.quants.Q4_K 参考实现（独立 oracle，非被测代码）。
+# numpy 只在本组测试函数内 import：缺 numpy 或官方实现不可加载即跳过。
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(_OFFICIAL is None, reason="官方 gguf.quants 不可导入，跳过对拍")
 def test_cross_check_official_reference():
     """与官方 gguf.quants.Q4_K 逐块对拍（独立 oracle）。"""
-    dequantize, qtype = _OFFICIAL
-    rng = np.random.default_rng(42)
+    np, dequantize, qtype = _official_or_skip()
+    max_err = 0.0
     for seed in range(20):
         b, _ = _make_block(seed=seed)
         arr = np.frombuffer(b, dtype=np.uint8).reshape(1, Q4_K_BLOCK_BYTES)
         ref = dequantize(arr, qtype).ravel()
         out = dequantize_q4_k_block(b)
-        assert np.allclose(out, ref, atol=1e-6), (seed, float(np.max(np.abs(out - ref))))
+        worst, _ = _assert_close(out, ref, ctx=f"官方对拍(固定刻度) seed={seed}")
+        max_err = max(max_err, worst)
+    print(f"[官方对拍] 固定刻度块 20 块，最大绝对误差 {max_err:.3e}")
 
 
-@pytest.mark.skipif(_OFFICIAL is None, reason="官方 gguf.quants 不可导入，跳过对拍")
 def test_cross_check_official_realistic_blocks():
     """更接近真值的随机块对拍（随机 d/dmin/scales/nibbles）。"""
-    dequantize, qtype = _OFFICIAL
-    rng = np.random.default_rng(7)
+    np, dequantize, qtype = _official_or_skip()
+    rng = random.Random(7)
+    max_err = 0.0
     for _ in range(20):
-        d = float(rng.uniform(0.001, 0.05))
-        dmin = float(rng.uniform(0.0, 0.01))
-        scs = [int(x) for x in rng.integers(0, 64, size=8)]
-        ms = [int(x) for x in rng.integers(0, 64, size=8)]
-        nibbles = [int(x) for x in rng.integers(0, 16, size=256)]
+        d = rng.uniform(0.001, 0.05)
+        dmin = rng.uniform(0.0, 0.01)
+        scs = [rng.randrange(64) for _ in range(8)]
+        ms = [rng.randrange(64) for _ in range(8)]
+        nibbles = [rng.randrange(16) for _ in range(256)]
         b = _pack_q4_k_block(d, dmin, scs, ms, nibbles)
         arr = np.frombuffer(b, dtype=np.uint8).reshape(1, Q4_K_BLOCK_BYTES)
         ref = dequantize(arr, qtype).ravel()
         out = dequantize_q4_k_block(b)
-        assert np.allclose(out, ref, atol=1e-5), float(np.max(np.abs(out - ref)))
+        worst, _ = _assert_close(out, ref, atol=ATOL_LOOSE, ctx="官方对拍(真实随机)")
+        max_err = max(max_err, worst)
+    print(f"[官方对拍] 随机块 20 块，最大绝对误差 {max_err:.3e}")
 
 
 # ---------------------------------------------------------------------------
@@ -334,9 +416,10 @@ def test_tensor_level_decode_synthetic(tmp_path):
         assert t.nbytes == 288
         reader = TensorReader(v)
         out = dequantize_q4_k_tensor(reader, t)
-        assert out.shape == (512,)
-        assert np.allclose(out[:256], e1, atol=1e-6)
-        assert np.allclose(out[256:], e2, atol=1e-6)
+        assert isinstance(out, list)
+        assert len(out) == 512
+        _assert_close(out[:256], e1, ctx="张量级 块1")
+        _assert_close(out[256:], e2, ctx="张量级 块2")
     finally:
         v.close()
 
@@ -390,39 +473,26 @@ def test_real_model_first_last_block():
         out_first = dequantize_q4_k_block(first)
         out_last = dequantize_q4_k_block(last)
 
-        if _OFFICIAL is not None:
-            dequantize, qtype = _OFFICIAL
-            for raw_block, out in ((first, out_first), (last, out_last)):
+        try:
+            import numpy as np  # 官方参考实现需要 numpy；缺则退到独立手算
+            official = _load_official()
+        except ImportError:
+            np, official = None, None
+        if official is not None:
+            dequantize, qtype = official
+            for tag, raw_block, out in (("首块", first, out_first), ("末块", last, out_last)):
                 arr = np.frombuffer(raw_block, dtype=np.uint8).reshape(1, Q4_K_BLOCK_BYTES)
                 ref = dequantize(arr, qtype).ravel()
-                assert np.allclose(out, ref, atol=1e-5), float(np.max(np.abs(out - ref)))
+                worst, _ = _assert_close(out, ref, atol=ATOL_LOOSE, ctx=f"真模型{tag} vs 官方")
+                print(f"[真模型抽查] {tag} vs 官方：最大绝对误差 {worst:.3e}")
         else:
-            # 官方不可用时退到独立手算（按权威源码公式）
-            for raw_block, out in ((first, out_first), (last, out_last)):
-                d = np.frombuffer(raw_block[0:2], dtype="<f2").astype(np.float32)[0]
-                dmin = np.frombuffer(raw_block[2:4], dtype="<f2").astype(np.float32)[0]
-                scales = raw_block[4:16]
-                sc = np.empty(8, dtype=np.float32)
-                m = np.empty(8, dtype=np.float32)
-                for j in range(8):
-                    if j < 4:
-                        sc[j] = scales[j] & 0x3F
-                        m[j] = scales[j + 4] & 0x3F
-                    else:
-                        sc[j] = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4)
-                        m[j] = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4)
-                qs = raw_block[16:144]
-                exp = np.empty(256, dtype=np.float32)
-                for g in range(4):
-                    d1 = d * sc[2 * g]; m1 = dmin * m[2 * g]
-                    d2 = d * sc[2 * g + 1]; m2 = dmin * m[2 * g + 1]
-                    q = qs[g * 32:g * 32 + 32]
-                    for i in range(32):
-                        exp[g * 64 + i] = d1 * (q[i] & 0x0F) - m1
-                        exp[g * 64 + 32 + i] = d2 * (q[i] >> 4) - m2
-                assert np.allclose(out, exp, atol=1e-6), float(np.max(np.abs(out - exp)))
+            # 官方参考/numpy 不可用时退到独立手算（按权威源码公式）
+            for tag, raw_block, out in (("首块", first, out_first), ("末块", last, out_last)):
+                exp = _ref_expected_from_raw(raw_block)
+                worst, _ = _assert_close(out, exp, ctx=f"真模型{tag} vs 独立手算")
+                print(f"[真模型抽查] {tag} vs 独立手算：最大绝对误差 {worst:.3e}")
 
-        assert np.all(np.isfinite(out_first))
-        assert np.all(np.isfinite(out_last))
+        assert all(math.isfinite(v) for v in out_first)
+        assert all(math.isfinite(v) for v in out_last)
     finally:
         shard_view.close()
