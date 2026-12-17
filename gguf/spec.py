@@ -742,7 +742,8 @@ def _cross_check_hc_dims(env: _DimEnv, label: str,
     hc 数与 low_rank 优先从模型头 KV 直读；KV 缺失走退路：
       - 无 hc 数：要求 hc_dim 能被 n_embd 整除，商即 hc 数；
       - 无 low_rank：用 hc_*_up.weight 第一维反推的 hc_lr。
-    不校验融合张量的列顺序（哪些列是 down / 哪些是 inject 未定案）。
+    这里只校验维度、不校验融合张量的列顺序。列顺序已定案（H1）：前 low_rank
+    列是 down、后 hc 列是 inject（证据见 gguf/scalar/hc.py 的 hc_mix 文档）。
     """
     def _src(sym: str) -> str:
         return provenance.get(sym, "<来源未知>")

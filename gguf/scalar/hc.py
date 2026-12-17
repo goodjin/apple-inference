@@ -49,7 +49,9 @@ scatter 注入、combine 仍是 HC 独有，本模块就地实现。
     cur = residual + block_out * w         # block_out=[n_embd, T] 广播到各流
 
 真模型数值核对（2026-12-18，Homebrew llama-debug 1.1.1，Qwen4-35B-A3B-Q4_K_M，第 0 层
-attn 侧，日志 ``/Users/good/local-ai/apps/apple-inference/.worktrees/D06-hc/.runs/hc-colorder/run3.log``）：
+attn 侧，日志 ``/Users/good/local-ai/apps/apple-inference/.worktrees/D06-hc/.runs/hc-colorder/run3.log``
+（该路径是非版本化运行目录，worktree 清理后日志可能已不在；数值结论本身以
+本段文字为准）：
 用仓库自带的 ``gguf.types.q8_0.dequantize_row_q8_0`` 解码融合权重，xn 取每流
 RMSNorm(eps=1e-6) 再乘 gamma 段，复算 y = W_fusedᵀ·xn、node_13 = y/hc（hc=4）：token 0
 的 10 个打印值全部对上，整张量 sum(y)/4 = -19597.2 对 dump 的 -19595.1；下游最大绝对
