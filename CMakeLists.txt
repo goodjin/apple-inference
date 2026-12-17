@@ -461,6 +461,41 @@ else()
     LABELS "d06;python;skipped")
 endif()
 
+# --- D06 activation pytest (card D06, instance D06.activation.01) ----------
+# The D06.activation.01 deliverable is the gguf/scalar/activation.py module
+# (CPU reference for SiLU and SwiGLU) plus its pytest suite
+# (tests/test_gguf/test_d06_activation.py). Register it the same way as D01:
+# locate Python and pytest, run the suite if both are present, otherwise
+# register a WILL_FAIL placeholder so the absence is visible but never silent.
+find_program(D06_ACTIVATION_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D06 activation pytest suite")
+find_program(D06_ACTIVATION_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D06 activation suite")
+
+set(D06_ACTIVATION_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d06_activation.py")
+
+if(D06_ACTIVATION_PYTHON_EXECUTABLE AND D06_ACTIVATION_PYTEST_EXECUTABLE)
+  add_test(NAME d06_activation_pytest
+    COMMAND "${D06_ACTIVATION_PYTEST_EXECUTABLE}" "${D06_ACTIVATION_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d06_activation_pytest PROPERTIES
+    LABELS "d06;python"
+    TIMEOUT 600)
+else()
+  # Placeholder that exits non-zero so a missing Python/pytest is visible in
+  # `ctest` output but never silently passes.
+  add_test(NAME d06_activation_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D06 activation pytest skipped: Python/pytest not found")
+  set_tests_properties(d06_activation_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d06;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
