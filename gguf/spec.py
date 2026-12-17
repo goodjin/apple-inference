@@ -901,7 +901,12 @@ def build_model_spec(view, *, label: str = "",
         - 缺必需张量  -> ``SpecMissingTensorError``（指明层号 + 张量名）
         - 误转置      -> ``SpecShapeError``（指明期望 vs 实际维度顺序）
         - 层数不符    -> ``SpecLayerCountError``
-        - 多余张量    -> ``SpecExtraTensorError``
+        - 层内多余张量 -> ``SpecExtraTensorError``（指明层号 + 张量名）
+        - 全局多余张量 -> 不报错，列入 ``ModelSpec.unbound``，由调用方决定
+          是否拒绝
+
+    本函数只按 qwen4exp 的张量布局绑定，不读 ``general.architecture``；
+    架构门禁在导入入口 ``gguf/imports.py``。
     """
     label = label or getattr(view, "label", "") or "model"
 
