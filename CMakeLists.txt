@@ -1011,3 +1011,44 @@ else()
     WILL_FAIL TRUE
     LABELS "d06;python;skipped")
 endif()
+
+# --- D07 INSPECT entry pytest (card D07, instance D07a.inspect.01) ---
+# The D07a.inspect.01 deliverable is the gguf/imports.py module (Python
+# reference-chain inspect entry: a structural report on success, and a JSON
+# error object with error.stage / error.code and a non-zero exit code on
+# failure) plus a pytest suite under tests/test_gguf/ (test_d07_inspect.py).
+# Register it the same way as D06.mul_mat_id.01: locate Python and pytest,
+# run the suite if both are present, otherwise register a WILL_FAIL
+# placeholder so the absence is visible but never silent. The suite is
+# pure-stdlib (no numpy), so it never skips on a numpy-less Python: 16 cases
+# covering the success report (single-file and two-shard synthetic models)
+# and 12 failure paths (non-GGUF file, truncated file, unknown architecture,
+# MTP shape, missing required tensor, transposed shape, unimplemented decoder
+# type on a required tensor, no GGUF in directory, multiple candidates,
+# missing shard in a shard group, nonexistent path, missing argument).
+find_program(D07_INSPECT_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D07 inspect pytest suite")
+find_program(D07_INSPECT_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D07 inspect suite")
+
+set(D07_INSPECT_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gguf/test_d07_inspect.py")
+
+if(D07_INSPECT_PYTHON_EXECUTABLE AND D07_INSPECT_PYTEST_EXECUTABLE)
+  add_test(NAME d07_inspect_pytest
+    COMMAND "${D07_INSPECT_PYTEST_EXECUTABLE}" "${D07_INSPECT_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d07_inspect_pytest PROPERTIES
+    LABELS "d07;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d07_inspect_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D07 inspect pytest skipped: Python/pytest not found")
+  set_tests_properties(d07_inspect_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d07;python;skipped")
+endif()
