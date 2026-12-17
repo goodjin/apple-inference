@@ -24,7 +24,7 @@
 sc=(scales[j+4]&0x0F)|((scales[j-4]>>6)<<4)、m=(scales[j+4]>>4)|((scales[j]>>6)<<4)。
 
 只做 CPU 解码：输入是张量原始字节（``TensorReader.read_block`` 给出的
-定长块），输出 float32 值的 ``list[float]``（Python 双精度承载；与 C 参考
+定长块），输出 float32 语义、双精度承载的 ``list[float]``（与 C 参考
 实现的差异在 float32 单位舍入量级，测试以 ``atol + rtol×|参照|`` 口径覆盖）。
 不读文件、不联网、不装第三方依赖；仅依赖标准库（``struct`` 解 fp16 标度）。
 """
