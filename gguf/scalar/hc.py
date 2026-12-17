@@ -188,12 +188,20 @@ def hc_mix(
     参数：
         x        — 输入残差流 [n_embd, hc, T]（n_embd=嵌入维, hc=流数, T=token 数）。
         w_norm   — 归一 gamma（折叠）[hc_dim]，hc_dim = hc*n_embd。对应 hc_*_norm.weight。
-        w_down   — 低秩下投影 [hc_dim, r]（r=低秩维 hc_lr）。对应 hc_*_down.weight。
-        w_up     — 低秩上投影 [r, hc_dim]。对应 hc_*_up.weight。
-        w_inject — scatter 权重 [hc_dim, hc]。对应 hc_*_down_inject.weight
-                   （GGUF 转换器对源码 hc_attn_inject / hc_ffn_inject 的改名）。
+        w_down   — 低秩下投影 [hc_dim, r]（r=低秩维 hc_lr）。
+        w_up     — 低秩上投影 [r, hc_dim]。
+        w_inject — scatter 权重 [hc_dim, hc]。
         eps      — RMSNorm 的 eps（f_norm_rms_epsilon），透传给 rmsnorm.rms_norm。
         hc       — 流数（dsv4_hc_mult），须 > 1（源码 qwen4exp.cpp:49 强制 >1）。
+
+        GGUF 张量映射（如实说明，不做任何列顺序假设）：
+        - 本地源码树（llama.cpp qwen4exp.cpp 的 build_hc_mix）用的是两个独立张量
+          hc_*_down（[hc_dim, r]）与 hc_*_inject（[hc_dim, hc]）；本模块的 w_down /
+          w_inject 参数即对应这两个独立张量。
+        - 真模型里二者融合成一个 hc_*_down_inject 张量（第二维 = low_rank + hc 数），
+          本模块**不**做「前 r 列是 down、后 hc 列是 inject」这类列顺序假设——融合张量
+          里哪几列对应 down、哪几列对应 inject，目前没有定论（由单独一张数值定案卡处理）。
+          本模块只认调用方按正确约定切好的两个独立张量。
 
     返回：
         (mixed, inject)
@@ -216,13 +224,13 @@ def hc_mix(
     hc_dim = n_embd * hc
 
     # 门控归一（:281-283）：逐 (流,token) 沿 n_embd 调 rms_norm，再乘 gamma 段
+    if len(w_norm) != hc_dim:
+        raise ValueError(
+            f"hc_mix: w_norm 长度 {len(w_norm)} != hc_dim={hc_dim}（n_embd*hc）"
+        )
     xn: Tensor3 = [[[0.0] * nt for _ in range(hc)] for _ in range(n_embd)]
     for c in range(hc):
-        gamma_c = w_norm[c * n_embd:(c + 1) * n_embd] if len(w_norm) == hc_dim else None
-        if gamma_c is None:
-            raise ValueError(
-                f"hc_mix: w_norm 长度 {len(w_norm)} != hc_dim={hc_dim}（n_embd*hc）"
-            )
+        gamma_c = w_norm[c * n_embd:(c + 1) * n_embd]
         for t in range(nt):
             vec = [x[e][c][t] for e in range(n_embd)]
             normed = _rms_norm(vec, eps=eps, weight=gamma_c)

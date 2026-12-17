@@ -187,51 +187,64 @@ def _assert_close(got, want, ctx=""):
 # ===========================================================================
 
 def test_strong_anchor_a_hand_computed():
-    """强锚点 a：n_embd=2, hc=2, T=1, r=1，手算闭式，钉住四处约定。
+    """强锚点 a：n_embd=2, hc=2, T=1, r=1，手算闭式，钉住 gamma 段选取与展平行序。
 
-    w_norm=[1,0,0,0]（只有流0第0嵌入通道的 gamma=1，其余 0）；
-    w_up=[[3,5]]；w_inject=[[1,0],[2,0],[0,3],[0,4]]。
-    gamma 索引：流 c 用 w_norm[c*2:(c+1)*2]；展平行 k=c*2+e；流序 c=0,1；
-    inject 映射：inject[i]=sum_k w_inject[k][i]*xn_flat[k]。
+    数据非退化（复审指出旧锚点 w_norm=[1,0,0,0]+w_down 全 1+流1 被 gamma 消灭，
+    任何「(流0,元素0) 放展平行 0」的约定结果都相同，钉不住转置误读）：
+    - w_norm=[0,1,0,0]：只有流 0 的元素 1（gamma=1）活，元素 0（gamma=0）死；
+      两种展平约定会在展平行 1 放不同内容（正确约定放流0元素1的非零值，
+      转置约定会放到别处）。
+    - w_down=[[1],[2],[3],[4]]：各行取不同值，使 lo 对展平顺序敏感。
+    - w_inject 各列取不同值，使 inject 对展平顺序敏感。
+
+    本用例实际能钉住的范围：gamma 段选取（流 c 用 w_norm[c*n_embd:(c+1)*n_embd]）
+    与展平行序（k=c*n_embd+e）在 mixed 与 inject 上的取值；不声称钉住「所有可能的
+    转置误读」（完全转置误读由 loader 数值定案卡处理，见 hc.py 的 GGUF 映射说明）。
     """
     n_embd, hc, r, T = 2, 2, 1, 1
     eps = 1e-6
     # x[e][c][t]：流0 = [a0,a1]=[3,4]，流1 = [b0,b1]=[6,8]
     x = [[[3.0], [6.0]], [[4.0], [8.0]]]
-    w_norm = [1.0, 0.0, 0.0, 0.0]
-    w_down = [[1.0], [1.0], [1.0], [1.0]]   # [hc_dim=4][r=1]
-    w_up = [[3.0, 5.0, 0.0, 0.0]]          # [r=1][hc_dim=4]
-    w_inject = [[1.0, 0.0], [2.0, 0.0], [0.0, 3.0], [0.0, 4.0]]  # [hc_dim=4][hc=2]
+    w_norm = [0.0, 1.0, 0.0, 0.0]   # 只有 (c=0,e=1) 的 gamma=1
+    w_down = [[1.0], [2.0], [3.0], [4.0]]   # [hc_dim=4][r=1]，各行不同
+    w_up = [[1.0, 1.0, 1.0, 1.0]]          # [r=1][hc_dim=4]
+    w_inject = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 2.0]]  # [hc_dim=4][hc=2]
 
-    # 独立手算：
-    # 流0 gamma=[1,0]：vec0=[3,4] -> rms_norm([3,4],eps,[1,0]) = [3,4]*scale*[1,0]
-    #   scale0=1/sqrt((9+16)/2+eps)=1/sqrt(12.5+eps)；normed0=[3*s0*1, 4*s0*0]=[3*s0, 0]
-    # 流1 gamma=[0,0]：vec1=[6,8] -> normed1=[...,0]（gamma 全 0）= [0,0]
+    # 正确约定手算：
+    # gamma 段：流0 用 w_norm[0:2]=[0,1]；流1 用 w_norm[2:4]=[0,0]
+    # 流0 vec=[3,4]：rms_norm([3,4],eps,[0,1]) = [3,4]*s0*[0,1]，s0=1/sqrt(12.5+eps)
+    #   -> [0, 4*s0]
+    # 流1 vec=[6,8]：gamma=[0,0] -> [0,0]
     s0 = 1.0 / math.sqrt((9.0 + 16.0) / 2 + eps)
-    # xn[e=0][c=0][t=0]=3*s0；xn[e=1][c=0]=0；流1 全 0
-    # flatten 行 k=c*2+e：k=0=(c0,e0)=3*s0; k=1=(c0,e1)=0; k=2=(c1,e0)=0; k=3=(c1,e1)=0
-    xn_flat = [[3.0 * s0], [0.0], [0.0], [0.0]]
-    # lo = w_down^T @ xn_flat = sum_k w_down[k][0]*xn_flat[k][0] = 3*s0
-    lo = [3.0 * s0]
-    lo_silu = [_ref_silu(v / hc) for v in lo]   # silu(3*s0/2)
-    # gate = w_up^T @ lo_silu = [3*lo_silu0, 5*lo_silu0, 0, 0]
-    gate = [3.0 * lo_silu[0], 5.0 * lo_silu[0], 0.0, 0.0]
-    # mixed[e=0][t=0] = (xn[c0,e0]*sigmoid(gate[c0*2+e0=0]) + xn[c1,e0=0]*sigmoid(gate[2]))/hc
-    #   = (3*s0*sigmoid(gate[0]) + 0)/2
-    mixed_00 = (3.0 * s0 * _ref_sigmoid(gate[0]) + 0.0) / hc
-    # mixed[e=1][t=0] = (xn[c0,e1=0]*sigmoid(gate[1]) + 0)/2 = 0
-    mixed_10 = 0.0
-    # inject[i] = sum_k w_inject[k][i]*xn_flat[k][0]
-    inject_0 = 1.0 * (3.0 * s0) + 2.0 * 0.0 + 0.0 + 0.0  # = 3*s0
-    inject_1 = 0.0 * (3.0 * s0) + 0.0 + 3.0 * 0.0 + 4.0 * 0.0  # = 0
+    # 正确展平行 k=c*2+e：k=0=(c0,e0)=0; k=1=(c0,e1)=4*s0; k=2=(c1,e0)=0; k=3=(c1,e1)=0
+    xn_flat = [[0.0], [4.0 * s0], [0.0], [0.0]]
+    # lo = w_down^T @ xn_flat = sum_k w_down[k][0]*xn_flat[k][0] = 2*(4*s0) = 8*s0
+    lo = [2.0 * (4.0 * s0)]
+    lo_silu = [_ref_silu(v / hc) for v in lo]   # silu(8*s0/2)=silu(4*s0)
+    # gate = w_up^T @ lo_silu = [lo_silu0]*4（w_up 全 1）
+    gate = [lo_silu[0], lo_silu[0], lo_silu[0], lo_silu[0]]
+    # mixed[e=0][t=0] = (xn[c0,e0=0]*sig(gate[0]) + xn[c1,e0=0]*sig(gate[2]))/hc = 0
+    mixed_00 = 0.0
+    # mixed[e=1][t=0] = (xn[c0,e1=4s0]*sig(gate[1]) + xn[c1,e1=0]*sig(gate[3]))/hc
+    #   = (4*s0*sigmoid(lo_silu0))/2
+    mixed_10 = (4.0 * s0 * _ref_sigmoid(gate[1])) / hc
+    # inject[i] = sum_k w_inject[k][i]*xn_flat[k][0] = w_inject[1][i]*(4*s0)
+    inject_0 = 0.0 * (4.0 * s0)        # w_inject[1][0]=0
+    inject_1 = 1.0 * (4.0 * s0)        # w_inject[1][1]=1
 
+    # 与独立参照交叉验证（独立转写，不调用被测实现）
+    mixed_ref, inject_ref = _ref_hc_mix(x, w_norm, w_down, w_up, w_inject, eps, hc)
     mixed, inject = hc_mod.hc_mix(x, w_norm, w_down, w_up, w_inject, eps, hc)
+    assert abs(mixed[0][0] - mixed_ref[0][0]) <= 1e-12
+    assert abs(mixed[1][0] - mixed_ref[1][0]) <= 1e-12
+    assert abs(inject[0][0] - inject_ref[0][0]) <= 1e-12
+    assert abs(inject[1][0] - inject_ref[1][0]) <= 1e-12
     assert len(mixed) == 2 and len(mixed[0]) == 1
     assert abs(mixed[0][0] - mixed_00) <= 1e-12, (mixed[0][0], mixed_00)
-    assert abs(mixed[1][0] - mixed_10) <= 1e-12
+    assert abs(mixed[1][0] - mixed_10) <= 1e-12, (mixed[1][0], mixed_10)
     assert len(inject) == 2 and len(inject[0]) == 1
-    assert abs(inject[0][0] - inject_0) <= 1e-12
-    assert abs(inject[1][0] - inject_1) <= 1e-12
+    assert abs(inject[0][0] - inject_0) <= 1e-12, (inject[0][0], inject_0)
+    assert abs(inject[1][0] - inject_1) <= 1e-12, (inject[1][0], inject_1)
 
 
 # ===========================================================================
