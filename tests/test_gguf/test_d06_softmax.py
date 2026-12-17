@@ -199,3 +199,36 @@ def test_length_256_exact_length():
     """长度 256（= head_k=head_v 的实际 softmax 宽度）与独立参照逐值一致。"""
     v = _rand_vec(256, seed=2026)
     _assert_close(softmax(v), _ref_softmax(v), "len256")
+
+
+# --- 容器类型拒绝（D06.route-container 追加，口径同已合入 matmul/rope） -------
+
+# 非 list/tuple 容器样例：dict 用 0..n-1 整数键（最像真向量、修复前会静默算出
+# 结果）、set 迭代出元素、bytes/range 迭代出整数、str 迭代出字符、None 与生成器
+# 连 len 都不合法。消息按口径带参数名与实际类型名。
+_BAD_CONTAINERS = [
+    ("dict", dict(enumerate([1.0, 2.0, 3.0]))),
+    ("set", {1.0, 2.0, 3.0}),
+    ("bytes", b"\x01\x02\x03"),
+    ("str", "123"),
+    ("NoneType", None),
+    ("generator", (v for v in [1.0, 2.0, 3.0])),
+    ("range", range(3)),
+]
+
+
+@pytest.mark.parametrize(
+    "kind,bad", _BAD_CONTAINERS, ids=[k for k, _ in _BAD_CONTAINERS]
+)
+def test_non_list_tuple_container_rejected(kind, bad):
+    """非 list/tuple 容器一律 ValueError，消息带参数名与实际类型名。"""
+    with pytest.raises(
+        ValueError, match=rf"logits 必须是 list 或 tuple，实际是 {kind}"
+    ):
+        softmax(bad)
+
+
+def test_tuple_input_matches_list():
+    """tuple 输入与 list 输入逐值相同（容器口径接受 tuple，结果不变）。"""
+    vals = [0.5, -1.25, 3.5, 2.0, 1.0]
+    assert softmax(tuple(vals)) == softmax(list(vals))
