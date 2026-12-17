@@ -317,6 +317,42 @@ else()
     LABELS "d01;python;skipped")
 endif()
 
+# --- D03 tokenizer pytest (card D03) -------------------------------------------
+# The D03 deliverable is the tokenizer/ module (byte-level BPE + Qwen2
+# pre-tokenizer + special tokens + chat-template KV passthrough + incremental
+# detokenize) plus a pytest suite under tests/test_tokenizer/. Register it with
+# ctest the same way as D01: locate Python and pytest, run the synthetic suite
+# if both are present, otherwise register a WILL_FAIL placeholder so the
+# absence is visible but never silent. The real-model suite is gated behind
+# D03_RUN_REAL and is not part of the default ctest run (it needs multi-GB
+# model files on disk).
+find_program(D03_PYTHON_EXECUTABLE
+  NAMES python3 python
+  DOC "Python interpreter for the D03 tokenizer pytest suite")
+find_program(D03_PYTEST_EXECUTABLE
+  NAMES pytest
+  DOC "pytest console script for the D03 tokenizer suite")
+
+set(D03_TOK_TEST_FILE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tokenizer/test_tokenizer_view.py")
+
+if(D03_PYTHON_EXECUTABLE AND D03_PYTEST_EXECUTABLE)
+  add_test(NAME d03_tok_pytest
+    COMMAND "${D03_PYTEST_EXECUTABLE}" "${D03_TOK_TEST_FILE}" -q
+            "--no-header" "-p" "no:cacheprovider"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(d03_tok_pytest PROPERTIES
+    LABELS "d03;python"
+    TIMEOUT 600)
+else()
+  add_test(NAME d03_tok_pytest
+    COMMAND "${CMAKE_COMMAND}" -E env false
+    COMMENT "D03 tokenizer pytest skipped: Python/pytest not found")
+  set_tests_properties(d03_tok_pytest PROPERTIES
+    WILL_FAIL TRUE
+    LABELS "d03;python;skipped")
+endif()
+
 # --- Guard: refuse to configure without the required toolchain --------------
 foreach(var CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_SYSTEM_NAME)
   if(NOT DEFINED ${var} OR "${${var}}" STREQUAL "")
