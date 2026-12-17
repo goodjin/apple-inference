@@ -214,6 +214,10 @@ def mul_mat_id(
                 f"mul_mat_id: x[{t}] 长 {len(x_row)} 与 w 的行长 {in_dim} 不符"
                 f"（收缩维 in 必须一致）"
             )
+        # 元素校验放在本模块（n_used=0 也查）：输入是否合法不取决于 n_used，
+        # 且报错前缀始终是 mul_mat_id:，与 w 的写法一致。
+        for i, v in enumerate(x_row):
+            _check_float(v, f"x[{t}][{i}]")
 
     # --- 计算：逐 (t, k) 复用已合入的 matmul（f64 顺序累加）-----------------
     out: List[List[List[float]]] = []
@@ -221,8 +225,8 @@ def mul_mat_id(
         token_out: List[List[float]] = []
         for k in range(n_used):
             eid = ids_rows[t][k]
-            # w 的元素类型与整体形状已在校验段完成；matmul 内部还会再完整
-            # 校验一遍（含 x 的元素类型）并做 float 转换，直接传入结果一致。
+            # x 与 w 的形状和元素类型都已在校验段完成；matmul 内部还会再
+            # 校验一遍并做 float 转换，直接传入结果一致。
             token_out.append(matmul([x_row], expert_rows[eid])[0])
         out.append(token_out)
     return out

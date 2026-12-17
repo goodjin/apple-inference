@@ -429,3 +429,15 @@ def test_tuple_inputs_accepted():
     ids = ((1, 0),)
     # t0k0 专家1: 1·3+2·4 = 11；t0k1 专家0: 1·1+2·2 = 5
     assert mul_mat_id(x, w, ids) == [[[11.0], [5.0]]]
+
+
+def test_n_used_zero_validates_x_str_element():
+    """拦：n_used=0 跳过 x 的元素校验（输入合法性不该取决于 n_used）。"""
+    with pytest.raises(ValueError, match=r"x\[0\]\[0\].*str"):
+        mul_mat_id([["a"]], [[[1.0]]], [[]])
+
+
+def test_n_used_zero_validates_x_bool_element():
+    """拦：n_used=0 时 bool 元素被静默放行（bool 是 int 子类，须显式拒绝）。"""
+    with pytest.raises(ValueError, match=r"x\[0\]\[0\].*bool"):
+        mul_mat_id([[True]], [[[1.0]]], [[]])
