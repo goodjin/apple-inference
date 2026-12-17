@@ -62,23 +62,19 @@ if "--list-devices" in args:
 # path is covered by the which->None test, and a 127-with-stdout would be
 # reclassified as a non-zero exit by the adapter. Startup failure is about the
 # process never launching, which the fake (a working script) cannot represent.
-if "splitchar" in name:
-    # C05 defect regression: emit a multi-byte UTF-8 char whose bytes straddle a
-    # stdout CHUNK boundary. We flush after the first 2 of a 4-byte emoji so the
-    # reader receives a half-character, then the remaining bytes. A strict
-    # text-mode decoder would raise UnicodeDecodeError here -> false failure;
-    # the incremental decoder must reassemble it into the whole glyph.
+if "invalidbyte" in name:
+    # C05 defect regression (真因版): llama-cli can emit a TRULY INVALID UTF-8
+    # byte sequence under temp=1.0 sampling -- here a bare continuation byte
+    # 0x83 with no lead byte (the model mangled a CJK token's lead byte). A
+    # strict text decoder raises UnicodeDecodeError and fails the whole run;
+    # errors="replace" must yield U+FFFD and let generation complete.
     import sys as _sys
-    emoji = "😀"  # U+1F600, 4 UTF-8 bytes: f0 9f 98 80
-    b = emoji.encode("utf-8")
-    _sys.stdout.buffer.write(b"prefix-")
+    _sys.stdout.buffer.write("通".encode("utf-8"))  # valid: e9 80 9a
     _sys.stdout.buffer.flush()
-    _sys.stdout.buffer.write(b[:2])  # first half of the emoji, flushed alone
-    _sys.stdout.flush()
-    import time as _time
-    _time.sleep(0.2)
-    _sys.stdout.buffer.write(b[2:])  # second half completes the char
-    _sys.stdout.buffer.write(b"-suffix\n")
+    _sys.stdout.buffer.write(b"\x83\xbd")  # ILLEGAL: continuation byte, no lead
+    _sys.stdout.buffer.flush()
+    _sys.stdout.buffer.write("定".encode("utf-8"))  # valid: e5 ae 9a
+    _sys.stdout.buffer.write("\n".encode("utf-8"))
     _sys.stdout.buffer.flush()
     _sys.stdout.write("[ Prompt: 14.8 t/s | Generation: 11.6 t/s ]\n")
     _sys.stdout.flush()
@@ -191,7 +187,6 @@ def deps_factory(fake_cli, tmp_path):
         return AdapterDeps(
             which=_Which({cli_name: str(resolved)}),
             open_stream=None,  # default: read from proc.stdout
-            open_stdout_bytes=None,  # default: read from proc.stdout (bytes)
         ), cli_name, str(model_path)
 
     return _make

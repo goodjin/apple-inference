@@ -535,24 +535,28 @@ class TestVersionDeviceUnavailable:
 
 
 # ---------------------------------------------------------------------------
-# 11. C05 defect: multi-byte UTF-8 char split across stdout chunks.
+# 11. C05 defect: truly invalid UTF-8 byte in stdout (真因版).
 # ---------------------------------------------------------------------------
-class TestSplitMultibyteChar:
-    """C05: a multi-byte UTF-8 character split across two stdout chunks must be
-    reassembled, not raise UnicodeDecodeError (which the C05 baseline showed
-    fails the 3 longest samples 3/3 cold runs)."""
+class TestInvalidUtf8Byte:
+    """C05 (真因): llama-cli can emit a TRULY INVALID UTF-8 byte sequence
+    (a bare continuation byte with no lead, from a mangled CJK token under
+    temp=1.0 sampling). A strict decoder raises UnicodeDecodeError and fails
+    the run; errors="replace" must yield U+FFFD and let generation complete.
+    Reproduction (commit 1877a8a follow-up) pinned this at byte 1413 of a real
+    64-token run on C01-prefix_tail-long-01: bytes e9 83 bd (要) with the lead
+    e9 dropped -> 83 bd, where 0x83 is a continuation byte (0x80-0xBF) with no
+    lead. That is genuinely illegal UTF-8, NOT a chunk-boundary split."""
 
-    def test_split_across_chunk_boundary(self, deps_factory):
-        # The splitchar fake emits a 4-byte emoji with its first 2 bytes flushed
-        # alone (a half character), then the remaining 2 bytes. A strict text
-        # decoder would raise; the incremental decoder must yield the whole glyph.
-        deps, cli_name, model_path = deps_factory("splitchar")
+    def test_invalid_byte_does_not_raise_and_is_replaced(self, deps_factory):
+        # The invalidbyte fake writes 通 + b'\x83\xbd' (illegal) + 定.
+        deps, cli_name, model_path = deps_factory("invalidbyte")
         adapter = LlamaCliAdapter(cli=cli_name, model=model_path, deps=deps,
                                   list_devices=False)
+        # Must NOT raise UnicodeDecodeError; the run completes.
         res = adapter.generate("hi", n_predict=4, timeout_s=30)
         assert res.returncode == 0
-        # The reassembled emoji must appear intact in the reconstructed text.
-        assert "😀" in res.text, f"emoji not reassembled: {res.text!r}"
-        assert "prefix" in res.text and "suffix" in res.text
+        # The valid neighbours survive; the illegal byte became U+FFFD.
+        assert "通" in res.text and "定" in res.text, f"got {res.text!r}"
+        assert "�" in res.text, f"expected a replacement marker, got {res.text!r}"
 
 
