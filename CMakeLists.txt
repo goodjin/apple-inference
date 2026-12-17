@@ -1020,16 +1020,17 @@ endif()
 # Register it the same way as D06.mul_mat_id.01: locate Python and pytest,
 # run the suite if both are present, otherwise register a WILL_FAIL
 # placeholder so the absence is visible but never silent. The suite is
-# pure-stdlib (no numpy), so it never skips on a numpy-less Python: 21 cases
-# covering the success report (single-file, two-shard, and shard-group-with-
-# stray-directory scenarios) and 18 failure paths (8 exiting 2 for input
-# errors: nonexistent path, fifo, .gguf-named subdirectory, no GGUF in
-# directory, multiple candidates, missing shard in a shard group, missing
-# argument, extra arguments; 10 exiting 3 for model rejection: non-GGUF
-# file, truncated file, unknown architecture, MTP sidecar (nextn-only
-# shape), MTP sidecar (mixed-layer shape), nextn in main model, missing
-# required tensor, transposed shape, required tensor with unimplemented
-# decoder type).
+# pure-stdlib (no numpy), so it never skips on a numpy-less Python: 23 cases
+# covering the success report (single-file, two-shard, shard-group-with-
+# stray-directory, and CLI exit-zero scenarios) and 19 failure paths (10
+# exiting 2 for input errors: nonexistent path, fifo, .gguf-named
+# subdirectory, no GGUF in directory, multiple candidates, missing shard in
+# a shard group, missing argument, extra arguments, unreadable directory
+# with errno, unreadable directory without errno; 9 exiting 3 for model
+# rejection: non-GGUF file, truncated file, unknown architecture, MTP sidecar
+# (nextn-only shape), MTP sidecar (mixed-layer shape), nextn in main model,
+# missing required tensor, transposed shape, required tensor with
+# unimplemented decoder type).
 find_program(D07_INSPECT_PYTHON_EXECUTABLE
   NAMES python3 python
   DOC "Python interpreter for the D07 inspect pytest suite")
