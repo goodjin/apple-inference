@@ -533,3 +533,44 @@ class TestVersionDeviceUnavailable:
         assert "--device" not in captured["cmd"], (
             f"UNAVAILABLE leaked into argv: {captured['cmd']}")
 
+
+# ---------------------------------------------------------------------------
+# 11. C05 defect: truly invalid UTF-8 byte in stdout (真因版).
+# ---------------------------------------------------------------------------
+class TestInvalidUtf8Byte:
+    """C05 (真因): llama-cli can emit a TRULY INVALID UTF-8 byte sequence
+    (a bare continuation byte with no lead, from a mangled CJK token under
+    temp=1.0 sampling). A strict decoder raises UnicodeDecodeError and fails
+    the run; errors="replace" must yield U+FFFD and let generation complete.
+    Reproduction (commit 1877a8a follow-up) pinned this at byte 1413 of a real
+    64-token run on C01-prefix_tail-long-01: bytes e9 83 bd (要) with the lead
+    e9 dropped -> 83 bd, where 0x83 is a continuation byte (0x80-0xBF) with no
+    lead. That is genuinely illegal UTF-8, NOT a chunk-boundary split."""
+
+    def test_invalid_byte_does_not_raise_and_is_replaced(self, deps_factory):
+        # The invalidbyte fake writes 通 + b'\x83\xbd' (illegal) + 定.
+        deps, cli_name, model_path = deps_factory("invalidbyte")
+        adapter = LlamaCliAdapter(cli=cli_name, model=model_path, deps=deps,
+                                  list_devices=False)
+        # Must NOT raise UnicodeDecodeError; the run completes.
+        res = adapter.generate("hi", n_predict=4, timeout_s=30)
+        assert res.returncode == 0
+        # The valid neighbours survive; the illegal byte became U+FFFD.
+        assert "通" in res.text and "定" in res.text, f"got {res.text!r}"
+        assert "�" in res.text, f"expected a replacement marker, got {res.text!r}"
+        # The substitution is OBSERVABLE, not silent: the counter recorded it.
+        assert adapter.utf8_replacements >= 1, (
+            f"expected >=1 U+FFFD counted, got {adapter.utf8_replacements}")
+
+    def test_clean_run_counts_zero_replacements(self, deps_factory):
+        # A clean UTF-8 run must record zero substitutions (counter is not sticky
+        # and not spuriously non-zero).
+        deps, cli_name, model_path = deps_factory("ok")
+        adapter = LlamaCliAdapter(cli=cli_name, model=model_path, deps=deps,
+                                  list_devices=False)
+        adapter.generate("hi", n_predict=4, timeout_s=30)
+        assert adapter.utf8_replacements == 0, (
+            f"clean run should count 0, got {adapter.utf8_replacements}")
+
+
+

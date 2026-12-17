@@ -62,6 +62,23 @@ if "--list-devices" in args:
 # path is covered by the which->None test, and a 127-with-stdout would be
 # reclassified as a non-zero exit by the adapter. Startup failure is about the
 # process never launching, which the fake (a working script) cannot represent.
+if "invalidbyte" in name:
+    # C05 defect regression (真因版): llama-cli can emit a TRULY INVALID UTF-8
+    # byte sequence under temp=1.0 sampling -- here a bare continuation byte
+    # 0x83 with no lead byte (the model mangled a CJK token's lead byte). A
+    # strict text decoder raises UnicodeDecodeError and fails the whole run;
+    # errors="replace" must yield U+FFFD and let generation complete.
+    import sys as _sys
+    _sys.stdout.buffer.write("通".encode("utf-8"))  # valid: e9 80 9a
+    _sys.stdout.buffer.flush()
+    _sys.stdout.buffer.write(b"\x83\xbd")  # ILLEGAL: continuation byte, no lead
+    _sys.stdout.buffer.flush()
+    _sys.stdout.buffer.write("定".encode("utf-8"))  # valid: e5 ae 9a
+    _sys.stdout.buffer.write("\n".encode("utf-8"))
+    _sys.stdout.buffer.flush()
+    _sys.stdout.write("[ Prompt: 14.8 t/s | Generation: 11.6 t/s ]\n")
+    _sys.stdout.flush()
+    _sys.exit(0)
 if "bigstderr" in name:
     # N1 regression: emit a stderr volume far larger than the ~64KB pipe
     # buffer, WHILE slowly trickling stdout. Without a dedicated stderr-drain

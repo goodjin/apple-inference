@@ -354,6 +354,11 @@ class LlamaCliAdapter:
         self.deps = deps or AdapterDeps()
         self.list_devices = list_devices
         self._version: Optional[str] = None
+        # Number of U+FFFD substitutions the stdout decoder made during the
+        # last generate() (C05: llama-cli can emit invalid UTF-8). 0 means a
+        # clean decode; >0 means the engine produced non-UTF-8 bytes that were
+        # replaced rather than allowed to crash the run. Observable, not silent.
+        self.utf8_replacements: int = 0
 
     # -- engine version + devices -------------------------------------------
     def version(self) -> str:
@@ -517,13 +522,26 @@ class LlamaCliAdapter:
 
     # -- subprocess lifecycle ------------------------------------------------
     def _start(self, cmd: Sequence[str]) -> subprocess.Popen:
+        # NB: BOTH stdout and stderr are opened as text streams decoded with
+        # errors="replace". Reproduction (C05 review 6e765cc8) showed llama-cli
+        # can emit a TRULY INVALID UTF-8 byte sequence under temp=1.0 sampling --
+        # e.g. a multi-byte CJK token whose lead byte got mangled, leaving a bare
+        # continuation byte (0x83) with no lead. A strict decoder raises
+        # UnicodeDecodeError on that and fails the whole run; "replace"
+        # substitutes U+FFFD so generation completes. errors="replace" applies to
+        # both pipes; it only affects byte->char decoding, not the exit code, the
+        # returned text, or the prompt fingerprint (computed from raw bytes
+        # elsewhere), so error classification is unchanged. The reader thread
+        # counts U+FFFD occurrences so the substitution event is observable rather
+        # than silent (see self.utf8_replacements).
         try:
             return self.deps.popen(
                 list(cmd),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
             )
         except FileNotFoundError as exc:
@@ -552,13 +570,20 @@ class LlamaCliAdapter:
         (the pipe closes) and lets the thread exit -- no orphan.
         """
         assert proc.stdout is not None
+        # proc.stdout is a text stream opened with errors="replace" (see _start),
+        # so a multi-byte char split across chunks is reassembled by TextIOWrapper
+        # and a genuinely invalid byte becomes U+FFFD instead of raising.
         stream = self.deps.open_stream(proc) if self.deps.open_stream else proc.stdout
         collected: List[Tuple[str, float]] = []
         reader_error: List[BaseException] = []
+        replacements = 0
 
         def _reader() -> None:
+            nonlocal replacements
             try:
                 for line in stream:  # type: ignore[union-attr]
+                    if "�" in line:
+                        replacements += line.count("�")
                     tok = parse_generation_line(line)
                     if tok is not None:
                         collected.append((tok, self.deps.clock()))
@@ -605,6 +630,8 @@ class LlamaCliAdapter:
         # reader thread is left running against a pipe we still hold.
         if err_thread is not None:
             err_thread.join(timeout=5)
+        # Record the substitution count so the invalid-UTF-8 event is observable.
+        self.utf8_replacements = replacements
         # Move collected (token, ts) pairs out.
         for tok, ts in collected:
             tokens.append(tok)
