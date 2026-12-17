@@ -18,6 +18,7 @@ from gguf import (
     SpecError,
     SpecMissingTensorError,
     SpecShapeError,
+    SpecExtraTensorError,
     LayerKind,
 )
 from gguf.spec import _build_dim_env
@@ -309,6 +310,23 @@ def test_layer_count_mismatch():
     assert isinstance(ei.value, SpecLayerCountError)
 
 
+def test_extra_tensor_reports():
+    """层内出现未声明的额外张量，报 SpecExtraTensorError（含层号 + 张量名）。"""
+    rows = list(_global_tensors())
+    rows += _ssm_tensors(0) + _moe_tensors(0)
+    # 在层 0 里塞一个 spec 必需集里没有的张量 blk.0.foo_unknown.weight
+    rows.append(_t("blk.0.foo_unknown.weight", [N_EMBD], "F32"))
+    rows += _ssm_tensors(1) + _ple_extra(1) + _moe_tensors(1)
+    rows += _attn_tensors(2) + _moe_tensors(2)
+    view = _FakeView(rows, _kv())
+
+    with pytest.raises(SpecExtraTensorError) as ei:
+        build_model_spec(view, label="main")
+    assert ei.value.layer == 0
+    assert ei.value.tensor_name == "blk.0.foo_unknown.weight"
+    assert "blk.0.foo_unknown.weight" in str(ei.value)
+
+
 # ---------------------------------------------------------------------------
 # MTP sidecar
 # ---------------------------------------------------------------------------
@@ -360,7 +378,7 @@ def test_build_mtp_spec():
     spec = build_mtp_spec(view, label="mtp")
     assert spec.layer_count == 1
     assert spec.layers[0].layer == 40
-    # 26 层张量 + 2 全局 = 28 张
+    # 30 层张量 + 2 全局 = 32 张
     assert spec.bound_count == 32
     assert spec.unbound == []
     # nextn 张量都绑上了

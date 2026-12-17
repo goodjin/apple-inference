@@ -9,6 +9,7 @@ GGUF magic/version、GGUF 值类型码、GGML 量化类型码，以及按类型�
 """
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass, field
 from enum import Enum
@@ -131,6 +132,16 @@ def read_u64(buf: bytes, off: int):
 # （"blk.%d.hc_attn_inject"）另存为 hc_attn_down_inject.weight；
 # LLM_TENSOR_HC_FFN_INJECT 另存为 hc_ffn_down_inject.weight。
 # spec 常量按真名书写，并在来源串里同时记录映射表行号与实测名，便于复核。
+#
+# **已知局限（N1，主管裁定接受为已声明局限）**：误转置检出依赖「符号维度在
+# ≥2 张张量间共享」——环境（``_build_dim_env``）先取首个出现的值作为该符号的
+# 期望，再逐张量用 ``_shape_matches`` 比对。若某符号只出现在单张张量里
+# （sole-source，例如某层型独有的 ssm_value_dim / indexer_dim / attn_value_dim），
+# 该张量被整体转置后，环境从转置后的它自己取值，期望==实际，spec 无法独立
+# 检出转置。本模型绝大多数符号（n_embd / n_expert / n_ff_exp / hc_dim 等）跨
+# 张量共享，转置会被位置冲突检出（见单测 test_transposed_tensor_reports_*）；
+# 仅 sole-source 符号存在此盲区。下游 C04 的逐张量 oracle（按真实 GGUF 逐张量
+# 核对）是本盲区的最终防线；D04 不承担 sole-source 张量的转置保证。
 # ===========================================================================
 
 
@@ -631,7 +642,6 @@ def _build_dim_env(tensors: Sequence, kv: Dict[str, object],
 
     # 2) 从张量 dims 反推（按 create_tensor 的 shape 顺序 = GGUF dims 顺序）
     #    同名符号可在多张张量里出现，每张都尝试填；已定值则校验一致性。
-    import re
     _BLK_PREFIX = re.compile(r"^blk\.\d+\.")
     by_suffix: Dict[str, List] = {}
     for t in tensors:
@@ -671,7 +681,6 @@ def _layer_kind_for(tensor_names: Sequence[str]) -> LayerKind:
     ``tensor_names`` 是视图里的全名（``blk.<il>.xxx``）；marker 是去前缀后的
     后缀（``xxx``），这里统一剥掉 ``blk.<il>.`` 前缀再比对。
     """
-    import re
     _blk = re.compile(r"^blk\.\d+\.")
     suffixes = {_blk.sub("", n) if n.startswith("blk.") else n for n in tensor_names}
     for marker, kind in _LAYER_KIND_MARKERS:
