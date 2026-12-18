@@ -29,9 +29,11 @@
 #ifndef RT_TEST_SUPPORT_HPP
 #define RT_TEST_SUPPORT_HPP
 
+#include "queue.hpp"
 #include "runtime.hpp"
 
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -39,8 +41,9 @@
 
 namespace rt {
 
-// E02 批次层类型（定义在 queue.hpp；本头只前置声明，不引它）。
-class QueueSet;
+// E02 批次层类型（定义在 queue.hpp）。本卡新增的测试后门要提到
+// QueueSet::PreRegistrationGate（登记前闸门句柄）与批次计数的只读入口，
+// 需要 QueueSet 的完整类型，故直接引该头（E02 自测本来就引它）。
 
 // 测试后门（设计 §1.2 注：BufferPool 的三个 private 方法只给 Submitter、
 // QueueSet、test_support_access 用）。核心头里只前置声明并授权为 friend。
@@ -67,6 +70,15 @@ struct test_support_access {
     // 失败回调路径的确定性测试与取消粘住验证）。
     static void setQueueCompletionTransform(
         QueueSet& queueSet, std::function<Completion(const Completion&)> transform);
+    // 给 QueueSet 装只给测试用的登记前闸门钩子（设计 §3.2：submitOnce 成功
+    // 返回后、取队列锁登记之前调用；钩子里可等「该批的真实完成回调已进入
+    // finishBatch」，用来确定性覆盖「回调早于登记」这条路径）。
+    static void setQueuePreRegistrationHook(
+        QueueSet& queueSet,
+        std::function<void(const QueueSet::PreRegistrationGate&)> hook);
+    // 只读入口（锁内读）：登记段走过推迟路径的次数、当前批次记录数。
+    static std::uint64_t queueDeferredHookCount(QueueSet& queueSet);
+    static std::size_t queueBatchCount(QueueSet& queueSet);
 };
 
 namespace test_support {

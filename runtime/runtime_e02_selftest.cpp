@@ -226,6 +226,19 @@ struct ObserverHook {
     }
 };
 
+// 钩子清理守卫：离开用例时清空装过的钩子。钩子按引用捕获了用例的局部对象
+//（观察钩子捕获 ObserverHook、变换钩子捕获局部门闩），提前返回时若不清空，
+// 之后到达的回调会碰到已销毁的局部对象。守卫声明在局部对象之后 → 析构逆序
+// 让守卫先跑，清理时局部对象还活着。
+struct HookCleanup {
+    rt::QueueSet& queues;
+    ~HookCleanup() {
+        rt::test_support_access::setQueueCompletionObserver(queues, {});
+        rt::test_support_access::setQueueCompletionTransform(queues, {});
+        rt::test_support_access::setQueuePreRegistrationHook(queues, {});
+    }
+};
+
 // 用例 1/2 共用的构造：同一共享块先后绑两批（批 1 自旋核 RW，批 2 拷贝核
 // Read+Write），输出块只被批 2 绑。两块同尺寸 8192 B 来自同一个桶——v5 池对
 // 同尺寸块用桶复用，两块同时 live 各自独立，构造与用例 1 完全同型。
@@ -449,6 +462,106 @@ bool runCompletedHandlerFiresOnce(std::string& failure) {
     if (!check(block.words[rt::test_support::kResultWordIndex] ==
                    rt::test_support::kCompletedMarker,
                "quick kernel marker missing", failure)) {
+        return false;
+    }
+    return true;
+}
+
+// callback_before_registration（§3.2 / §10.2 用例 3 的登记前闸门）：确定性覆盖
+//    「完成回调早于批次登记」这条路径——过去只是碰巧，现在由登记前闸门强制。
+//    闸门钩子在 submitOnce 成功返回之后、取队列锁登记之前被调用；钩子里等
+//    该批的真实完成回调已进入 finishBatch（此刻记录还没登记 → 走推迟分支）。
+//    断言：submit 返 Ok、wait 返 Ok、观察钩子恰一次且批次号是本批、
+//    rawStatus==4、推迟路径计数恰为 1、batchInfo 是 finished Completed。
+bool runCallbackBeforeRegistration(std::string& failure) {
+    QueueFixture f;
+    if (!f.device.available()) {
+        failure = "device unavailable: " + f.device.reason();
+        return false;
+    }
+    if (!check(f.queues.createQueue(kTask) == 1, "createQueue did not return 1", failure)) {
+        return false;
+    }
+
+    ObserverHook hook;
+    rt::test_support_access::setQueueCompletionObserver(
+        f.queues, [&hook](BatchId id, const Completion& c) { hook.record(id, c); });
+    HookCleanup cleanup{f.queues};  // 声明在 hook 之后 → 析构时先清钩子
+
+    bool gateEntered = false;
+    bool gateCompleted = false;
+    rt::test_support_access::setQueuePreRegistrationHook(
+        f.queues, [&gateEntered, &gateCompleted](const rt::QueueSet::PreRegistrationGate& gate) {
+            gateEntered = true;
+            // 等「该批的真实完成回调已进入 finishBatch」：等待期间不持队列锁
+            // （句柄自带的等待原语，§3.2 闸门契约）。
+            gateCompleted = gate.waitForCompletionEntered(rt::test_support::kCompletionWaitMs);
+        });
+
+    Block block;
+    if (!allocateBlock(f, block, failure)) return false;
+    std::vector<KernelArgDesc> args{bufferArg(block.id, Access::ReadWrite)};
+    BatchId batch = 0;
+    const Status s = f.queues.submit(1, args, f.quickKernel, unitDispatch(), batch, kTask);
+    if (!checkStatus(s, rt::Status::Code::Ok, "queue", "submit", failure)) return false;
+    if (!check(gateEntered, "registration-before gate hook was never called", failure)) {
+        return false;
+    }
+    if (!check(gateCompleted,
+               "completion callback never entered finishBatch before registration", failure)) {
+        return false;
+    }
+
+    BatchInfo info;
+    const Status w = f.queues.wait(batch, rt::test_support::kCompletionWaitMs, info);
+    if (!checkStatus(w, rt::Status::Code::Ok, "queue", "wait", failure)) return false;
+    if (!check(info.finished, "batch not finished after wait", failure)) return false;
+    if (!check(info.state == rt::BatchState::Completed, "batch state is not Completed",
+               failure)) {
+        return false;
+    }
+
+    // 观察钩子：推迟分支在登记段补派一次 → 恰一次、批次号正确、rawStatus==4。
+    if (!hook.waitForCalls(1)) {
+        failure = "observer never fired";
+        return false;
+    }
+    std::size_t calls = 0;
+    BatchId hookId = 0;
+    std::int64_t raw = -1;
+    {
+        std::lock_guard<std::mutex> lock(hook.mutex);
+        calls = hook.ids.size();
+        if (calls >= 1) {
+            hookId = hook.ids[0];
+            raw = hook.rawStatus[0];
+        }
+    }
+    if (!check(calls == 1, "completion observer fired " + std::to_string(calls) + " times",
+               failure)) {
+        return false;
+    }
+    if (!check(hookId == batch, "observer batch id does not match submit out id", failure)) {
+        return false;
+    }
+    if (!check(raw == 4,
+               "observer rawStatus expected 4 (Completed), got " + std::to_string(raw),
+               failure)) {
+        return false;
+    }
+
+    // 推迟路径计数恰为 1（登记段从记录里取走 pendingHook 一次）。
+    const std::uint64_t deferred = rt::test_support_access::queueDeferredHookCount(f.queues);
+    if (!check(deferred == 1, "deferred hook count expected 1, got " + std::to_string(deferred),
+               failure)) {
+        return false;
+    }
+
+    BatchInfo finalInfo;
+    const Status bi = f.queues.batchInfo(batch, finalInfo);
+    if (!checkStatus(bi, rt::Status::Code::Ok, "queue", "batchInfo", failure)) return false;
+    if (!check(finalInfo.finished && finalInfo.state == rt::BatchState::Completed,
+               "batchInfo is not finished Completed", failure)) {
         return false;
     }
     return true;
@@ -1307,6 +1420,7 @@ const Case kCases[] = {
     {"same_buffer_two_batches", true, runSameBufferTwoBatches},
     {"same_buffer_two_batches_inflight", true, runSameBufferTwoBatchesInflight},
     {"completed_handler_fires_once", false, runCompletedHandlerFiresOnce},
+    {"callback_before_registration", false, runCallbackBeforeRegistration},
     {"wait_timeout_expected", true, runWaitTimeoutExpected},
     {"cancel_no_double_reclaim", true, runCancelNoDoubleReclaim},
     {"cancel_completed_is_noop", false, runCancelCompletedIsNoop},

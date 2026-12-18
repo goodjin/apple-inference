@@ -30,6 +30,7 @@
 #include "queue.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -237,6 +238,19 @@ void test_support_access::setQueueCompletionObserver(
 void test_support_access::setQueueCompletionTransform(
     QueueSet& queueSet, std::function<Completion(const Completion&)> transform) {
     queueSet.setCompletionTransformForTest(std::move(transform));
+}
+
+void test_support_access::setQueuePreRegistrationHook(
+    QueueSet& queueSet, std::function<void(const QueueSet::PreRegistrationGate&)> hook) {
+    queueSet.setPreRegistrationHookForTest(std::move(hook));
+}
+
+std::uint64_t test_support_access::queueDeferredHookCount(QueueSet& queueSet) {
+    return queueSet.deferredHookCountForTest();
+}
+
+std::size_t test_support_access::queueBatchCount(QueueSet& queueSet) {
+    return queueSet.batchCountForTest();
 }
 
 }  // namespace rt

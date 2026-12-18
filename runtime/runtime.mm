@@ -781,6 +781,21 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
         out, task);
     if (s.code != Status::Code::Ok) return s;
 
+    // 登记前闸门（只给测试用，§3.2）：submitOnce 成功返回之后、取队列锁登记
+    // 之前调用。此刻不持队列锁、批次记录还没登记；钩子在这里等「该批的真
+    // 实完成回调已进入 finishBatch」，返回后本调用才登记。
+    {
+        std::function<void(const PreRegistrationGate&)> gateHook;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            gateHook = preRegistrationHook_;
+        }
+        if (gateHook) {
+            PreRegistrationGate gate(*this, out, record);
+            gateHook(gate);
+        }
+    }
+
     // 登记批次（§3.2）：registered 与 pendingHook 在同一把锁下串行，
     // 「回调早于登记」时把观察钩子推迟到这里调（恰一次、批次号正确）。
     // 钩子在锁内取副本、锁外调用（N3）。
@@ -793,6 +808,7 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
         batches_[out] = record;
         record->registered = true;
         deferredHook = record->pendingHook;
+        if (deferredHook) ++deferredHookCount_;  // 推迟路径计数（只给测试读）
         record->pendingHook = false;  // 取走：此后 finishBatch 自己派钩子
         deferredCompletion = record->pendingCompletion;
         deferredObserver = completionObserver_;
@@ -920,6 +936,33 @@ Status QueueSet::batchInfo(BatchId id, BatchInfo& out) const {
     }
     snapshotLocked(*it->second, out);
     return ok();
+}
+
+bool QueueSet::PreRegistrationGate::waitForCompletionEntered(std::uint64_t timeoutMs) const {
+    // 闸门等待：只等「完成回调已进入 finishBatch」这一个事实。等待期间不持
+    // 队列锁（条件变量语义）；finishBatch 在队列锁内置 finished/pendingHook
+    // 并 notify_all（§3.2 登记前闸门）。
+    std::unique_lock<std::mutex> lock(owner_.queueMutex_);
+    return owner_.queueCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this] {
+        return record_->finished || record_->pendingHook;
+    });
+}
+
+void QueueSet::setPreRegistrationHookForTest(
+    std::function<void(const PreRegistrationGate&)> hook) {
+    // 只给测试（§3.2）：持队列锁写副本；调用在锁外（submit 的登记前闸门）。
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    preRegistrationHook_ = std::move(hook);
+}
+
+std::uint64_t QueueSet::deferredHookCountForTest() const {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    return deferredHookCount_;
+}
+
+std::size_t QueueSet::batchCountForTest() const {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    return batches_.size();
 }
 
 void QueueSet::setCompletionObserverForTest(

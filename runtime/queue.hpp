@@ -22,7 +22,9 @@
 
 #include "runtime.hpp"
 
+#include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -121,6 +123,40 @@ class QueueSet {
         Completion pendingCompletion;
     };
 
+  public:
+    // 登记前闸门句柄（只给测试用；设计 §3.2「批次登记与回调的先后」）。
+    //
+    // submit 在 submitOnce 成功返回之后、取队列锁登记之前，把本句柄交给
+    // 「登记前闸门钩子」（只给测试用）。此刻批次记录还没登记：完成回调若已
+    // 经到达，会走「推迟分支」（记录置 pendingHook），登记段再把观察钩子
+    // 补派一次。钩子用本句柄等「该批的真实完成回调已经进入 finishBatch」。
+    //
+    // 闸门契约（只给测试）：
+    //   - 不得抛异常；
+    //   - 不得调用 QueueSet 的公开方法（此刻批次还没登记，wait / batchInfo /
+    //     cancel / submit 都会 NotFound 或无效）；本句柄自带的等待原语是
+    //     唯一允许的操作；
+    //   - 只能在没有在途批次时设置；
+    //   - 设置与读取都在队列锁内取副本，调用在锁外。
+    class PreRegistrationGate {
+      public:
+        // 本批的批次号（= submitOnce 的提交号）。
+        BatchId id() const { return id_; }
+
+        // 有界等该批的真实完成回调进入 finishBatch（记录已置 finished，或已
+        // 走推迟分支置 pendingHook）。等待期间不持队列锁；超时返回 false。
+        bool waitForCompletionEntered(std::uint64_t timeoutMs) const;
+
+      private:
+        friend class QueueSet;
+        PreRegistrationGate(QueueSet& owner, BatchId id, std::shared_ptr<BatchRecord> record)
+            : owner_(owner), id_(id), record_(std::move(record)) {}
+        QueueSet& owner_;
+        BatchId id_ = 0;
+        std::shared_ptr<BatchRecord> record_;
+    };
+
+  private:
     // 完成处理体（回调线程直调，进入时无锁）：按 §3.1 置态、置 finished、
     // notify_all；观察钩子在锁外调。Cancelled 粘住：原状态是 Cancelled 时
     // 不改写终态，只置 finished / gpu 时间（失败回调补 error 供诊断，§3.1）。
@@ -146,11 +182,19 @@ class QueueSet {
     //     （块回收 → onDone → 置态）照常执行。
     std::function<void(BatchId, const Completion&)> completionObserver_;
     std::function<Completion(const Completion&)> completionTransform_;
+    // 登记前闸门钩子（只给测试用，默认空；契约见 PreRegistrationGate）。
+    std::function<void(const PreRegistrationGate&)> preRegistrationHook_;
+    // 推迟路径计数：登记段从记录里取走 pendingHook 的次数（只给测试读）。
+    std::uint64_t deferredHookCount_ = 0;
 
     // 测试入口（friend test_support_access 专用）：持队列锁写钩子，防止与
     // 回调线程的锁内读取竞争。
     void setCompletionObserverForTest(std::function<void(BatchId, const Completion&)> hook);
     void setCompletionTransformForTest(std::function<Completion(const Completion&)> hook);
+    void setPreRegistrationHookForTest(std::function<void(const PreRegistrationGate&)> hook);
+    // 只读入口（锁内读）：推迟路径计数、当前批次记录数。
+    std::uint64_t deferredHookCountForTest() const;
+    std::size_t batchCountForTest() const;
 };
 
 }  // namespace rt
