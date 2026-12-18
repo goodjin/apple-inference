@@ -174,3 +174,49 @@ def test_write_spec_binding_report():
     assert hc["hc_fused"] == 260, hc
     assert hc["expect_hc_dim"] == 8192 and hc["expect_hc_fused"] == 260, hc
     assert hc["hc_dim_ok"] is True and hc["hc_fused_ok"] is True, hc
+
+
+# ---------------------------------------------------------------------------
+# qwen3 真小模型（D-qwen3-spec.01）：MNN-Pocket-0.3B-Instruct-Q4_1.gguf
+# 310 张量 = 28 层 × 11 槽位 + 2 全局（token_embd / output_norm）；
+# 没有 output.weight（qwen3 可选全局缺省，不报错不绑定）。
+# ---------------------------------------------------------------------------
+
+Q3_SMALL = Path(
+    "/Users/good/local-ai/models/mnn-pocket-0.3b-gguf/"
+    "MNN-Pocket-0.3B-Instruct-Q4_1.gguf"
+)
+
+
+def test_real_qwen3_small_spec_binding():
+    """小模型（general.architecture=qwen3）spec 全量绑定：310 张量不重不漏。"""
+    _require([Q3_SMALL])
+    from gguf import build_sharded_view, LayerKind
+
+    sv = build_sharded_view([Q3_SMALL], label="qwen3-small")
+    try:
+        spec = build_model_spec(sv, label="qwen3-small", expect_layer_count=28)
+        # 覆盖：310 张量全部绑定（28×11 层内 + 2 全局），unbound 空
+        assert spec.bound_count == 310, spec.bound_count
+        assert spec.unbound == [], spec.unbound[:5]
+        # 层型：28 层全是 ATTENTION（稠密布局，无 SSM/PLE）
+        kinds = [ls.kind for ls in spec.layers]
+        assert kinds.count(LayerKind.ATTENTION) == 28
+        assert all(len(ls.slots) == 11 for ls in spec.layers)
+        # 全局：必需 2 张绑上；可选 output.weight 文件里没有，不绑定不报错
+        assert len(spec.global_slots) == 2
+        assert "token_embd.weight" in spec.bindings
+        assert "output_norm.weight" in spec.bindings
+        assert "output.weight" not in spec.bindings
+        assert "blk.27.ffn_down.weight" in spec.bindings
+        # 维度 env 交叉校验：期望值按模型头 KV 手算（n_embd=896、
+        # n_ff=2560、n_kv_heads×key_length=2×64=128），与绑定张量
+        # dims 独立核对，不走 spec 内部推导
+        assert list(spec.bindings["token_embd.weight"].dims) == [896, 65536]
+        assert list(spec.bindings["blk.0.attn_k.weight"].dims) == [896, 128]
+        assert list(spec.bindings["blk.0.attn_q_norm.weight"].dims) == [64]
+        assert list(spec.bindings["blk.0.attn_output.weight"].dims) == [896, 896]
+        assert list(spec.bindings["blk.0.ffn_gate.weight"].dims) == [896, 2560]
+        assert list(spec.bindings["blk.0.ffn_down.weight"].dims) == [2560, 896]
+    finally:
+        sv.close()

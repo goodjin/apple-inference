@@ -6,6 +6,12 @@ GGUF magic/version、GGUF 值类型码、GGML 量化类型码，以及按类型�
 判断偏移是否溢出（无需读权重即可知道每个张量该占多少字节）。
 
 只做最小实现：标准库 ``struct``，不引入新依赖。
+
+**架构选择（D-qwen3-spec.01）**：``build_model_spec`` 按模型头
+``general.architecture`` 选 spec——``qwen4exp`` 走原逻辑（行为不变），
+``qwen3`` 走新增逻辑；其它值或缺失抛 ``SpecArchitectureError``
+（不猜字段硬绑）。支持列表 ``SUPPORTED_ARCHITECTURES`` 只在本文件
+定义一份，导入入口 ``gguf/imports.py`` 从这里取。
 """
 from __future__ import annotations
 
@@ -135,6 +141,16 @@ def read_u64(buf: bytes, off: int):
 # ===========================================================================
 # 模型层结构绑定（D04）
 #
+# **架构选择（D-qwen3-spec.01）**：``build_model_spec`` 按模型头
+# ``general.architecture`` 选 spec——``qwen4exp`` 走原逻辑（行为一字不变），
+# ``qwen3`` 走新增逻辑；其它值或缺失抛 ``SpecArchitectureError``（不猜
+# 字段硬绑）。支持列表 ``SUPPORTED_ARCHITECTURES`` 只在本文件定义一份，
+# 导入入口 ``gguf/imports.py`` 从这里取。
+#
+# 各架构的超参键一律按 ``<arch>.<后缀>`` 取（不跨架构照抄键名），形状
+# 期望值全部由模型头 KV 推出（qwen3 的 ``n_vocab`` 例外：它不在
+# ``<arch>.*`` 里，按 llama.cpp 口径取分词器的 token 数）。
+# ===========================================================================
 # D01 只解析出「有哪些张量、什么形状、什么类型」；D04 在此之上回答结构问题：
 # 这个模型有几层、每层是哪一种（SSM/PLE/ATTENTION）、每层需要哪些张量、
 # 逐张量把视图里的张量绑到层结构槽位上：缺一张就报错（指明层号+张量名），
@@ -163,6 +179,16 @@ def read_u64(buf: bytes, off: int):
 # 仅 sole-source 符号存在此盲区。下游 C04 的逐张量 oracle（按真实 GGUF 逐张量
 # 核对）是本盲区的最终防线；D04 不承担 sole-source 张量的转置保证。
 # ===========================================================================
+
+
+# ===========================================================================
+# 架构选择（D-qwen3-spec.01）
+# ---------------------------------------------------------------------------
+# 本链按模型头 ``general.architecture`` 选 spec（``build_model_spec``）：
+# 没写这个键、或架构没列进下面这张表，一律 ``SpecArchitectureError`` 拒绝，
+# 不猜字段硬绑。支持列表只在本模块定义一份，导入入口 ``gguf/imports.py``
+# 从这里引入；加架构 = 在这里加一行 + 对应的 ``_build_model_spec_<arch>``。
+SUPPORTED_ARCHITECTURES: Tuple[str, ...] = ("qwen4exp", "qwen3")
 
 
 class SpecError(GgufError):
@@ -226,6 +252,32 @@ class SpecLayerCountError(SpecError):
         super().__init__(
             f"{prefix}层数与 spec 声明不符：期望 {expected}，实际 {actual}"
         )
+
+
+class SpecArchitectureError(SpecError):
+    """架构不在本链支持列表内，或模型头缺 ``general.architecture``。
+
+    D-qwen3-spec.01：``build_model_spec`` 改成按架构选 spec——架构没列在
+    ``SUPPORTED_ARCHITECTURES`` 里、或模型头压根没写这个键，一律拒绝，
+    不猜字段硬绑（不拿别的架构的张量集硬套）。
+    """
+
+    def __init__(self, architecture, supported: Sequence[str],
+                 model_label: str = ""):
+        self.architecture = architecture
+        self.supported = list(supported)
+        self.model_label = model_label
+        prefix = f"{model_label}: " if model_label else ""
+        if architecture is None:
+            super().__init__(
+                f"{prefix}模型头缺 general.architecture，无法按架构选 spec"
+                f"（本链支持：{', '.join(self.supported)}）"
+            )
+        else:
+            super().__init__(
+                f"{prefix}架构 {architecture!r} 不支持，本链支持："
+                f"{', '.join(self.supported)}"
+            )
 
 
 class LayerKind(Enum):
@@ -301,6 +353,56 @@ _GLOBAL_TENSORS: Dict[str, Tuple[Tuple[str, ...], str]] = {
     # qwen4exp.cpp:179 per_layer_tok_embd {ple_head_dim, ple_rows}，仅 PLE 头存在时。
     "per_layer_token_embd.weight": (("ple_head_dim", "ple_rows"),
                                     "qwen4exp.cpp:179; llama-arch.cpp:559"),
+}
+
+# ---------------------------------------------------------------------------
+# qwen3（D-qwen3-spec.01）：槽位表按架构取，不走上面 qwen4exp 的
+# _GLOBAL_TENSORS / _LAYER_SLOTS / MoE 表。层型一律 LayerKind.ATTENTION：
+# qwen3 是稠密 transformer，每层同一组 11 个槽位（llama-arch.cpp LLM_ARCH_QWEN3
+# / LLM_TENSOR_NAMES_QWEN3 分支；真名与 dims 按小模型实测核对，见
+# tests/test_gguf/test_spec_real.py 的 MNN-Pocket-0.3B 用例）。
+# 不设 QKV bias 可选槽位：带 bias 的 qwen3 变体会被层内多余张量规则拒绝
+# （SpecExtraTensorError），这是已写明的边界。
+_QWEN3_GLOBAL_TENSORS: Dict[str, Tuple[Tuple[str, ...], str]] = {
+    # llama-arch.cpp QWEN3 分支 token_embd 映射；n_vocab 从本张量第二维反推。
+    "token_embd.weight": (("n_embd", "n_vocab"),
+                          "llama-arch.cpp:qwen3 token_embd; llama.cpp qwen3.cpp create_tensor"),
+    # llama-arch.cpp QWEN3 分支 output_norm 映射（qwen3 有 output_norm，无 tied 权重文件里也无 output）。
+    "output_norm.weight": (("n_embd",),
+                           "llama-arch.cpp:qwen3 output_norm"),
+}
+# 可选全局：存在就照常绑定校验，缺失不算错（MNN-Pocket-0.3B 没有 output.weight）。
+_QWEN3_GLOBAL_OPTIONAL: Dict[str, Tuple[Tuple[str, ...], str]] = {
+    # llama-arch.cpp QWEN3 分支 output 映射；存在时 (n_embd, n_vocab)。
+    "output.weight": (("n_embd", "n_vocab"),
+                      "llama-arch.cpp:qwen3 output（NOT_REQUIRED）"),
+}
+# qwen3 每层 11 个必需槽位：槽位键 -> (真张量名模板, dims 模板, 来源)。
+_QWEN3_LAYER_TENSORS: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
+    "attn_norm": ("blk.{il}.attn_norm.weight", ("n_embd",),
+                  "llama-arch.cpp:qwen3 attn_norm"),
+    "attn_q": ("blk.{il}.attn_q.weight", ("n_embd", "n_embd_q"),
+               "llama-arch.cpp:qwen3 attn_q"),
+    "attn_q_norm": ("blk.{il}.attn_q_norm.weight", ("n_embd_head_k",),
+                    "llama-arch.cpp:qwen3 attn_q_norm（Qwen3 RMSNorm-per-head）"),
+    "attn_k": ("blk.{il}.attn_k.weight", ("n_embd", "n_embd_k"),
+               "llama-arch.cpp:qwen3 attn_k（GQA，n_embd_k = n_kv_heads×key_length）"),
+    "attn_k_norm": ("blk.{il}.attn_k_norm.weight", ("n_embd_head_k",),
+                    "llama-arch.cpp:qwen3 attn_k_norm"),
+    "attn_v": ("blk.{il}.attn_v.weight", ("n_embd", "n_embd_v"),
+               "llama-arch.cpp:qwen3 attn_v（n_embd_v = n_kv_heads×value_length）"),
+    "attn_output": ("blk.{il}.attn_output.weight", ("n_embd_q", "n_embd"),
+                    "llama-arch.cpp:qwen3 attn_output（GQA：out_proj 输入宽度"
+                    "是 n_heads×head_dim，v_out 在 attention 内按 Q head 复制回全宽，"
+                    "不是 n_kv_heads×head_v；qwen4exp 的 attn_out_dim 同理）"),
+    "ffn_norm": ("blk.{il}.ffn_norm.weight", ("n_embd",),
+                 "llama-arch.cpp:qwen3 ffn_norm"),
+    "ffn_gate": ("blk.{il}.ffn_gate.weight", ("n_embd", "n_ff"),
+                 "llama-arch.cpp:qwen3 ffn_gate（SwiGLU）"),
+    "ffn_up": ("blk.{il}.ffn_up.weight", ("n_embd", "n_ff"),
+               "llama-arch.cpp:qwen3 ffn_up"),
+    "ffn_down": ("blk.{il}.ffn_down.weight", ("n_ff", "n_embd"),
+                 "llama-arch.cpp:qwen3 ffn_down"),
 }
 
 # 每种层型的槽位：层型 -> {槽位名: (真张量名模板, dims 模板, 来源行号)}。
@@ -802,6 +904,67 @@ def _cross_check_hc_dims(env: _DimEnv, label: str,
             )
 
 
+# qwen3 维度符号的反推规则（D-qwen3-spec.01）：与 _INFER_RULES 的头部两条
+# 一致——n_vocab 从 token_embd.weight / output.weight 第二维反推；qwen3 不写
+# 死任何数字，其余符号只从头部 KV 推（见 _build_dim_env_qwen3）。
+_QWEN3_INFER_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("token_embd.weight", ("n_embd", "n_vocab")),
+    ("output.weight", ("n_embd", "n_vocab")),
+)
+
+
+def _build_dim_env_qwen3(tensors: Sequence, kv: Dict[str, object],
+                         label: str) -> _DimEnv:
+    """从张量列表 + KV 构建 qwen3 的符号维度环境。
+
+    推断顺序（不写死数字）：
+    1) 头部 KV 直读：qwen3.embedding_length -> n_embd、
+       qwen3.feed_forward_length -> n_ff、qwen3.attention.head_count ->
+       n_heads、qwen3.attention.head_count_kv -> n_kv_heads、
+       qwen3.attention.key_length -> n_embd_head_k、
+       qwen3.attention.value_length -> n_embd_head_v。
+    2) 派生：n_embd_q = n_heads×n_embd_head_k、n_embd_k =
+       n_kv_heads×n_embd_head_k、n_embd_v = n_kv_heads×n_embd_head_v
+       （GQA；前件 KV 缺键时不设，留给 _resolve_dims 报未知符号）。
+    3) 张量反推（_QWEN3_INFER_RULES）：n_vocab 从 token_embd.weight /
+       output.weight 第二维反推（n_embd 缺 KV 时也顺带补上）。
+
+    KV 缺键不在这里报错：缺失符号走 ``_resolve_dims`` 现有的未知符号
+    SpecError，与 qwen4exp 路径口径一致，不新造错误类。
+    """
+    env = _DimEnv(label)
+    for sym, key in (
+        ("n_embd", "qwen3.embedding_length"),
+        ("n_ff", "qwen3.feed_forward_length"),
+        ("n_heads", "qwen3.attention.head_count"),
+        ("n_kv_heads", "qwen3.attention.head_count_kv"),
+        ("n_embd_head_k", "qwen3.attention.key_length"),
+        ("n_embd_head_v", "qwen3.attention.value_length"),
+    ):
+        v = _int_or_none(kv.get(key))
+        if v is not None:
+            env.set(sym, v)
+    if env.get("n_heads") is not None and env.get("n_embd_head_k") is not None:
+        env.set("n_embd_q", env.get("n_heads") * env.get("n_embd_head_k"))
+    if env.get("n_kv_heads") is not None and env.get("n_embd_head_k") is not None:
+        env.set("n_embd_k", env.get("n_kv_heads") * env.get("n_embd_head_k"))
+    if env.get("n_kv_heads") is not None and env.get("n_embd_head_v") is not None:
+        env.set("n_embd_v", env.get("n_kv_heads") * env.get("n_embd_head_v"))
+    _BLK_PREFIX = re.compile(r"^blk\.\d+\.")
+    by_suffix: Dict[str, List] = {}
+    for t in tensors:
+        suffix = _BLK_PREFIX.sub("", t.name) if t.name.startswith("blk.") else t.name
+        by_suffix.setdefault(suffix, []).append(t)
+    for name_suffix, syms in _QWEN3_INFER_RULES:
+        for t in by_suffix.get(name_suffix, ()):
+            if len(t.dims) != len(syms):
+                continue
+            for sym, d in zip(syms, t.dims):
+                if env.get(sym) is None:
+                    env.set(sym, d)
+    return env
+
+
 def _resolve_dims(template: Sequence[str], env: _DimEnv,
                   label: str, tensor_name: str) -> List[int]:
     """把符号 dims 模板解析成具体整数；有符号未定值即报 SpecError。"""
@@ -887,9 +1050,9 @@ def bind_layer(layer: int, view, env: _DimEnv,
     return LayerSpec(layer=layer, kind=kind, slots=slots)
 
 
-def build_model_spec(view, *, label: str = "",
-                     expect_layer_count: Optional[int] = None) -> ModelSpec:
-    """从 ``gguf/`` 视图绑定出整模型 spec。
+def _build_model_spec_qwen4exp(view, *, label: str = "",
+                               expect_layer_count: Optional[int] = None) -> ModelSpec:
+    """从 ``gguf/`` 视图绑定出 qwen4exp 整模型 spec。
 
     参数：
         view                — ``ShardedGgufView`` 或 ``GgufView``。
@@ -908,8 +1071,8 @@ def build_model_spec(view, *, label: str = "",
         - 全局多余张量 -> 不报错，列入 ``ModelSpec.unbound``，由调用方决定
           是否拒绝
 
-    本函数只按 qwen4exp 的张量布局绑定，不读 ``general.architecture``；
-    架构门禁在导入入口 ``gguf/imports.py``。
+    本函数只按 qwen4exp 的张量布局绑定；架构选择在 ``build_model_spec``
+    （本模块唯一公开入口），qwen3 走 ``_build_model_spec_qwen3``。
     """
     label = label or getattr(view, "label", "") or "model"
 
@@ -967,6 +1130,157 @@ def build_model_spec(view, *, label: str = "",
         bindings=bound,
         unbound=unbound,
     )
+
+
+# ---------------------------------------------------------------------------
+# qwen3 路径（D-qwen3-spec.01）：结构仿 _build_model_spec_qwen4exp，
+# 槽位/维度按 _QWEN3_* 表与 _build_dim_env_qwen3，异常类与返回结构共用。
+
+
+def _bind_qwen3_layer(layer: int, view, env: _DimEnv,
+                      *, model_label: str = "") -> LayerSpec:
+    """绑定 qwen3 的一个层：11 个必需槽位，层型一律 ``LayerKind.ATTENTION``。
+
+    qwen3 是稠密 transformer：槽位按 ``_QWEN3_LAYER_TENSORS`` 取（不走
+    qwen4exp 的 _LAYER_SLOTS / MoE / 层型判定）。层内出现表外张量（含
+    QKV bias）报 ``SpecExtraTensorError``。
+    """
+    prefix = f"blk.{layer}."
+    layer_tensors = {t.name: t for t in view.tensors if t.name.startswith(prefix)}
+    slots: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
+        key: (tpl.replace("{il}", str(layer)), dims, src)
+        for key, (tpl, dims, src) in _QWEN3_LAYER_TENSORS.items()
+    }
+    bound_names = set()
+    for tensor_name, dims_template, _src in slots.values():
+        entry = layer_tensors.get(tensor_name)
+        if entry is None:
+            raise SpecMissingTensorError(layer, tensor_name, model_label)
+        expected = _resolve_dims(dims_template, env, model_label, tensor_name)
+        if not _shape_matches(entry.dims, expected, tensor_name):
+            raise SpecShapeError(tensor_name, expected, entry.dims, model_label)
+        bound_names.add(tensor_name)
+    extras = sorted(set(layer_tensors) - bound_names)
+    if extras:
+        raise SpecExtraTensorError(extras[0], layer, model_label)
+    return LayerSpec(layer=layer, kind=LayerKind.ATTENTION, slots=slots)
+
+
+def _view_kv(view) -> Dict[str, object]:
+    """读模型头 KV。
+
+    ``ShardedGgufView``（``build_sharded_view`` 的返回值）的 KV 在首分片
+    ``views[0].kv`` 上，顶层没有 ``.kv``；单文件视图（含测试替身）直接
+    在 ``view.kv``。按架构选 spec 必须两处都能读，否则拿不到
+    ``general.architecture``。
+    """
+    views = getattr(view, "views", None)
+    if views:
+        return getattr(views[0], "kv", {}) or {}
+    return getattr(view, "kv", {}) or {}
+
+
+def _build_model_spec_qwen3(view, *, label: str = "",
+                            expect_layer_count: Optional[int] = None) -> ModelSpec:
+    """从 ``gguf/`` 视图绑定出 qwen3 整模型 spec（D-qwen3-spec.01）。
+
+    参数与返回结构同 ``_build_model_spec_qwen4exp``。差异点：
+    - 槽位按 ``_QWEN3_GLOBAL_TENSORS`` / ``_QWEN3_GLOBAL_OPTIONAL`` /
+      ``_QWEN3_LAYER_TENSORS`` 取；层型一律 ``LayerKind.ATTENTION``
+      （qwen3 无 MoE、无 hyper connection、无 SSM/indexer）。
+    - 全局必需 ``token_embd.weight`` / ``output_norm.weight``；可选
+      ``output.weight``（存在就绑定校验，缺失不算错——MNN-Pocket-0.3B
+      这类文件里没有它）。
+    - 维度只从头部 KV 推（``_build_dim_env_qwen3``），n_vocab 从
+      ``token_embd.weight`` 第二维反推，不写死数字；KV 缺键走
+      ``_resolve_dims`` 的未知符号 SpecError，不新造错误类。
+
+    失败方式：缺必需张量 ``SpecMissingTensorError``；误转置
+    ``SpecShapeError``；层数不符 ``SpecLayerCountError``；层内多余张量
+    ``SpecExtraTensorError``；全局多余张量列入 ``ModelSpec.unbound``。
+    """
+    label = label or getattr(view, "label", "") or "model"
+
+    tensors: List = list(view.tensors)
+    kv: Dict[str, object] = _view_kv(view)
+
+    env = _build_dim_env_qwen3(tensors, kv, label)
+
+    # 全局张量（非 blk.*）：必需 2 个 + 可选 1 个
+    global_slots: Dict[str, Tuple[str, Tuple[str, ...], str]] = {}
+    bound: Dict[str, object] = {}
+    for name, (dims_template, src) in (
+        list(_QWEN3_GLOBAL_TENSORS.items()) + list(_QWEN3_GLOBAL_OPTIONAL.items())
+    ):
+        entry = next((t for t in tensors if t.name == name), None)
+        if entry is None:
+            # output.weight 仅可选；缺失不算错。
+            if name in _QWEN3_GLOBAL_OPTIONAL:
+                continue
+            raise SpecMissingTensorError(-1, name, label)
+        expected = _resolve_dims(dims_template, env, label, name)
+        if not _shape_matches(entry.dims, expected, name):
+            raise SpecShapeError(name, expected, entry.dims, label)
+        global_slots[name] = (name, dims_template, src)
+        bound[name] = entry
+
+    # 层数：blk.<i>. 里的层号集合（与 qwen4exp 路径同一写法）
+    layer_ids = sorted({
+        int(t.name[4:].split(".", 1)[0])
+        for t in tensors
+        if t.name.startswith("blk.") and t.name[4].isdigit()
+    })
+    if expect_layer_count is not None and len(layer_ids) != expect_layer_count:
+        raise SpecLayerCountError(expect_layer_count, len(layer_ids), label)
+
+    # 逐层绑定
+    layers: List[LayerSpec] = []
+    for il in layer_ids:
+        ls = _bind_qwen3_layer(il, view, env, model_label=label)
+        layers.append(ls)
+        for (tensor_name, _, _) in ls.slots.values():
+            entry = next((t for t in tensors if t.name == tensor_name), None)
+            if entry is not None:
+                bound[tensor_name] = entry
+
+    # 多余视图张量（不在全局集、也不在任何层槽位里）
+    all_slot_names = set(global_slots) | {
+        name for ls in layers for (name, _, _) in ls.slots.values()
+    }
+    unbound = sorted(t.name for t in tensors if t.name not in all_slot_names)
+
+    return ModelSpec(
+        label=label,
+        layer_count=len(layer_ids),
+        global_slots=global_slots,
+        layers=layers,
+        bindings=bound,
+        unbound=unbound,
+    )
+
+
+def build_model_spec(view, *, label: str = "",
+                     expect_layer_count: Optional[int] = None) -> ModelSpec:
+    """按模型头 ``general.architecture`` 选择 spec 实现（本模块公开入口）。
+
+    读 ``general.architecture``：
+    - ``"qwen4exp"`` -> ``_build_model_spec_qwen4exp``（MoE/HC/indexer
+      全量布局，行为与 D04 合入版一致）；
+    - ``"qwen3"`` -> ``_build_model_spec_qwen3``（稠密 11 槽位布局）；
+    - 键缺失、或值不在 ``SUPPORTED_ARCHITECTURES`` 里 ->
+      ``SpecArchitectureError``，不猜字段硬绑。
+    ``label`` / ``expect_layer_count`` 语义与 D04 合入版一致。
+    """
+    label = label or getattr(view, "label", "") or "model"
+    kv: Dict[str, object] = _view_kv(view)
+    arch = kv.get("general.architecture")
+    if arch not in SUPPORTED_ARCHITECTURES:
+        raise SpecArchitectureError(arch, SUPPORTED_ARCHITECTURES, model_label=label)
+    if arch == "qwen4exp":
+        return _build_model_spec_qwen4exp(
+            view, label=label, expect_layer_count=expect_layer_count)
+    return _build_model_spec_qwen3(
+        view, label=label, expect_layer_count=expect_layer_count)
 
 
 def build_mtp_spec(view, *, label: str = "mtp") -> ModelSpec:

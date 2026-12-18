@@ -69,7 +69,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import gguf.types as _types_pkg
 from gguf.lookup.embd import lookup_token_embedding
 from gguf.lookup.ple import lookup_ple_embedding
-from gguf.spec import build_model_spec
+from gguf.spec import SUPPORTED_ARCHITECTURES, build_model_spec
 from gguf.view import ShardedGgufView, TensorEntry, build_sharded_view
 from tokenizer.errors import TokenizerError
 from tokenizer.vocab import Vocab
@@ -80,8 +80,8 @@ EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_MODEL_REJECTED = 3
 
-# 本链当前只支持的架构（不猜字段硬绑，其它架构一律拒绝）。
-SUPPORTED_ARCHITECTURE = "qwen4exp"
+# 本链当前支持的架构集合见 gguf.spec.SUPPORTED_ARCHITECTURES（单一事实源，
+# spec 层选择器同表）；不在名单里的架构一律拒绝（不猜字段硬绑）。
 
 # 固定短串：encode → decode 往返探针（往返不一致只写报告，不让入口失败）。
 ROUNDTRIP_TEXT = "ok"
@@ -243,45 +243,52 @@ def _open_view(files: List[Path], label: str) -> ShardedGgufView:
 def _build_spec(view: ShardedGgufView):
     """step 2（spec）：按架构选 spec 并绑定张量。
 
-    - 目前只支持 qwen4exp 主模型：其它架构一律拒绝（不猜字段硬绑）。
-    - nextn 判定按层号集合：``blk.<n>.nextn.*`` 张量所在层号与其它 ``blk.<n>.*``
-      层号比较——存在 nextn 层且普通层号都在 nextn 层号集合里（含只有 nextn
-      的文件）→ MTP sidecar 拒绝；存在 nextn 层且还有 nextn 之外的普通层 →
+    - 支持架构见 ``gguf.spec.SUPPORTED_ARCHITECTURES``（qwen4exp 主模型 /
+      qwen3 稠密主模型），选择逻辑在 ``build_model_spec``；不在名单里的
+      架构一律拒绝（不猜字段硬绑），错误码与 stage 不变。
+    - nextn（MTP sidecar）判定只对 qwen4exp（qwen3 没有 nextn 层约定）：
+      按 ``blk.<n>.nextn.*`` 张量所在层号与其它 ``blk.<n>.*`` 层号比较——
+      存在 nextn 层且普通层号都在 nextn 层号集合里（含只有 nextn 的文件）
+      → MTP sidecar 拒绝；存在 nextn 层且还有 nextn 之外的普通层 →
       主模型文件带 nextn 预测层，拒绝（NEXTN_IN_MAIN_MODEL）。
-    - ``qwen4exp.block_count`` KV 存在时作为期望层数传给 ``build_model_spec``。
+    - ``<架构>.block_count`` KV（如 ``qwen4exp.block_count`` /
+      ``qwen3.block_count``）存在且为整数时作为期望层数传给
+      ``build_model_spec``。
     - 绑定到的必需张量里出现本链没有解码器的类型（gguf/types 无对应模块，
       F32 除外）→ 拒绝；object 给按名排序后的第一处张量名。
     """
     v0 = view.views[0]
     arch = v0.kv_get("general.architecture")
-    if arch != SUPPORTED_ARCHITECTURE:
+    if arch not in SUPPORTED_ARCHITECTURES:
         raise InspectError(
             "spec", "UNSUPPORTED_ARCHITECTURE", view.views[0].path.name,
-            f"架构 {arch!r} 不支持，本链只支持 {SUPPORTED_ARCHITECTURE!r}")
-    nextn_layers: set = set()
-    normal_layers: set = set()
-    nextn_names: List[str] = []
-    for t in view.tensors:
-        if not t.name.startswith("blk."):
-            continue
-        head, _, tail = t.name[4:].partition(".")
-        if not head.isdigit():
-            continue
-        if tail.startswith("nextn."):
-            nextn_layers.add(int(head))
-            nextn_names.append(t.name)
-        else:
-            normal_layers.add(int(head))
-    if nextn_layers:
-        if normal_layers - nextn_layers:
+            f"架构 {arch!r} 不支持，本链支持 {sorted(SUPPORTED_ARCHITECTURES)}")
+    if arch == "qwen4exp":
+        # nextn 判定只对 qwen4exp：qwen3 没有 nextn 层约定。
+        nextn_layers: set = set()
+        normal_layers: set = set()
+        nextn_names: List[str] = []
+        for t in view.tensors:
+            if not t.name.startswith("blk."):
+                continue
+            head, _, tail = t.name[4:].partition(".")
+            if not head.isdigit():
+                continue
+            if tail.startswith("nextn."):
+                nextn_layers.add(int(head))
+                nextn_names.append(t.name)
+            else:
+                normal_layers.add(int(head))
+        if nextn_layers:
+            if normal_layers - nextn_layers:
+                raise InspectError(
+                    "spec", "NEXTN_IN_MAIN_MODEL", sorted(nextn_names)[0],
+                    "主模型文件里带 nextn 预测层张量，本链不支持：nextn 层号 "
+                    f"{sorted(nextn_layers)}，普通层号 {sorted(normal_layers)}")
             raise InspectError(
-                "spec", "NEXTN_IN_MAIN_MODEL", sorted(nextn_names)[0],
-                "主模型文件里带 nextn 预测层张量，本链不支持：nextn 层号 "
-                f"{sorted(nextn_layers)}，普通层号 {sorted(normal_layers)}")
-        raise InspectError(
-            "spec", "MTP_SIDECAR_NOT_A_MODEL", sorted(nextn_names)[0],
-            "文件只有 MTP 预测层（blk.<n>.nextn.* 张量都在这些层里），不是主模型")
-    block_count = v0.kv_get("qwen4exp.block_count")
+                "spec", "MTP_SIDECAR_NOT_A_MODEL", sorted(nextn_names)[0],
+                "文件只有 MTP 预测层（blk.<n>.nextn.* 张量都在这些层里），不是主模型")
+    block_count = v0.kv_get(f"{arch}.block_count")
     kwargs: Dict[str, object] = {}
     if isinstance(block_count, int) and not isinstance(block_count, bool):
         kwargs["expect_layer_count"] = int(block_count)

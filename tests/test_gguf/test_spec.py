@@ -531,3 +531,180 @@ def test_hc_fallback_no_kv_count_divisibility_error():
     assert "整除" in msg
     assert "qwen4exp.hyper_connection.count" in msg
     assert ".weight" in msg
+
+
+# ===========================================================================
+# qwen3（D-qwen3-spec.01）：稠密 11 槽位布局 + 架构选择器
+# ---------------------------------------------------------------------------
+# 合成尺寸不照抄真模型：KV 用 n_embd=8、head_count=2、head_count_kv=1、
+# key_length=value_length=4（推出 n_embd_q=8、n_embd_k=4、n_embd_v=4）、
+# n_ff=16；n_vocab 不进 <arch>.* KV，按 llama.cpp 口径从 token_embd.weight
+# 第二维反推（这里 32）。
+# ===========================================================================
+
+from gguf.spec import SpecArchitectureError
+
+Q3_EMBD = 8
+Q3_VOCAB = 32
+Q3_FF = 16
+Q3_HEADS = 2
+Q3_KV_HEADS = 1
+Q3_HEAD_K = 4
+Q3_HEAD_V = 4
+
+
+def _q3_kv():
+    return {
+        "general.architecture": "qwen3",
+        "qwen3.block_count": 2,
+        "qwen3.embedding_length": Q3_EMBD,
+        "qwen3.feed_forward_length": Q3_FF,
+        "qwen3.attention.head_count": Q3_HEADS,
+        "qwen3.attention.head_count_kv": Q3_KV_HEADS,
+        "qwen3.attention.key_length": Q3_HEAD_K,
+        "qwen3.attention.value_length": Q3_HEAD_V,
+    }
+
+
+def _q3_layer(il):
+    """qwen3 一层的 11 张必需张量（真名 + 按合成头部 KV 推出的 dims）。"""
+    p = f"blk.{il}."
+    return [
+        _t(p + "attn_norm.weight", [Q3_EMBD]),
+        _t(p + "attn_q.weight", [Q3_EMBD, Q3_HEADS * Q3_HEAD_K]),
+        _t(p + "attn_q_norm.weight", [Q3_HEAD_K]),
+        _t(p + "attn_k.weight", [Q3_EMBD, Q3_KV_HEADS * Q3_HEAD_K]),
+        _t(p + "attn_k_norm.weight", [Q3_HEAD_K]),
+        _t(p + "attn_v.weight", [Q3_EMBD, Q3_KV_HEADS * Q3_HEAD_V]),
+        _t(p + "attn_output.weight", [Q3_HEADS * Q3_HEAD_K, Q3_EMBD]),
+        _t(p + "ffn_norm.weight", [Q3_EMBD]),
+        _t(p + "ffn_gate.weight", [Q3_EMBD, Q3_FF]),
+        _t(p + "ffn_up.weight", [Q3_EMBD, Q3_FF]),
+        _t(p + "ffn_down.weight", [Q3_FF, Q3_EMBD]),
+    ]
+
+
+def _q3_globals(with_output=False):
+    """全局张量：必需 2 张；output.weight 是可选全局（存在才绑定）。"""
+    rows = [
+        _t("token_embd.weight", [Q3_EMBD, Q3_VOCAB]),
+        _t("output_norm.weight", [Q3_EMBD]),
+    ]
+    if with_output:
+        rows.append(_t("output.weight", [Q3_EMBD, Q3_VOCAB]))
+    return rows
+
+
+def test_qwen3_spec_binds_dense_layers():
+    """qwen3 正常绑定：2 层 × 11 槽位 + 全局必需 2 张，逐张量不重不漏。"""
+    rows = _q3_globals() + _q3_layer(0) + _q3_layer(1)
+    view = _FakeView(rows, _q3_kv())
+
+    spec = build_model_spec(view, label="qwen3-small")
+
+    assert spec.label == "qwen3-small"
+    assert spec.layer_count == 2
+    assert spec.layers[0].kind == LayerKind.ATTENTION
+    assert spec.layers[1].kind == LayerKind.ATTENTION
+    assert spec.bound_count == len(rows)
+    assert spec.unbound == []
+    assert "token_embd.weight" in spec.bindings
+    assert "output_norm.weight" in spec.bindings
+    assert "blk.0.attn_q.weight" in spec.bindings
+    assert "blk.1.ffn_down.weight" in spec.bindings
+    # 可选全局缺省时既不报错也不绑定（MNN-Pocket-0.3B 形态）
+    assert "output.weight" not in spec.bindings
+
+
+def test_qwen3_missing_layer_tensor_reports():
+    """层 1 缺 attn_v.weight：报层号 + 张量名。"""
+    rows = _q3_globals() + _q3_layer(0)
+    rows += [t for t in _q3_layer(1) if t[0] != "blk.1.attn_v.weight"]
+    view = _FakeView(rows, _q3_kv())
+
+    with pytest.raises(SpecMissingTensorError) as ei:
+        build_model_spec(view)
+    assert ei.value.layer == 1
+    assert ei.value.tensor_name == "blk.1.attn_v.weight"
+    assert "blk.1.attn_v.weight" in str(ei.value)
+
+
+def test_qwen3_transposed_attn_k_reports():
+    """blk.0.attn_k (8,4) 转置成 (4,8)：报 SpecShapeError，期望 vs 实际。"""
+    rows = _q3_globals() + _q3_layer(0) + _q3_layer(1)
+    rows = [
+        _t(t[0], list(reversed(t[1])), t[2], t[3])
+        if t[0] == "blk.0.attn_k.weight" else t
+        for t in rows
+    ]
+    view = _FakeView(rows, _q3_kv())
+
+    with pytest.raises(SpecShapeError) as ei:
+        build_model_spec(view)
+    assert ei.value.tensor_name == "blk.0.attn_k.weight"
+    assert ei.value.expected == [Q3_EMBD, Q3_KV_HEADS * Q3_HEAD_K]
+    assert ei.value.actual == [Q3_KV_HEADS * Q3_HEAD_K, Q3_EMBD]
+
+
+def test_qwen3_extra_layer_tensor_reports():
+    """层内出现必需集外的张量：报 SpecExtraTensorError（层号 + 张量名）。"""
+    rows = _q3_globals() + _q3_layer(0) + _q3_layer(1)
+    rows.append(_t("blk.0.foo_unknown.weight", [Q3_EMBD]))
+    view = _FakeView(rows, _q3_kv())
+
+    with pytest.raises(SpecExtraTensorError) as ei:
+        build_model_spec(view)
+    assert ei.value.layer == 0
+    assert ei.value.tensor_name == "blk.0.foo_unknown.weight"
+
+
+def test_qwen3_missing_architecture_rejected():
+    """KV 没写 general.architecture：SpecArchitectureError（architecture=None）。"""
+    kv = _q3_kv()
+    del kv["general.architecture"]
+    view = _FakeView(_q3_globals() + _q3_layer(0), kv)
+
+    with pytest.raises(SpecArchitectureError) as ei:
+        build_model_spec(view)
+    assert ei.value.architecture is None
+    assert "缺 general.architecture" in str(ei.value)
+
+
+def test_qwen3_unsupported_architecture_rejected():
+    """架构不在支持列表（qwen2）：SpecArchitectureError，报支持列表。"""
+    kv = dict(_q3_kv())
+    kv["general.architecture"] = "qwen2"
+    view = _FakeView(_q3_globals() + _q3_layer(0), kv)
+
+    with pytest.raises(SpecArchitectureError) as ei:
+        build_model_spec(view)
+    assert ei.value.architecture == "qwen2"
+    assert ei.value.supported == ["qwen4exp", "qwen3"]
+    assert "qwen2" in str(ei.value)
+
+
+def test_qwen3_optional_output_weight_binds():
+    """带 output.weight 的 qwen3：可选全局照常绑定，不重不漏。"""
+    rows = _q3_globals(with_output=True) + _q3_layer(0) + _q3_layer(1)
+    view = _FakeView(rows, _q3_kv())
+
+    spec = build_model_spec(view)
+    assert "output.weight" in spec.bindings
+    assert spec.bound_count == len(rows)
+    assert spec.unbound == []
+
+
+def test_qwen3_without_output_weight_and_layer_count_gate():
+    """真小模型形态（无 output.weight）+ expect_layer_count 透传校验。"""
+    rows = _q3_globals() + _q3_layer(0) + _q3_layer(1)
+    view = _FakeView(rows, _q3_kv())
+
+    spec = build_model_spec(view, expect_layer_count=2)
+    assert spec.layer_count == 2
+    assert len(spec.global_slots) == 2
+    assert spec.bound_count == len(rows)
+    assert spec.unbound == []
+
+    from gguf import SpecLayerCountError
+    with pytest.raises(SpecLayerCountError):
+        build_model_spec(view, expect_layer_count=5)
