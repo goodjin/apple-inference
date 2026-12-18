@@ -1,7 +1,8 @@
-// E02 自测主体（设计 §10.2 的用例 1/2/3/4/5/6/7/8/9 + failed_completion_reclaims
-// + 设计 §7 的退出码）。
+// E02 自测主体（设计 §10.2 全部 13 条用例：1–9 + failed_completion_reclaims
+// + callback_before_registration + forget_finished_batch +
+// destructor_drains_inflight；外加设计 §7 的退出码）。
 //
-// 权威设计：docs/engine/design/E-runtime-core.md（v5.1）。本文件只测 E02
+// 权威设计：docs/engine/design/E-runtime-core.md（v5.3）。本文件只测 E02
 // 批次层：rt::QueueSet 的提交 / 完成 / 等待 / 取消（§3.3）、失败回调合成
 //（完成事实变换钩子，§3.5）、设备工厂注入缝下的设备不可用（§10.2 用例 8），
 // 以及 rt::classify 的错误分档。不改 E01 自测（§3.0：E01 自测直测提交原语，
@@ -560,12 +561,43 @@ bool runCallbackBeforeRegistration(std::string& failure) {
 
     bool gateEntered = false;
     bool gateCompleted = false;
+    // 闸门内的探测结果：此刻这一批还没登记（§3.2 闸门契约），公开方法看不到它。
+    bool gateProbeOk = true;
+    std::string gateProbeFailure;
     rt::test_support_access::setQueuePreRegistrationHook(
-        f.queues, [&gateEntered, &gateCompleted](const rt::QueueSet::PreRegistrationGate& gate) {
+        f.queues,
+        [&gateEntered, &gateCompleted, &gateProbeOk, &gateProbeFailure,
+         &f](const rt::QueueSet::PreRegistrationGate& gate) {
             gateEntered = true;
             // 等「该批的真实完成回调已进入 finishBatch」：等待期间不持队列锁
             // （句柄自带的等待原语，§3.2 闸门契约）。
             gateCompleted = gate.waitForCompletionEntered(rt::test_support::kCompletionWaitMs);
+            if (!gateCompleted) return;
+            // 钩子运行期间不持队列锁、不碰缓冲池：这三个调用不会死锁。批次此刻
+            // 尚未登记 → cancel / forget / batchInfo 都 NotFound 且 object=id。
+            const BatchId id = gate.id();
+            const Status c = f.queues.cancel(id, kTask);
+            if (c.code != rt::Status::Code::NotFound || c.object != id) {
+                gateProbeOk = false;
+                gateProbeFailure =
+                    "cancel inside the registration gate: expected NotFound with "
+                    "object=batch id (批次此刻尚未登记)";
+            }
+            const Status fo = f.queues.forget(id, kTask);
+            if (fo.code != rt::Status::Code::NotFound || fo.object != id) {
+                gateProbeOk = false;
+                gateProbeFailure =
+                    "forget inside the registration gate: expected NotFound with "
+                    "object=batch id (批次此刻尚未登记)";
+            }
+            BatchInfo probeInfo;
+            const Status bi = f.queues.batchInfo(id, probeInfo);
+            if (bi.code != rt::Status::Code::NotFound || bi.object != id) {
+                gateProbeOk = false;
+                gateProbeFailure =
+                    "batchInfo inside the registration gate: expected NotFound with "
+                    "object=batch id (批次此刻尚未登记)";
+            }
         });
 
     Block block;
@@ -579,6 +611,11 @@ bool runCallbackBeforeRegistration(std::string& failure) {
     }
     if (!check(gateCompleted,
                "completion callback never entered finishBatch before registration", failure)) {
+        return false;
+    }
+    // 闸门内的三次调用都必须 NotFound（批次此刻尚未登记）；登记之后这次 cancel
+    // 没有生效——下面 state=Completed、推迟计数=1 的断言覆盖这一点。
+    if (!check(gateProbeOk, "registration gate probe failed: " + gateProbeFailure, failure)) {
         return false;
     }
 
@@ -717,6 +754,9 @@ bool runCancelNoDoubleReclaim(std::string& failure) {
     const rt::BufferStats s0 = f.pool.stats();
 
     std::vector<KernelArgDesc> args{bufferArg(block.id, Access::ReadWrite)};
+    // 提交时刻：短超时窗口的失败信息要能区分「机器忙把窗口拖过自旋上界」与
+    // 「状态机真的提前返回」（§6）。
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     BatchId batch = 0;
     const Status s = f.queues.submit(1, args, f.spinKernel, unitDispatch(), batch, kTask);
     if (!checkStatus(s, rt::Status::Code::Ok, "queue", "submit", failure)) return false;
@@ -758,7 +798,10 @@ bool runCancelNoDoubleReclaim(std::string& failure) {
     // 短超时 wait（100 ms，紧跟 cancel）：Cancelled 批不提前返（§3.3）。
     BatchInfo tinfo;
     const Status t = f.queues.wait(batch, rt::test_support::kShortWaitTimeoutMs, tinfo);
-    if (!checkStatus(t, rt::Status::Code::Timeout, "queue", "short wait after cancel",
+    if (!checkStatus(t, rt::Status::Code::Timeout, "queue",
+                     ("short wait after cancel" +
+                      timingNote(f.queues, batch, secondsSince(t0)))
+                         .c_str(),
                      failure)) {
         return false;
     }
@@ -855,6 +898,7 @@ bool runCancelNoDoubleReclaim(std::string& failure) {
 //    不在 GPU 上真造错误。
 bool runCancelCompletedIsNoop(std::string& failure) {
     QueueFixture f;
+    HookCleanup cleanup{f.queues};  // 用例结束清空变换钩子（无在途批次时清）
     if (!f.device.available()) {
         failure = "device unavailable: " + f.device.reason();
         return false;
@@ -1063,6 +1107,30 @@ bool runNoDeviceExplicitFail(std::string& failure) {
         return false;
     }
 
+    // 设备检查同样优先于队列层的其它校验：空 Kernel 与含 0 的几何都先报
+    // DeviceLost（§1.0 / v5.3 §10.2 用例 8）。
+    const Kernel emptyKernel;  // 空句柄：operator bool 为 false
+    BatchId out3 = 0;
+    const Status s3 = badQueues.submit(1, args, emptyKernel, unitDispatch(), out3, kTask);
+    if (!checkStatus(s3, rt::Status::Code::DeviceLost, "queue",
+                     "submit with empty kernel on bad queues", failure)) {
+        return false;
+    }
+    if (!check(out3 == 0, "empty-kernel submit on bad queues produced a batch id", failure)) {
+        return false;
+    }
+    Dispatch zeroDispatch = unitDispatch();
+    zeroDispatch.groupsPerGrid[0] = 0;  // 任一维 0 都拒绝；取第 0 维
+    BatchId out4 = 0;
+    const Status s4 = badQueues.submit(1, args, quickKernel, zeroDispatch, out4, kTask);
+    if (!checkStatus(s4, rt::Status::Code::DeviceLost, "queue",
+                     "submit with zero geometry on bad queues", failure)) {
+        return false;
+    }
+    if (!check(out4 == 0, "zero-geometry submit on bad queues produced a batch id", failure)) {
+        return false;
+    }
+
     // 被拒提交不碰缓冲池：realPool 计数逐字段不变。
     if (!statsEqual(realBefore, realPool.stats(), "real pool stats changed on rejected submits",
                     failure)) {
@@ -1119,6 +1187,9 @@ bool runFailedCompletionReclaims(std::string& failure) {
     ObserverHook hook;
     rt::test_support_access::setQueueCompletionObserver(
         f.queues, [&hook](BatchId id, const Completion& c) { hook.record(id, c); });
+    // 钩子自清守卫：整条用例只有这一处（a/b/c 三段共用）。声明在 hook 之后 →
+    // 析构逆序让它先跑，出作用域时钩子还指着活的局部对象时就被清空。
+    HookCleanup cleanup{f.queues};
 
     // a) 11/11（DeviceRemoved → DeviceLost）。
     Block block;
@@ -1247,9 +1318,9 @@ bool runFailedCompletionReclaims(std::string& failure) {
         bool arrived = false;
         bool released = false;
     } gate;
-    // 声明在 gate 之后 → 析构逆序：先清钩子（变换钩子按引用捕获 gate），再析构
-    // gate。现在不会出事（之后没有回调），但下次有人往这条用例里加东西就会踩到。
-    HookCleanup cleanup{f.queues};
+    // 钩子由用例开头那一处 HookCleanup 统一清理（不再在 c 段另设一处）。变换钩子
+    // 按引用捕获 gate：本用例返回前已等过观察钩子三次（下面），此刻没有待处理
+    // 的回调，gate 析构与守卫清钩子之间不会有回调插进来。
     rt::test_support_access::setQueueCompletionTransform(
         f.queues, [&gate](const Completion&) {
             {

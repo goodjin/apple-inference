@@ -1,8 +1,10 @@
 // E02 批次层（QueueSet：单队列的提交 / 完成 / 等待 / 取消）与纯函数错误分档。
 //
-// 权威设计：docs/engine/design/E-runtime-core.md（v5.1）。本卡链（E02.core.01
-// + E02.cancel.01）实现 §1.2 的 QueueSet 形状、§3.0–§3.5 与 §10.2 的
-// 用例 1/2/3/4/5/6/7/8/9。不做：多队列（E02.multiqueue.01）、PipelineCache
+// 权威设计：docs/engine/design/E-runtime-core.md（v5.3）。本卡链（E02.core.01
+// + E02.cancel.01 + E02.tidy.01）实现 §1.2 的 QueueSet 形状、§3.0–§3.5 与
+// §10.2 全部 13 条用例（1–9 + failed_completion_reclaims /
+// callback_before_registration / forget_finished_batch /
+// destructor_drains_inflight）。不做：多队列（E02.multiqueue.01）、PipelineCache
 // （E03）。也不改 E01 自测（它直测提交原语，是下层单测）。
 //
 // 与 E01 的分工（§3.0）：QueueSet = 批次记账 + 转调 Submitter::submitOnce。
@@ -27,7 +29,10 @@
 //     submit：它登记之前完成回调可能已在路上，析构看不到这条批次）；
 //   - 禁止在完成回调或观察/变换钩子里析构 QueueSet（会自己等自己）。
 // 为此 finishBatch 的 queueCv_.notify_all() 在临界区内做：析构观察到全部
-// finished 之后，唤醒等待者的回调线程已经交还队列锁，不会再访问本对象。
+// finished 之后，唤醒等待者的回调线程已经交还队列锁，此后只碰堆上的批次
+// 记录与钩子副本，不再访问本对象的任何成员。析构返回不蕴含观察钩子已经调完
+// （钩子在 finished 置位并通知之后、锁外调用）；钩子契约：只访问堆上的批次
+// 记录与自己的副本，不碰 QueueSet 成员。
 #ifndef RT_QUEUE_HPP
 #define RT_QUEUE_HPP
 
@@ -156,11 +161,15 @@ class QueueSet {
     //
     // 闸门契约（只给测试）：
     //   - 不得抛异常；
-    //   - 不得调用 QueueSet 的公开方法（此刻批次还没登记，wait / batchInfo /
-    //     cancel / submit 都会 NotFound 或无效）；本句柄自带的等待原语是
-    //     唯一允许的操作；
+    //   - 钩子运行期间不持队列锁、不碰缓冲池，所以不会死锁；但此刻这一批还
+    //     没登记，在钩子里调用 QueueSet 的公开方法看不到这一批（wait /
+    //     batchInfo / cancel / forget 都返 NotFound，见 §10.2 用例 11）；
+    //     不得在钩子里再调用 submit；
     //   - 只能在没有在途批次时设置；
     //   - 设置与读取都在队列锁内取副本，调用在锁外。
+    //
+    // 本类型只作为 submit 内部的栈上临时对象存在（构造是私有的）；不得在任何
+    // 公开接口里持有或传递。
     class PreRegistrationGate {
       public:
         // 本批的批次号（= submitOnce 的提交号）。
@@ -203,6 +212,9 @@ class QueueSet {
     //   - 完成事实变换钩子：回调入口（finishBatch 之前）把真实 Completion
     //     换成钩子返回的合成 Completion 再交给 finishBatch；真实回调链
     //     （块回收 → onDone → 置态）照常执行。
+    //   - 变换钩子的类型是 std::function<Completion(const Completion&)>：不
+    //     返回 Completion 的可调用对象存不进这个钩子（编译期拒绝）；调用点先
+    //     判空，置空等于不变换。
     std::function<void(BatchId, const Completion&)> completionObserver_;
     std::function<Completion(const Completion&)> completionTransform_;
     // 登记前闸门钩子（只给测试用，默认空；契约见 PreRegistrationGate）。
