@@ -1,9 +1,11 @@
-// E02 自测主体（设计 §10.2 的用例 1/2/3/4/7/9 + 设计 §7 的退出码）。
+// E02 自测主体（设计 §10.2 的用例 1/2/3/4/5/6/7/8/9 + failed_completion_reclaims
+// + 设计 §7 的退出码）。
 //
-// 权威设计：docs/engine/design/E-runtime-core.md（v5 定稿）。本文件只测 E02
-// 批次层：rt::QueueSet 的提交 / 完成 / 等待与 rt::classify 的错误分档。不测
-// 取消、失败回调合成与设备注入缝（§10.2 用例 5/6/8，归 E02.cancel.01），不改
-// E01 自测（§3.0：E01 自测直测提交原语，是下层单测）。
+// 权威设计：docs/engine/design/E-runtime-core.md（v5.1）。本文件只测 E02
+// 批次层：rt::QueueSet 的提交 / 完成 / 等待 / 取消（§3.3）、失败回调合成
+//（完成事实变换钩子，§3.5）、设备工厂注入缝下的设备不可用（§10.2 用例 8），
+// 以及 rt::classify 的错误分档。不改 E01 自测（§3.0：E01 自测直测提交原语，
+// 是下层单测）。
 //
 // 用例名里的数字对应设计 §10.2 的编号；表驱动、退出码 0/2/4/5（设计 §7）：
 //   0 = 全过；2 = 未知用例名（用法错误）；4 = 有失败；5 = 无用例。
@@ -21,6 +23,7 @@
 #include "test_support.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -195,6 +198,34 @@ bool statsEqual(const rt::BufferStats& before, const rt::BufferStats& after, con
     return false;
 }
 
+// 完成观察钩子的测试状态（§10.2 观察手段）：观察钩子在 finished 置位并
+// notify_all 之后才调（§3.4 发布点之后），所以 wait 返回不蕴含钩子已调——
+// 用例先 waitForCalls 有界等待（超时 kCompletionWaitMs），钩子从未触发时
+// 显式报 "observer never fired"，再读计数 / 批次号 / rawStatus。
+struct ObserverHook {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<BatchId> ids;
+    std::vector<std::int64_t> rawStatus;
+    std::vector<bool> completed;
+
+    void record(BatchId id, const Completion& c) {
+        std::lock_guard<std::mutex> lock(mutex);
+        ids.push_back(id);
+        rawStatus.push_back(c.rawStatus);
+        completed.push_back(c.completed);
+        cv.notify_all();
+    }
+
+    // 有界等钩子被调到 n 次；返回 false 表示等到超时仍不足（钩子没触发）。
+    bool waitForCalls(std::size_t n,
+                      std::uint64_t timeoutMs = rt::test_support::kCompletionWaitMs) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                           [&] { return ids.size() >= n; });
+    }
+};
+
 // 用例 1/2 共用的构造：同一共享块先后绑两批（批 1 自旋核 RW，批 2 拷贝核
 // Read+Write），输出块只被批 2 绑。两块同尺寸 8192 B 来自同一个桶——v5 池对
 // 同尺寸块用桶复用，两块同时 live 各自独立，构造与用例 1 完全同型。
@@ -351,20 +382,12 @@ bool runCompletedHandlerFiresOnce(std::string& failure) {
         return false;
     }
 
-    // 局部钩子状态；观察者必须在提交前设置（QueueSet 在提交时读观察者）。
-    struct HookState {
-        std::mutex mutex;
-        std::vector<BatchId> ids;
-        std::vector<std::int64_t> rawStatus;
-        std::vector<bool> completed;
-    } hook;
+    // 观察钩子（ObserverHook 自带条件变量）；观察者必须在提交前设置
+    //（QueueSet 在提交时读观察者）。钩子在 finished 置位并 notify_all 之后
+    // 才调，wait 返回不蕴含钩子已调；wait 成功后先 waitForCalls 再断言。
+    ObserverHook hook;
     rt::test_support_access::setQueueCompletionObserver(
-        f.queues, [&hook](BatchId id, const Completion& c) {
-            std::lock_guard<std::mutex> lock(hook.mutex);
-            hook.ids.push_back(id);
-            hook.rawStatus.push_back(c.rawStatus);
-            hook.completed.push_back(c.completed);
-        });
+        f.queues, [&hook](BatchId id, const Completion& c) { hook.record(id, c); });
 
     Block block;
     if (!allocateBlock(f, block, failure)) return false;
@@ -379,6 +402,13 @@ bool runCompletedHandlerFiresOnce(std::string& failure) {
     if (!check(info.finished, "batch not finished after wait", failure)) return false;
     if (!check(info.state == rt::BatchState::Completed, "batch state is not Completed",
                failure)) {
+        return false;
+    }
+
+    // 有界等钩子被调（§10.2 观察手段）：钩子从未触发要显式报出，不能把
+    // 「wait 返回但钩子没跑」当成恰一次通过。
+    if (!hook.waitForCalls(1)) {
+        failure = "observer never fired";
         return false;
     }
 
@@ -464,6 +494,657 @@ bool runWaitTimeoutExpected(std::string& failure) {
     if (!check(done.finished, "batch not finished after final wait", failure)) return false;
     if (!check(done.state == rt::BatchState::Completed, "batch state is not Completed",
                failure)) {
+        return false;
+    }
+    return true;
+}
+
+// 5. cancel_no_double_reclaim（§3.3）：取消只改批次状态、真实完成前不回收。
+//    cancel 后 batchInfo 立刻 Cancelled 且 finished==false；再 cancel 幂等返 Ok；
+//    短超时 wait 仍 Timeout（Cancelled 批不提前返，§3.3）；在途块的桶里拿不到
+//   （同尺寸 allocate 拿另一块）；真实完成回调到达后 finished 置位、在途引用
+//    清空、wait 返 Cancelled；release 后同尺寸 allocate 的 reuseHits 恰 +1
+//   （不双重回收）。
+bool runCancelNoDoubleReclaim(std::string& failure) {
+    QueueFixture f;
+    if (!f.device.available()) {
+        failure = "device unavailable: " + f.device.reason();
+        return false;
+    }
+    if (!check(f.queues.createQueue(kTask) == 1, "createQueue did not return 1", failure)) {
+        return false;
+    }
+
+    Block block;
+    if (!allocateBlock(f, block, failure)) return false;
+    const rt::BufferStats s0 = f.pool.stats();
+
+    std::vector<KernelArgDesc> args{bufferArg(block.id, Access::ReadWrite)};
+    BatchId batch = 0;
+    const Status s = f.queues.submit(1, args, f.spinKernel, unitDispatch(), batch, kTask);
+    if (!checkStatus(s, rt::Status::Code::Ok, "queue", "submit", failure)) return false;
+
+    // cancel 在途批：Committed → Cancelled，返 Ok（§3.3 第一分支）。
+    const Status c1 = f.queues.cancel(batch, kTask);
+    if (!checkStatus(c1, rt::Status::Code::Ok, nullptr, "cancel in-flight batch", failure)) {
+        return false;
+    }
+    BatchInfo info;
+    const Status bi1 = f.queues.batchInfo(batch, info);
+    if (!checkStatus(bi1, rt::Status::Code::Ok, nullptr, "batchInfo after cancel", failure)) {
+        return false;
+    }
+    if (!check(info.state == rt::BatchState::Cancelled,
+               "batchInfo state is not Cancelled right after cancel", failure)) {
+        return false;
+    }
+    if (!check(!info.finished, "cancelled in-flight batch reported finished", failure)) {
+        return false;
+    }
+
+    // 幂等：立刻再 cancel 仍返 Ok、状态不变（§3.3 第二分支）。
+    const Status c2 = f.queues.cancel(batch, kTask);
+    if (!checkStatus(c2, rt::Status::Code::Ok, nullptr, "second cancel", failure)) {
+        return false;
+    }
+    BatchInfo info2;
+    const Status bi2 = f.queues.batchInfo(batch, info2);
+    if (!checkStatus(bi2, rt::Status::Code::Ok, nullptr, "batchInfo after second cancel",
+                     failure)) {
+        return false;
+    }
+    if (!check(info2.state == rt::BatchState::Cancelled && !info2.finished,
+               "second cancel changed the batch state", failure)) {
+        return false;
+    }
+
+    // 短超时 wait（100 ms，紧跟 cancel）：Cancelled 批不提前返（§3.3）。
+    BatchInfo tinfo;
+    const Status t = f.queues.wait(batch, rt::test_support::kShortWaitTimeoutMs, tinfo);
+    if (!checkStatus(t, rt::Status::Code::Timeout, "queue", "short wait after cancel",
+                     failure)) {
+        return false;
+    }
+    if (!check(t.object == batch, "timeout status object is not the batch id", failure)) {
+        return false;
+    }
+    if (!check(t.retryable(), "timeout status is not retryable", failure)) return false;
+    if (!check(tinfo.state == rt::BatchState::Cancelled,
+               "timeout snapshot state is not Cancelled", failure)) {
+        return false;
+    }
+    if (!check(!tinfo.finished, "timeout snapshot reported finished", failure)) return false;
+
+    // 仍在途：在途计数 1、复用计数不变；同尺寸 allocate 拿另一块（原块不在
+    // 桶里，取消不回收在途引用）。
+    const rt::BufferStats s1 = f.pool.stats();
+    if (!check(s1.inFlightCount == 1, "in-flight count is not 1 while cancelled batch runs",
+               failure)) {
+        return false;
+    }
+    if (!check(s1.reuseHits == s0.reuseHits, "reuseHits changed while block in flight",
+               failure)) {
+        return false;
+    }
+    Block second;
+    if (!allocateBlock(f, second, failure)) return false;
+    if (!check(second.id != block.id, "allocate returned the in-flight block", failure)) {
+        return false;
+    }
+    const rt::BufferStats s2 = f.pool.stats();
+    if (!check(s2.liveCount == 2, "live count is not 2 after second allocate", failure)) {
+        return false;
+    }
+    if (!check(s2.reuseHits == s0.reuseHits, "second allocate hit reuse", failure)) {
+        return false;
+    }
+
+    // 等真实完成（60 s）：wait 返 Cancelled（不是 Ok）、finished 置位、状态
+    // 粘住 Cancelled（§3.1 取消粘住）。
+    BatchInfo fin;
+    const Status w = f.queues.wait(batch, rt::test_support::kCompletionWaitMs, fin);
+    if (!checkStatus(w, rt::Status::Code::Cancelled, "queue", "wait cancelled batch",
+                     failure)) {
+        return false;
+    }
+    if (!check(w.object == batch, "cancelled wait object is not the batch id", failure)) {
+        return false;
+    }
+    if (!check(fin.finished, "cancelled batch not finished after real completion", failure)) {
+        return false;
+    }
+    if (!check(fin.state == rt::BatchState::Cancelled,
+               "real completion overrode the Cancelled state", failure)) {
+        return false;
+    }
+
+    // 回调清了在途引用（§3.4：finished ⇒ 条目已清空）。
+    if (!check(f.pool.stats().inFlightCount == 0, "in-flight count is not 0 after completion",
+               failure)) {
+        return false;
+    }
+
+    // release 原块后同尺寸 allocate：恰复用一次、拿到原块（不重复回收）。
+    const rt::BufferStats s3 = f.pool.stats();
+    const Status r = f.pool.release(block.id, kTask);
+    if (!checkStatus(r, rt::Status::Code::Ok, "buffer", "release original block", failure)) {
+        return false;
+    }
+    Block again;
+    if (!allocateBlock(f, again, failure)) return false;
+    if (!check(again.id == block.id, "allocate did not reuse the released block", failure)) {
+        return false;
+    }
+    if (!check(f.pool.stats().reuseHits == s3.reuseHits + 1,
+               "reuseHits did not advance by exactly 1", failure)) {
+        return false;
+    }
+
+    // 收尾：不留活块、不留批次在途（§6）。
+    const Status r1 = f.pool.release(again.id, kTask);
+    const Status r2 = f.pool.release(second.id, kTask);
+    if (!checkStatus(r1, rt::Status::Code::Ok, "buffer", "release reused block", failure)) {
+        return false;
+    }
+    if (!checkStatus(r2, rt::Status::Code::Ok, "buffer", "release second block", failure)) {
+        return false;
+    }
+    return true;
+}
+
+// 6. cancel_completed_is_noop（§3.3）：已有终态（Completed / Failed）的批
+//    cancel 不改状态，返 Status{Cancelled, stage=queue, object=本批}；未知 id
+//    返 NotFound(object=id)。Failed 批用完成事实变换钩子合成（§3.5），
+//    不在 GPU 上真造错误。
+bool runCancelCompletedIsNoop(std::string& failure) {
+    QueueFixture f;
+    if (!f.device.available()) {
+        failure = "device unavailable: " + f.device.reason();
+        return false;
+    }
+    if (!check(f.queues.createQueue(kTask) == 1, "createQueue did not return 1", failure)) {
+        return false;
+    }
+
+    // Completed 批：等真实完成后 cancel——不改状态、返 Cancelled。
+    Block block;
+    if (!allocateBlock(f, block, failure)) return false;
+    std::vector<KernelArgDesc> args{bufferArg(block.id, Access::ReadWrite)};
+    BatchId batch = 0;
+    const Status s = f.queues.submit(1, args, f.quickKernel, unitDispatch(), batch, kTask);
+    if (!checkStatus(s, rt::Status::Code::Ok, "queue", "submit", failure)) return false;
+    BatchInfo done;
+    const Status w = f.queues.wait(batch, rt::test_support::kCompletionWaitMs, done);
+    if (!checkStatus(w, rt::Status::Code::Ok, "queue", "wait", failure)) return false;
+    if (!check(done.finished && done.state == rt::BatchState::Completed,
+               "completed batch is not finished Completed", failure)) {
+        return false;
+    }
+
+    const rt::BufferStats s1 = f.pool.stats();
+    const Status c1 = f.queues.cancel(batch, kTask);
+    if (!checkStatus(c1, rt::Status::Code::Cancelled, "queue", "cancel completed batch",
+                     failure)) {
+        return false;
+    }
+    if (!check(c1.object == batch, "cancel completed-batch object mismatch", failure)) {
+        return false;
+    }
+    BatchInfo info1;
+    const Status bi1 = f.queues.batchInfo(batch, info1);
+    if (!checkStatus(bi1, rt::Status::Code::Ok, nullptr, "batchInfo after cancel completed",
+                     failure)) {
+        return false;
+    }
+    if (!check(info1.state == rt::BatchState::Completed && info1.finished,
+               "cancel changed the completed batch state", failure)) {
+        return false;
+    }
+    if (!statsEqual(s1, f.pool.stats(), "pool stats changed by cancel on completed batch",
+                    failure)) {
+        return false;
+    }
+
+    // Failed 批（变换钩子合成 DeviceRemoved 11/11）：cancel 同样不改状态。
+    Block fblock;
+    if (!allocateBlock(f, fblock, failure)) return false;
+    rt::test_support_access::setQueueCompletionTransform(
+        f.queues, [](const Completion&) {
+            Completion synthetic;
+            synthetic.completed = false;
+            synthetic.rawStatus = 11;  // MTLCommandBufferStatus Error
+            synthetic.errorCode = 11;  // DeviceRemoved
+            return synthetic;
+        });
+    std::vector<KernelArgDesc> fargs{bufferArg(fblock.id, Access::ReadWrite)};
+    BatchId fbatch = 0;
+    const Status fs = f.queues.submit(1, fargs, f.quickKernel, unitDispatch(), fbatch, kTask);
+    if (!checkStatus(fs, rt::Status::Code::Ok, "queue", "submit failed batch", failure)) {
+        return false;
+    }
+    BatchInfo finfo;
+    const Status fw = f.queues.wait(fbatch, rt::test_support::kCompletionWaitMs, finfo);
+    // wait 对 Failed 批返回快照 error（§3.5：object 已补本批 id）。
+    if (!checkStatus(fw, rt::Status::Code::DeviceLost, "queue", "wait failed batch", failure)) {
+        return false;
+    }
+    if (!check(fw.object == fbatch, "failed wait object is not the batch id", failure)) {
+        return false;
+    }
+    if (!check(!fw.retryable(), "DeviceLost wait status is retryable", failure)) return false;
+    if (!check(finfo.finished && finfo.state == rt::BatchState::Failed,
+               "failed batch is not finished Failed", failure)) {
+        return false;
+    }
+
+    const rt::BufferStats s2 = f.pool.stats();
+    const Status c2 = f.queues.cancel(fbatch, kTask);
+    if (!checkStatus(c2, rt::Status::Code::Cancelled, "queue", "cancel failed batch",
+                     failure)) {
+        return false;
+    }
+    if (!check(c2.object == fbatch, "cancel failed-batch object mismatch", failure)) {
+        return false;
+    }
+    BatchInfo info2;
+    const Status bi2 = f.queues.batchInfo(fbatch, info2);
+    if (!checkStatus(bi2, rt::Status::Code::Ok, nullptr, "batchInfo after cancel failed",
+                     failure)) {
+        return false;
+    }
+    if (!check(info2.state == rt::BatchState::Failed && info2.finished,
+               "cancel changed the failed batch state", failure)) {
+        return false;
+    }
+    if (!statsEqual(s2, f.pool.stats(), "pool stats changed by cancel on failed batch",
+                    failure)) {
+        return false;
+    }
+
+    // 未知 id：NotFound（object=查询 id，§3.3）。
+    const Status c3 = f.queues.cancel(424242, kTask);
+    if (!checkStatus(c3, rt::Status::Code::NotFound, "queue", "cancel unknown batch",
+                     failure)) {
+        return false;
+    }
+    if (!check(c3.object == 424242, "cancel unknown-batch object mismatch", failure)) {
+        return false;
+    }
+
+    // 收尾：释放两块，不留活块。
+    const Status r1 = f.pool.release(block.id, kTask);
+    const Status r2 = f.pool.release(fblock.id, kTask);
+    if (!checkStatus(r1, rt::Status::Code::Ok, "buffer", "release block", failure)) {
+        return false;
+    }
+    if (!checkStatus(r2, rt::Status::Code::Ok, "buffer", "release fblock", failure)) {
+        return false;
+    }
+    return true;
+}
+
+// 8. no_device_explicit_fail（§1.0 / §10.2 用例 8，v5.1 走设备工厂注入缝）：
+//    注入返回 nil 的工厂造 available()==false 的 Device；BufferPool::allocate
+//    与 QueueSet::submit 都显式失败（DeviceLost）；submit 的设备检查优先于
+//    队列层其它校验（queue=2 仍 DeviceLost）；cancel/wait/batchInfo 不做设备
+//    检查（未知 id 仍 NotFound）。用例不留任何在途批次。
+bool runNoDeviceExplicitFail(std::string& failure) {
+    // 声明顺序即析构逆序：quickKernel 最先析构，badQueues 先于 realPool，
+    // 两个池都先于各自的 Device（§3.4 析构顺序）。
+    Device badDevice(::sysconf_page_size, []() -> void* { return nullptr; });
+    Device realDevice;
+    rt::BufferPool badPool(badDevice);
+    rt::BufferPool realPool(realDevice);
+    rt::QueueSet badQueues(badDevice, realPool);
+    Kernel quickKernel;
+    rt::test_support::compileQuickKernel(realDevice, quickKernel, kTask);
+
+    if (!check(!badDevice.available(), "bad device unexpectedly available", failure)) {
+        return false;
+    }
+    if (!check(!badDevice.reason().empty(), "bad device reason is empty", failure)) {
+        return false;
+    }
+    if (!check(realDevice.available(), "real device unavailable: " + realDevice.reason(),
+               failure)) {
+        return false;
+    }
+
+    // BufferPool：设备不可用 → DeviceLost(stage=buffer)，计数逐字段不变。
+    BufferDesc desc;
+    desc.bytes = kBlockBytes;
+    desc.access = Access::ReadWrite;
+    const rt::BufferStats badBefore = badPool.stats();
+    BufferId badId = 0;
+    void* badCpu = nullptr;
+    Bytes badBytes = 0;
+    const Status a = badPool.allocate(desc, badId, badCpu, badBytes, kTask);
+    if (!checkStatus(a, rt::Status::Code::DeviceLost, "buffer", "allocate on bad pool",
+                     failure)) {
+        return false;
+    }
+    if (!check(badId == 0 && badCpu == nullptr, "allocate on bad pool returned a block",
+               failure)) {
+        return false;
+    }
+    if (!statsEqual(badBefore, badPool.stats(), "bad pool stats changed on failed allocate",
+                    failure)) {
+        return false;
+    }
+
+    // QueueSet::submit：设备检查在最前面（§1.0），看起来合法的实参也显式失败。
+    BufferId realId = 0;
+    void* realCpu = nullptr;
+    Bytes realBytes = 0;
+    const Status ra = realPool.allocate(desc, realId, realCpu, realBytes, kTask);
+    if (!checkStatus(ra, rt::Status::Code::Ok, "buffer", "allocate on real pool", failure)) {
+        return false;
+    }
+    if (!check(realId != 0 && realCpu != nullptr, "real allocate returned a null block",
+               failure)) {
+        return false;
+    }
+    const rt::BufferStats realBefore = realPool.stats();
+
+    std::vector<KernelArgDesc> args{bufferArg(realId, Access::ReadWrite)};
+    BatchId out = 0;
+    const Status s1 = badQueues.submit(1, args, quickKernel, unitDispatch(), out, kTask);
+    if (!checkStatus(s1, rt::Status::Code::DeviceLost, "queue", "submit on bad queues",
+                     failure)) {
+        return false;
+    }
+    if (!check(out == 0, "submit on bad queues produced a batch id", failure)) return false;
+
+    // 设备检查优先于队列校验：queue=2（非法队列）也先报 DeviceLost。
+    BatchId out2 = 0;
+    const Status s2 = badQueues.submit(2, args, quickKernel, unitDispatch(), out2, kTask);
+    if (!checkStatus(s2, rt::Status::Code::DeviceLost, "queue", "submit queue=2 on bad queues",
+                     failure)) {
+        return false;
+    }
+    if (!check(out2 == 0, "queue-2 submit on bad queues produced a batch id", failure)) {
+        return false;
+    }
+
+    // 被拒提交不碰缓冲池：realPool 计数逐字段不变。
+    if (!statsEqual(realBefore, realPool.stats(), "real pool stats changed on rejected submits",
+                    failure)) {
+        return false;
+    }
+
+    // cancel/wait/batchInfo 不做设备检查（§1.0）：未知 id 仍 NotFound。
+    const Status c = badQueues.cancel(424242, kTask);
+    if (!checkStatus(c, rt::Status::Code::NotFound, "queue", "cancel unknown on bad queues",
+                     failure)) {
+        return false;
+    }
+    if (!check(c.object == 424242, "cancel unknown-batch object mismatch on bad queues",
+               failure)) {
+        return false;
+    }
+    BatchInfo winfo;
+    const Status w = badQueues.wait(424242, 10, winfo);
+    if (!checkStatus(w, rt::Status::Code::NotFound, "queue", "wait unknown on bad queues",
+                     failure)) {
+        return false;
+    }
+    BatchInfo binfo;
+    const Status bi = badQueues.batchInfo(424242, binfo);
+    if (!checkStatus(bi, rt::Status::Code::NotFound, "queue", "batchInfo unknown on bad queues",
+                     failure)) {
+        return false;
+    }
+
+    // 收尾：不留活块；提交全被拒，无批次在途（§6）。
+    const Status rr = realPool.release(realId, kTask);
+    if (!checkStatus(rr, rt::Status::Code::Ok, "buffer", "release real block", failure)) {
+        return false;
+    }
+    return true;
+}
+
+// failed_completion_reclaims（§3.5，v5.1 变换钩子）：status≠Completed 的
+//    确定性测试——变换钩子在回调入口把真实 Completion 换成合成的再走真实
+//    finishBatch 链（块回收 → 批次置态 → notify → 观察钩子，§3.4）。三段：
+//    a) DeviceRemoved(11/11)：wait 返 DeviceLost、失败也回收（在途归零、
+//       release 后复用）；b) Timeout(11/2)：wait 返 Timeout 可重试；
+//    c) 先 cancel 再让合成失败到达：取消粘住不被失败覆盖（§3.1）。
+bool runFailedCompletionReclaims(std::string& failure) {
+    QueueFixture f;
+    if (!f.device.available()) {
+        failure = "device unavailable: " + f.device.reason();
+        return false;
+    }
+    if (!check(f.queues.createQueue(kTask) == 1, "createQueue did not return 1", failure)) {
+        return false;
+    }
+
+    ObserverHook hook;
+    rt::test_support_access::setQueueCompletionObserver(
+        f.queues, [&hook](BatchId id, const Completion& c) { hook.record(id, c); });
+
+    // a) 11/11（DeviceRemoved → DeviceLost）。
+    Block block;
+    if (!allocateBlock(f, block, failure)) return false;
+    rt::test_support_access::setQueueCompletionTransform(
+        f.queues, [](const Completion&) {
+            Completion synthetic;
+            synthetic.completed = false;
+            synthetic.rawStatus = 11;
+            synthetic.errorCode = 11;  // DeviceRemoved
+            return synthetic;
+        });
+    std::vector<KernelArgDesc> args{bufferArg(block.id, Access::ReadWrite)};
+    BatchId batch = 0;
+    const Status s = f.queues.submit(1, args, f.quickKernel, unitDispatch(), batch, kTask);
+    if (!checkStatus(s, rt::Status::Code::Ok, "queue", "submit", failure)) return false;
+
+    BatchInfo info;
+    const Status w = f.queues.wait(batch, rt::test_support::kCompletionWaitMs, info);
+    if (!checkStatus(w, rt::Status::Code::DeviceLost, "queue", "wait failed batch", failure)) {
+        return false;
+    }
+    if (!check(w.object == batch, "failed wait object is not the batch id", failure)) {
+        return false;
+    }
+    if (!check(!w.retryable(), "DeviceLost wait status is retryable", failure)) return false;
+    BatchInfo info2;
+    const Status bi = f.queues.batchInfo(batch, info2);
+    if (!checkStatus(bi, rt::Status::Code::Ok, nullptr, "batchInfo failed batch", failure)) {
+        return false;
+    }
+    if (!check(info2.finished && info2.state == rt::BatchState::Failed,
+               "failed batch is not finished Failed", failure)) {
+        return false;
+    }
+
+    // 有界等钩子：观察到的是合成后的 Completion（rawStatus=11、completed=false）。
+    if (!hook.waitForCalls(1)) {
+        failure = "observer never fired";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(hook.mutex);
+        if (!check(hook.ids.size() == 1, "observer fired more than once", failure)) {
+            return false;
+        }
+        if (!check(hook.ids[0] == batch, "observer batch id mismatch", failure)) {
+            return false;
+        }
+        if (!check(hook.rawStatus[0] == 11,
+                   "observer rawStatus is not the synthetic 11, got " +
+                       std::to_string(hook.rawStatus[0]),
+                   failure)) {
+            return false;
+        }
+        if (!check(!hook.completed[0], "observer completion flag is true", failure)) {
+            return false;
+        }
+    }
+
+    // 失败也回收：在途归零；release 后同尺寸 allocate 命中复用（reuseHits +1）。
+    const rt::BufferStats s1 = f.pool.stats();
+    if (!check(s1.inFlightCount == 0, "in-flight count is not 0 after failed completion",
+               failure)) {
+        return false;
+    }
+    const Status r0 = f.pool.release(block.id, kTask);
+    if (!checkStatus(r0, rt::Status::Code::Ok, "buffer", "release failed-batch block",
+                     failure)) {
+        return false;
+    }
+    Block again;
+    if (!allocateBlock(f, again, failure)) return false;
+    if (!check(again.id == block.id, "allocate did not reuse the failed batch block",
+               failure)) {
+        return false;
+    }
+    if (!check(f.pool.stats().reuseHits == s1.reuseHits + 1,
+               "reuseHits did not advance by exactly 1 after failed batch", failure)) {
+        return false;
+    }
+
+    // b) 11/2（Timeout → Timeout 可重试）。
+    rt::test_support_access::setQueueCompletionTransform(
+        f.queues, [](const Completion&) {
+            Completion synthetic;
+            synthetic.completed = false;
+            synthetic.rawStatus = 11;
+            synthetic.errorCode = 2;  // Timeout
+            return synthetic;
+        });
+    Block tblock;
+    if (!allocateBlock(f, tblock, failure)) return false;
+    std::vector<KernelArgDesc> targs{bufferArg(tblock.id, Access::ReadWrite)};
+    BatchId tbatch = 0;
+    const Status ts = f.queues.submit(1, targs, f.quickKernel, unitDispatch(), tbatch, kTask);
+    if (!checkStatus(ts, rt::Status::Code::Ok, "queue", "submit timeout batch", failure)) {
+        return false;
+    }
+    BatchInfo tinfo;
+    const Status tw = f.queues.wait(tbatch, rt::test_support::kCompletionWaitMs, tinfo);
+    if (!checkStatus(tw, rt::Status::Code::Timeout, "queue", "wait timeout batch", failure)) {
+        return false;
+    }
+    if (!check(tw.retryable(), "Timeout wait status is not retryable", failure)) return false;
+    if (!check(tw.object == tbatch, "timeout wait object is not the batch id", failure)) {
+        return false;
+    }
+    if (!check(tinfo.finished && tinfo.state == rt::BatchState::Failed,
+               "timeout batch is not finished Failed", failure)) {
+        return false;
+    }
+    const Status rt0 = f.pool.release(tblock.id, kTask);
+    if (!checkStatus(rt0, rt::Status::Code::Ok, "buffer", "release timeout-batch block",
+                     failure)) {
+        return false;
+    }
+
+    // c) 先 cancel 再让合成失败到达：变换钩子先发「回调已到」信号、再阻塞等
+    //    测试放行（钩子在队列锁外调用，cancel 能拿锁、无死锁，§3.4 钩子契约）。
+    Block cblock;
+    if (!allocateBlock(f, cblock, failure)) return false;
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool arrived = false;
+        bool released = false;
+    } gate;
+    rt::test_support_access::setQueueCompletionTransform(
+        f.queues, [&gate](const Completion&) {
+            {
+                std::lock_guard<std::mutex> lock(gate.mutex);
+                gate.arrived = true;
+            }
+            gate.cv.notify_all();
+            std::unique_lock<std::mutex> lock(gate.mutex);
+            gate.cv.wait(lock, [&gate] { return gate.released; });
+            Completion synthetic;
+            synthetic.completed = false;
+            synthetic.rawStatus = 11;
+            synthetic.errorCode = 11;
+            return synthetic;
+        });
+    std::vector<KernelArgDesc> cargs{bufferArg(cblock.id, Access::ReadWrite)};
+    BatchId cbatch = 0;
+    const Status cs = f.queues.submit(1, cargs, f.quickKernel, unitDispatch(), cbatch, kTask);
+    if (!checkStatus(cs, rt::Status::Code::Ok, "queue", "submit gated batch", failure)) {
+        return false;
+    }
+
+    // 有界等「回调已到」：此刻合成 Completion 还没交给 finishBatch，批次仍是
+    // Committed——「回调早于登记」路径同样被挡在变换钩子之后。
+    {
+        std::unique_lock<std::mutex> lock(gate.mutex);
+        if (!gate.cv.wait_for(
+                lock, std::chrono::milliseconds(rt::test_support::kCompletionWaitMs),
+                [&gate] { return gate.arrived; })) {
+            failure = "synthetic failure never arrived at the transform hook";
+            return false;
+        }
+    }
+
+    const Status cc = f.queues.cancel(cbatch, kTask);
+    if (!checkStatus(cc, rt::Status::Code::Ok, nullptr, "cancel gated batch", failure)) {
+        return false;
+    }
+    BatchInfo cinfo;
+    const Status cbi = f.queues.batchInfo(cbatch, cinfo);
+    if (!checkStatus(cbi, rt::Status::Code::Ok, nullptr, "batchInfo gated batch", failure)) {
+        return false;
+    }
+    if (!check(cinfo.state == rt::BatchState::Cancelled && !cinfo.finished,
+               "gated batch not Cancelled in-flight after cancel", failure)) {
+        return false;
+    }
+
+    // 放行：合成失败继续走真实链（块回收 → 批次置态）。状态粘住 Cancelled，
+    // error 补 DeviceLost 供诊断（§3.1）；wait 返 Cancelled（§3.3）。
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        gate.released = true;
+    }
+    gate.cv.notify_all();
+
+    BatchInfo cfin;
+    const Status cw = f.queues.wait(cbatch, rt::test_support::kCompletionWaitMs, cfin);
+    if (!checkStatus(cw, rt::Status::Code::Cancelled, "queue",
+                     "wait cancelled-after-failure batch", failure)) {
+        return false;
+    }
+    if (!check(cw.object == cbatch, "cancelled wait object is not the gated batch id",
+               failure)) {
+        return false;
+    }
+    if (!check(cfin.finished && cfin.state == rt::BatchState::Cancelled,
+               "synthetic failure overrode the Cancelled state", failure)) {
+        return false;
+    }
+    if (!check(cfin.error.code == rt::Status::Code::DeviceLost,
+               "diagnostic error after cancel is not DeviceLost", failure)) {
+        return false;
+    }
+
+    // 收尾（返回前）：三次回调 a/b/c 各恰一次——钩子线程已静默，局部 hook
+    // 对象析构安全；释放剩余活块，不留批次在途（§6）。
+    if (!hook.waitForCalls(3)) {
+        failure = "observer never fired for all three completions";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(hook.mutex);
+        if (!check(hook.ids.size() == 3 && hook.ids[2] == cbatch,
+                   "observer did not see the gated batch last", failure)) {
+            return false;
+        }
+    }
+    const Status r1 = f.pool.release(again.id, kTask);
+    const Status r2 = f.pool.release(cblock.id, kTask);
+    if (!checkStatus(r1, rt::Status::Code::Ok, "buffer", "release reused block", failure)) {
+        return false;
+    }
+    if (!checkStatus(r2, rt::Status::Code::Ok, "buffer", "release gated-batch block",
+                     failure)) {
         return false;
     }
     return true;
@@ -627,6 +1308,10 @@ const Case kCases[] = {
     {"same_buffer_two_batches_inflight", true, runSameBufferTwoBatchesInflight},
     {"completed_handler_fires_once", false, runCompletedHandlerFiresOnce},
     {"wait_timeout_expected", true, runWaitTimeoutExpected},
+    {"cancel_no_double_reclaim", true, runCancelNoDoubleReclaim},
+    {"cancel_completed_is_noop", false, runCancelCompletedIsNoop},
+    {"no_device_explicit_fail", false, runNoDeviceExplicitFail},
+    {"failed_completion_reclaims", false, runFailedCompletionReclaims},
     {"empty_kernel_rejected", false, runEmptyKernelRejected},
     {"multiqueue_rejected", false, runMultiqueueRejected},
 };

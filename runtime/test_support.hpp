@@ -62,6 +62,11 @@ struct test_support_access {
     static void setQueueCompletionObserver(
         QueueSet& queueSet,
         std::function<void(BatchId, const Completion&)> observer);
+    // 给 QueueSet 装只给测试用的完成事实变换钩子（设计 §3.5，v5.1：把回调
+    // 送来的 Completion 换成合成 Completion 再走真实 finishBatch 链；用于
+    // 失败回调路径的确定性测试与取消粘住验证）。
+    static void setQueueCompletionTransform(
+        QueueSet& queueSet, std::function<Completion(const Completion&)> transform);
 };
 
 namespace test_support {

@@ -231,7 +231,12 @@ Kernel test_support_access::makeKernel(std::shared_ptr<void> handle) { return Ke
 
 void test_support_access::setQueueCompletionObserver(
     QueueSet& queueSet, std::function<void(BatchId, const Completion&)> observer) {
-    queueSet.completionObserver_ = std::move(observer);
+    queueSet.setCompletionObserverForTest(std::move(observer));
+}
+
+void test_support_access::setQueueCompletionTransform(
+    QueueSet& queueSet, std::function<Completion(const Completion&)> transform) {
+    queueSet.setCompletionTransformForTest(std::move(transform));
 }
 
 }  // namespace rt

@@ -122,16 +122,31 @@ std::shared_ptr<void> makeKernelHandle(void* pipelineState, void* library, void*
 // Device
 // ---------------------------------------------------------------------------
 
-Device::Device(std::function<long()> pageSizeQuery) {
+namespace {
+
+// 设备工厂的默认实现（v5.1 注入缝）：取系统默认设备，以 +1（bridge
+// retained）的 void* 返回；Device 构造用 __bridge_transfer 接管所有权。
+void* system_device_retained() {
+    return (__bridge_retained void*)MTLCreateSystemDefaultDevice();
+}
+
+}  // namespace
+
+Device::Device(std::function<long()> pageSizeQuery, std::function<void*()> deviceFactory) {
     // 页大小注入缝（设计 G6）：构造时查一次；失败返回 0，不按 1 兜底。
     long page = -1;
     if (pageSizeQuery) page = pageSizeQuery();
     alignment_ = page > 0 ? static_cast<Bytes>(page) : 0;
 
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    // 设备工厂注入缝（v5.1 §10.2 用例 8）：缺省取系统默认设备（默认路径行为
+    // 不变）；测试注入返回 nullptr 的工厂造 available()==false。nil 时
+    // deviceKey / deviceName 留空，不解引用空指针。
+    void* retained = deviceFactory ? deviceFactory() : system_device_retained();
+    id<MTLDevice> dev = (__bridge_transfer id<MTLDevice>)retained;
     if (dev == nil) {
         available_ = false;
-        reason_ = "MTLCreateSystemDefaultDevice returned nil - no Metal device";
+        reason_ = deviceFactory ? "injected device factory returned nil - no Metal device"
+                                : "MTLCreateSystemDefaultDevice returned nil - no Metal device";
         return;
     }
 
@@ -704,7 +719,7 @@ Status classify(std::int64_t commandBufferStatus, std::uint64_t commandBufferErr
     return s;
 }
 
-QueueSet::QueueSet(Device& device, BufferPool& pool) : submitter_(device, pool) {}
+QueueSet::QueueSet(Device& device, BufferPool& pool) : device_(device), submitter_(device, pool) {}
 
 QueueSet::~QueueSet() = default;
 
@@ -720,6 +735,13 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
                         const Kernel& kernel, const Dispatch& dispatch, BatchId& out,
                         std::string_view task) {
     out = 0;
+
+    // 设备检查（§10.2 用例 8）：优先于队列层其它校验。createQueue / wait /
+    // batchInfo / cancel 不做设备校验（§1.0：设备只在提交路径判）。
+    if (!device_.available()) {
+        return makeStatus(Status::Code::DeviceLost, kStageQueue, task, 0,
+                          "device unavailable: " + device_.reason());
+    }
 
     // 队列层校验（§3.4/G9）：全部在碰缓冲池之前拒绝；失败不绑任何块、
     // 不留下批次记录。
@@ -744,13 +766,27 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
     auto record = std::make_shared<BatchRecord>();
     Status s = submitter_.submitOnce(
         kernel, args, dispatch,
-        [this, record](const Completion& c) { finishBatch(record, c); }, out, task);
+        [this, record](const Completion& c) {
+            // 完成事实变换钩子（§3.5，只给测试）：回调入口先按队列锁取
+            // 副本，锁外把真实 Completion 换成合成 Completion 再交给
+            // finishBatch；真实回调链（块回收 → onDone → 置态）照常。
+            std::function<Completion(const Completion&)> transform;
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                transform = completionTransform_;
+            }
+            const Completion effective = transform ? transform(c) : c;
+            finishBatch(record, effective);
+        },
+        out, task);
     if (s.code != Status::Code::Ok) return s;
 
     // 登记批次（§3.2）：registered 与 pendingHook 在同一把锁下串行，
     // 「回调早于登记」时把观察钩子推迟到这里调（恰一次、批次号正确）。
+    // 钩子在锁内取副本、锁外调用（N3）。
     bool deferredHook = false;
     Completion deferredCompletion;
+    std::function<void(BatchId, const Completion&)> deferredObserver;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
         record->id = out;
@@ -759,9 +795,10 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
         deferredHook = record->pendingHook;
         record->pendingHook = false;  // 取走：此后 finishBatch 自己派钩子
         deferredCompletion = record->pendingCompletion;
+        deferredObserver = completionObserver_;
     }
-    if (deferredHook && completionObserver_) {
-        completionObserver_(out, deferredCompletion);
+    if (deferredHook && deferredObserver) {
+        deferredObserver(out, deferredCompletion);
     }
     return ok();
 }
@@ -770,9 +807,15 @@ void QueueSet::finishBatch(const std::shared_ptr<BatchRecord>& record,
                            const Completion& c) {
     // 回调线程进入时无锁（§1.3）。此处绝不提交新批次（onDone 只记账）。
     bool callHook = false;
+    std::function<void(BatchId, const Completion&)> hook;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        if (c.completed) {
+        if (record->state == BatchState::Cancelled) {
+            // 取消粘住（§3.1 / §3.3）：不覆盖终态，只置 finished 与 gpu 时间；
+            // 失败回调补 error 供诊断（成功回调不动 error）。块条目此时已由
+            // 回调体清空，finished 是发布点（§3.4）。
+            if (!c.completed) record->error = classify(c.rawStatus, c.errorCode);
+        } else if (c.completed) {
             record->state = BatchState::Completed;
         } else {
             record->state = BatchState::Failed;
@@ -783,15 +826,16 @@ void QueueSet::finishBatch(const std::shared_ptr<BatchRecord>& record,
         record->finished = true;  // 发布点（§3.4）：此时块条目必已清空
         if (record->registered) {
             callHook = true;
+            hook = completionObserver_;  // 锁内取副本（N3）
         } else if (!record->pendingHook) {
             record->pendingHook = true;  // 回调早于登记：钩子推迟到 submit
             record->pendingCompletion = c;
         }
     }
     queueCv_.notify_all();
-    if (callHook && completionObserver_) {
+    if (callHook && hook) {
         // 锁外派钩子（观察代码不得经由本类加锁）。
-        completionObserver_(record->id, c);
+        hook(record->id, c);
     }
 }
 
@@ -800,7 +844,9 @@ void QueueSet::snapshotLocked(const BatchRecord& record, BatchInfo& out) {
     out.state = record.state;
     out.finished = record.finished;
     out.error = record.error;
-    out.error.object = record.id;  // 分档结果在快照点补对象（§3.5）
+    // 快照点的 error.object 只给 Failed 批补本批 id（§3.5）：Ok / Cancelled
+    // 的 error 不带对象。
+    if (record.state == BatchState::Failed) out.error.object = record.id;
     out.gpuStart = record.gpuStart;
     out.gpuEnd = record.gpuEnd;
 }
@@ -838,6 +884,33 @@ Status QueueSet::wait(BatchId id, std::uint64_t timeoutMs, BatchInfo& out) {
     }
 }
 
+Status QueueSet::cancel(BatchId id, std::string_view task) {
+    // cancel 只短暂持队列锁改批次状态；锁内不碰缓冲池、不碰在途引用、
+    // 不写 finished（§3.3）。返回值四分支见 §3.3「cancel 的返回值」。
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto it = batches_.find(id);
+        if (it == batches_.end()) {
+            return makeStatus(Status::Code::NotFound, kStageQueue, task, id,
+                              "no such batch");
+        }
+        const std::shared_ptr<BatchRecord>& record = it->second;
+        switch (record->state) {
+            case BatchState::Committed:
+                record->state = BatchState::Cancelled;  // 粘住的起点（§3.1）
+                return ok();
+            case BatchState::Cancelled:
+                // 幂等：在途或已 finished-Cancelled 都不变、返 Ok。
+                return ok();
+            case BatchState::Completed:
+            case BatchState::Failed:
+                break;  // 已有终态：不改状态，返回 Cancelled 说明没取消成
+        }
+    }
+    return makeStatus(Status::Code::Cancelled, kStageQueue, task, id,
+                      "batch already finished; cancel is a no-op");
+}
+
 Status QueueSet::batchInfo(BatchId id, BatchInfo& out) const {
     out = BatchInfo{};
     std::lock_guard<std::mutex> lock(queueMutex_);
@@ -847,6 +920,22 @@ Status QueueSet::batchInfo(BatchId id, BatchInfo& out) const {
     }
     snapshotLocked(*it->second, out);
     return ok();
+}
+
+void QueueSet::setCompletionObserverForTest(
+    std::function<void(BatchId, const Completion&)> hook) {
+    // 只给测试（§3.5）：持队列锁写副本，防与回调线程的锁内读取竞争。
+    // 调用方须保证没有在途批次；钩子不得抛异常、不得回调进本类。
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    completionObserver_ = std::move(hook);
+}
+
+void QueueSet::setCompletionTransformForTest(
+    std::function<Completion(const Completion&)> hook) {
+    // 只给测试（§3.5）：同观察钩子的锁纪律。设置在队列锁内写副本，
+    // 回调入口锁内取副本、锁外调用。
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    completionTransform_ = std::move(hook);
 }
 
 }  // namespace rt

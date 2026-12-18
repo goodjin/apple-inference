@@ -1,10 +1,9 @@
-// E02 批次层（QueueSet：单队列的提交 / 完成 / 等待）与纯函数错误分档。
+// E02 批次层（QueueSet：单队列的提交 / 完成 / 等待 / 取消）与纯函数错误分档。
 //
-// 权威设计：docs/engine/design/E-runtime-core.md（v5）。本卡（E02.core.01）
-// 实现 §1.2 的 QueueSet 形状、§3.0–§3.5 与 §10.2 的用例 1/2/3/4/7/9。
-// 不做：cancel（BatchState::Cancelled 只声明不落，用例 5/6 与失败回调的
-// 合成测试归下一张卡 E02.cancel.01）、多队列（E02.multiqueue.01）、
-// PipelineCache（E03）。也不改 E01 自测（它直测提交原语，是下层单测）。
+// 权威设计：docs/engine/design/E-runtime-core.md（v5.1）。本卡链（E02.core.01
+// + E02.cancel.01）实现 §1.2 的 QueueSet 形状、§3.0–§3.5 与 §10.2 的
+// 用例 1/2/3/4/5/6/7/8/9。不做：多队列（E02.multiqueue.01）、PipelineCache
+// （E03）。也不改 E01 自测（它直测提交原语，是下层单测）。
 //
 // 与 E01 的分工（§3.0）：QueueSet = 批次记账 + 转调 Submitter::submitOnce。
 // 编码 / commit / 回调注册 / 提交号分配都只在 E01 的原语里做一次，这里
@@ -13,7 +12,8 @@
 // 锁纪律（§1.3）：三把锁（池 / 提交器 / 队列）任何路径不同时持两把。
 //   - submit 在调 submitOnce 时不持队列锁；
 //   - finishBatch（回调线程进入，无锁进入）只拿队列锁，绝不碰池锁；
-//   - wait 用条件变量等待，等待期间不持锁，绝不调 waitUntilCompleted。
+//   - wait 用条件变量等待，等待期间不持锁，绝不调 waitUntilCompleted；
+//   - cancel 只短暂持队列锁改状态，锁内不碰池（§3.3）。
 //
 // 批次号 = 提交号（§1.2）：submit 返回的 BatchId 就是 submitOnce 的
 // SubmissionId，单调从 1 起。
@@ -33,8 +33,8 @@
 
 namespace rt {
 
-// 批次状态机（§3.1）。本卡的落法：Committed 在 submit 返回前、Completed /
-// Failed 只由完成回调置；Cancelled 本卡没有任何代码路径写入。
+// 批次状态机（§3.1）。Committed 在 submit 返回前；Completed / Failed 只由
+// 完成回调置；Cancelled 只由 cancel 置（粘住：完成回调到达时不覆盖，§3.3）。
 enum class BatchState : std::uint8_t { Committed, Completed, Failed, Cancelled };
 
 // 批次快照（§1.2）。wait 与 batchInfo 都填这个结构。
@@ -86,13 +86,25 @@ class QueueSet {
     //   完成 → Ok；失败 → out.error（object=本批 id）；取消 → Cancelled；
     //   超时 → Timeout（retryable=true，object=本批 id）并填当前快照；
     //   未知批次 → NotFound（stage="queue"，object=id）。
+    // 对 Cancelled 批不提前返回：只有真实完成回调把 finished 置位后才返回
+    // Status{Cancelled, stage="queue", object=id}（不是 Ok，§3.3）。
     Status wait(BatchId id, std::uint64_t timeoutMs, BatchInfo& out);
+
+    // 取消（§3.3）：只改批次状态，不动缓冲池、不碰在途引用、不写 finished。
+    //   未知 id → NotFound（stage="queue"，object=id）；
+    //   Committed → 置 Cancelled，返 Ok；
+    //   已是 Cancelled（含 finished 后）→ 状态不变，幂等返 Ok；
+    //   已 Completed / Failed → 不改状态，返
+    //   Status{Cancelled, stage="queue", object=id}。
+    // 真实完成回调照常到达：置 finished 与 gpu 时间；Cancelled 粘住不被覆盖
+    // （失败回调才补 error 供诊断，§3.1）。只短暂持队列锁，锁内不碰池。
+    Status cancel(BatchId id, std::string_view task = {});
 
     // 当前快照，不等待。未知批次 → NotFound（stage="queue"，object=id）。
     Status batchInfo(BatchId id, BatchInfo& out) const;
 
   private:
-    friend struct test_support_access;  // 只开 §10.2 用例 3 的观察钩子入口
+    friend struct test_support_access;  // 只开两个测试钩子的私有 setter 入口
 
     // 批次记录。只有持队列锁的路径写它；回调线程经 finishBatch 进入。
     struct BatchRecord {
@@ -109,21 +121,36 @@ class QueueSet {
         Completion pendingCompletion;
     };
 
-    // 快照：持锁时把记录字段拷进 BatchInfo，并把 error.object 填成本批 id。
-    static void snapshotLocked(const BatchRecord& record, BatchInfo& out);
-
     // 完成处理体（回调线程直调，进入时无锁）：按 §3.1 置态、置 finished、
-    // notify_all；观察钩子在锁外调。
+    // notify_all；观察钩子在锁外调。Cancelled 粘住：原状态是 Cancelled 时
+    // 不改写终态，只置 finished / gpu 时间（失败回调补 error 供诊断，§3.1）。
     void finishBatch(const std::shared_ptr<BatchRecord>& record, const Completion& c);
 
+    // 快照：持锁时把记录字段拷进 BatchInfo；error.object 只给 Failed 批补
+    // 本批 id（§3.5 快照点口径：Ok / Cancelled 的 error 不带 object）。
+    static void snapshotLocked(const BatchRecord& record, BatchInfo& out);
+
+    Device& device_;  // 只在 submit 入口查可用性（用例 8）；其它方法不碰设备
     Submitter submitter_;
     mutable std::mutex queueMutex_;  // 队列锁：批次记录的唯一写锁（三锁之一）
     std::condition_variable queueCv_;
     bool queueCreated_ = false;
     std::map<BatchId, std::shared_ptr<BatchRecord>> batches_;
-    // §10.2 用例 3 的完成观察钩子（只给测试）：finishBatch 置 finished 之后
-    // 以 (BatchId, Completion) 调用；默认空，只有 test_support_access 能设。
+    // 钩子契约（§3.5 / N3）：只给测试用，默认空，只有 test_support_access 能
+    // 设。两个钩子都不得抛异常、不得回调进 QueueSet 的任何方法、只能在没有
+    // 在途批次时设置。设置与读取都在队列锁内取副本，调用一律在锁外：
+    //   - 完成观察钩子：finishBatch 置 finished 并 notify_all 之后以
+    //     (BatchId, Completion) 调用（wait 返回不蕴含钩子已调）。
+    //   - 完成事实变换钩子：回调入口（finishBatch 之前）把真实 Completion
+    //     换成钩子返回的合成 Completion 再交给 finishBatch；真实回调链
+    //     （块回收 → onDone → 置态）照常执行。
     std::function<void(BatchId, const Completion&)> completionObserver_;
+    std::function<Completion(const Completion&)> completionTransform_;
+
+    // 测试入口（friend test_support_access 专用）：持队列锁写钩子，防止与
+    // 回调线程的锁内读取竞争。
+    void setCompletionObserverForTest(std::function<void(BatchId, const Completion&)> hook);
+    void setCompletionTransformForTest(std::function<Completion(const Completion&)> hook);
 };
 
 }  // namespace rt
