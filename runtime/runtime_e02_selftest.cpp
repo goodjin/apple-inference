@@ -1263,6 +1263,244 @@ bool runFailedCompletionReclaims(std::string& failure) {
     return true;
 }
 
+
+// forget_finished_batch（§3.2 批次记录的生命周期）：forget 的四段语义。
+//    a) 已 finished 的批：forget 返 Ok → 之后 wait / batchInfo / cancel /
+//       forget 都 NotFound，批次记录数 −1；
+//    b) 未知 id → NotFound（object=id）；
+//    c) 仍在途的批：forget 返 InvalidArgument（stage=queue、object=id）且记录
+//       仍在（batchInfo 仍 Ok、state=Committed、finished==false）。在途用变换
+//       钩子把回调挡在 finishBatch 之前来确定性制造（< 1 s，不用自旋核）；
+//       放行后 wait 正常结束，再 forget 返 Ok；
+//    d) 长循环：连提 50 个快核批，逐批 wait 后 forget，结束后记录数回到 0。
+bool runForgetFinishedBatch(std::string& failure) {
+    QueueFixture f;
+    if (!f.device.available()) {
+        failure = "device unavailable: " + f.device.reason();
+        return false;
+    }
+    if (!check(f.queues.createQueue(kTask) == 1, "createQueue did not return 1", failure)) {
+        return false;
+    }
+
+    Block block;
+    if (!allocateBlock(f, block, failure)) return false;
+    std::vector<KernelArgDesc> args{bufferArg(block.id, Access::ReadWrite)};
+
+    // a) 已 finished 的批。
+    BatchId done = 0;
+    const Status s = f.queues.submit(1, args, f.quickKernel, unitDispatch(), done, kTask);
+    if (!checkStatus(s, rt::Status::Code::Ok, "queue", "submit", failure)) return false;
+    BatchInfo info;
+    const Status w = f.queues.wait(done, rt::test_support::kCompletionWaitMs, info);
+    if (!checkStatus(w, rt::Status::Code::Ok, "queue", "wait", failure)) return false;
+    const std::size_t before = rt::test_support_access::queueBatchCount(f.queues);
+    const Status fg = f.queues.forget(done, kTask);
+    if (!checkStatus(fg, rt::Status::Code::Ok, nullptr, "forget finished batch", failure)) {
+        return false;
+    }
+    const std::size_t after = rt::test_support_access::queueBatchCount(f.queues);
+    if (!check(after + 1 == before, "batch record count did not drop by 1 after forget",
+               failure)) {
+        return false;
+    }
+    BatchInfo gone;
+    const Status bi = f.queues.batchInfo(done, gone);
+    if (!checkStatus(bi, rt::Status::Code::NotFound, "queue", "batchInfo after forget",
+                     failure)) {
+        return false;
+    }
+    BatchInfo gone2;
+    const Status w2 = f.queues.wait(done, rt::test_support::kShortWaitTimeoutMs, gone2);
+    if (!checkStatus(w2, rt::Status::Code::NotFound, "queue", "wait after forget", failure)) {
+        return false;
+    }
+    const Status c2 = f.queues.cancel(done, kTask);
+    if (!checkStatus(c2, rt::Status::Code::NotFound, "queue", "cancel after forget", failure)) {
+        return false;
+    }
+    const Status f2 = f.queues.forget(done, kTask);
+    if (!checkStatus(f2, rt::Status::Code::NotFound, "queue", "forget twice", failure)) {
+        return false;
+    }
+
+    // b) 未知 id。
+    const Status f3 = f.queues.forget(987654, kTask);
+    if (!checkStatus(f3, rt::Status::Code::NotFound, "queue", "forget unknown batch", failure)) {
+        return false;
+    }
+    if (!check(f3.object == 987654, "forget unknown-batch object mismatch", failure)) {
+        return false;
+    }
+
+    // c) 在途的批：变换钩子把回调挡在 finishBatch 之前，确定性制造在途。
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool arrived = false;
+        bool released = false;
+    } gate;
+    HookCleanup cleanup{f.queues};  // 声明在 gate 之后 → 析构时先清钩子再析构 gate
+    rt::test_support_access::setQueueCompletionTransform(
+        f.queues, [&gate](const Completion& c) {
+            {
+                std::lock_guard<std::mutex> lock(gate.mutex);
+                gate.arrived = true;
+            }
+            gate.cv.notify_all();
+            std::unique_lock<std::mutex> lock(gate.mutex);
+            gate.cv.wait(lock, [&gate] { return gate.released; });
+            return c;  // 放行真实完成事实（不合成失败）
+        });
+    BatchId inflight = 0;
+    const Status s2 = f.queues.submit(1, args, f.quickKernel, unitDispatch(), inflight, kTask);
+    if (!checkStatus(s2, rt::Status::Code::Ok, "queue", "submit gated batch", failure)) {
+        return false;
+    }
+    {
+        std::unique_lock<std::mutex> lock(gate.mutex);
+        if (!gate.cv.wait_for(lock, std::chrono::milliseconds(rt::test_support::kCompletionWaitMs),
+                              [&gate] { return gate.arrived; })) {
+            failure = "completion callback never arrived at the transform hook";
+            return false;
+        }
+    }
+    const Status fg2 = f.queues.forget(inflight, kTask);
+    if (!checkStatus(fg2, rt::Status::Code::InvalidArgument, "queue", "forget in-flight batch",
+                     failure)) {
+        return false;
+    }
+    if (!check(fg2.object == inflight, "forget in-flight object is not the batch id", failure)) {
+        return false;
+    }
+    BatchInfo iinfo;
+    const Status ibi = f.queues.batchInfo(inflight, iinfo);
+    if (!checkStatus(ibi, rt::Status::Code::Ok, "queue", "batchInfo in-flight batch", failure)) {
+        return false;
+    }
+    if (!check(iinfo.state == rt::BatchState::Committed && !iinfo.finished,
+               "in-flight batch record changed after the rejected forget", failure)) {
+        return false;
+    }
+
+    // 放行：回调继续走真实链，wait 正常结束，再 forget 返 Ok。
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        gate.released = true;
+    }
+    gate.cv.notify_all();
+    BatchInfo fin;
+    const Status fw = f.queues.wait(inflight, rt::test_support::kCompletionWaitMs, fin);
+    if (!checkStatus(fw, rt::Status::Code::Ok, "queue", "wait released batch", failure)) {
+        return false;
+    }
+    const Status fg3 = f.queues.forget(inflight, kTask);
+    if (!checkStatus(fg3, rt::Status::Code::Ok, nullptr, "forget after completion", failure)) {
+        return false;
+    }
+    // 变换钩子不再需要：清空它，后面的循环走真实完成事实。
+    rt::test_support_access::setQueueCompletionTransform(f.queues, {});
+
+    // d) 长循环：50 个快核批，逐批 wait 后 forget；记录数回到 0。
+    for (int i = 0; i < 50; ++i) {
+        BatchId b = 0;
+        const Status ss = f.queues.submit(1, args, f.quickKernel, unitDispatch(), b, kTask);
+        if (!checkStatus(ss, rt::Status::Code::Ok, "queue", "submit loop batch", failure)) {
+            return false;
+        }
+        BatchInfo bi2;
+        const Status ww = f.queues.wait(b, rt::test_support::kCompletionWaitMs, bi2);
+        if (!checkStatus(ww, rt::Status::Code::Ok, "queue", "wait loop batch", failure)) {
+            return false;
+        }
+        const Status ff = f.queues.forget(b, kTask);
+        if (!checkStatus(ff, rt::Status::Code::Ok, nullptr, "forget loop batch", failure)) {
+            return false;
+        }
+    }
+    const std::size_t left = rt::test_support_access::queueBatchCount(f.queues);
+    if (!check(left == 0,
+               "batch record count did not return to 0 after the loop, got " +
+                   std::to_string(left),
+               failure)) {
+        return false;
+    }
+    return true;
+}
+
+// destructor_drains_inflight（§3.2 析构）：~QueueSet 等所有已登记批次 finished
+//    后才返回（不设超时）。自建 Device + BufferPool，在块作用域里建 QueueSet
+//    并提交一个自旋核批（不 wait）→ 作用域结束、析构返回 → 断言池的在途计数
+//    归零；release 那块后同尺寸 allocate 命中复用（reuseHits +1）。
+//    声明顺序：device → pool → 内核 →（块作用域内的）队列；析构逆序 → 队列
+//    先析构（drain），再内核、再池、最后设备。
+bool runDestructorDrainsInflight(std::string& failure) {
+    Device device;
+    if (!device.available()) {
+        failure = "device unavailable: " + device.reason();
+        return false;
+    }
+    rt::BufferPool pool(device);
+    Kernel spinKernel;  // 声明在队列作用域之外 → 内核句柄比队列活得久
+    if (!checkStatus(rt::test_support::compileSpinKernel(device, spinKernel, kTask),
+                     rt::Status::Code::Ok, "pipeline", "compile spin kernel", failure)) {
+        return false;
+    }
+
+    BufferDesc desc;
+    desc.bytes = kBlockBytes;
+    desc.access = Access::ReadWrite;
+    BufferId blockId = 0;
+    void* cpu = nullptr;
+    Bytes gotBytes = 0;
+    {
+        rt::QueueSet queues(device, pool);
+        if (!check(queues.createQueue(kTask) == 1, "createQueue did not return 1", failure)) {
+            return false;
+        }
+        const Status as = pool.allocate(desc, blockId, cpu, gotBytes, kTask);
+        if (!checkStatus(as, rt::Status::Code::Ok, "buffer", "allocate", failure)) return false;
+        std::vector<KernelArgDesc> args{bufferArg(blockId, Access::ReadWrite)};
+        BatchId batch = 0;
+        const Status ss = queues.submit(1, args, spinKernel, unitDispatch(), batch, kTask);
+        if (!checkStatus(ss, rt::Status::Code::Ok, "queue", "submit spin batch", failure)) {
+            return false;
+        }
+        // 故意不 wait：块作用域结束 → ~QueueSet drain（等真实完成，约 14 s）。
+    }  // ← 析构在这里发生：drain 等这一批真实完成
+
+    const rt::BufferStats st = pool.stats();
+    if (!check(st.inFlightCount == 0,
+               "in-flight count is not 0 after QueueSet destruction, got " +
+                   std::to_string(st.inFlightCount),
+               failure)) {
+        return false;
+    }
+    const Status rs = pool.release(blockId, kTask);
+    if (!checkStatus(rs, rt::Status::Code::Ok, "buffer", "release drained block", failure)) {
+        return false;
+    }
+    BufferId againId = 0;
+    void* againCpu = nullptr;
+    Bytes againBytes = 0;
+    const Status as2 = pool.allocate(desc, againId, againCpu, againBytes, kTask);
+    if (!checkStatus(as2, rt::Status::Code::Ok, "buffer", "allocate again", failure)) {
+        return false;
+    }
+    if (!check(againId == blockId, "allocate did not reuse the drained block", failure)) {
+        return false;
+    }
+    if (!check(pool.stats().reuseHits == st.reuseHits + 1,
+               "reuseHits did not advance by exactly 1 after the drain", failure)) {
+        return false;
+    }
+    const Status rs2 = pool.release(againId, kTask);
+    if (!checkStatus(rs2, rt::Status::Code::Ok, "buffer", "release reused block", failure)) {
+        return false;
+    }
+    return true;
+}
+
 // 7. empty_kernel_rejected：空核与零维 dispatch 都在碰缓冲池之前被拒
 //   （§3.4/G9）：InvalidArgument、stage="queue"、不产生批次号、池计数不变。
 //    另对 classify 做 §3.5 表穷举：已知码 0..12 + 未知码 999（rawStatus 取非
@@ -1426,6 +1664,8 @@ const Case kCases[] = {
     {"cancel_completed_is_noop", false, runCancelCompletedIsNoop},
     {"no_device_explicit_fail", false, runNoDeviceExplicitFail},
     {"failed_completion_reclaims", false, runFailedCompletionReclaims},
+    {"forget_finished_batch", false, runForgetFinishedBatch},
+    {"destructor_drains_inflight", true, runDestructorDrainsInflight},
     {"empty_kernel_rejected", false, runEmptyKernelRejected},
     {"multiqueue_rejected", false, runMultiqueueRejected},
 };

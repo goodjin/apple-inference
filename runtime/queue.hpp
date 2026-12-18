@@ -17,6 +17,17 @@
 //
 // 批次号 = 提交号（§1.2）：submit 返回的 BatchId 就是 submitOnce 的
 // SubmissionId，单调从 1 起。
+//
+// 批次记录的生命周期（§3.2）：记录在 submit 成功时登记，默认保留到 QueueSet
+// 析构；forget 让调用方丢弃一条**已结束**批次的记录，长循环里每批 wait 后
+// forget，记录数就不随批次数增长。
+//
+// 析构前提（§3.2）：~QueueSet 等所有已登记批次 finished 后才返回（不设超时）。
+//   - **析构期间不得有任何线程正在调用 QueueSet 的方法**（包括尚未返回的
+//     submit：它登记之前完成回调可能已在路上，析构看不到这条批次）；
+//   - 禁止在完成回调或观察/变换钩子里析构 QueueSet（会自己等自己）。
+// 为此 finishBatch 的 queueCv_.notify_all() 在临界区内做：析构观察到全部
+// finished 之后，唤醒等待者的回调线程已经交还队列锁，不会再访问本对象。
 #ifndef RT_QUEUE_HPP
 #define RT_QUEUE_HPP
 
@@ -104,6 +115,15 @@ class QueueSet {
 
     // 当前快照，不等待。未知批次 → NotFound（stage="queue"，object=id）。
     Status batchInfo(BatchId id, BatchInfo& out) const;
+
+    // 丢弃一条已结束批次的记录（§3.2 批次记录的生命周期）。只持队列锁，
+    // 不碰缓冲池：
+    //   未知 id → NotFound（stage="queue"，object=id）；
+    //   仍在途（!finished，任何状态）→ InvalidArgument（stage="queue"，
+    //     object=id），**不丢弃**（在途记录不能丢，否则完成事件无处可落）；
+    //   已 finished → 从批次表移除、返 Ok；之后 wait / batchInfo / cancel /
+    //     forget 都返 NotFound（已经开始的 wait 不受影响：它持有记录的引用）。
+    Status forget(BatchId id, std::string_view task = {});
 
   private:
     friend struct test_support_access;  // 只开两个测试钩子的私有 setter 入口

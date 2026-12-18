@@ -721,7 +721,21 @@ Status classify(std::int64_t commandBufferStatus, std::uint64_t commandBufferErr
 
 QueueSet::QueueSet(Device& device, BufferPool& pool) : device_(device), submitter_(device, pool) {}
 
-QueueSet::~QueueSet() = default;
+QueueSet::~QueueSet() {
+    // 析构 drain（§3.2）：等所有已登记批次 finished 后才返回（不设超时）——
+    // 调用方不必先等在途批次，但析构会阻塞到它们真实完成。前提：析构期间
+    // 没有线程正在调用本类的任何方法（含尚未返回的 submit），且不在完成回调
+    // 或钩子里析构（见 queue.hpp 的析构前提）。
+    // finishBatch 的 notify_all 在临界区内做，所以本函数一旦观察到全部
+    // finished，唤醒它的回调线程已经交还队列锁，不会再访问本对象。
+    std::unique_lock<std::mutex> lock(queueMutex_);
+    queueCv_.wait(lock, [this] {
+        for (const auto& entry : batches_) {
+            if (!entry.second->finished) return false;
+        }
+        return true;
+    });
+}
 
 QueueId QueueSet::createQueue(std::string_view task) {
     (void)task;  // 只为签名齐备；单队列的创建不使用
@@ -847,8 +861,10 @@ void QueueSet::finishBatch(const std::shared_ptr<BatchRecord>& record,
             record->pendingHook = true;  // 回调早于登记：钩子推迟到 submit
             record->pendingCompletion = c;
         }
+        // 通知放在临界区内（§3.2 析构前提）：析构 drain 观察到全部 finished
+        // 之后，唤醒等待者的回调线程已经交还队列锁，不会再访问 queueCv_。
+        queueCv_.notify_all();
     }
-    queueCv_.notify_all();
     if (callHook && hook) {
         // 锁外派钩子（观察代码不得经由本类加锁）。
         hook(record->id, c);
@@ -963,6 +979,22 @@ std::uint64_t QueueSet::deferredHookCountForTest() const {
 std::size_t QueueSet::batchCountForTest() const {
     std::lock_guard<std::mutex> lock(queueMutex_);
     return batches_.size();
+}
+
+Status QueueSet::forget(BatchId id, std::string_view task) {
+    // forget（§3.2）：只持队列锁、不碰缓冲池。在途记录不能丢（完成事件无处
+    // 可落），所以仍在途时返 InvalidArgument 且保留记录。
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    const auto it = batches_.find(id);
+    if (it == batches_.end()) {
+        return makeStatus(Status::Code::NotFound, kStageQueue, task, id, "no such batch");
+    }
+    if (!it->second->finished) {
+        return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, id,
+                          "batch is still in flight; its record cannot be forgotten");
+    }
+    batches_.erase(it);
+    return ok();
 }
 
 void QueueSet::setCompletionObserverForTest(
