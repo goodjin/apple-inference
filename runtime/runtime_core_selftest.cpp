@@ -80,6 +80,9 @@ bool checkStatus(const Status& s, rt::Status::Code code, const char* stage, cons
 // ---- 共享上下文 -------------------------------------------------------
 
 // 每个用例各自建一套设备 / 池 / 提交器（用例之间互不影响计数）。
+//
+// 成员声明顺序不得调整：device → pool → submitter，析构按逆序进行（submitter 先于
+// pool 先于 device 释放），保证提交器先停、池再回收、最后设备出作用域。
 struct Fixture {
     Device device;
     rt::BufferPool pool;
