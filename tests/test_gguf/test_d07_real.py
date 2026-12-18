@@ -22,9 +22,16 @@
    SHARD_GROUP_INCOMPLETE）。
 3. 报告不泄漏私有文本：成功报告里任何字符串值的长度都 ≤ 500；真模型的
    ``tokenizer.chat_template``（约 1.17 万字符）按 40 字符切窗，任何一窗都不
-   出现在报告的任何字符串里。小模型不在本文件范围（现有规格只认 qwen4exp），
-   放回后另补用例。
-4. 副作用为零：用例只读模型目录，不在其中写任何东西。
+   出现在报告的任何字符串里；小模型的 ``tokenizer.chat_template``（2630 字符）
+   同样逐窗比对。
+4. 小模型目录 ``mnn-pocket-0.3b-gguf/``（qwen3、输入嵌入表为 Q4_1）：退出 0；
+   ``spec.required_total == spec.bound == 310``、``spec.unbound == []``；
+   ``model.tensor_count == 310``、``model.layer_count == 28``、
+   ``model.type_counts == {"F32": 113, "Q4_1": 197}``、
+   ``model.ignored_in_directory == []``（目录里只有那一个 .gguf）；
+   ``lookup.token_embd`` 的 ``first_row`` / ``last_row`` 与「独立切片原始字节 +
+   仓库 Q4_1 解码器」逐值相等。
+5. 副作用为零：用例只读模型目录，不在其中写任何东西。
 """
 from __future__ import annotations
 
@@ -54,6 +61,17 @@ MTP = MODEL_DIR / "mtp-Qwen4-35B-A3B-Q4_0.gguf"
 README = MODEL_DIR / "README.md"
 FIRST_SHARD = MODEL_DIR / MAIN_SHARDS[0]
 FIRST_SHARD_NAME = FIRST_SHARD.name
+
+# 小模型目录：只有一个 .gguf（Q4_1 输入嵌入表），无子目录、无 sidecar。
+SMALL_MODEL_DIR = Path("/Users/good/local-ai/models/mnn-pocket-0.3b-gguf")
+SMALL_MODEL_SHARDS = ["MNN-Pocket-0.3B-Instruct-Q4_1.gguf"]
+SMALL_MODEL_BYTES = 191896672
+# token_embd.weight 是 (896, 65536) 的 Q4_1 张量：每行 896 元素 / 560 字节。
+SMALL_EMBD_NAME = "token_embd.weight"
+SMALL_N_EMBD = 896
+SMALL_N_VOCAB = 65536
+SMALL_ROW_BYTES = 560
+SMALL_TYPE_COUNTS = {"F32": 113, "Q4_1": 197}
 
 ERROR_KEYS = {"task", "stage", "code", "object", "retryable", "message"}
 
@@ -261,3 +279,128 @@ def test_model_directory_untouched():
     after = {p.name: p.stat().st_mtime_ns for p in sorted(MODEL_DIR.iterdir())}
     assert before == after
     assert not list(MODEL_DIR.rglob("*.pyc")), "模型目录里出现了字节码文件"
+
+
+# ---------------------------------------------------------------------------
+# 5. 小模型目录：mnn-pocket-0.3b-gguf/（qwen3，输入嵌入表为 Q4_1）。
+#    目录形态与「.gguf 分片形态」分开断言：入口只把目录里那一个 .gguf
+#    选进 shards，README / LICENSE 都不是分片。
+# ---------------------------------------------------------------------------
+
+def test_small_model_directory_full_report():
+    """成功路径全量：退出 0；spec 310/310/unbound 空；model 28 层 310 张量。"""
+    _require([SMALL_MODEL_DIR / s for s in SMALL_MODEL_SHARDS])
+    proc = _run_imports(SMALL_MODEL_DIR)
+    report = _ok_json(proc)
+
+    spec = report["spec"]
+    assert spec["required_total"] == 310
+    assert spec["bound"] == 310
+    assert spec["unbound"] == []
+
+    model = report["model"]
+    assert model["tensor_count"] == 310
+    assert model["layer_count"] == 28
+    assert model["architecture"] == "qwen3"
+    assert model["type_counts"] == SMALL_TYPE_COUNTS
+    # ignored_in_directory 的语义是「目录里没被选中的 .gguf」：这里只有一个
+    # .gguf 且被选中了，README / LICENSE.txt 不是 .gguf，所以必须是空列表。
+    assert model["ignored_in_directory"] == []
+    assert [s["name"] for s in model["shards"]] == SMALL_MODEL_SHARDS
+    assert model["shards"][0]["bytes"] == SMALL_MODEL_BYTES
+
+    tensors = report["tensors"]
+    assert len(tensors) == 310
+    names = [t["name"] for t in tensors]
+    assert names == sorted(names)
+
+    assert "tokenizer" in report
+    assert "lookup" in report
+
+
+def test_small_model_embedding_preview_matches_independent_decode():
+    """嵌入预览值对照独立解码：报告里的 first_row / last_row 与「自己切片原始
+    字节 + 仓库 Q4_1 解码器」逐值相等（严格相等，不放容差）。
+
+    取数口径照 gguf/lookup/embd.py 的 ``lookup_token_embedding``：
+    ``tensor_data_base(view) + entry.offset + token_id * row_bytes`` → 切片；
+    但不调用 ``lookup_token_embedding`` 本身（否则是自我指涉），也不另写一份
+    对齐算法（``tensor_data_base`` 由产品模块提供）。
+    """
+    _require([SMALL_MODEL_DIR / s for s in SMALL_MODEL_SHARDS])
+    proc = _run_imports(SMALL_MODEL_DIR)
+    report = _ok_json(proc)
+
+    from gguf.lookup.embd import tensor_data_base, TOKEN_EMBD_NAME
+    from gguf.types.q4_1 import dequantize_row_q4_1
+    from gguf.view import build_sharded_view
+
+    shard = SMALL_MODEL_DIR / SMALL_MODEL_SHARDS[0]
+    sv = build_sharded_view([shard])
+    try:
+        view = sv.views[0]
+        entry = view.tensor(TOKEN_EMBD_NAME)
+        assert int(entry.dims[0]) == SMALL_N_EMBD
+        assert int(entry.dims[1]) == SMALL_N_VOCAB
+        assert entry.type == "Q4_1"
+
+        # 行宽按「张量字节数 ÷ 行数」推出（与 _lookup_q4_1_row 同口径）；
+        # 896 元素 × 20 字节/32 元素 = 560 字节/行。
+        row_bytes = entry.nbytes // SMALL_N_VOCAB
+        assert row_bytes == SMALL_ROW_BYTES
+        base = tensor_data_base(view)
+
+        preview = report["lookup"]["token_embd"]
+        assert set(preview) == {"first_row", "last_row"}
+        for token_id, key in ((0, "first_row"), (SMALL_N_VOCAB - 1, "last_row")):
+            abs_offset = base + entry.offset + token_id * row_bytes
+            raw = view.read_bytes(abs_offset, row_bytes)
+            want = dequantize_row_q4_1(raw, SMALL_N_EMBD)[:3]
+            got = preview[key]
+            assert got == want, (key, token_id, got, want)
+    finally:
+        sv.close()
+
+
+def test_small_model_report_leaks_no_long_private_text():
+    """小模型报告同样受 500 字符上限约束。"""
+    _require([SMALL_MODEL_DIR / s for s in SMALL_MODEL_SHARDS])
+    proc = _run_imports(SMALL_MODEL_DIR)
+    report = _ok_json(proc)
+    report_strings = list(_iter_strings(report))
+    longest = max(report_strings, key=len)
+    assert len(longest) <= 500, (len(longest), longest[:120])
+
+
+def test_small_model_report_omits_chat_template_text():
+    """小模型的 chat_template（2630 字符）按 40 字符切窗，任何一窗都不出现在
+    报告的任何字符串里。"""
+    _require([SMALL_MODEL_DIR / s for s in SMALL_MODEL_SHARDS])
+    proc = _run_imports(SMALL_MODEL_DIR)
+    report = _ok_json(proc)
+
+    from gguf.view import build_sharded_view
+
+    sv = build_sharded_view([SMALL_MODEL_DIR / SMALL_MODEL_SHARDS[0]])
+    try:
+        template = sv.views[0].kv_get("tokenizer.chat_template")
+    finally:
+        sv.close()
+    assert isinstance(template, str) and template
+    assert 40 < len(template) <= 500 * 40  # 确实需要多窗口比对，不是短串特例
+
+    windows = [template[i:i + 40] for i in range(0, len(template), 40)]
+    report_strings = list(_iter_strings(report))
+    hits = [w for w in windows if any(w in s for s in report_strings)]
+    assert not hits, (len(hits), hits[:3])
+
+
+def test_small_model_directory_untouched():
+    """小模型目录在用例前后逐项 mtime 一致，且没有写出任何文件。"""
+    _require([SMALL_MODEL_DIR / s for s in SMALL_MODEL_SHARDS])
+    before = {p.name: p.stat().st_mtime_ns for p in sorted(SMALL_MODEL_DIR.iterdir())}
+    proc = _run_imports(SMALL_MODEL_DIR)
+    _ok_json(proc)
+    after = {p.name: p.stat().st_mtime_ns for p in sorted(SMALL_MODEL_DIR.iterdir())}
+    assert before == after
+    assert not list(SMALL_MODEL_DIR.rglob("*.pyc")), "小模型目录里出现了字节码文件"
