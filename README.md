@@ -4,9 +4,9 @@
 
 当前状态：
 
-- `main` @ `80bfcfb`：A、B、C 三个阶段已合入。
-- `integration` 分支 @ `79f69f3`（本工作区 `.worktrees/integration`）：在 main 之上新增 D 阶段全部交付，2026-12-18 独立验收通过（报告在非版本化目录 `.runs/D-accept/report.md`）。
-- E 阶段起尚未开始：仓库里没有运行时、生成或服务入口，也没有任何性能结论。
+- `main` @ `894ef9e`：A–D 四个阶段全部合入（`894ef9e` 是把 integration `236f4b2` 合入 main 的合并提交）。
+- `integration` 分支与 main 内容一致（除本次 README 更新）。D 阶段 2026-12-18 独立验收通过（报告在非版本化目录 `.runs/D-accept/report.md`），门禁已在 main 上重跑全绿。
+- E 阶段 2026-12-18 开始（调研中，尚未写代码）：仓库里没有运行时、生成或服务入口，也没有任何性能结论。
 
 ## 仓库里有什么
 
@@ -32,7 +32,7 @@
 - **C04 逐层导出与对照**：`oracle/`（`compare.py`、`run_export.sh`）。
 - **C05/C06**：基线测量与独立复算审计，运行产物在非版本化目录 `.runs/`（不入版本库）。
 
-### D 阶段（模型导入与 CPU 参照，当前在 integration）
+### D 阶段（模型导入与 CPU 参照，已合入 main）
 
 Python 参照链，核心包 `gguf/`：
 
@@ -135,7 +135,7 @@ D04_RUN_REAL=1 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test
 
 ## 还没有什么
 
-- 运行时、生成、服务入口——E 阶段起的内容，尚未开始。
+- 运行时、生成、服务入口——E 阶段 2026-12-18 开始，还没有写代码。
 - 性能结论——B 阶段的复测与正式测量欠账等机器空闲，仓库里只有基准工具，没有测量结论。
 
 ## 已知局限
