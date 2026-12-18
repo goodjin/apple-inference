@@ -17,11 +17,24 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 // 默认页大小查询（sysconf(_SC_PAGESIZE)），定义在 runtime.mm。
 long sysconf_page_size();
 
 namespace rt {
+
+// E03：MSL 编译选项（完整定义在 pipeline.hpp）与共享编译例程的原型。
+// 原型先于 Device 声明，Device 内的限定名 friend 才合法。
+struct CompileOptions;
+
+namespace detail {
+// MSL → Kernel 的唯一编译例程（实现与完整说明在 pipeline.hpp / runtime.mm）。
+// 需要 Device 私有访问：只取 nativeDevice() 与 available()。
+Status compileKernel(Device& device, const std::string& kernelSource,
+                     const std::string& kernelName, const CompileOptions& options,
+                     std::shared_ptr<void>& outHandle, std::string_view task);
+}  // namespace detail
 
 class Device {
   public:
@@ -47,6 +60,10 @@ class Device {
     friend class BufferPool;
     friend class Submitter;
     friend struct test_support_access;
+    // E03：共享编译例程需要 nativeDevice()/available()。
+    friend Status detail::compileKernel(Device&, const std::string&, const std::string&,
+                                        const CompileOptions&, std::shared_ptr<void>&,
+                                        std::string_view);
 
     // 原生设备句柄（id<MTLDevice>），只在实现文件里解释；头里只有不透明指针。
     void* nativeDevice() const { return native_.get(); }
