@@ -875,6 +875,7 @@ bool runCancelNoDoubleReclaim(std::string& failure) {
     if (!check(again.id == block.id, "allocate did not reuse the released block", failure)) {
         return false;
     }
+    // 本用例单线程顺序提交、期间没有其它同尺寸 allocate，所以 reuseHits 恰 +1。
     if (!check(f.pool.stats().reuseHits == s3.reuseHits + 1,
                "reuseHits did not advance by exactly 1", failure)) {
         return false;

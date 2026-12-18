@@ -102,7 +102,11 @@ inline constexpr std::uint64_t kCompletionWaitMs = 60000;
 
 // 「特意等超时」用例的短超时档（设计 §6 v5 第三条：短超时必须紧跟在提交之后
 // 开始；自旋上界墙钟 ≥10 s，远大于从提交到短超时结束的时间，所以必然超时）。
+// 短超时档（特意等超时的用例用）：设计上界墙钟的保守下界是 10 s（设计 §6 第 1 条），
+// 短超时必须远小于它，「等超时」才是确定的（§6 第 3 条）。改 kSpinCap 时一并核这条。
 inline constexpr std::uint64_t kShortWaitTimeoutMs = 100;
+static_assert(kShortWaitTimeoutMs <= 1000,
+              "短超时档必须远小于上界墙钟的保守下界（10 s）");
 
 // 完成钩子 + 带超时的等待器（设计 §1.1 / §3.4 G5）。
 class CompletionWaiter {
