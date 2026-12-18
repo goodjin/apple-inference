@@ -3,7 +3,7 @@
 //
 // 权威设计：docs/engine/design/E-runtime-core.md（v5.3）。本文件只测 E03 编译
 // 缓存层：rt::PipelineCache 的命中/重建（§10.3 用例 1–4）、几何不进键与宏特化
-//（用例 5–6）、rt::makeKey 的纯函数性质（用例 7）、编译失败不入缓存与 invalidate
+//（用例 5–6）、rt::detail::makeKey 的纯函数性质（用例 7）、编译失败不入缓存与 invalidate
 // 的幂等与在途安全（用例 8）、经缓存与直编编译产物一致（用例 9）、设备不可用
 // 显式失败（用例 10，主管追加）。不改 E01/E02 自测（§3.0：下层单测独立）。
 //
@@ -17,7 +17,7 @@
 //   7  make_key_device_isolation   纯函数：设备隔离、各成分进键、宏排序无关
 //   8  pipeline_nil_no_cache       坏源码/缺函数名每次失败 +1 不入缓存；
 //                                  invalidate 幂等；在途旧批照常完成回收
-//   9  cache_equals_direct_compile 经 get 与直编 rt::compileKernel 同源同结果；
+//   9  cache_equals_direct_compile 经 get 与直编 rt::detail::compileKernel 同源同结果；
 //                                  直编不进缓存、计数不动
 //   10 get_on_unavailable_device   不可用设备：get 与直编都 DeviceLost(stage=pipeline)，
 //                                  计数保持 0
@@ -137,7 +137,7 @@ kernel void rt_e03_tile_kernel(device volatile uint* out [[buffer(0)]],
 }
 )METAL";
 
-// 用例 9：与直编 rt::compileKernel 对照的内核（16 线程写 3000+gid）。
+// 用例 9：与直编 rt::detail::compileKernel 对照的内核（16 线程写 3000+gid）。
 constexpr const char* kE03DirectMsl = R"METAL(
 kernel void rt_e03_direct_kernel(device volatile uint* out [[buffer(0)]],
                                  uint gid [[thread_position_in_threadgroup]]) {
@@ -663,42 +663,42 @@ bool isLowerHex(const std::string& s) {
 }
 
 bool runMakeKeyDeviceIsolation(std::string& failure) {
-    // 纯函数：不碰设备（设计 F3）。直接调 pipeline.hpp 声明的 rt::makeKey。
+    // 纯函数：不碰设备（设计 F3）。直接调 pipeline.hpp 声明的 rt::detail::makeKey。
     const CompileOptions base;
-    const std::string key0 = rt::makeKey("dev-a", "n", "src", base);
+    const std::string key0 = rt::detail::makeKey("dev-a", "n", "src", base);
 
     // 同输入两次同键。
-    if (!check(rt::makeKey("dev-a", "n", "src", base) == key0,
+    if (!check(rt::detail::makeKey("dev-a", "n", "src", base) == key0,
                "makeKey is not deterministic for identical input", failure)) return false;
 
     // 设备隔离：不同 deviceKey → 不同键。
-    if (!check(rt::makeKey("dev-b", "n", "src", base) != key0,
+    if (!check(rt::detail::makeKey("dev-b", "n", "src", base) != key0,
                "deviceKey does not affect the key", failure)) return false;
 
     // 其余成分各自进键。
-    if (!check(rt::makeKey("dev-a", "m", "src", base) != key0,
+    if (!check(rt::detail::makeKey("dev-a", "m", "src", base) != key0,
                "kernelName does not affect the key", failure)) return false;
-    if (!check(rt::makeKey("dev-a", "n", "src2", base) != key0,
+    if (!check(rt::detail::makeKey("dev-a", "n", "src2", base) != key0,
                "kernelSource does not affect the key", failure)) return false;
     CompileOptions lang = base;
     lang.languageVersion = 131072;  // MTLLanguageVersion3_0
-    if (!check(rt::makeKey("dev-a", "n", "src", lang) != key0,
+    if (!check(rt::detail::makeKey("dev-a", "n", "src", lang) != key0,
                "languageVersion does not affect the key", failure)) return false;
     CompileOptions mm = base;
     mm.mathMode = 1;
-    if (!check(rt::makeKey("dev-a", "n", "src", mm) != key0,
+    if (!check(rt::detail::makeKey("dev-a", "n", "src", mm) != key0,
                "mathMode does not affect the key", failure)) return false;
     CompileOptions fpf = base;
     fpf.mathFloatingPointFunctions = 1;
-    if (!check(rt::makeKey("dev-a", "n", "src", fpf) != key0,
+    if (!check(rt::detail::makeKey("dev-a", "n", "src", fpf) != key0,
                "mathFloatingPointFunctions does not affect the key", failure)) return false;
     CompileOptions ol = base;
     ol.optimizationLevel = 1;
-    if (!check(rt::makeKey("dev-a", "n", "src", ol) != key0,
+    if (!check(rt::detail::makeKey("dev-a", "n", "src", ol) != key0,
                "optimizationLevel does not affect the key", failure)) return false;
     CompileOptions fm = base;
     fm.fastMathEnabled = true;
-    if (!check(rt::makeKey("dev-a", "n", "src", fm) != key0,
+    if (!check(rt::detail::makeKey("dev-a", "n", "src", fm) != key0,
                "fastMathEnabled does not affect the key", failure)) return false;
 
     // 宏：(key,value) 排序后进键 → 顺序无关；值变 → 键变。
@@ -706,18 +706,18 @@ bool runMakeKeyDeviceIsolation(std::string& failure) {
     ab1.preprocessorMacros = {{"A", "1"}, {"B", "2"}};
     CompileOptions ab2;
     ab2.preprocessorMacros = {{"B", "2"}, {"A", "1"}};
-    if (!check(rt::makeKey("dev-a", "n", "src", ab1) == rt::makeKey("dev-a", "n", "src", ab2),
+    if (!check(rt::detail::makeKey("dev-a", "n", "src", ab1) == rt::detail::makeKey("dev-a", "n", "src", ab2),
                "macro order affects the key (must be sorted)", failure)) return false;
     CompileOptions a1;
     a1.preprocessorMacros = {{"A", "1"}};
     CompileOptions a2;
     a2.preprocessorMacros = {{"A", "2"}};
-    if (!check(rt::makeKey("dev-a", "n", "src", a1) != rt::makeKey("dev-a", "n", "src", a2),
+    if (!check(rt::detail::makeKey("dev-a", "n", "src", a1) != rt::detail::makeKey("dev-a", "n", "src", a2),
                "macro value does not affect the key", failure)) return false;
 
-    // 键形状：64 位小写 hex（实现输出 16 字符；长度与字符集以 pipeline.hpp
-    // 注释为准——「64 位小写 hex」）。
-    if (!check(key0.size() == 16, "key length is not 16 hex chars: " + std::to_string(key0.size()),
+    // 键形状：完整 SHA-256 摘要渲染成 64 个小写 hex 字符（口径以 pipeline.hpp
+    // 注释为准）。
+    if (!check(key0.size() == 64, "key length is not 64 hex chars: " + std::to_string(key0.size()),
                failure)) {
         return false;
     }
@@ -842,10 +842,10 @@ bool runCacheEqualsDirectCompile(std::string& failure) {
     if (!check(f.cache.compileCount() == 1 && f.cache.hitCount() == 0,
                "get via cache: expected compile=1 hit=0", failure)) return false;
 
-    // 直编同一源码（rt::compileKernel 是 PipelineCache 与测试支撑共用的例程），
+    // 直编同一源码（rt::detail::compileKernel 是 PipelineCache 与测试支撑共用的例程），
     // 再经 test_support_access::makeKernel 装成 Kernel。
     std::shared_ptr<void> handle;
-    const Status ds = rt::compileKernel(f.device, kE03DirectMsl, name, opts, handle, kTask);
+    const Status ds = rt::detail::compileKernel(f.device, kE03DirectMsl, name, opts, handle, kTask);
     if (!checkStatus(ds, Status::Code::Ok, nullptr, "direct compile", failure)) return false;
     if (!check(handle != nullptr, "direct compile returned empty handle", failure)) return false;
     const Kernel k2 = rt::test_support_access::makeKernel(handle);
@@ -914,7 +914,7 @@ bool runGetOnUnavailableDevice(std::string& failure) {
     // 直编同一例程在不可用设备上同样显式失败（compileKernel 契约：设备不可用
     // → DeviceLost(stage=pipeline)、outHandle 置空）。
     std::shared_ptr<void> handle;
-    const Status ds = rt::compileKernel(badDevice, kE03HitMsl, "rt_e03_hit_kernel", opts, handle,
+    const Status ds = rt::detail::compileKernel(badDevice, kE03HitMsl, "rt_e03_hit_kernel", opts, handle,
                                         kTask);
     if (!checkStatus(ds, Status::Code::DeviceLost, "pipeline",
                      "direct compile on unavailable device", failure)) {

@@ -196,7 +196,13 @@ bool findDuplicateMacroKey(const CompileOptions& options, std::string& duplicate
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// PipelineCache：缓存键（E03）
+// detail：原生句柄的共享所有权
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+// ---------------------------------------------------------------------------
+// detail：缓存键（PipelineCache 用，E03）
 // ---------------------------------------------------------------------------
 
 std::string makeKey(const std::string& deviceKey, const std::string& kernelName,
@@ -205,8 +211,8 @@ std::string makeKey(const std::string& deviceKey, const std::string& kernelName,
     // 的 key、value 各写成 8 字节小端长度 + 内容；四个 uint32 选项各 4 字节
     // 小端；fastMathEnabled 1 字节；宏表按 (key, value) 字典序排序后先写
     // 8 字节小端对数再逐对（同一集合的任意排列顺序得到同一个键）。形状
-    // （Dispatch 几何）永不进键。SHA-256（系统 CommonCrypto）取前 8 字节
-    // 渲染成 16 字符小写 hex。
+    // （Dispatch 几何）永不进键。SHA-256（系统 CommonCrypto）摘要渲染成
+    // 64 个小写 hex 字符。
     std::string buf;
     auto appendLenString = [&buf](const std::string& s) {
         std::uint64_t n = s.size();
@@ -242,23 +248,15 @@ std::string makeKey(const std::string& deviceKey, const std::string& kernelName,
 
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(buf.data(), static_cast<CC_LONG>(buf.size()), digest);
-    std::uint64_t value = 0;
-    for (int i = 0; i < 8; ++i) {
-        value |= static_cast<std::uint64_t>(digest[i]) << (8 * i);
-    }
     static const char kHexDigits[] = "0123456789abcdef";
-    std::string key(16, '0');
-    for (int i = 0; i < 16; ++i) {
-        key[i] = kHexDigits[(value >> (4 * (15 - i))) & 0xFu];
+    std::string key;
+    key.reserve(2 * CC_SHA256_DIGEST_LENGTH);
+    for (unsigned char byte : digest) {
+        key.push_back(kHexDigits[byte >> 4]);
+        key.push_back(kHexDigits[byte & 0x0Fu]);
     }
     return key;
 }
-
-// ---------------------------------------------------------------------------
-// detail：原生句柄的共享所有权
-// ---------------------------------------------------------------------------
-
-namespace detail {
 
 std::shared_ptr<void> makeKernelHandle(void* pipelineState, void* library, void* function) {
     auto* native = new KernelNative();
@@ -395,18 +393,6 @@ Status compileKernel(Device& device, const std::string& kernelSource,
 }
 
 }  // namespace detail
-
-// ---------------------------------------------------------------------------
-// rt::compileKernel：直编入口（设计 §10.3 用例 9/10）。转发到 detail 里的
-// 唯一编译例程；不进 PipelineCache，不碰任何计数器。契约见 pipeline.hpp:53。
-// ---------------------------------------------------------------------------
-
-Status compileKernel(Device& device, const std::string& kernelSource,
-                     const std::string& kernelName, const CompileOptions& options,
-                     std::shared_ptr<void>& outHandle, std::string_view task) {
-    return detail::compileKernel(device, kernelSource, kernelName, options,
-                                 outHandle, task);
-}
 
 // ---------------------------------------------------------------------------
 // Device
@@ -1309,6 +1295,8 @@ void QueueSet::setCompletionTransformForTest(
 
 PipelineCache::PipelineCache(Device& device) : device_(device) {}
 
+PipelineCache::~PipelineCache() = default;
+
 Status PipelineCache::get(const std::string& kernelSource, const std::string& kernelName,
                           const CompileOptions& options, Kernel& out) {
     // 一把 mutex_ 保护全程（查找 → 未命中时编译 → 入表）：编译不碰缓冲池 /
@@ -1324,7 +1312,8 @@ Status PipelineCache::get(const std::string& kernelSource, const std::string& ke
                           "device unavailable: cannot compile kernel");
     }
 
-    const std::string key = makeKey(device_.deviceKey(), kernelName, kernelSource, options);
+    const std::string key =
+        detail::makeKey(device_.deviceKey(), kernelName, kernelSource, options);
     const auto it = entries_.find(key);
     if (it != entries_.end()) {
         ++hitCount_;

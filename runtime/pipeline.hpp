@@ -45,20 +45,26 @@ struct CompileOptions {
     std::vector<std::pair<std::string, std::string>> preprocessorMacros;
 };
 
+namespace detail {
+
 // MSL → Kernel 的唯一编译例程（E03 起测试支撑与 PipelineCache 共用）。
 // 成功时用 detail::makeKernelHandle 装配 outHandle（接管 library/function/
 // pipelineState 三个原生对象的所有权）；失败时 outHandle 置空并返回：
 //   设备不可用 → DeviceLost；源码或函数名无法编译 → InvalidArgument；
 //   pipeline state 创建失败 → Internal。全部 stage="pipeline"。
+// 前置声明在 device.hpp（签名一致，两处同步改）。
 Status compileKernel(Device& device, const std::string& kernelSource,
                      const std::string& kernelName, const CompileOptions& options,
                      std::shared_ptr<void>& outHandle, std::string_view task);
 
 // 缓存键纯函数：不碰设备。输入是已解析的 deviceKey 与全部键成分；
-// 输出 64 位小写 hex（源码经 SHA-256，选项按 §2.6 序列化）。
-// 重复宏 key 不在此检查（返回 string 报不了错），由 PipelineCache::get 拒收。
+// 输出完整 SHA-256 摘要渲染成的 64 个小写 hex 字符（源码经 SHA-256，
+// 选项按 §2.6 序列化）。重复宏 key 不在此检查（返回 string 报不了错），
+// 由 PipelineCache::get 拒收。
 std::string makeKey(const std::string& deviceKey, const std::string& kernelName,
                     const std::string& kernelSource, const CompileOptions& options);
+
+}  // namespace detail
 
 // MSL 编译缓存。一把自己的 mutex 保护键表与两个计数器；get 在锁内完成
 // 查找 →（未命中时）编译 → 入表，编译不碰缓冲池 / 提交器 / 队列，不违反
@@ -67,6 +73,7 @@ std::string makeKey(const std::string& deviceKey, const std::string& kernelName,
 class PipelineCache {
 public:
     explicit PipelineCache(Device& device);
+    ~PipelineCache();
 
     // source 前、name 后（设计 §1.2 逐字）。重复宏 key → InvalidArgument
     // （stage=pipeline），不编译、不入缓存、两个计数器都不动。
