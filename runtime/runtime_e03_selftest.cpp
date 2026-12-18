@@ -1,11 +1,12 @@
-// E03 自测主体（设计 §10.3 全部 9 条用例 + 主管追加的 get_on_unavailable_device，
-// 共 10 条；外加设计 §7 的退出码口径）。
+// E03 自测主体（设计 §10.3 全部 9 条用例 + 主管追加的 get_on_unavailable_device、
+// 收口小修二追加的 invalid_utf8_input_rejected，共 11 条；外加设计 §7 的退出码口径）。
 //
 // 权威设计：docs/engine/design/E-runtime-core.md（v5.3）。本文件只测 E03 编译
 // 缓存层：rt::PipelineCache 的命中/重建（§10.3 用例 1–4）、几何不进键与宏特化
 //（用例 5–6）、rt::detail::makeKey 的纯函数性质（用例 7）、编译失败不入缓存与 invalidate
 // 的幂等与在途安全（用例 8）、经缓存与直编编译产物一致（用例 9）、设备不可用
-// 显式失败（用例 10，主管追加）。不改 E01/E02 自测（§3.0：下层单测独立）。
+// 显式失败（用例 10，主管追加）、非法 UTF-8 输入在发起编译前被拒且计数不动
+//（用例 11，收口小修二追加）。不改 E01/E02 自测（§3.0：下层单测独立）。
 //
 // 用例清单（名字对应设计 §10.3 编号）：
 //   1  hit_no_recompile            同键两次 get：一次编译、一次命中、内核可用
@@ -21,6 +22,8 @@
 //                                  直编不进缓存、计数不动
 //   10 get_on_unavailable_device   不可用设备：get 与直编都 DeviceLost(stage=pipeline)，
 //                                  计数保持 0
+//   11 invalid_utf8_input_rejected 非法 UTF-8 输入（源码/函数名/宏 key/宏 value）
+//                                  在发起编译前被拒；计数不动、缓存不污染
 //
 // 退出码 0/2/4/5（设计 §7）：0 = 全过；2 = 未知用例名（用法错误）；
 // 4 = 有失败；5 = 无用例。退出码取自 src/exit_codes.h（不改该文件）。
@@ -845,7 +848,8 @@ bool runCacheEqualsDirectCompile(std::string& failure) {
     // 直编同一源码（rt::detail::compileKernel 是 PipelineCache 与测试支撑共用的例程），
     // 再经 test_support_access::makeKernel 装成 Kernel。
     std::shared_ptr<void> handle;
-    const Status ds = rt::detail::compileKernel(f.device, kE03DirectMsl, name, opts, handle, kTask);
+    const Status ds = rt::detail::compileKernel(f.device, kE03DirectMsl, name, opts, handle, kTask,
+                                                nullptr);
     if (!checkStatus(ds, Status::Code::Ok, nullptr, "direct compile", failure)) return false;
     if (!check(handle != nullptr, "direct compile returned empty handle", failure)) return false;
     const Kernel k2 = rt::test_support_access::makeKernel(handle);
@@ -914,14 +918,80 @@ bool runGetOnUnavailableDevice(std::string& failure) {
     // 直编同一例程在不可用设备上同样显式失败（compileKernel 契约：设备不可用
     // → DeviceLost(stage=pipeline)、outHandle 置空）。
     std::shared_ptr<void> handle;
-    const Status ds = rt::detail::compileKernel(badDevice, kE03HitMsl, "rt_e03_hit_kernel", opts, handle,
-                                        kTask);
+    const Status ds = rt::detail::compileKernel(badDevice, kE03HitMsl, "rt_e03_hit_kernel", opts,
+                                                handle, kTask, nullptr);
     if (!checkStatus(ds, Status::Code::DeviceLost, "pipeline",
                      "direct compile on unavailable device", failure)) {
         return false;
     }
     return check(handle == nullptr, "direct compile on unavailable device returned a handle",
                  failure);
+}
+
+// ---- 用例 11：invalid_utf8_input_rejected ------------------------------
+
+// 非法 UTF-8 输入（源码 / 函数名 / 宏 value / 宏 key）在编译例程里于发起
+// newLibraryWithSource 之前被拒 → InvalidArgument(stage=pipeline)、out 置空；
+// compileCount 不动（§5.2：计真正发起编译的次数）、缓存不污染。
+bool runInvalidUtf8InputRejected(std::string& failure) {
+    Fixture f;
+    const CompileOptions opts;
+    const std::string name = "rt_e03_hit_kernel";
+
+    // a. 合法源码先成功编译一次。
+    Kernel valid;
+    if (!checkStatus(f.cache.get(kE03HitMsl, name, opts, valid), Status::Code::Ok, nullptr,
+                     "valid get", failure)) {
+        return false;
+    }
+    if (!check(static_cast<bool>(valid), "valid get returned empty kernel", failure)) {
+        return false;
+    }
+    if (!check(f.cache.compileCount() == 1 && f.cache.hitCount() == 0,
+               "valid get: expected compile=1 hit=0", failure)) {
+        return false;
+    }
+
+    // b. 四种非法 UTF-8 输入逐次被拒；每次失败后 out 变空、计数器不动。
+    const std::string badSource = std::string(kE03HitMsl) + "\xff";
+    const std::string badName = "rt_e03_bad\xff_kernel";
+    CompileOptions badValue;
+    badValue.preprocessorMacros = {{"RT_E03_WIDTH", std::string("\xff")}};
+    CompileOptions badKey;
+    badKey.preprocessorMacros = {{std::string("\xff"), "1"}};
+    const auto expectRejected = [&](const char* what, const std::string& source,
+                                    const std::string& kernelName,
+                                    const CompileOptions& options) {
+        Kernel out = valid;  // 每次先把 out 设成 a 步的非空 Kernel，确认失败后被置空。
+        const Status st = f.cache.get(source, kernelName, options, out);
+        return checkStatus(st, Status::Code::InvalidArgument, "pipeline", what, failure) &&
+               check(!static_cast<bool>(out), std::string(what) + ": out not cleared", failure) &&
+               check(f.cache.compileCount() == 1 && f.cache.hitCount() == 0,
+                     std::string(what) + ": expected compile=1 hit=0 (not attempted)", failure);
+    };
+    if (!expectRejected("invalid source", badSource, name, opts)) return false;
+    if (!expectRejected("invalid function name", kE03HitMsl, badName, opts)) return false;
+    if (!expectRejected("invalid macro value", kE03HitMsl, name, badValue)) return false;
+    if (!expectRejected("invalid macro key", kE03HitMsl, name, badKey)) return false;
+
+    // c. 同键再 get → 命中；换一个合法选项再 get → 真正编译 +1。失败没有污染缓存。
+    Kernel k;
+    if (!checkStatus(f.cache.get(kE03HitMsl, name, opts, k), Status::Code::Ok, nullptr,
+                     "same key get after failures", failure)) {
+        return false;
+    }
+    if (!check(f.cache.compileCount() == 1 && f.cache.hitCount() == 1,
+               "same key get: expected compile=1 hit=1", failure)) {
+        return false;
+    }
+    CompileOptions alt;
+    alt.preprocessorMacros = {{"RT_E03_ALT", "1"}};
+    if (!checkStatus(f.cache.get(kE03HitMsl, name, alt, k), Status::Code::Ok, nullptr,
+                     "alt options get", failure)) {
+        return false;
+    }
+    return check(f.cache.compileCount() == 2 && f.cache.hitCount() == 1,
+                 "alt options get: expected compile=2 hit=1", failure);
 }
 
 // ---- 表驱动与入口 ------------------------------------------------------
@@ -946,6 +1016,7 @@ const Case kCases[] = {
     {"pipeline_nil_no_cache", true, runPipelineNilNoCache},
     {"cache_equals_direct_compile", false, runCacheEqualsDirectCompile},
     {"get_on_unavailable_device", false, runGetOnUnavailableDevice},
+    {"invalid_utf8_input_rejected", false, runInvalidUtf8InputRejected},
 };
 
 }  // namespace

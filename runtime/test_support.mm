@@ -115,7 +115,7 @@ Status compileMsl(Device& device, std::string_view source, std::string_view func
                   Kernel& out, std::string_view task) {
     std::shared_ptr<void> handle;
     Status status = detail::compileKernel(device, std::string(source), std::string(functionName),
-                                          CompileOptions{}, handle, task);
+                                          CompileOptions{}, handle, task, nullptr);
     if (status.code != Status::Code::Ok) {
         out = Kernel{};
         return status;

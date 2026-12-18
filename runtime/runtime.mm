@@ -212,7 +212,8 @@ std::string makeKey(const std::string& deviceKey, const std::string& kernelName,
     // 小端；fastMathEnabled 1 字节；宏表按 (key, value) 字典序排序后先写
     // 8 字节小端对数再逐对（同一集合的任意排列顺序得到同一个键）。形状
     // （Dispatch 几何）永不进键。SHA-256（系统 CommonCrypto）摘要渲染成
-    // 64 个小写 hex 字符。
+    // 64 个小写 hex 字符。deviceKey 应来自 Device::deviceKey()（含 registryID /
+    // 名称 / OS / SDK 版本串）；直接调用本函数时由调用方保证键里含系统标识。
     std::string buf;
     auto appendLenString = [&buf](const std::string& s) {
         std::uint64_t n = s.size();
@@ -288,7 +289,10 @@ std::shared_ptr<void> makeKernelHandle(void* pipelineState, void* library, void*
 
 Status compileKernel(Device& device, const std::string& kernelSource,
                      const std::string& kernelName, const CompileOptions& options,
-                     std::shared_ptr<void>& outHandle, std::string_view task) {
+                     std::shared_ptr<void>& outHandle, std::string_view task, bool* attempted) {
+    // 出参：本例程是否真正发起了 newLibraryWithSource（PipelineCache::get 用它
+    // 决定 compileCount 是否 +1）。进函数先写 false，发起编译前写 true。
+    if (attempted) *attempted = false;
     outHandle = nullptr;
     if (!device.available()) {
         return makeStatus(Status::Code::DeviceLost, kStagePipeline, task, 0,
@@ -362,6 +366,7 @@ Status compileKernel(Device& device, const std::string& kernelSource,
     }
     opts.preprocessorMacros = macros;
 
+    if (attempted) *attempted = true;
     NSError* err = nil;
     id<MTLLibrary> lib = [mtl newLibraryWithSource:source options:opts error:&err];
     if (lib == nil) {
@@ -1333,15 +1338,17 @@ Status PipelineCache::get(const std::string& kernelSource, const std::string& ke
         return st;
     }
 
-    // 进入 compileKernel 必然发起 newLibraryWithSource：此后除防御性的
-    // DeviceLost 外都算「真正发起编译」（compileCount +1）；失败不入缓存、
-    // out 保持空（开头已置）。
+    // 进入编译例程后，只有真正发起 newLibraryWithSource 才算「真正发起编译」
+    // （compileCount +1）；例程内因输入不是合法 UTF-8 而在发起编译前早退的不算。
+    // DeviceLost 仍直接透传（计数器不动）；失败不入缓存、out 保持空（开头已置）。
     std::shared_ptr<void> handle;
-    Status st = detail::compileKernel(device_, kernelSource, kernelName, options, handle, "");
+    bool attempted = false;
+    Status st = detail::compileKernel(device_, kernelSource, kernelName, options, handle, "",
+                                      &attempted);
     if (st.code == Status::Code::DeviceLost) {
         return st;
     }
-    ++compileCount_;
+    if (attempted) ++compileCount_;
     if (st.code != Status::Code::Ok) {
         return st;
     }

@@ -69,7 +69,8 @@ std::string makeKey(const std::string& deviceKey, const std::string& kernelName,
 // MSL 编译缓存。一把自己的 mutex 保护键表与两个计数器；get 在锁内完成
 // 查找 →（未命中时）编译 → 入表，编译不碰缓冲池 / 提交器 / 队列，不违反
 // §1.3 的锁纪律。compileCount 只在真正发起编译（newLibraryWithSource）时 +1，
-// 编译失败也算；hitCount 只在命中时 +1。
+// 编译失败也算；hitCount 只在命中时 +1。Device 必须比本缓存活得长（本缓存
+// 只持引用、不拥有 Device）。
 class PipelineCache {
 public:
     explicit PipelineCache(Device& device);
