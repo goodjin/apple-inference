@@ -1,0 +1,106 @@
+// E01 测试支撑（设计 §1.1 / §5.4 / §6）。
+//
+// 本头是纯 C++20，不含任何 Objective-C 类型。Metal 侧的实现（运行时编译 MSL、
+// 直编测试内核）在 test_support.mm 里。
+//
+// 归属与隔离（设计 §5.4 / B3）：测试支撑自持测试 library 与 pipeline，测试内核
+// **不经** PipelineCache::get、**不进** runtime_core 目标，也不污染生产路径的
+// 编译计数。
+//
+// 在途制造方式（设计 §6 的落地形态，与 §6 原文有一处偏离，见下）：
+//   测试内核是**纯有界自旋核** —— 自旋到编译期常量上界后写完成标记并正常退出。
+//   宿主不写闸门字、不做握手、没有 RAII 守卫。
+//   用例靠「提交后完成钩子还没来」判定「在途」，等真实完成用大于上界墙钟的超时。
+//
+// 与设计 §6 原文的偏离（已在 E01 报告写明）：
+//   §6 要求「自旋等 gate==0，宿主因果开关放行才继续」。本机 Metal 端读 Shared
+//   缓冲会命中 GPU 自己的缓存副本：核一旦读过那一行，宿主后续的写（带 release
+//   语义、刷 cache line、加屏障都试过）不会被 GPU 重新取到；同一份 MSL 两次跑
+//   得出相反结果。宿主放行因此不可靠，改为纯有界自旋。依据见
+//   .runs/E01.runtime.01/gate-findings.md（探针 probe_gate_volatile_atomic /
+//   probe_gate_barrier / probe_gate_ordering）。
+//
+// 上界常量与本机实测（.runs/E01.runtime.01/）：
+//   cap = 6e8 次自旋；`device volatile uint*` 实参形式下本机速率约
+//   3.0e7–5.0e7 次/秒 → 上界墙钟约 12–20 s，满足设计 §6 的规则
+//   （上界墙钟 ≥ 2×wait 超时且 ≤120 s；E01 自测的等待器不设短超时——那是 E02
+//   的 wait_timeout_expected 用例——这里只等真实完成，超时取大于上界墙钟的值）。
+#ifndef RT_TEST_SUPPORT_HPP
+#define RT_TEST_SUPPORT_HPP
+
+#include "runtime.hpp"
+
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string_view>
+
+namespace rt {
+
+// 测试后门（设计 §1.2 注：BufferPool 的三个 private 方法只给 Submitter、
+// QueueSet、test_support_access 用）。核心头里只前置声明并授权为 friend。
+struct test_support_access {
+    // 直调 BufferPool 的 private 入口。
+    static Status bufferBindForSubmit(BufferPool& pool, BufferId id, SubmissionId submit,
+                                      Access access, std::string_view task = {});
+    static Status bufferUnbindForSubmit(BufferPool& pool, BufferId id, SubmissionId submit,
+                                        std::string_view task = {});
+    static Status bufferOnLastComplete(BufferPool& pool, BufferId id, SubmissionId submit,
+                                        std::string_view task = {});
+    // 直调 Device 的 private 入口（测试支撑要自己编 MSL，需要原生设备）。
+    static void* deviceNative(Device& device);
+    static Bytes deviceMaxBufferLength(Device& device);
+    // 直调 Kernel 的 private 构造（测试支撑直编的原生句柄 → rt::Kernel）。
+    static Kernel makeKernel(std::shared_ptr<void> handle);
+};
+
+namespace test_support {
+
+// 自旋核的编译期自旋上界（自旋次数）。
+inline constexpr std::uint64_t kSpinCap = 600000000ull;
+
+// 块内字的下标（偏移以 4 字节为单位；三个字都在同一块里，一次提交只绑这一块）。
+inline constexpr std::uint32_t kSpinWordIndex = 0;      // 自旋读的字（无握手，保持为 0）
+inline constexpr std::uint32_t kResultWordIndex = 1;     // 结果字：核写完成标记
+inline constexpr std::uint32_t kSpinCountWordIndex = 2;  // 自旋次数：核写
+
+// 完成标记：自旋核正常退出（撞上界）时写这个值。
+inline constexpr std::uint32_t kCompletedMarker = 42u;
+
+// 自测等待器超时（毫秒）。必须大于自旋上界墙钟（本机 12–20 s），这样「在途」
+// 断言之后等的是真实完成，不会误判成超时失败。
+inline constexpr std::uint64_t kCompletionWaitMs = 40000;
+
+// 完成钩子 + 带超时的等待器（设计 §1.1 / §3.4 G5）。
+class CompletionWaiter {
+  public:
+    // 完成钩子：交给 Submitter::submitOnce 的 onDone。
+    void onDone(const Completion& completion);
+
+    // 等完成钩子；超时返 false。
+    bool waitFor(std::uint64_t timeoutMs);
+
+    bool completed() const;
+    const Completion& completion() const;
+
+  private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    Completion completion_{};
+};
+
+// 直编测试内核 → rt::Kernel（设计 §5.4：不经 PipelineCache）。
+//   compileSpinKernel：纯有界自旋核（自旋到上界后写完成标记并正常退出）。
+//   compileQuickKernel：立即写完成标记并退出的核（用于「正常完成」路径）。
+// 失败按设计 §4 归类：stage="pipeline"。
+Status compileSpinKernel(Device& device, Kernel& out, std::string_view task = {});
+Status compileQuickKernel(Device& device, Kernel& out, std::string_view task = {});
+
+// 读 GPU 写过的字之前刷掉 CPU 侧的 cache line（保证读到命令缓冲完成边界上的值）。
+void flushSharedCacheLine(const void* addr);
+
+}  // namespace test_support
+}  // namespace rt
+
+#endif  // RT_TEST_SUPPORT_HPP
