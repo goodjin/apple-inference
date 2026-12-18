@@ -52,10 +52,10 @@ namespace detail {
 // pipelineState 三个原生对象的所有权）；失败时 outHandle 置空并返回：
 //   设备不可用 → DeviceLost；源码或函数名无法编译 → InvalidArgument；
 //   pipeline state 创建失败 → Internal。全部 stage="pipeline"。
-// 前置声明在 device.hpp（签名一致，两处同步改）。
+// 声明与 device.hpp 的前置声明 / friend、runtime.mm 的定义三处签名必须一致，改签名时三处一起改。
 Status compileKernel(Device& device, const std::string& kernelSource,
                      const std::string& kernelName, const CompileOptions& options,
-                     std::shared_ptr<void>& outHandle, std::string_view task);
+                     std::shared_ptr<void>& outHandle, std::string_view task, bool* attempted);
 
 // 缓存键纯函数：不碰设备。输入是已解析的 deviceKey 与全部键成分；
 // 输出完整 SHA-256 摘要渲染成的 64 个小写 hex 字符（源码经 SHA-256，
