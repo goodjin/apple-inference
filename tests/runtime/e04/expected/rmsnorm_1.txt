@@ -1,0 +1,12 @@
+name rmsnorm_1
+kernel rmsnorm
+n 1
+eps 0x1.0c6f7a0000000p-20
+atol 0x1.1979980000000p-40
+rtol 0x1.0c6f7a0000000p-19
+input x
+-0x1.14b8220000000p-5
+input w
+0x1.66f5780000000p+0
+expected
+-0x1.66cd3a43f92fep+0
