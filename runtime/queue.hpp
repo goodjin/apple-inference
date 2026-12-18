@@ -66,7 +66,8 @@ struct BatchInfo {
 // status==Completed → Ok（压过任何 errorCode）；否则按 errorCode 分档：
 //   2 → Timeout（可重试）；8 → OutOfMemory（可重试）；11 → DeviceLost；
 //   其余（1/3/4/7/9/10/12 与所有未知码）→ Internal（不可重试）。
-// stage 一律 "queue"；object / task 不在此填（快照点按批次 id 补 object）。
+// stage 一律 "queue"；快照点只给 Failed 批补 object（§3.5），task 不在此填。
+// status≠Completed 且 errorCode=0（未知码）→ Internal，不可重试（保守）。
 Status classify(std::int64_t commandBufferStatus, std::uint64_t commandBufferError);
 
 // E02 批次层（单队列）：内部持一个 rt::Submitter，批次号复用提交号。
@@ -80,7 +81,9 @@ class QueueSet {
     QueueSet(QueueSet&&) = delete;
     QueueSet& operator=(QueueSet&&) = delete;
 
-    // 创建唯一的队列。首次调用返回 1；再次调用返回 0（0 = 无效队列 id）。
+    // 创建唯一的队列。首次调用返回 1；再次调用返回 0（0 = 无效队列 id，
+    // 不得直接用）。不调用也能 submit(1)（单队列恒在）；本方法不碰设备
+    // （§1.0：设备可用性只在提交路径判）。
     // §1.2 的「再次 → InvalidArgument」以返回 0 编码：QueueId 带不了 Status
     // （实现注记，记入本卡证据）。
     QueueId createQueue(std::string_view task = {});

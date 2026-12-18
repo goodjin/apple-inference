@@ -239,6 +239,39 @@ struct HookCleanup {
     }
 };
 
+// 失败信息补充（设计 §6 的可判定口径）：断言失败时要能区分「真抢跑」与
+// 「窗口被拖过闸门上界」。做法：取一次 batchInfo 看该批是否已经 finished，
+// 并把「提交到此刻的墙钟秒数」写进失败信息。**不改判定逻辑、不加等待。**
+double secondsSince(std::chrono::steady_clock::time_point t0) {
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(now - t0).count();
+}
+
+std::string timingNote(rt::QueueSet& queues, BatchId id, double elapsedSeconds) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3f", elapsedSeconds);
+    std::string note = " [batch=" + std::to_string(id) + " elapsed_s=" + buf;
+    BatchInfo info;
+    const Status st = queues.batchInfo(id, info);
+    if (st.code == rt::Status::Code::Ok) {
+        note += info.finished ? " finished=1" : " finished=0";
+        note += " state=";
+        if (info.state == rt::BatchState::Completed) {
+            note += "Completed";
+        } else if (info.state == rt::BatchState::Failed) {
+            note += "Failed";
+        } else if (info.state == rt::BatchState::Cancelled) {
+            note += "Cancelled";
+        } else {
+            note += "Committed";
+        }
+    } else {
+        note += " batchInfo=NotFound";
+    }
+    note += "]";
+    return note;
+}
+
 // 用例 1/2 共用的构造：同一共享块先后绑两批（批 1 自旋核 RW，批 2 拷贝核
 // Read+Write），输出块只被批 2 绑。两块同尺寸 8192 B 来自同一个桶——v5 池对
 // 同尺寸块用桶复用，两块同时 live 各自独立，构造与用例 1 完全同型。
@@ -290,13 +323,15 @@ bool runSameBufferTwoBatches(std::string& failure) {
         return false;
     }
 
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     SharedPair pair;
     if (!submitTwoBatches(f, 1, pair, failure)) return false;
 
     const std::uint32_t outNow = pair.out.words[rt::test_support::kResultWordIndex];
     if (!check(outNow == kSeedC,
               "out word changed while batch1 in flight (batch2 ran ahead): got " +
-                  std::to_string(outNow),
+                  std::to_string(outNow) +
+                  timingNote(f.queues, pair.first, secondsSince(t0)),
               failure)) {
         return false;
     }
@@ -329,6 +364,23 @@ bool runSameBufferTwoBatches(std::string& failure) {
                "shared word is not the spin marker", failure)) {
         return false;
     }
+    // 批 1 绑的那块必须带着自旋核的自旋次数（恰为 cap；快核写 1）→ 区分
+    // 「批 1 跑的是自旋核」与「误用了快核」。批 2 的拷贝核只拷 src[1]→dst[1]，
+    // 不碰这个字，所以它此刻仍是批 1 写的值。
+    if (!check(pair.shared.words[rt::test_support::kSpinCountWordIndex] ==
+                   static_cast<std::uint32_t>(rt::test_support::kSpinCap),
+               "batch1's block does not carry the spin kernel's spin count (cap): got " +
+                   std::to_string(pair.shared.words[rt::test_support::kSpinCountWordIndex]),
+               failure)) {
+        return false;
+    }
+    // 两批都真实完成后，它们绑定的块都不再在途（§1.3）。
+    if (!check(f.pool.stats().inFlightCount == 0,
+               "in-flight count is not 0 after both batches finished, got " +
+                   std::to_string(f.pool.stats().inFlightCount),
+               failure)) {
+        return false;
+    }
     return true;
 }
 
@@ -345,6 +397,7 @@ bool runSameBufferTwoBatchesInflight(std::string& failure) {
         return false;
     }
 
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     SharedPair pair;
     if (!submitTwoBatches(f, 1, pair, failure)) return false;
 
@@ -359,7 +412,8 @@ bool runSameBufferTwoBatchesInflight(std::string& failure) {
     const std::uint32_t outNow = pair.out.words[rt::test_support::kResultWordIndex];
     if (!check(outNow == rt::test_support::kCompletedMarker,
               "out word wrong when batch2 finished (serialization violated): got " +
-                  std::to_string(outNow),
+                  std::to_string(outNow) +
+                  timingNote(f.queues, pair.second, secondsSince(t0)),
               failure)) {
         return false;
     }
@@ -377,6 +431,21 @@ bool runSameBufferTwoBatchesInflight(std::string& failure) {
     if (!check(pair.shared.words[rt::test_support::kResultWordIndex] ==
                    rt::test_support::kCompletedMarker,
                "shared word is not the spin marker", failure)) {
+        return false;
+    }
+    // 批 1 绑的那块必须带着自旋核的自旋次数（恰为 cap；快核写 1）。
+    if (!check(pair.shared.words[rt::test_support::kSpinCountWordIndex] ==
+                   static_cast<std::uint32_t>(rt::test_support::kSpinCap),
+               "batch1's block does not carry the spin kernel's spin count (cap): got " +
+                   std::to_string(pair.shared.words[rt::test_support::kSpinCountWordIndex]),
+               failure)) {
+        return false;
+    }
+    // 两批都真实完成后，它们绑定的块都不再在途（§1.3）。
+    if (!check(f.pool.stats().inFlightCount == 0,
+               "in-flight count is not 0 after both batches finished, got " +
+                   std::to_string(f.pool.stats().inFlightCount),
+               failure)) {
         return false;
     }
     return true;
@@ -401,6 +470,7 @@ bool runCompletedHandlerFiresOnce(std::string& failure) {
     ObserverHook hook;
     rt::test_support_access::setQueueCompletionObserver(
         f.queues, [&hook](BatchId id, const Completion& c) { hook.record(id, c); });
+    HookCleanup cleanup{f.queues};  // 声明在 hook 之后 → 析构时先清钩子
 
     Block block;
     if (!allocateBlock(f, block, failure)) return false;
@@ -584,19 +654,33 @@ bool runWaitTimeoutExpected(std::string& failure) {
     Block block;
     if (!allocateBlock(f, block, failure)) return false;
     std::vector<KernelArgDesc> args{bufferArg(block.id, Access::ReadWrite)};
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     BatchId batch = 0;
     const Status s = f.queues.submit(1, args, f.spinKernel, unitDispatch(), batch, kTask);
     if (!checkStatus(s, rt::Status::Code::Ok, "queue", "submit", failure)) return false;
 
     BatchInfo info;
     const Status t = f.queues.wait(batch, rt::test_support::kShortWaitTimeoutMs, info);
-    if (!checkStatus(t, rt::Status::Code::Timeout, "queue", "short wait", failure)) return false;
+    // 失败信息带上「提交到此刻的墙钟秒数」与该批是否已 finished → 区分
+    // 「真抢跑」（自旋核提前结束，在途窗口没了）与「窗口被拖过闸门上界」。
+    if (!checkStatus(t, rt::Status::Code::Timeout, "queue",
+                     ("short wait" + timingNote(f.queues, batch, secondsSince(t0))).c_str(),
+                     failure)) {
+        return false;
+    }
     if (!check(t.object == batch, "timeout status object is not the batch id", failure)) {
         return false;
     }
     if (!check(t.retryable(), "timeout status is not retryable", failure)) return false;
-    if (!check(!info.finished, "in-flight batch reported finished", failure)) return false;
-    if (!check(info.state == rt::BatchState::Committed, "in-flight state is not Committed",
+    if (!check(!info.finished,
+               "in-flight batch reported finished" +
+                   timingNote(f.queues, batch, secondsSince(t0)),
+               failure)) {
+        return false;
+    }
+    if (!check(info.state == rt::BatchState::Committed,
+               "in-flight state is not Committed" +
+                   timingNote(f.queues, batch, secondsSince(t0)),
                failure)) {
         return false;
     }
@@ -1163,6 +1247,9 @@ bool runFailedCompletionReclaims(std::string& failure) {
         bool arrived = false;
         bool released = false;
     } gate;
+    // 声明在 gate 之后 → 析构逆序：先清钩子（变换钩子按引用捕获 gate），再析构
+    // gate。现在不会出事（之后没有回调），但下次有人往这条用例里加东西就会踩到。
+    HookCleanup cleanup{f.queues};
     rt::test_support_access::setQueueCompletionTransform(
         f.queues, [&gate](const Completion&) {
             {
