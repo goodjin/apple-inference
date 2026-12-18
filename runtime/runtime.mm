@@ -1,8 +1,10 @@
-// E 阶段运行时核心（E01）的实现，单一 Objective-C++ 翻译单元。
+// E 阶段运行时核心（E01 提交原语 + E02 批次层）的实现，单一 Objective-C++
+// 翻译单元。
 //
-// 权威设计：docs/engine/design/E-runtime-core.md（v4）。本文件实现设计
-// §1.0–§1.4、§2、§3.0/§3.4（到 Submitter 为止）、§4；不做 E02 的批次层与
-// E03 的流水线缓存。
+// 权威设计：docs/engine/design/E-runtime-core.md（v5）。本文件实现设计
+// §1.0–§1.4、§2、§3.0/§3.4（到 Submitter 为止）、§4，以及 E02 批次层
+// （§3.0–§3.5 的 QueueSet / classify；本卡不做 cancel——那是 E02.cancel.01）。
+// 不做 E03 的流水线缓存。
 //
 // 所有 Metal / Foundation 类型只出现在本文件内；公开头文件是纯 C++20。
 // 编译方式：ARC（-fobjc-arc，由 CMake 的 E01 块指定；仓库其它 .mm 不带 ARC，
@@ -18,8 +20,10 @@
 #import <Metal/Metal.h>
 
 #include "runtime.hpp"
+#include "queue.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <mutex>
@@ -668,6 +672,180 @@ Status Submitter::submitOnce(const Kernel& kernel, const std::vector<KernelArgDe
     }
 
     out = submit;
+    return ok();
+}
+
+// ---------------------------------------------------------------------------
+// E02 批次层（设计 §3.0–§3.5，v5；本卡 = E02.core.01，不含 cancel）
+// ---------------------------------------------------------------------------
+
+Status classify(std::int64_t commandBufferStatus, std::uint64_t commandBufferError) {
+    // §3.5 首行：Completed(4) 是完成事实，压过任何 errorCode。§3.5 表规定
+    // classify 的所有行 stage 都是 "queue"（含 Ok 行），不走 ok()（stage 空串）。
+    if (commandBufferStatus == static_cast<std::int64_t>(MTLCommandBufferStatusCompleted)) {
+        return makeStatus(Status::Code::Ok, kStageQueue, "", 0, "");
+    }
+    Status s;
+    s.stage = kStageQueue;
+    if (commandBufferError == static_cast<std::uint64_t>(MTLCommandBufferErrorTimeout)) {
+        s.code = Status::Code::Timeout;          // 可重试（retryable() 推出）
+    } else if (commandBufferError ==
+               static_cast<std::uint64_t>(MTLCommandBufferErrorOutOfMemory)) {
+        s.code = Status::Code::OutOfMemory;      // 可重试（retryable() 推出）
+    } else if (commandBufferError ==
+               static_cast<std::uint64_t>(MTLCommandBufferErrorDeviceRemoved)) {
+        s.code = Status::Code::DeviceLost;
+    } else {
+        // 资源/用法（3 PageFault、9 InvalidResource、10 Memoryless）、权限
+        // （4 AccessRevoked、7 NotPermitted）、实现内部（1 Internal、
+        // 12 StackOverflow）与其余全部未知码 → Internal（不可重试，§3.5 表）。
+        s.code = Status::Code::Internal;
+    }
+    return s;
+}
+
+QueueSet::QueueSet(Device& device, BufferPool& pool) : submitter_(device, pool) {}
+
+QueueSet::~QueueSet() = default;
+
+QueueId QueueSet::createQueue(std::string_view task) {
+    (void)task;  // 只为签名齐备；单队列的创建不使用
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (queueCreated_) return 0;  // 再次创建：0 = 无效队列 id（§1.2 注的编码）
+    queueCreated_ = true;
+    return 1;
+}
+
+Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
+                        const Kernel& kernel, const Dispatch& dispatch, BatchId& out,
+                        std::string_view task) {
+    out = 0;
+
+    // 队列层校验（§3.4/G9）：全部在碰缓冲池之前拒绝；失败不绑任何块、
+    // 不留下批次记录。
+    if (queue != 1) {
+        return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, queue,
+                          "queue set holds a single queue (id 1)");
+    }
+    if (!kernel) {
+        return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                          "empty kernel handle");
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (dispatch.groupsPerGrid[i] == 0 || dispatch.threadsPerGroup[i] == 0) {
+            return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                              "dispatch geometry has a zero dimension");
+        }
+    }
+
+    // 批次槽：先建记录，回调闭包只捕获槽。submitOnce 成功后在队列锁内填
+    // 批次号并登记；失败则丢弃（§3.2：不留 finished=false 的孤儿记录）。
+    // 调 submitOnce 时不持队列锁（三锁互不嵌套，§1.3）。
+    auto record = std::make_shared<BatchRecord>();
+    Status s = submitter_.submitOnce(
+        kernel, args, dispatch,
+        [this, record](const Completion& c) { finishBatch(record, c); }, out, task);
+    if (s.code != Status::Code::Ok) return s;
+
+    // 登记批次（§3.2）：registered 与 pendingHook 在同一把锁下串行，
+    // 「回调早于登记」时把观察钩子推迟到这里调（恰一次、批次号正确）。
+    bool deferredHook = false;
+    Completion deferredCompletion;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        record->id = out;
+        batches_[out] = record;
+        record->registered = true;
+        deferredHook = record->pendingHook;
+        record->pendingHook = false;  // 取走：此后 finishBatch 自己派钩子
+        deferredCompletion = record->pendingCompletion;
+    }
+    if (deferredHook && completionObserver_) {
+        completionObserver_(out, deferredCompletion);
+    }
+    return ok();
+}
+
+void QueueSet::finishBatch(const std::shared_ptr<BatchRecord>& record,
+                           const Completion& c) {
+    // 回调线程进入时无锁（§1.3）。此处绝不提交新批次（onDone 只记账）。
+    bool callHook = false;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        if (c.completed) {
+            record->state = BatchState::Completed;
+        } else {
+            record->state = BatchState::Failed;
+            record->error = classify(c.rawStatus, c.errorCode);
+        }
+        record->gpuStart = c.gpuStart;
+        record->gpuEnd = c.gpuEnd;
+        record->finished = true;  // 发布点（§3.4）：此时块条目必已清空
+        if (record->registered) {
+            callHook = true;
+        } else if (!record->pendingHook) {
+            record->pendingHook = true;  // 回调早于登记：钩子推迟到 submit
+            record->pendingCompletion = c;
+        }
+    }
+    queueCv_.notify_all();
+    if (callHook && completionObserver_) {
+        // 锁外派钩子（观察代码不得经由本类加锁）。
+        completionObserver_(record->id, c);
+    }
+}
+
+void QueueSet::snapshotLocked(const BatchRecord& record, BatchInfo& out) {
+    out.id = record.id;
+    out.state = record.state;
+    out.finished = record.finished;
+    out.error = record.error;
+    out.error.object = record.id;  // 分档结果在快照点补对象（§3.5）
+    out.gpuStart = record.gpuStart;
+    out.gpuEnd = record.gpuEnd;
+}
+
+Status QueueSet::wait(BatchId id, std::uint64_t timeoutMs, BatchInfo& out) {
+    out = BatchInfo{};
+    std::unique_lock<std::mutex> lock(queueMutex_);
+    const auto it = batches_.find(id);
+    if (it == batches_.end()) {
+        return makeStatus(Status::Code::NotFound, kStageQueue, "", id, "no such batch");
+    }
+    const std::shared_ptr<BatchRecord> record = it->second;
+    // 等待期间释放锁（条件变量语义；绝不持锁 waitUntilCompleted，§3.4）。
+    const bool done = queueCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                                        [&record] { return record->finished; });
+    snapshotLocked(*record, out);
+    if (!done) {
+        // 超时：Timeout（retryable=true 由 retryable() 推出）+ 当前快照。
+        return makeStatus(Status::Code::Timeout, kStageQueue, "", id,
+                          "wait timed out before completion");
+    }
+    switch (record->state) {
+        case BatchState::Completed:
+            return ok();
+        case BatchState::Failed:
+            return out.error;  // 分档后的错误，object 已在快照里填本批 id
+        case BatchState::Cancelled:
+            return makeStatus(Status::Code::Cancelled, kStageQueue, "", id,
+                              "batch was cancelled");
+        case BatchState::Committed:
+        default:
+            // finished 为真但状态仍是 Committed：不可能路径（§3.1 不变式）。
+            return makeStatus(Status::Code::Internal, kStageQueue, "", id,
+                              "finished batch without a terminal state");
+    }
+}
+
+Status QueueSet::batchInfo(BatchId id, BatchInfo& out) const {
+    out = BatchInfo{};
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    const auto it = batches_.find(id);
+    if (it == batches_.end()) {
+        return makeStatus(Status::Code::NotFound, kStageQueue, "", id, "no such batch");
+    }
+    snapshotLocked(*it->second, out);
     return ok();
 }
 
