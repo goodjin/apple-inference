@@ -67,9 +67,10 @@ inline constexpr std::uint32_t kSpinCountWordIndex = 2;  // 自旋次数：核�
 // 完成标记：自旋核正常退出（撞上界）时写这个值。
 inline constexpr std::uint32_t kCompletedMarker = 42u;
 
-// 自测等待器超时（毫秒）。必须大于自旋上界墙钟（本机 12–20 s），这样「在途」
-// 断言之后等的是真实完成，不会误判成超时失败。
-inline constexpr std::uint64_t kCompletionWaitMs = 40000;
+// 自测等待器超时（毫秒）。取自旋上界墙钟的 3 倍（主管定案：上界墙钟约 19.920 s
+// → 60 s），机器忙时自旋会变慢，留出余量，这样「在途」断言之后等的是真实完成，
+// 不会误判成超时失败。需要「特意等超时」的用例另取 100 ms 量级的短超时。
+inline constexpr std::uint64_t kCompletionWaitMs = 60000;
 
 // 完成钩子 + 带超时的等待器（设计 §1.1 / §3.4 G5）。
 class CompletionWaiter {

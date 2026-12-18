@@ -18,6 +18,7 @@
 
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -40,9 +41,12 @@ using rt::KernelArgDesc;
 using rt::Status;
 using rt::SubmissionId;
 
-// 用例表项：一个用例的名字 + 跑它的函数。
+// 用例表项：一个用例的名字 + 跑它的函数 + 是否带闸门核。
+//
+// usesGate=true 的用例要等自旋核转到上界才完成，单条约花上界墙钟（设计 §6）。
 struct Case {
     const char* name;
+    bool usesGate;
     bool (*run)(std::string& failure);
 };
 
@@ -767,22 +771,25 @@ bool case_sysconf_fail_no_silent_align1(std::string& failure) {
 }
 
 const Case kCases[] = {
-    {"alloc_basic_shared", case_alloc_basic_shared},
-    {"align_from_usable", case_align_from_usable},
-    {"inflight_not_reusable", case_inflight_not_reusable},
-    {"overflow_revocable", case_overflow_revocable},
-    {"alloc_exceeds_max_buffer_length", case_alloc_exceeds_max_buffer_length},
-    {"alloc_zero_and_overflow_guard", case_alloc_zero_and_overflow_guard},
-    {"write_region_no_overlap", case_write_region_no_overlap},
-    {"release_inflight_then_reuse", case_release_inflight_then_reuse},
-    {"double_release_and_double_complete", case_double_release_and_double_complete},
-    {"completion_reclaims", case_completion_reclaims},
-    {"sysconf_fail_no_silent_align1", case_sysconf_fail_no_silent_align1},
+    {"alloc_basic_shared", false, case_alloc_basic_shared},
+    {"align_from_usable", false, case_align_from_usable},
+    {"inflight_not_reusable", true, case_inflight_not_reusable},
+    {"overflow_revocable", false, case_overflow_revocable},
+    {"alloc_exceeds_max_buffer_length", false, case_alloc_exceeds_max_buffer_length},
+    {"alloc_zero_and_overflow_guard", false, case_alloc_zero_and_overflow_guard},
+    {"write_region_no_overlap", false, case_write_region_no_overlap},
+    {"release_inflight_then_reuse", true, case_release_inflight_then_reuse},
+    {"double_release_and_double_complete", false, case_double_release_and_double_complete},
+    {"completion_reclaims", false, case_completion_reclaims},
+    {"sysconf_fail_no_silent_align1", false, case_sysconf_fail_no_silent_align1},
 };
 
 }  // namespace
 
-int main() {
+// 命令行：可选的用例名列表（空格分隔）。给了名字就只跑这些用例，
+// 便于把「带闸门（要等自旋上界）」和「不带闸门」的用例分开跑，
+// 每次命令的时长控制在单步一分钟以内。不给名字就跑全部。
+int main(int argc, char** argv) {
     // 真实后端证明（设计 §7 / verification.md）：打印设备名与 deviceKey。
     {
         Device probe;
@@ -790,15 +797,49 @@ int main() {
                     probe.deviceKey().c_str(), probe.available() ? 1 : 0);
     }
 
+    std::vector<std::string> wanted;
+    for (int i = 1; i < argc; ++i) wanted.emplace_back(argv[i]);
+    if (!wanted.empty()) {
+        for (const std::string& name : wanted) {
+            bool known = false;
+            for (const Case& c : kCases) {
+                if (name == c.name) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                std::printf("unknown case name: %s\n", name.c_str());
+                return a04::kExitInvalidUsage;
+            }
+        }
+    }
+
     for (const Case& c : kCases) {
+        if (!wanted.empty()) {
+            bool selected = false;
+            for (const std::string& name : wanted) {
+                if (name == c.name) {
+                    selected = true;
+                    break;
+                }
+            }
+            if (!selected) continue;
+        }
+
         std::string failure;
+        const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         const bool passed = c.run(failure);
+        const std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+        const double wall =
+            std::chrono::duration<double>(t1 - t0).count();
         ++g_ran;
         if (passed) {
-            std::printf("PASS %s\n", c.name);
+            std::printf("PASS %s gate=%d wall_seconds=%.3f\n", c.name, c.usesGate ? 1 : 0, wall);
         } else {
             ++g_failures;
-            std::printf("FAIL %s: %s\n", c.name, failure.c_str());
+            std::printf("FAIL %s gate=%d wall_seconds=%.3f: %s\n", c.name, c.usesGate ? 1 : 0,
+                        wall, failure.c_str());
         }
     }
 
