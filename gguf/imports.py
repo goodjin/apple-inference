@@ -69,7 +69,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import gguf.types as _types_pkg
 from gguf.lookup.embd import lookup_token_embedding
 from gguf.lookup.ple import lookup_ple_embedding
-from gguf.spec import SUPPORTED_ARCHITECTURES, build_model_spec
+from gguf.spec import (
+    SUPPORTED_ARCHITECTURES,
+    SpecArchitectureError,
+    build_model_spec,
+)
 from gguf.view import ShardedGgufView, TensorEntry, build_sharded_view
 from tokenizer.errors import TokenizerError
 from tokenizer.vocab import Vocab
@@ -296,6 +300,14 @@ def _build_spec(view: ShardedGgufView):
         spec = build_model_spec(view, label=view.label, **kwargs)
     except InspectError:
         raise
+    except SpecArchitectureError as exc:
+        # 防御分支：入口架构闸与 build_model_spec 用同一张支持列表，正常
+        # 走不到这里（闸先拒）。万一 spec 内部名单收窄抛出，也落成文档化
+        # 的 UNSUPPORTED_ARCHITECTURE（stage/code/object 与架构闸一致），
+        # 不落进通用转码的 SPEC_ARCHITECTURE。
+        raise InspectError(
+            "spec", "UNSUPPORTED_ARCHITECTURE", view.views[0].path.name,
+            str(exc)) from exc
     except Exception as exc:
         obj = getattr(exc, "tensor_name", None) or view.label
         raise InspectError("spec", _code_from_exception(exc), obj, str(exc))

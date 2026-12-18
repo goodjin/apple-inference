@@ -34,8 +34,10 @@ from pathlib import Path
 
 import pytest
 
+import gguf.imports as gguf_imports
 from gguf.imports import main
-from gguf.spec import tensor_nbytes
+from gguf.spec import SpecArchitectureError, tensor_nbytes
+from gguf.view import build_sharded_view
 
 from .gguf_synth import GGML, build_gguf
 
@@ -582,3 +584,30 @@ def test_fail_nextn_in_main_model(tmp_path):
     proc = _run_cli([str(path)])
     data = _assert_fail(proc, "spec", "NEXTN_IN_MAIN_MODEL")
     assert data["error"]["object"] == "blk.0.nextn.enorm.weight"
+
+
+def test_fail_spec_architecture_error_keeps_unsupported_code(tmp_path, monkeypatch):
+    """评审小修 1 的构造性验证：入口架构闸放行后，build_model_spec 若仍抛
+    SpecArchitectureError（例如 spec 内部名单与入口闸不一致），必须落成文档
+    化的 UNSUPPORTED_ARCHITECTURE、stage 为 spec，而不是通用转码出来的
+    SPEC_ARCHITECTURE。
+
+    CLI 级「llama 架构」假视图复用不了：_run_cli 起子进程，monkeypatch 进
+    不去，且闸先拒根本走不到防御分支。这里改为同进程单元级构造——合成
+    qwen4exp 文件过闸后，monkeypatch 入口模块的 build_model_spec 抛错
+    （imports.py 是 from gguf.spec import ... 的值绑定，patch 目标必须是
+    gguf.imports 的模块属性），再直调 gguf.imports._build_spec。
+    """
+    path = _write_single(tmp_path / "guard-bypass.gguf")
+    view = build_sharded_view([path])
+
+    def _raise(view, **kwargs):
+        raise SpecArchitectureError(
+            "qwen4exp", ("qwen4exp",), model_label=view.label)
+
+    monkeypatch.setattr(gguf_imports, "build_model_spec", _raise)
+    with pytest.raises(gguf_imports.InspectError) as ei:
+        gguf_imports._build_spec(view)
+    assert ei.value.stage == "spec"
+    assert ei.value.code == "UNSUPPORTED_ARCHITECTURE"
+    assert ei.value.object == "guard-bypass.gguf"
