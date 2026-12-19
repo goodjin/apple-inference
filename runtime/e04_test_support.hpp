@@ -1,6 +1,6 @@
 // runtime/e04_test_support.hpp —— E04 自测的共享骨架（只给测试用）。
 //
-// 权威设计：docs/engine/design/E-kernels.md（v3.1）§4.1 / §4.3 / §4.4（期望文件
+// 权威设计：docs/engine/design/E-kernels.md（v3.2）§4.1 / §4.3 / §4.4（期望文件
 // 格式、参照独立性、NaN 口径）、§7.2（测试骨架）。
 //
 // 本头只做三件事：
@@ -14,9 +14,12 @@
 //     来自期望文件（生成脚本 tests/runtime/e04/gen_e04_expectations.py 独占）。
 //   - 十六进制浮点用 strtod 解析（十六进制形式不依赖 locale 的小数点）。
 //   - 比对规则（设计 §4.3）：两边都是 NaN 算相等；+0 / −0 不区分；Inf 不测。
+//   - E04.01 的 20 个老期望文件没有 rope 的头字段；这里的新字段都有缺省值，
+//     老文件照旧能读。
 #ifndef RT_E04_TEST_SUPPORT_HPP
 #define RT_E04_TEST_SUPPORT_HPP
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -32,6 +35,13 @@ struct Expectation {
     std::string name;
     std::string kernel;
     std::uint32_t n = 0;
+    // rope 的头字段（设计 §4.4）：只有 rope 的期望文件有这些字段。
+    std::uint32_t n_heads = 0;
+    std::uint32_t head_dim = 0;
+    std::uint32_t n_dims_rot = 0;
+    double freq_base = 0.0;
+    std::array<std::uint32_t, 4> sections{};
+    std::array<std::uint32_t, 4> pos{};
     double eps = 0.0;
     double atol = 0.0;
     double rtol = 0.0;
@@ -131,7 +141,43 @@ inline bool loadExpectation(const std::string& dir, const std::string& name, Exp
                 out.n = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
                 continue;
             }
-            if ((key == "eps" || key == "atol" || key == "rtol") && section == Section::None) {
+            if ((key == "n_heads" || key == "head_dim" || key == "n_dims_rot") &&
+                section == Section::None) {
+                const std::uint32_t parsed =
+                    static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+                if (key == "n_heads") {
+                    out.n_heads = parsed;
+                } else if (key == "head_dim") {
+                    out.head_dim = parsed;
+                } else {
+                    out.n_dims_rot = parsed;
+                }
+                continue;
+            }
+            if ((key == "sections" || key == "pos") && section == Section::None) {
+                std::array<std::uint32_t, 4> parsed{};
+                const char* cursor = value.c_str();
+                std::size_t count = 0;
+                while (count < parsed.size()) {
+                    char* end = nullptr;
+                    const unsigned long item = std::strtoul(cursor, &end, 10);
+                    if (end == cursor) {
+                        error = path + ":" + std::to_string(lineNumber) + ": bad " + key + " list";
+                        return false;
+                    }
+                    parsed[count++] = static_cast<std::uint32_t>(item);
+                    cursor = end;
+                    while (*cursor == ' ' || *cursor == '\t') ++cursor;
+                }
+                if (key == "sections") {
+                    out.sections = parsed;
+                } else {
+                    out.pos = parsed;
+                }
+                continue;
+            }
+            if ((key == "eps" || key == "atol" || key == "rtol" || key == "freq_base") &&
+                section == Section::None) {
                 double parsed = 0.0;
                 std::string reason;
                 if (!parseFloatToken(value, parsed, reason)) {
@@ -142,8 +188,10 @@ inline bool loadExpectation(const std::string& dir, const std::string& name, Exp
                     out.eps = parsed;
                 } else if (key == "atol") {
                     out.atol = parsed;
-                } else {
+                } else if (key == "rtol") {
                     out.rtol = parsed;
+                } else {
+                    out.freq_base = parsed;
                 }
                 continue;
             }

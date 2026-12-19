@@ -1,22 +1,10 @@
 // runtime/kernels.hpp —— E04 逐点内核的产品入口（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-kernels.md（v3.1，§1 数学定义、§2.2 MSL 签名与
-// buffer 索引、§2.3 参数块字节布局、§3 调度几何、§5 提交期拒收清单、§6.5 入口
-// 签名与收尾语义）。实现卡 E04.01。
+// 权威设计：docs/engine/design/E-kernels.md（v3.2）。本头声明六个内核：rmsnorm、
+// l2norm、silu、swiglu、residual、rope。
 //
-// 本卡只实现 rmsnorm 与 l2norm（设计 §8.1 的 E04.01）；silu / swiglu / residual /
-// rope 由 E04.02 在同一分支、同一自测文件里追加，本头不声明它们。
-//
-// 调用约定（设计 §6.1 / §6.5）：
-//   - 缓冲由调用方持有：调用方向 rt::BufferPool 借 x / y / w（rmsnorm）或 x / y
-//     （l2norm），入口返回后（Ok）才 release；任何非 Ok 返回时输出内容无意义。
-//   - 缓冲长度是调用方前提：各至少 n·4 字节。rt::BufferPool 没有按 id 查长度的
-//     接口（公开面只有 setQuotaBytes / stats / allocate / release /
-//     usableAlignment），入口不检查、也不为此加 API（设计 §5）。
-//   - 入口内部顺序固定：提交前校验（全部 InvalidArgument(stage=queue)）→
-//     PipelineCache::get（源码在前，默认 CompileOptions{}）→ 栈上拼参数块 →
-//     构造 args → QueueSet::submit → QueueSet::wait → 收尾。
-//   - 锁纪律照 E-runtime-core v5.4：get 在任何锁之外调用，入口不在完成回调里调用。
+// 缓冲由调用方持有：调用方向 BufferPool 借（allocate），入口返回后才 release；
+// 入口返回非 Ok 时输出缓冲内容无意义、不得读（设计 §6.5）。
 #ifndef RT_KERNELS_HPP
 #define RT_KERNELS_HPP
 
@@ -24,13 +12,13 @@
 #include "queue.hpp"
 #include "runtime.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string_view>
 
 namespace rt {
 
-// 等真实完成的等待上限（设计 §6.5 的 kKernelWaitTimeoutMs）。E04 不用测试专用
-// 头里的 kCompletionWaitMs（那属于 runtime_test_support）。
+// 等真实完成的等待上限（设计 §6.5 的 kKernelWaitTimeoutMs）。
 inline constexpr std::uint64_t kKernelWaitTimeoutMs = 60000;
 
 // RMSNorm：y[i] = x[i] * (1 / sqrt(mean(x²) + eps)) * w[i]。
@@ -46,6 +34,38 @@ Status rmsnorm(PipelineCache& cache, QueueSet& queues, BufferId x, BufferId y, B
 //   - x / y 两个缓冲必须互不相同（设计 §5.2 K5）。
 Status l2norm(PipelineCache& cache, QueueSet& queues, BufferId x, BufferId y,
               std::uint32_t n, float eps, std::string_view task = {});
+
+// SiLU：y[i] = x[i] / (1 + exp(-x[i]))（设计 §1.5；参照 gguf/scalar/activation.py）。
+//   - x / y 必须互不相同；n 取 1..2049（设计 §5.2 K7）。
+Status silu(PipelineCache& cache, QueueSet& queues, BufferId x, BufferId y,
+            std::uint32_t n, std::string_view task = {});
+
+// SwiGLU：y[i] = silu(gate[i]) * up[i]（设计 §1.5）。
+//   - gate / up / y 三个缓冲必须互不相同；n 取 1..2049。
+Status swiglu(PipelineCache& cache, QueueSet& queues, BufferId gate, BufferId up, BufferId y,
+              std::uint32_t n, std::string_view task = {});
+
+// 残差加法：y[i] = a[i] + b[i]（设计 §1.6；HC 的带权残差不在 E04 范围）。
+//   - a / b / y 三个缓冲必须互不相同；n 取 1..2049。
+Status residual(PipelineCache& cache, QueueSet& queues, BufferId a, BufferId b, BufferId y,
+                std::uint32_t n, std::string_view task = {});
+
+// rope 的调用方参数（按模型 KV 填；设计 §6.5 的 RopeParams）。
+//   - sections 四项之和必须等于 n_dims_rot / 2；pos 每项 ≤ 2^24；
+//   - freq_base 必须有限且 > 0；频率与 IMROPE 轴映射都由入口算（设计 §1.4）。
+struct RopeParams {
+    std::uint32_t n_heads = 0;
+    std::uint32_t head_dim = 0;
+    std::uint32_t n_dims_rot = 0;
+    double freq_base = 0.0;
+    std::array<std::uint32_t, 4> sections{};
+    std::array<std::uint32_t, 4> pos{};
+};
+
+// IMROPE（设计 §1.4）：只旋转每个 head 的前 n_dims_rot 维，半分对
+// (j, j + n_dims_rot/2)；其余维原样拷贝。x / y 必须互不相同。
+Status rope(PipelineCache& cache, QueueSet& queues, BufferId x, BufferId y,
+            const RopeParams& p, std::string_view task = {});
 
 }  // namespace rt
 
