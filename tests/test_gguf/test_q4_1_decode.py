@@ -424,12 +424,20 @@ def test_official_gguf_cross_check():
 # --- 验收⑦：真模型抽查（D02_RUN_REAL 门控） -----------------------------------
 # 小模型路径查证（按任务口径）：先看 B02 modelmap.json 的 small/pocket/qwen3
 # 条目；两处 modelmap（主仓 .runs 与 integration worktree .runs）都没有该条目
-# 且无 C04 tf-embd 日志可查时，测试按任务要求跳过并如实写明查证过程。
+# 且无 C04 tf-embd 日志可查时，按 oracle/README.md 与 oracle/run_export.sh 写明的
+# 小模型标准路径作为最后一个候选兜底；命中即返回，文件不存在时行为不变（跳过
+# 并写明查证过程）。
 
 _MODELMAP_CANDIDATES = [
     Path("/Users/good/local-ai/apps/apple-inference/.runs/B02-modelmap/modelmap.json"),
     Path("/Users/good/local-ai/apps/apple-inference/.worktrees/integration/.runs/B02-modelmap/modelmap.json"),
 ]
+
+# oracle/README.md（表格「小模型」行）与 oracle/run_export.sh（SMALL_MODEL 变量）
+# 写明的标准路径，作为 modelmap 查证之后的最后一个候选兜底。
+_DOC_SMALL_MODEL_PATH = Path(
+    "/Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf"
+)
 
 
 def _find_small_q4_1_model():
@@ -461,6 +469,11 @@ def _find_small_q4_1_model():
                     return p, "；".join(trails)
         trails.append(f"{mm} 无 small/pocket/qwen3 条目（arch 集合："
                       f"{sorted({str(v.get('arch', '')) for v in results.values()})}）")
+    # modelmap 查证之后，按文档标准路径兜底（oracle/README.md 与 run_export.sh）。
+    if _DOC_SMALL_MODEL_PATH.exists():
+        trails.append(f"modelmap 无条目，按文档路径命中 → {_DOC_SMALL_MODEL_PATH}")
+        return _DOC_SMALL_MODEL_PATH, "；".join(trails)
+    trails.append(f"modelmap 无条目，文档标准路径 {_DOC_SMALL_MODEL_PATH} 不存在")
     return None, "；".join(trails)
 
 
