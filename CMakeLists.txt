@@ -1198,3 +1198,37 @@ target_compile_options(runtime_e04_selftest PRIVATE
 
 add_test(NAME runtime_e04_selftest
   COMMAND runtime_e04_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e04/expected)
+
+# --- E05 gemv (card E05, instance E05.01) ----------------------------------
+# Design of record: docs/engine/design/E-gemv.md (v2).
+#
+# runtime_gemv : the gemv product module (pure C++20). It holds the MSL
+#                sources as C++ raw strings and the public entry points
+#                rt::gemv_f32 / rt::gemv_bf16 (each does the pre-submit
+#                validation, PipelineCache::get, QueueSet::submit and wait).
+#                Buffers stay owned by the caller.
+# runtime_e05_selftest : the gemv acceptance suite (134 cases: 118 numeric
+#                cases compared against the frozen expectation files,
+#                16 pre-submit rejection cases). It uses only the public API
+#                and does NOT link runtime_test_support. Exit codes are 0/2/4/5
+#                via src/exit_codes.h unchanged. The expectation directory is
+#                passed as argv[1].
+add_library(runtime_gemv OBJECT runtime/gemv.cpp)
+target_include_directories(runtime_gemv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_gemv PUBLIC "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_gemv PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(runtime_e05_selftest
+  runtime/runtime_e05_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>)
+target_include_directories(runtime_e05_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_e05_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_e05_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_e05_selftest
+  COMMAND runtime_e05_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e05/expected)

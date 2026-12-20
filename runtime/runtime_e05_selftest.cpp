@@ -1,0 +1,534 @@
+// runtime/runtime_e05_selftest.cpp —— E05 gemv 自测（设计 E-gemv.md v2 §7）。
+//
+// 用例清单（134 条，注册表见 buildCases）：
+//   - 118 条数值用例：期望文件 tests/runtime/e05/expected/<name>.txt，按文件头
+//     kernel 字段路由到 rt::gemv_f32 / rt::gemv_bf16；其中 *_cache_repeat 两条走
+//     族九专用路径（同一夹具两次调用：全新缓存首次必编译、第二次必须命中、
+//     两次输出逐位一致且都过数值判定）。
+//   - 16 条非法用例（族八）：每格式 8 条 = n=0 / n>8192 / rows=0 / rows>1048576 /
+//     rows·stride>2^30（64 位算）+ W==x / W==y / x==y。判定：InvalidArgument、
+//     stage=queue、object=0、task 正确、缓存计数与在途计数不变（证明没碰 GPU）、
+//     拒收路径不写 weightBytesRead（哨兵值不变）。不分配大缓冲（W / x / y 用
+//     小占位缓冲）。Status::message 只作诊断，不断言其文本（runtime.hpp N25）。
+// 判定口径：|double(actual) − expected| ≤ atol + rtol·|expected|（double 域），
+// 两边都 NaN 算相等、±0 不区分、Inf 不测；期望、容差、输入全部来自期望文件
+// （生成脚本现算冻结），自测不生成输入、不重算参照与容差。
+// weightBytesRead 断言：期望文件头带 weight_bytes_read 的用例（族一 / 族二）
+// 对照文件值；不带的（族三 / 四 / 五 / 六 / 九）对照现算 rows·n·元素大小。
+// 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误（缺期望目录 / 未知用例名）、
+// 4=有失败、5=无用例。
+// GPU 用例必须跑在真实 Metal 后端上（打印 deviceName 与 deviceKey），不做 CPU 回退。
+#include "e05_test_support.hpp"
+#include "gemv.hpp"
+#include "pipeline.hpp"
+#include "queue.hpp"
+#include "runtime.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "exit_codes.h"
+
+namespace {
+
+using rt::Access;
+using rt::BufferDesc;
+using rt::BufferId;
+using rt::BufferPool;
+using rt::Bytes;
+using rt::Device;
+using rt::Status;
+
+constexpr const char* kTask = "e05.selftest";
+
+// 一个用例一份全新运行时：自己的 Device / BufferPool / QueueSet /
+// PipelineCache。声明顺序不得调整，析构按逆序进行（cache → queues → pool →
+// device）。
+struct Fixture {
+    Device device;
+    rt::BufferPool pool;
+    rt::QueueSet queues;
+    rt::PipelineCache cache;
+    rt::QueueId queue = 0;
+
+    Fixture() : device(), pool(device), queues(device, pool), cache(device) {
+        queue = queues.createQueue(kTask);
+    }
+};
+
+std::string statusText(const Status& status) {
+    return "code=" + std::to_string(static_cast<int>(status.code)) + " stage='" + status.stage +
+           "' object=" + std::to_string(status.object);
+}
+
+bool allocFloats(rt::BufferPool& pool, std::size_t count, BufferId& id, float*& pointer,
+                 std::string& failure) {
+    BufferDesc desc;
+    desc.bytes = static_cast<Bytes>(count * sizeof(float));
+    desc.access = Access::ReadWrite;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    const Status status = pool.allocate(desc, id, cpu, bytes, kTask);
+    if (status.code != Status::Code::Ok) {
+        failure = "allocate failed: " + statusText(status);
+        return false;
+    }
+    pointer = static_cast<float*>(cpu);
+    return true;
+}
+
+// 权重缓冲按字节数分配（族二族 B 的权重段含矩阵后的 256 个毒字节）。
+bool allocBytes(rt::BufferPool& pool, std::size_t byteCount, BufferId& id, void*& cpu,
+                std::string& failure) {
+    BufferDesc desc;
+    desc.bytes = static_cast<Bytes>(byteCount);
+    desc.access = Access::ReadWrite;
+    Bytes bytes = 0;
+    const Status status = pool.allocate(desc, id, cpu, bytes, kTask);
+    if (status.code != Status::Code::Ok) {
+        failure = "allocate failed: " + statusText(status);
+        return false;
+    }
+    return true;
+}
+
+// weightBytesRead 的期望值：期望文件头给了 weight_bytes_read 就用文件值，
+// 没给就按设计 §6.1 现算 rows·n·元素大小（这是字节计数断言，不是数值参照）。
+std::uint64_t expectedRead(std::uint64_t readFromFile, std::uint32_t n, std::uint32_t rows,
+                           bool isF32) {
+    if (readFromFile != 0) return readFromFile;
+    const std::uint64_t stride = static_cast<std::uint64_t>(n) * (isF32 ? 4u : 2u);
+    return stride * rows;
+}
+
+// 数值用例：装 W / x → 调产品入口 → 断言 weightBytesRead → 与期望文件逐元素对照。
+bool runNumericCase(const std::string& directory, const std::string& name, std::string& failure) {
+    e05test::Expectation expected;
+    std::string error;
+    if (!e05test::loadExpectation(directory, name, expected, error)) {
+        failure = error;
+        return false;
+    }
+    if (expected.kernel != "gemv_f32" && expected.kernel != "gemv_bf16") {
+        failure = "unknown kernel in expectation file: " + expected.kernel;
+        return false;
+    }
+    const bool isF32 = expected.kernel == "gemv_f32";
+
+    Fixture fixture;
+    BufferId wId = 0;
+    void* wCpu = nullptr;
+    if (!allocBytes(fixture.pool, expected.weights.size(), wId, wCpu, failure)) return false;
+    e05test::copyWeights(wCpu, expected.weights);
+
+    BufferId xId = 0;
+    float* x = nullptr;
+    if (!allocFloats(fixture.pool, expected.n, xId, x, failure)) return false;
+    e05test::copyInput(x, expected.x);
+
+    BufferId yId = 0;
+    float* y = nullptr;
+    if (!allocFloats(fixture.pool, expected.rows, yId, y, failure)) return false;
+    // 先填哨兵值：核若没写满输出缓冲，比对会立刻发现。
+    for (std::uint32_t r = 0; r < expected.rows; ++r) y[r] = -12345.0f;
+
+    std::uint64_t weightBytesRead = 0xDEADBEEFDEADBEEFull;
+    const Status status =
+        isF32 ? rt::gemv_f32(fixture.cache, fixture.queues, wId, xId, yId, expected.n, expected.rows,
+                             &weightBytesRead, kTask)
+              : rt::gemv_bf16(fixture.cache, fixture.queues, wId, xId, yId, expected.n,
+                              expected.rows, &weightBytesRead, kTask);
+    if (status.code != Status::Code::Ok) {
+        failure = "gemv entry returned non-Ok: " + statusText(status);
+        return false;
+    }
+    if (status.task != std::string(kTask)) {
+        failure = "expected task=" + std::string(kTask) + ", got " + status.task;
+        return false;
+    }
+    if (weightBytesRead != expectedRead(expected.weight_bytes_read, expected.n, expected.rows, isF32)) {
+        failure = "weightBytesRead=" + std::to_string(weightBytesRead) + ", expected " +
+                  std::to_string(expectedRead(expected.weight_bytes_read, expected.n, expected.rows,
+                                              isF32));
+        return false;
+    }
+    if (!e05test::compareBuffers(y, expected.expected, expected.atol, expected.rtol, error)) {
+        failure = error;
+        return false;
+    }
+    if (fixture.pool.stats().inFlightCount != 0) {
+        failure = "pool in-flight count is not zero after a completed batch";
+        return false;
+    }
+
+    fixture.pool.release(yId, kTask);
+    fixture.pool.release(wId, kTask);
+    fixture.pool.release(xId, kTask);
+    return true;
+}
+
+// 族九：同一夹具连续两次调用同参。全新缓存下第一次必编译（compile +1、hit +0），
+// 第二次必须命中（compile 不变、hit +1）；两次输出逐位一致，且都过数值判定。
+bool caseCacheRepeat(const std::string& directory, const std::string& name, std::string& failure) {
+    e05test::Expectation expected;
+    std::string error;
+    if (!e05test::loadExpectation(directory, name, expected, error)) {
+        failure = error;
+        return false;
+    }
+    if (expected.kernel != "gemv_f32" && expected.kernel != "gemv_bf16") {
+        failure = "unknown kernel in expectation file: " + expected.kernel;
+        return false;
+    }
+    const bool isF32 = expected.kernel == "gemv_f32";
+
+    Fixture fixture;
+    BufferId wId = 0;
+    void* wCpu = nullptr;
+    if (!allocBytes(fixture.pool, expected.weights.size(), wId, wCpu, failure)) return false;
+    e05test::copyWeights(wCpu, expected.weights);
+    BufferId xId = 0;
+    float* x = nullptr;
+    if (!allocFloats(fixture.pool, expected.n, xId, x, failure)) return false;
+    e05test::copyInput(x, expected.x);
+    BufferId firstId = 0;
+    float* first = nullptr;
+    BufferId secondId = 0;
+    float* second = nullptr;
+    if (!allocFloats(fixture.pool, expected.rows, firstId, first, failure)) return false;
+    if (!allocFloats(fixture.pool, expected.rows, secondId, second, failure)) return false;
+    for (std::uint32_t r = 0; r < expected.rows; ++r) {
+        first[r] = -12345.0f;
+        second[r] = -12345.0f;
+    }
+
+    const std::uint64_t compile0 = fixture.cache.compileCount();
+    const std::uint64_t hit0 = fixture.cache.hitCount();
+    std::uint64_t read1 = 0xDEADBEEFDEADBEEFull;
+    std::uint64_t read2 = 0xDEADBEEFDEADBEEFull;
+
+    const Status firstStatus =
+        isF32 ? rt::gemv_f32(fixture.cache, fixture.queues, wId, xId, firstId, expected.n,
+                             expected.rows, &read1, kTask)
+              : rt::gemv_bf16(fixture.cache, fixture.queues, wId, xId, firstId, expected.n,
+                              expected.rows, &read1, kTask);
+    if (firstStatus.code != Status::Code::Ok) {
+        failure = "first call returned non-Ok: " + statusText(firstStatus);
+        return false;
+    }
+    if (fixture.cache.compileCount() != compile0 + 1 || fixture.cache.hitCount() != hit0) {
+        failure = "first call did not compile exactly once (compile " +
+                  std::to_string(fixture.cache.compileCount()) + ", hit " +
+                  std::to_string(fixture.cache.hitCount()) + ")";
+        return false;
+    }
+
+    std::vector<unsigned char> snapshot(static_cast<std::size_t>(expected.rows) * sizeof(float));
+    std::memcpy(snapshot.data(), first, snapshot.size());
+
+    const Status secondStatus =
+        isF32 ? rt::gemv_f32(fixture.cache, fixture.queues, wId, xId, secondId, expected.n,
+                             expected.rows, &read2, kTask)
+              : rt::gemv_bf16(fixture.cache, fixture.queues, wId, xId, secondId, expected.n,
+                              expected.rows, &read2, kTask);
+    if (secondStatus.code != Status::Code::Ok) {
+        failure = "second call returned non-Ok: " + statusText(secondStatus);
+        return false;
+    }
+    if (fixture.cache.compileCount() != compile0 + 1 || fixture.cache.hitCount() != hit0 + 1) {
+        failure = "second call did not hit the cache exactly once (compile " +
+                  std::to_string(fixture.cache.compileCount()) + ", hit " +
+                  std::to_string(fixture.cache.hitCount()) + ")";
+        return false;
+    }
+    if (std::memcmp(snapshot.data(), second, snapshot.size()) != 0) {
+        failure = "repeated run differs bitwise";
+        return false;
+    }
+    const std::uint64_t wantRead = expectedRead(expected.weight_bytes_read, expected.n, expected.rows,
+                                               isF32);
+    if (read1 != wantRead || read2 != wantRead) {
+        failure = "weightBytesRead=" + std::to_string(read1) + "/" + std::to_string(read2) +
+                  ", expected " + std::to_string(wantRead);
+        return false;
+    }
+    if (!e05test::compareBuffers(second, expected.expected, expected.atol, expected.rtol, error)) {
+        failure = error;
+        return false;
+    }
+    if (fixture.pool.stats().inFlightCount != 0) {
+        failure = "pool in-flight count is not zero after a completed batch";
+        return false;
+    }
+
+    fixture.pool.release(secondId, kTask);
+    fixture.pool.release(firstId, kTask);
+    fixture.pool.release(wId, kTask);
+    fixture.pool.release(xId, kTask);
+    return true;
+}
+
+// 非法用例的共同判定（设计 §5.2 / §7.2 族八）：拒收在碰 GPU 之前。
+bool checkRejected(const Fixture& fixture, std::uint64_t compileBefore, std::uint64_t hitBefore,
+                   const Status& status, std::string& failure) {
+    if (status.code != Status::Code::InvalidArgument) {
+        failure = "expected InvalidArgument, got " + statusText(status);
+        return false;
+    }
+    if (status.stage != "queue") {
+        failure = "expected stage=queue, got " + statusText(status);
+        return false;
+    }
+    if (status.object != 0) {
+        failure = "expected object=0, got " + statusText(status);
+        return false;
+    }
+    if (status.task != std::string(kTask)) {
+        failure = "expected task=" + std::string(kTask) + ", got " + status.task;
+        return false;
+    }
+    if (fixture.cache.compileCount() != compileBefore || fixture.cache.hitCount() != hitBefore) {
+        failure = "cache counters changed (compile " +
+                  std::to_string(fixture.cache.compileCount()) + ", hit " +
+                  std::to_string(fixture.cache.hitCount()) + ")";
+        return false;
+    }
+    if (fixture.pool.stats().inFlightCount != 0) {
+        failure = "pool in-flight count is not zero after a rejected call";
+        return false;
+    }
+    return true;
+}
+
+// 族八的八种拒收形态（每格式一组）。
+enum class IllegalKind { N0, NTooBig, Rows0, RowsTooBig, WeightTooBig, AliasWx, AliasWy, AliasXy };
+
+bool runIllegalCase(bool isF32, IllegalKind kind, std::string& failure) {
+    Fixture fixture;
+    // 小占位缓冲：拒收发生在碰 GPU 之前，参数越界不要求缓冲真实够大。
+    BufferId wId = 0;
+    float* w = nullptr;
+    BufferId xId = 0;
+    float* x = nullptr;
+    BufferId yId = 0;
+    float* y = nullptr;
+    if (!allocFloats(fixture.pool, 32, wId, w, failure)) return false;
+    if (!allocFloats(fixture.pool, 32, xId, x, failure)) return false;
+    if (!allocFloats(fixture.pool, 2, yId, y, failure)) return false;
+
+    const std::uint64_t compile0 = fixture.cache.compileCount();
+    const std::uint64_t hit0 = fixture.cache.hitCount();
+    std::uint64_t weightBytesRead = 0xDEADBEEFDEADBEEFull;
+
+    std::uint32_t n = 32;
+    std::uint32_t rows = 2;
+    BufferId callW = wId;
+    BufferId callY = yId;
+    switch (kind) {
+        case IllegalKind::N0:
+            n = 0;
+            break;
+        case IllegalKind::NTooBig:
+            n = 8193;  // kGemvMaxN + 1。
+            break;
+        case IllegalKind::Rows0:
+            rows = 0;
+            break;
+        case IllegalKind::RowsTooBig:
+            rows = 1048577;  // kGemvMaxRows + 1。
+            break;
+        case IllegalKind::WeightTooBig:
+            n = 8192;
+            rows = isF32 ? 65536u : 131072u;  // rows·n·(4|2) = 2^31 > 2^30。
+            break;
+        case IllegalKind::AliasWx:
+            callW = xId;  // W == x。
+            break;
+        case IllegalKind::AliasWy:
+            callW = yId;  // W == y。
+            break;
+        case IllegalKind::AliasXy:
+            callY = xId;  // x == y。
+            break;
+    }
+
+    const Status status =
+        isF32 ? rt::gemv_f32(fixture.cache, fixture.queues, callW, xId, callY, n, rows,
+                             &weightBytesRead, kTask)
+              : rt::gemv_bf16(fixture.cache, fixture.queues, callW, xId, callY, n, rows,
+                              &weightBytesRead, kTask);
+    if (!checkRejected(fixture, compile0, hit0, status, failure)) return false;
+    if (weightBytesRead != 0xDEADBEEFDEADBEEFull) {
+        failure = "rejected call wrote weightBytesRead";
+        return false;
+    }
+
+    fixture.pool.release(yId, kTask);
+    fixture.pool.release(wId, kTask);
+    fixture.pool.release(xId, kTask);
+    return true;
+}
+
+struct Case {
+    std::string name;
+    std::function<bool(std::string&)> run;
+};
+
+std::vector<Case> buildCases(const std::string& directory) {
+    std::vector<Case> cases;
+    // 数值用例：118 条，名字与期望文件同名，按设计 §7.2 的族表循环生成。
+    for (const char* fmt : {"f32", "bf16"}) {
+        const std::string f(fmt);
+        // 族一 读取量：n ∈ {31,32,33,63,64} × rows ∈ {1,2}，加 rows=257 的 n ∈ {31,32}。
+        static const std::uint32_t kReadN[] = {31, 32, 33, 63, 64};
+        for (std::uint32_t n : kReadN) {
+            for (std::uint32_t rows : {1u, 2u}) {
+                const std::string name = f + "_read_n" + std::to_string(n) + "_r" +
+                                         std::to_string(rows);
+                cases.push_back(Case{name, [directory, name](std::string& failure) {
+                                     return runNumericCase(directory, name, failure);
+                                 }});
+            }
+        }
+        for (std::uint32_t n : {31u, 32u}) {
+            const std::string name = f + "_read_n" + std::to_string(n) + "_r257";
+            cases.push_back(Case{name, [directory, name](std::string& failure) {
+                                 return runNumericCase(directory, name, failure);
+                             }});
+        }
+        // 族二（F32 / BF16 无尾块，族 A 跳过）：族 B 矩阵后毒 + 族 C 恰好长度。
+        for (const char* suffix : {"_poison_after", "_exact_len"}) {
+            const std::string name = f + suffix;
+            cases.push_back(Case{name, [directory, name](std::string& failure) {
+                                 return runNumericCase(directory, name, failure);
+                             }});
+        }
+        // 族三 冲激扫描：n=32 rows=2 扫 p=0..31；n=64 rows=2 八个位置；n=33 rows=2 的 p=32。
+        for (std::uint32_t p = 0; p <= 31; ++p) {
+            const std::string name = f + "_impulse_p" + std::to_string(p);
+            cases.push_back(Case{name, [directory, name](std::string& failure) {
+                                 return runNumericCase(directory, name, failure);
+                             }});
+        }
+        static const std::uint32_t kImpulse2P[] = {0, 15, 31, 32, 33, 47, 48, 63};
+        for (std::uint32_t p : kImpulse2P) {
+            const std::string name = f + "_impulse2_p" + std::to_string(p);
+            cases.push_back(Case{name, [directory, name](std::string& failure) {
+                                 return runNumericCase(directory, name, failure);
+                             }});
+        }
+        {
+            const std::string name = f + "_impulse_tail_p32";
+            cases.push_back(Case{name, [directory, name](std::string& failure) {
+                                 return runNumericCase(directory, name, failure);
+                             }});
+        }
+        // 族四 稀疏多点 / 族五 稠密小 n / 族六 稠密真实 n / 族九 缓存与重复。
+        for (const char* suffix : {"_sparse_multi", "_dense_small", "_dense_real",
+                                   "_cache_repeat"}) {
+            const std::string name = f + suffix;
+            cases.push_back(Case{name, [directory, name](std::string& failure) {
+                                 if (name.size() >= 13 &&
+                                     name.compare(name.size() - 13, 13, "_cache_repeat") == 0) {
+                                     return caseCacheRepeat(directory, name, failure);
+                                 }
+                                 return runNumericCase(directory, name, failure);
+                             }});
+        }
+    }
+    // 非法用例：16 条（族八，每格式 8 条 = 5 参数 + 3 别名）。
+    const std::pair<const char*, IllegalKind> kRejects[] = {
+        {"_n0", IllegalKind::N0},
+        {"_ntoo_big", IllegalKind::NTooBig},
+        {"_rows0", IllegalKind::Rows0},
+        {"_rows_too_big", IllegalKind::RowsTooBig},
+        {"_weight_too_big", IllegalKind::WeightTooBig},
+        {"_alias_wx", IllegalKind::AliasWx},
+        {"_alias_wy", IllegalKind::AliasWy},
+        {"_alias_xy", IllegalKind::AliasXy},
+    };
+    for (bool isF32 : {true, false}) {
+        const std::string f = isF32 ? "f32" : "bf16";
+        for (const auto& reject : kRejects) {
+            const std::string name = f + reject.first;
+            const bool fmt = isF32;
+            const IllegalKind kind = reject.second;
+            cases.push_back(Case{name, [fmt, kind](std::string& failure) {
+                                 return runIllegalCase(fmt, kind, failure);
+                             }});
+        }
+    }
+    return cases;
+}
+
+int g_ran = 0;
+int g_failures = 0;
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // 真实后端证明（设计 §7 / verification.md）：打印设备名与 deviceKey。
+    {
+        Device probe;
+        std::printf("device: name=%s key=%s available=%d\n", probe.deviceName().c_str(),
+                    probe.deviceKey().c_str(), probe.available() ? 1 : 0);
+    }
+
+    if (argc < 2) {
+        std::printf("usage: runtime_e05_selftest <expectation-dir> [case-name ...]\n");
+        return a04::kExitInvalidUsage;
+    }
+    const std::string directory = argv[1];
+
+    const std::vector<Case> cases = buildCases(directory);
+
+    std::vector<std::string> wanted;
+    for (int i = 2; i < argc; ++i) wanted.emplace_back(argv[i]);
+    for (const std::string& name : wanted) {
+        bool known = false;
+        for (const Case& entry : cases) {
+            if (name == entry.name) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            std::printf("unknown case name: %s\n", name.c_str());
+            return a04::kExitInvalidUsage;
+        }
+    }
+
+    for (const Case& entry : cases) {
+        if (!wanted.empty()) {
+            bool selected = false;
+            for (const std::string& name : wanted) {
+                if (name == entry.name) {
+                    selected = true;
+                    break;
+                }
+            }
+            if (!selected) continue;
+        }
+
+        std::string failure;
+        const bool passed = entry.run(failure);
+        ++g_ran;
+        if (passed) {
+            std::printf("PASS %s\n", entry.name.c_str());
+        } else {
+            ++g_failures;
+            std::printf("FAIL %s: %s\n", entry.name.c_str(), failure.c_str());
+        }
+    }
+
+    std::printf("cases=%d failures=%d\n", g_ran, g_failures);
+    if (g_ran == 0) return a04::kExitNoTestsRun;
+    if (g_failures != 0) return a04::kExitTestFailure;
+    return a04::kExitOk;
+}

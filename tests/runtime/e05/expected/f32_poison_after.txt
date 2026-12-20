@@ -1,0 +1,61 @@
+kernel gemv_f32
+n 32
+rows 2
+weight_bytes 512
+weight_bytes_read 256
+x_nnz 32
+atol 0x1.ebaaf60000000p-13
+rtol 0x1.0000000000000p-23
+input x
+0 -0x1.79102c0000000p-2
+1 -0x1.9ddb140000000p-2
+2 -0x1.5e35260000000p+0
+3 0x1.90738e0000000p-1
+4 -0x1.0e17060000000p-1
+5 -0x1.f63cca0000000p-1
+6 0x1.c5b3980000000p+0
+7 0x1.1c8cf00000000p-1
+8 0x1.d6fcae0000000p+0
+9 0x1.e224220000000p+0
+10 -0x1.7de4200000000p-1
+11 0x1.b242420000000p-3
+12 0x1.871d100000000p-1
+13 0x1.1cbe880000000p+0
+14 0x1.e44bc40000000p+0
+15 -0x1.2af7040000000p-1
+16 0x1.3d55d00000000p-3
+17 -0x1.09bda80000000p+0
+18 -0x1.448ec40000000p+0
+19 0x1.3b92ca0000000p-2
+20 -0x1.27cac20000000p-1
+21 -0x1.79c8320000000p-2
+22 -0x1.fbf9b20000000p+0
+23 -0x1.37b6020000000p-7
+24 -0x1.5faa3c0000000p+0
+25 -0x1.cfd0620000000p-1
+26 -0x1.68246a0000000p+0
+27 0x1.d09a1e0000000p+0
+28 -0x1.45c9be0000000p+0
+29 -0x1.db42580000000p-1
+30 -0x1.2a78540000000p-3
+31 -0x1.f75dba0000000p+0
+weights
+c9feb33eadc1713f43b682bfe2bca6bf342b76be3cf8abbf670bb13fd108a93f
+23db26be72806d3f6fea273f3909013f144c983fa9b3a4bfa5d01fbf8e9c843f
+851619bf9925213f3f5180bfce3887bfe3b3383f71ee87bfd0c1b1bf20cf00be
+115093bde29a7f3fe9408cbf6516853fc5f49ebf8f02a83fe349bb3f65038a3f
+15db50bff33c46bffa80acbfcd1177bf3162c53ed6fe563ddc4aa1bf93199c3f
+72a1b63f2cb2bfbf3723a2bfa3ac373f9a3a363f134e63bf7075bf3ff53993bf
+4fac6e3e52ba87bf1cd7763e9c126d3e9ce79bbf13d7f93dc3e26bbf859788be
+e8fd5fbfcd1970bec05baf3f256af2be8575a7be0c4d173f4fa3a13e995f8fbf
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+expected
+0x1.b58774b06e9b0p+2
+0x1.f941ce6a861a1p+2
