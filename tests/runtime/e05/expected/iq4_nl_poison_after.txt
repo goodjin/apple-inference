@@ -1,0 +1,55 @@
+kernel gemv_iq4_nl
+n 32
+rows 2
+weight_bytes 292
+weight_bytes_read 36
+x_nnz 32
+atol 0x1.005c040000000p-13
+rtol 0x1.0000000000000p-23
+input x
+0 -0x1.ffd82c0000000p+0
+1 -0x1.b5629e0000000p-6
+2 0x1.c775020000000p-1
+3 0x1.4f622c0000000p+0
+4 -0x1.2da21e0000000p+0
+5 0x1.0404d20000000p-5
+6 0x1.1314ac0000000p-1
+7 -0x1.0840f60000000p-2
+8 -0x1.25806e0000000p+0
+9 -0x1.00390e0000000p-2
+10 0x1.d90e0a0000000p-2
+11 0x1.f0ed000000000p-1
+12 -0x1.125caa0000000p-2
+13 0x1.a264ce0000000p-4
+14 0x1.25c4c20000000p+0
+15 -0x1.5c18d20000000p-4
+16 -0x1.e737b20000000p+0
+17 -0x1.36ad4e0000000p-1
+18 0x1.ce9da00000000p-2
+19 0x1.8400100000000p-2
+20 -0x1.8cb55c0000000p+0
+21 0x1.34e7e40000000p+0
+22 -0x1.d605e20000000p+0
+23 -0x1.5932720000000p-1
+24 0x1.7c25340000000p+0
+25 -0x1.c031040000000p+0
+26 -0x1.4b6bce0000000p-1
+27 0x1.977f860000000p+0
+28 0x1.b89adc0000000p+0
+29 -0x1.b8c9e00000000p-3
+30 -0x1.feda1e0000000p-1
+31 -0x1.9be6c60000000p-2
+weights
+8821773fe82ff1afcc8b80ca9ee93b194845a99f30f860681de521e7fc9c9e8b
+53921432ffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffff
+expected
+0x1.dc43d8119eb00p+1
+-0x1.12677ee7d4a58p+2
