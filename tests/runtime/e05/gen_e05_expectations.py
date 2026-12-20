@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """E05 gemv 期望文件生成器：F32 + BF16（实现卡 E05.01）。
 
-依据设计 docs/engine/design/E-gemv.md（v2）：
+依据设计 docs/engine/design/E-gemv.md（v2.1）：
 
 - §4.1 / §7.3：参照只来自仓库已合入的 gguf.scalar.matmul（f64 顺序点积）
   与 gguf.types.bf16.dequantize_row_bf16（BF16 权重读回值 = GPU 读到的
@@ -33,8 +33,7 @@
   p ∈ {0,15,31,32,33,47,48,63}）、{fmt}_impulse_tail_p32（n=33，p=32），
   x 稀疏 x_nnz=1、x[p]=1.0 → 41 条/格式；
 - 族四 {fmt}_sparse_multi：n=96、rows=2、x_nnz=8 → 1 条/格式；
-- 族五 {fmt}_dense_small：n=100、rows=3（§7.2 正文口径 rows 1–4 与
-  §7.4 的 rows ≤ 2 矛盾，按正文取 3）→ 1 条/格式；
+- 族五 {fmt}_dense_small：n=100、rows=3（§7.2 允许 rows 1–4）→ 1 条/格式；
 - 族六 {fmt}_dense_real：n=8192、rows=1，x 稠密 → 1 条/格式；
 - 族九 {fmt}_cache_repeat：n=32、rows=2，供自测做缓存命中与重复提交
   → 1 条/格式。

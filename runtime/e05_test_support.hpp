@@ -1,6 +1,6 @@
 // runtime/e05_test_support.hpp —— E05 gemv 自测专用（只给测试用的头）。
 //
-// 权威设计：docs/engine/design/E-gemv.md（v2）§7.2（加载/装填/比对骨架）、
+// 权威设计：docs/engine/design/E-gemv.md（v2.1）§7.2（加载/装填/比对骨架）、
 // §7.3（期望文件格式：头字段 rows / weight_bytes / weight_bytes_read / x_nnz、
 // input x 稀疏段、weights 十六进制字节段、expected 段）、§4.3（比对口径）。
 //
@@ -115,7 +115,6 @@ inline bool loadExpectation(const std::string& dir, const std::string& name,
     int lineNumber = 0;
     std::size_t inputCount = 0;   // 稀疏模式下是已见 (index, value) 行数
     bool sawWeightsSection = false;
-    bool sawXHeader = false;   // 头部出现过 x_nnz 字段（含显式 x_nnz=0）。
     while (std::getline(stream, line)) {
         ++lineNumber;
         const std::string text = trim(line);
@@ -190,7 +189,6 @@ inline bool loadExpectation(const std::string& dir, const std::string& name,
                     return false;
                 }
                 out.x_nnz = static_cast<std::uint32_t>(parsed);
-                sawXHeader = true;
             } else if (key == "atol") {
                 out.atol = parseFloatToken(value, path, lineNumber, error);
                 if (!error.empty()) {
@@ -277,10 +275,6 @@ inline bool loadExpectation(const std::string& dir, const std::string& name,
     }
     if (out.n == 0 || out.rows == 0) {
         error = path + ": missing n or rows";
-        return false;
-    }
-    if (!sawXHeader && out.x_nnz != 0) {
-        error = path + ": x_nnz set without header";
         return false;
     }
     if (out.x_nnz > 0) {

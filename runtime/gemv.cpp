@@ -1,6 +1,6 @@
 // runtime/gemv.cpp —— E05 gemv 产品入口的实现（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-gemv.md（v2）。本文件实现 gemv_f32 与
+// 权威设计：docs/engine/design/E-gemv.md（v2.1）。本文件实现 gemv_f32 与
 // gemv_bf16 两个入口；Q8_0 / IQ4_NL / Q4_K 由后续实现卡追加。
 //
 // 入口内部顺序（设计 §6.1 / §6.4，固定）：提交前校验（设计 §5.2，全部
