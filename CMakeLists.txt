@@ -1163,3 +1163,38 @@ target_compile_options(runtime_e03_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 
 add_test(NAME runtime_e03_selftest COMMAND runtime_e03_selftest)
+
+# --- E04 product kernels (card E04, instance E04.01) ----------------------
+# Design of record: docs/engine/design/E-kernels.md (v3.1).
+#
+# runtime_kernels : the product-side kernel module (pure C++20). It holds the
+#                   MSL sources as C++ raw strings and the public entry
+#                   points rt::rmsnorm / rt::l2norm (each does the
+#                   pre-submit validation, PipelineCache::get, QueueSet::
+#                   submit and wait). Buffers stay owned by the caller.
+# runtime_e04_selftest : the kernel acceptance suite (34 cases: 20 numeric
+#                   cases compared against the frozen expectation files, 10
+#                   pre-submit rejection cases, 4 cache-hit / repeat cases).
+#                   It uses only the public API and does NOT link
+#                   runtime_test_support. Exit codes are 0/2/4/5 via
+#                   src/exit_codes.h unchanged. The expectation directory is
+#                   passed as argv[1].
+add_library(runtime_kernels OBJECT runtime/kernels.cpp)
+target_include_directories(runtime_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_kernels PUBLIC "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_kernels PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(runtime_e04_selftest
+  runtime/runtime_e04_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>)
+target_include_directories(runtime_e04_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_e04_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_e04_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_e04_selftest
+  COMMAND runtime_e04_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e04/expected)
