@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """E04 期望文件生成脚本（卡 E04.02：rmsnorm + l2norm + silu + swiglu + residual + rope）。
 
-权威设计：docs/engine/design/E-kernels.md（v3.2）§2.3（参数块）、§4.1（参照的
+权威设计：docs/engine/design/E-kernels.md（v3.4）§2.3（参数块）、§4.1（参照的
 独立性）、§4.2（误差分析：各内核的冻结容差）、§4.3（极值与 NaN 口径）、
 §4.4（期望文件格式）、§7.3（用例清单）。
 
@@ -216,11 +216,20 @@ def build_silu(name: str, n: int, seed: int, *, x_low: float = -1.0, x_high: flo
 
 
 def build_swiglu(name: str, n: int, seed: int, *, low: float = -1.0, high: float = 1.0,
+                 up_low: float | None = None, up_high: float | None = None,
                  zero_positions: int = 0, with_nan: bool = False) -> None:
-    """一条 swiglu 用例：输入 gate / up 与 float64 参照期望值。"""
+    """一条 swiglu 用例：输入 gate / up 与 float64 参照期望值。
+
+    up_low / up_high 只影响 up 的取值范围，默认等于 gate 的范围（low / high）。
+    两者分开是为了「小幅 gate + 正常量级 up」这类构造：silu(gate) 在
+    |gate|~1e-6 时约等于 gate/2，若 up 也取 1e-6 则 |y|~5e-13，会被
+    POINT_ATOL（1e-12）淹没、数值判定形同不校验。默认值与不传时完全一致，
+    RNG 调用顺序与实参都不变，所以已有期望文件逐字节不变。
+    """
     rng = random.Random(seed)
     gate = random_values(rng, n, low, high)
-    up = random_values(rng, n, low, high)
+    up = random_values(rng, n, low if up_low is None else up_low,
+                       high if up_high is None else up_high)
     for i in range(min(zero_positions, n)):
         gate[i] = 0.0
     if with_nan:
@@ -380,6 +389,9 @@ def build_all() -> list[str]:
     names.append("swiglu_1")
     build_swiglu("swiglu_bigmag", 100, 4006, low=-1e6, high=1e6)
     names.append("swiglu_bigmag")
+    build_swiglu("swiglu_smallmag", 100, 4009, low=-1e-6, high=1e-6,
+                 up_low=-1.0, up_high=1.0)
+    names.append("swiglu_smallmag")
     build_swiglu("swiglu_zeros", 100, 4007, zero_positions=13)
     names.append("swiglu_zeros")
     build_swiglu("swiglu_nan", 100, 4008, with_nan=True)
@@ -398,6 +410,8 @@ def build_all() -> list[str]:
     names.append("residual_1")
     build_residual("residual_bigmag", 100, 5006, low=-1e6, high=1e6)
     names.append("residual_bigmag")
+    build_residual("residual_smallmag", 100, 5009, low=-1e-6, high=1e-6)
+    names.append("residual_smallmag")
     build_residual("residual_zeros", 100, 5007, zero_positions=13)
     names.append("residual_zeros")
     build_residual("residual_nan", 100, 5008, with_nan=True)

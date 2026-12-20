@@ -1,23 +1,19 @@
-// E04 自测主体（实现卡 E04.01：产品入口骨架 + rmsnorm + l2norm，共 34 条用例）。
+// E04 自测主体（实现卡 E04.01 是产品入口骨架 + rmsnorm + l2norm；实现卡 E04.02
+// 追加 silu、swiglu、residual、rope；共 102 条用例，一个可执行文件、一个 ctest 登记）。
 //
-// 权威设计：docs/engine/design/E-kernels.md（v3.1）。本文件只测 E04.01 的两个
-// 内核：rt::rmsnorm 与 rt::l2norm（设计 §1.1 / §1.2 的数学定义与 eps 位置、
-// §3 调度几何、§4 参照与容差、§5 提交期拒收、§6.5 入口签名与收尾、§7 测试
-// 结构）。E04.02（silu / swiglu / residual / rope）在同一文件里追加用例，
-// 仍是一个可执行文件、一个 ctest 登记。
+// 权威设计：docs/engine/design/E-kernels.md（v3.4）。本文件测六个内核：
+// rt::rmsnorm、rt::l2norm、rt::silu、rt::swiglu、rt::residual 与 rt::rope
+// （设计 §1.1–§1.6 的数学定义与 eps 位置、§3 调度几何、§4 参照与容差、
+// §5 提交期拒收、§6.5 入口签名与收尾、§7 测试结构）。
 //
-// 用例清单（34 条）：
-//   数值（20，走产品入口 + 期望文件对照）
-//     rmsnorm_2048 / rmsnorm_896 / rmsnorm_100 / rmsnorm_2049 / rmsnorm_1
-//     rmsnorm_bigmag / rmsnorm_smallmag / rmsnorm_zeros / rmsnorm_w_one
-//     rmsnorm_w_big / rmsnorm_nan
-//     l2norm_2048 / l2norm_896 / l2norm_100 / l2norm_2049 / l2norm_1
-//     l2norm_bigmag / l2norm_smallmag / l2norm_zeros / l2norm_nan
-//   非法（10，提交前拒收）
-//     rmsnorm_n0 / rmsnorm_n2050 / rmsnorm_alias / rmsnorm_eps0 / rmsnorm_epsnan
-//     l2norm_n0 / l2norm_n2050 / l2norm_alias / l2norm_eps0 / l2norm_epsnan
-//   缓存与重复（4）
-//     rmsnorm_cache_hit / l2norm_cache_hit / rmsnorm_repeat / l2norm_repeat
+// 用例清单（102 条；逐条名字见下面的注册表 buildCases）：
+//   数值（60，走产品入口 + 期望文件对照）
+//     rmsnorm 11 / l2norm 9 / silu 9 / swiglu 9 / residual 9 / rope 13
+//     （rope 含 rope_pos_0 逐位相等、rope_pos_<p> 数值、rope_partial_rot、
+//       rope_axis_sections、rope_nan、rope_nan_unrotated）
+//   非法（30，提交前拒收）
+//     rmsnorm 5 / l2norm 5 / silu 3 / swiglu 3 / residual 3 / rope 11
+//   缓存与重复（12）：六个内核各「缓存命中不重编」与「重复提交结果一致」两条
 //
 // 判定口径（设计 §4.3 / §5.2）：
 //   - 数值：|double(actual) − expected| ≤ atol + rtol·|expected|；两边都是
@@ -718,11 +714,18 @@ bool caseRopeAlias(std::string& failure) {
         failure);
 }
 
+// rope 的「n_heads * head_dim 过大」用例：n_heads=41、head_dim=50 → 乘积恰为 2050，
+// 只撞「乘积 > 2049」这一条校验（head_dim ≤ 256、n_dims_rot=2 偶数且 ≤ head_dim、
+// sections 和=1=n_dims_rot/2、freq_base、pos 全部合法）。
 bool caseRopeTotalTooBig(std::string& failure) {
     return rejectWith(
         [](Fixture& f, BufferId x, BufferId y, BufferId) {
             rt::RopeParams params = baseRopeParams();
-            params.n_heads = 33;
+            params.n_heads = 41;
+            params.head_dim = 50;
+            params.n_dims_rot = 2;
+            params.sections = {1, 0, 0, 0};
+            params.pos = {1, 2, 3, 4};
             return rt::rope(f.cache, f.queues, x, y, params, kTask);
         },
         failure);
@@ -884,9 +887,12 @@ std::vector<Case> buildCases(const std::string& directory) {
         "silu_2048", "silu_896",     "silu_100",        "silu_2049",    "silu_1",
         "silu_bigmag", "silu_smallmag", "silu_zeros",   "silu_nan",
         "swiglu_2048", "swiglu_896", "swiglu_100",      "swiglu_2049",  "swiglu_1",
-        "swiglu_bigmag", "swiglu_zeros", "swiglu_nan",
+        "swiglu_bigmag", "swiglu_smallmag", "swiglu_zeros", "swiglu_nan",
         "residual_2048", "residual_896", "residual_100", "residual_2049",
-        "residual_1", "residual_bigmag", "residual_zeros", "residual_nan",
+        "residual_1", "residual_bigmag", "residual_smallmag", "residual_zeros",
+        "residual_nan",
+        // rope_pos_0 走逐位相等（atol=rtol=0）：它依赖 cos(0)=1、sin(0)=0 精确，
+        // 换 GPU 或改角度路径后要重验。
         "rope_pos_0", "rope_pos_1",   "rope_pos_2",      "rope_pos_7",   "rope_pos_64",
         "rope_pos_1000", "rope_pos_40959", "rope_partial_rot", "rope_axis_sections",
         "rope_nheads_32", "rope_nheads_3", "rope_nan", "rope_nan_unrotated",
@@ -922,13 +928,13 @@ std::vector<Case> buildCases(const std::string& directory) {
     cases.push_back(Case{"rope_headdim257", caseRopeHeadDim257});
     cases.push_back(Case{"rope_ndimsrot_odd", caseRopeNDimsRotOdd});
     cases.push_back(Case{"rope_ndimsrot0", caseRopeNDimsRot0});
-    cases.push_back(Case{"rope_ndimsrot_gt_headdim", caseRopeNDimsRotTooBig});
-    cases.push_back(Case{"rope_sections_mismatch", caseRopeSectionsMismatch});
+    cases.push_back(Case{"rope_ndimsrot_gt", caseRopeNDimsRotTooBig});
+    cases.push_back(Case{"rope_sections_sum", caseRopeSectionsMismatch});
     cases.push_back(Case{"rope_freqbase0", caseRopeFreqBase0});
-    cases.push_back(Case{"rope_freqbase_nan", caseRopeFreqBaseNan});
-    cases.push_back(Case{"rope_pos_too_big", caseRopePosTooBig});
+    cases.push_back(Case{"rope_freqbasenan", caseRopeFreqBaseNan});
+    cases.push_back(Case{"rope_pos_overflow", caseRopePosTooBig});
     cases.push_back(Case{"rope_alias", caseRopeAlias});
-    cases.push_back(Case{"rope_total_too_big", caseRopeTotalTooBig});
+    cases.push_back(Case{"rope_nheads_dim", caseRopeTotalTooBig});
     // 缓存与重复。
     cases.push_back(Case{"rmsnorm_cache_hit", [directory](std::string& failure) {
                          return caseCacheHit(directory, true, failure);

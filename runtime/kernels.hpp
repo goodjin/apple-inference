@@ -1,6 +1,6 @@
 // runtime/kernels.hpp —— E04 逐点内核的产品入口（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-kernels.md（v3.2）。本头声明六个内核：rmsnorm、
+// 权威设计：docs/engine/design/E-kernels.md（v3.4）。本头声明六个内核：rmsnorm、
 // l2norm、silu、swiglu、residual、rope。
 //
 // 缓冲由调用方持有：调用方向 BufferPool 借（allocate），入口返回后才 release；
@@ -53,6 +53,8 @@ Status residual(PipelineCache& cache, QueueSet& queues, BufferId a, BufferId b, 
 // rope 的调用方参数（按模型 KV 填；设计 §6.5 的 RopeParams）。
 //   - sections 四项之和必须等于 n_dims_rot / 2；pos 每项 ≤ 2^24；
 //   - freq_base 必须有限且 > 0；频率与 IMROPE 轴映射都由入口算（设计 §1.4）。
+//   - pos 是无符号数：调用方传负数会回绕成很大的值，被「pos ≤ 2^24」校验拒收
+//     （错误信息说的是上界，不是「负数」）。
 struct RopeParams {
     std::uint32_t n_heads = 0;
     std::uint32_t head_dim = 0;

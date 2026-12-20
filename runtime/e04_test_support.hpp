@@ -1,6 +1,6 @@
 // runtime/e04_test_support.hpp —— E04 自测的共享骨架（只给测试用）。
 //
-// 权威设计：docs/engine/design/E-kernels.md（v3.2）§4.1 / §4.3 / §4.4（期望文件
+// 权威设计：docs/engine/design/E-kernels.md（v3.4）§4.1 / §4.3 / §4.4（期望文件
 // 格式、参照独立性、NaN 口径）、§7.2（测试骨架）。
 //
 // 本头只做三件事：

@@ -1,6 +1,6 @@
 // runtime/kernels.cpp —— E04 逐点内核产品入口的实现（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-kernels.md（v3.2）。本文件实现六个内核：
+// 权威设计：docs/engine/design/E-kernels.md（v3.4）。本文件实现六个内核：
 // rmsnorm、l2norm（E04.01）、silu、swiglu、residual、rope（E04.02）。
 //
 // 入口内部顺序（设计 §6.5，固定）：
