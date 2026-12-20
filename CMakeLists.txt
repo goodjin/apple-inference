@@ -1165,16 +1165,18 @@ target_compile_options(runtime_e03_selftest PRIVATE
 add_test(NAME runtime_e03_selftest COMMAND runtime_e03_selftest)
 
 # --- E04 product kernels (card E04, instance E04.01) ----------------------
-# Design of record: docs/engine/design/E-kernels.md (v3.1).
+# Design of record: docs/engine/design/E-kernels.md (v3.4).
 #
 # runtime_kernels : the product-side kernel module (pure C++20). It holds the
 #                   MSL sources as C++ raw strings and the public entry
-#                   points rt::rmsnorm / rt::l2norm (each does the
-#                   pre-submit validation, PipelineCache::get, QueueSet::
-#                   submit and wait). Buffers stay owned by the caller.
-# runtime_e04_selftest : the kernel acceptance suite (34 cases: 20 numeric
-#                   cases compared against the frozen expectation files, 10
-#                   pre-submit rejection cases, 4 cache-hit / repeat cases).
+#                   points rt::rmsnorm / rt::l2norm / rt::silu / rt::swiglu /
+#                   rt::residual / rt::rope (each does the pre-submit
+#                   validation, PipelineCache::get, QueueSet::submit and
+#                   wait). Buffers stay owned by the caller.
+# runtime_e04_selftest : the kernel acceptance suite (102 cases: numeric
+#                   cases compared against the frozen expectation files,
+#                   pre-submit rejection cases, and cache-hit / repeat
+#                   cases; the file header lists them per kernel).
 #                   It uses only the public API and does NOT link
 #                   runtime_test_support. Exit codes are 0/2/4/5 via
 #                   src/exit_codes.h unchanged. The expectation directory is
