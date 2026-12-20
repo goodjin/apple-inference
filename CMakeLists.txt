@@ -1057,3 +1057,48 @@ else()
     WILL_FAIL TRUE
     LABELS "d07;python;skipped")
 endif()
+
+# --- E01 runtime core (card E01, instance E01.runtime.01) ----------------
+# Design of record: docs/engine/design/E-runtime-core.md (v4).
+#
+# runtime_core          : rt::Device + rt::BufferPool + rt::Submitter in one
+#                         Objective-C++ translation unit (runtime/runtime.mm).
+# runtime_test_support  : test-only kernels (runtime-compiled MSL), the
+#                         completion waiter, and the private-entry test back
+#                         door. It lives in its own target so the test
+#                         support never enters runtime_core and never counts
+#                         against the production compile path (design 5.4/B3).
+# runtime_core_selftest : the E01 acceptance suite (11 cases, design 10.1);
+#                         exits 0 (all passed), 4 (a case failed) or 5 (no
+#                         case ran), using src/exit_codes.h unchanged.
+#
+# The two .mm sources are compiled with ARC because they use __bridge_retained
+# / __bridge_transfer to hand Metal objects to the shared_ptr deleters.
+add_library(runtime_core OBJECT runtime/runtime.mm)
+target_include_directories(runtime_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_core PUBLIC "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_core PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>
+  $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+
+add_library(runtime_test_support OBJECT runtime/test_support.mm)
+target_include_directories(runtime_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_test_support PUBLIC "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_test_support PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>
+  $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+
+add_executable(runtime_core_selftest
+  runtime/runtime_core_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(runtime_core_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_core_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_core_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+# E01 registers one test only (no runtime_e02_selftest / runtime_e03_selftest:
+# those belong to the E02 / E03 cards).
+add_test(NAME runtime_core_selftest COMMAND runtime_core_selftest)
