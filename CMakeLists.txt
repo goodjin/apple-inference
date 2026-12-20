@@ -1133,3 +1133,33 @@ target_compile_options(runtime_e02_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 
 add_test(NAME runtime_e02_selftest COMMAND runtime_e02_selftest)
+
+# --- E03 pipeline cache (card E03, instance E03.pipeline.01) ---------------
+# Design of record: docs/engine/design/E-runtime-core.md (v5.3).
+#
+# runtime_e03_selftest : the pipeline-cache acceptance suite (design 10.3
+#                         cases 1-9 plus the supervisor-added
+#                         get_on_unavailable_device: hit/no-recompile,
+#                         source & option & macro rebuilds with the sorted
+#                         macro order and the duplicate-key rejection,
+#                         geometry via grid only, makeKey purity, failures
+#                         not cached + invalidate idempotence with in-flight
+#                         batches, cache-vs-direct equivalence, unavailable-
+#                         device explicit failure). Exit codes are 0/2/4/5
+#                         via src/exit_codes.h unchanged; it reuses the E01
+#                         object libraries (compileKernel / PipelineCache /
+#                         makeKey live in runtime/runtime.mm) and registers
+#                         one ctest entry running the whole suite without
+#                         arguments.
+add_executable(runtime_e03_selftest
+  runtime/runtime_e03_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(runtime_e03_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_e03_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_e03_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_e03_selftest COMMAND runtime_e03_selftest)

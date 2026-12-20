@@ -28,6 +28,7 @@
 
 #include "test_support.hpp"
 #include "queue.hpp"
+#include "pipeline.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -106,45 +107,19 @@ kernel void rt_copy_word_kernel(device const uint* src [[buffer(0)]],
 )MSL";
 
 // 运行时编译一个 MSL 源并直编为 rt::Kernel（不经 PipelineCache）。
-// 三个原生对象各持 +1，交给 detail::makeKernelHandle 统一接管。
-Status compileMsl(Device& device, const char* source, const char* functionName, Kernel& out,
-                  std::string_view task) {
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)test_support_access::deviceNative(device);
-    if (dev == nil) {
-        return makeStatus(Status::Code::DeviceLost, kStagePipeline, task, 0,
-                          "no Metal device for test kernel compilation");
+// E03 起改走与 PipelineCache 相同的共享编译例程 detail::compileKernel
+//（默认 CompileOptions：fastMathEnabled=NO、空宏、其余取 SDK 默认；
+//  测试内核只做整数运算，结论与 options:nil 时代一致），
+// 再经 test_support_access::makeKernel 装成 rt::Kernel。
+Status compileMsl(Device& device, std::string_view source, std::string_view functionName,
+                  Kernel& out, std::string_view task) {
+    std::shared_ptr<void> handle;
+    Status status = detail::compileKernel(device, std::string(source), std::string(functionName),
+                                          CompileOptions{}, handle, task, nullptr);
+    if (status.code != Status::Code::Ok) {
+        out = Kernel{};
+        return status;
     }
-
-    NSError* error = nil;
-    id<MTLLibrary> library = [dev newLibraryWithSource:[NSString stringWithUTF8String:source]
-                                                options:nil
-                                                  error:&error];
-    if (library == nil) {
-        NSString* why = error != nil ? error.localizedDescription : @"unknown error";
-        return makeStatus(Status::Code::Internal, kStagePipeline, task, 0,
-                          "test kernel library compilation failed: " +
-                              std::string(why.UTF8String != nullptr ? why.UTF8String : "?"));
-    }
-
-    id<MTLFunction> function = [library newFunctionWithName:[NSString stringWithUTF8String:functionName]];
-    if (function == nil) {
-        return makeStatus(Status::Code::Internal, kStagePipeline, task, 0,
-                          "test kernel function not found in compiled library");
-    }
-
-    id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:function
-                                                                                error:&error];
-    if (pipeline == nil) {
-        NSString* why = error != nil ? error.localizedDescription : @"unknown error";
-        return makeStatus(Status::Code::Internal, kStagePipeline, task, 0,
-                          "test kernel pipeline creation failed: " +
-                              std::string(why.UTF8String != nullptr ? why.UTF8String : "?"));
-    }
-
-    // 各 +1 交给 makeKernelHandle 的删除器释放。
-    std::shared_ptr<void> handle = detail::makeKernelHandle((__bridge_retained void*)pipeline,
-                                                            (__bridge_retained void*)library,
-                                                            (__bridge_retained void*)function);
     out = test_support_access::makeKernel(handle);
     if (!out) {
         return makeStatus(Status::Code::Internal, kStagePipeline, task, 0,

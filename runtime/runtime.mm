@@ -21,6 +21,7 @@
 
 #include "runtime.hpp"
 #include "queue.hpp"
+#include "pipeline.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -30,6 +31,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <CommonCrypto/CommonDigest.h>
 
 // 页大小查询（设计 §1.0 / §2.2 的唯一注入缝的默认实现）。
 long sysconf_page_size() { return ::sysconf(_SC_PAGESIZE); }
@@ -39,6 +41,7 @@ namespace {
 
 constexpr const char* kStageBuffer = "buffer";
 constexpr const char* kStageQueue = "queue";
+constexpr const char* kStagePipeline = "pipeline";
 
 Status makeStatus(Status::Code code, const char* stage, std::string_view task, std::uint64_t object,
                   std::string message) {
@@ -87,10 +90,174 @@ bool Status::retryable() const {
 }
 
 // ---------------------------------------------------------------------------
+// PipelineCache：编译选项校验与缓存键（E03）
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 编译选项预检（不碰设备）：四个 uint32 选项的非 0 值必须落在 SDK 枚举
+// 白名单内，且 macOS 15+ 的选项（mathMode / mathFloatingPointFunctions）在
+// 低版本系统上直接拒收（InvalidArgument），不静默忽略——静默降级会让同一
+// 份选项在不同系统上产生不同的编译产物，破坏缓存键语义。
+Status validateCompileOptions(const CompileOptions& options, std::string_view task) {
+    // MTLLanguageVersion（SDK MTLCompiler.h）全量枚举；1_0 标
+    // API_UNAVAILABLE(macos)，白名单排除。
+    static constexpr std::uint32_t kAllowedLanguageVersions[] = {
+        65537u,   // 1_1
+        65538u,   // 1_2
+        131072u,  // 2_0
+        131073u,  // 2_1
+        131074u,  // 2_2
+        131075u,  // 2_3
+        131076u,  // 2_4
+        196608u,  // 3_0
+        196609u,  // 3_1
+        196610u,  // 3_2
+        262144u,  // 4_0
+    };
+    if (options.languageVersion != 0) {
+        bool known = false;
+        for (std::uint32_t v : kAllowedLanguageVersions) {
+            if (options.languageVersion == v) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            return makeStatus(
+                Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                "compile options: languageVersion " +
+                    std::to_string(options.languageVersion) +
+                    " is not a valid MTLLanguageVersion");
+        }
+    }
+    // MTLMathMode：Safe=0（与「不设置」同义）、Relaxed=1、Fast=2（macOS 15+）。
+    if (options.mathMode != 0) {
+        if (options.mathMode != 1u && options.mathMode != 2u) {
+            return makeStatus(Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                              "compile options: mathMode must be 0, 1 (Relaxed) or 2 (Fast)");
+        }
+        if (@available(macOS 15.0, *)) {
+            // 当前系统满足版本要求。
+        } else {
+            return makeStatus(Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                              "compile options: mathMode requires macOS 15.0 or newer");
+        }
+    }
+    // MTLMathFloatingPointFunctions：Fast=0（默认）、Precise=1（macOS 15+）。
+    if (options.mathFloatingPointFunctions != 0) {
+        if (options.mathFloatingPointFunctions != 1u) {
+            return makeStatus(
+                Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                "compile options: mathFloatingPointFunctions must be 0 or 1 (Precise)");
+        }
+        if (@available(macOS 15.0, *)) {
+            // 当前系统满足版本要求。
+        } else {
+            return makeStatus(
+                Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                "compile options: mathFloatingPointFunctions requires macOS 15.0 or newer");
+        }
+    }
+    // MTLLibraryOptimizationLevel：Default=0（默认）、Size=1（macOS 13+）。
+    if (options.optimizationLevel != 0) {
+        if (options.optimizationLevel != 1u) {
+            return makeStatus(
+                Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                "compile options: optimizationLevel must be 0 or 1 (Size)");
+        }
+        if (@available(macOS 13.0, *)) {
+            // 当前系统满足版本要求。
+        } else {
+            return makeStatus(
+                Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                "compile options: optimizationLevel requires macOS 13.0 or newer");
+        }
+    }
+    return ok();
+}
+
+// 重复的预处理宏 key 无法在 MSLCompileOptions 里如实表达（NSDictionary 同
+// key 装箱两次只留最后一次，调用方无从得知）。get 层用它拒收并在错误里点
+// 名重复的 key；O(n²) 但宏表规模小。
+bool findDuplicateMacroKey(const CompileOptions& options, std::string& duplicate) {
+    const auto& macros = options.preprocessorMacros;
+    for (std::size_t i = 0; i < macros.size(); ++i) {
+        for (std::size_t j = i + 1; j < macros.size(); ++j) {
+            if (macros[i].first == macros[j].first) {
+                duplicate = macros[i].first;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
 // detail：原生句柄的共享所有权
 // ---------------------------------------------------------------------------
 
 namespace detail {
+
+// ---------------------------------------------------------------------------
+// detail：缓存键（PipelineCache 用，E03）
+// ---------------------------------------------------------------------------
+
+std::string makeKey(const std::string& deviceKey, const std::string& kernelName,
+                    const std::string& kernelSource, const CompileOptions& options) {
+    // 键成分序列化（设计 §2.6）：deviceKey / kernelName / kernelSource 与宏
+    // 的 key、value 各写成 8 字节小端长度 + 内容；四个 uint32 选项各 4 字节
+    // 小端；fastMathEnabled 1 字节；宏表按 (key, value) 字典序排序后先写
+    // 8 字节小端对数再逐对（同一集合的任意排列顺序得到同一个键）。形状
+    // （Dispatch 几何）永不进键。SHA-256（系统 CommonCrypto）摘要渲染成
+    // 64 个小写 hex 字符。deviceKey 应来自 Device::deviceKey()（含 registryID /
+    // 名称 / OS / SDK 版本串）；直接调用本函数时由调用方保证键里含系统标识。
+    std::string buf;
+    auto appendLenString = [&buf](const std::string& s) {
+        std::uint64_t n = s.size();
+        for (int i = 0; i < 8; ++i) {
+            buf.push_back(static_cast<char>((n >> (8 * i)) & 0xFFu));
+        }
+        buf.append(s);
+    };
+    auto appendU32 = [&buf](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            buf.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+        }
+    };
+    appendLenString(deviceKey);
+    appendLenString(kernelName);
+    appendLenString(kernelSource);
+    appendU32(options.languageVersion);
+    appendU32(options.mathMode);
+    appendU32(options.mathFloatingPointFunctions);
+    appendU32(options.optimizationLevel);
+    buf.push_back(options.fastMathEnabled ? '\x01' : '\x00');
+
+    std::vector<std::pair<std::string, std::string>> macros = options.preprocessorMacros;
+    std::sort(macros.begin(), macros.end());
+    std::uint64_t macroCount = macros.size();
+    for (int i = 0; i < 8; ++i) {
+        buf.push_back(static_cast<char>((macroCount >> (8 * i)) & 0xFFu));
+    }
+    for (const auto& macro : macros) {
+        appendLenString(macro.first);
+        appendLenString(macro.second);
+    }
+
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(buf.data(), static_cast<CC_LONG>(buf.size()), digest);
+    static const char kHexDigits[] = "0123456789abcdef";
+    std::string key;
+    key.reserve(2 * CC_SHA256_DIGEST_LENGTH);
+    for (unsigned char byte : digest) {
+        key.push_back(kHexDigits[byte >> 4]);
+        key.push_back(kHexDigits[byte & 0x0Fu]);
+    }
+    return key;
+}
 
 std::shared_ptr<void> makeKernelHandle(void* pipelineState, void* library, void* function) {
     auto* native = new KernelNative();
@@ -114,6 +281,120 @@ std::shared_ptr<void> makeKernelHandle(void* pipelineState, void* library, void*
         (void)fn;
         delete n;
     });
+}
+
+// ---------------------------------------------------------------------------
+// detail：MSL → Kernel 的唯一编译例程（E03 起测试支撑与 PipelineCache 共用）
+// ---------------------------------------------------------------------------
+
+Status compileKernel(Device& device, const std::string& kernelSource,
+                     const std::string& kernelName, const CompileOptions& options,
+                     std::shared_ptr<void>& outHandle, std::string_view task, bool* attempted) {
+    // 出参：本例程是否真正发起了 newLibraryWithSource（PipelineCache::get 用它
+    // 决定 compileCount 是否 +1）。进函数先写 false，发起编译前写 true。
+    if (attempted) *attempted = false;
+    outHandle = nullptr;
+    if (!device.available()) {
+        return makeStatus(Status::Code::DeviceLost, kStagePipeline, task, 0,
+                          "device unavailable: cannot compile kernel");
+    }
+    if (Status st = validateCompileOptions(options, task); st.code != Status::Code::Ok) {
+        return st;
+    }
+
+    // friend 授权（device.hpp）：取原生 MTLDevice。
+    id<MTLDevice> mtl = (__bridge id<MTLDevice>)device.nativeDevice();
+
+    NSString* source = [NSString stringWithUTF8String:kernelSource.c_str()];
+    NSString* name = [NSString stringWithUTF8String:kernelName.c_str()];
+    if (source == nil || name == nil) {
+        return makeStatus(Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                          "kernel source or name is not valid UTF-8");
+    }
+
+    MTLCompileOptions* opts = [MTLCompileOptions new];
+    // fastMathEnabled：deprecated（macOS 10.11–15.0，SDK 默认 YES）；恒显式
+    // 设置，false→NO 是真实变化。
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    opts.fastMathEnabled = options.fastMathEnabled ? YES : NO;
+#pragma clang diagnostic pop
+    if (options.languageVersion != 0) {
+        opts.languageVersion = static_cast<MTLLanguageVersion>(options.languageVersion);
+    }
+    if (options.mathMode != 0) {
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = static_cast<MTLMathMode>(options.mathMode);
+        } else {
+            // 防御路径：validateCompileOptions 已在低版本系统上拒收非 0。
+            return makeStatus(Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                              "compile options: mathMode requires macOS 15.0 or newer");
+        }
+    }
+    if (options.mathFloatingPointFunctions != 0) {
+        if (@available(macOS 15.0, *)) {
+            opts.mathFloatingPointFunctions = static_cast<MTLMathFloatingPointFunctions>(
+                options.mathFloatingPointFunctions);
+        } else {
+            return makeStatus(
+                Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                "compile options: mathFloatingPointFunctions requires macOS 15.0 or newer");
+        }
+    }
+    if (options.optimizationLevel != 0) {
+        if (@available(macOS 13.0, *)) {
+            opts.optimizationLevel =
+                static_cast<MTLLibraryOptimizationLevel>(options.optimizationLevel);
+        } else {
+            return makeStatus(
+                Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                "compile options: optimizationLevel requires macOS 13.0 or newer");
+        }
+    }
+    // 空宏表也显式传（字典而非 nil），语义与 CompileOptions 字段注释一致；
+    // 值装箱 NSString（SDK :300：NSDictionary<NSString*, NSObject*>）。
+    NSMutableDictionary<NSString*, NSObject*>* macros =
+        [NSMutableDictionary<NSString*, NSObject*> dictionary];
+    for (const auto& macro : options.preprocessorMacros) {
+        NSString* key = [NSString stringWithUTF8String:macro.first.c_str()];
+        NSString* value = [NSString stringWithUTF8String:macro.second.c_str()];
+        if (key == nil || value == nil) {
+            return makeStatus(Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                              "compile options: preprocessor macro is not valid UTF-8");
+        }
+        macros[key] = value;
+    }
+    opts.preprocessorMacros = macros;
+
+    if (attempted) *attempted = true;
+    NSError* err = nil;
+    id<MTLLibrary> lib = [mtl newLibraryWithSource:source options:opts error:&err];
+    if (lib == nil) {
+        // message 固定文案：NSError description 可能内嵌用户源码（contracts.md
+        // 不记录原始私有文本）。
+        return makeStatus(Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                          "MSL compilation failed: source or options rejected");
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (fn == nil) {
+        return makeStatus(Status::Code::InvalidArgument, kStagePipeline, task, 0,
+                          "MSL compilation failed: kernel function not found");
+    }
+    id<MTLComputePipelineState> ps = [mtl newComputePipelineStateWithFunction:fn error:&err];
+    if (ps == nil) {
+        return makeStatus(Status::Code::Internal, kStagePipeline, task, 0,
+                          "compute pipeline state creation failed");
+    }
+    // 三个原生对象按「new… 返回 +1」约定用 __bridge_retained 一次性移交共享
+    // 句柄（ARC：局部强引用出作用域释放的那一次留给 ARC，deleter 里
+    // __bridge_transfer 释放移交这一次）。
+    outHandle = makeKernelHandle((__bridge_retained void*)ps, (__bridge_retained void*)lib,
+                                 (__bridge_retained void*)fn);
+    if (!outHandle) {
+        return makeStatus(Status::Code::Internal, kStagePipeline, task, 0,
+                          "compute pipeline handle assembly failed");
+    }
+    return ok();
 }
 
 }  // namespace detail
@@ -1011,6 +1292,94 @@ void QueueSet::setCompletionTransformForTest(
     // 回调入口锁内取副本、锁外调用。
     std::lock_guard<std::mutex> lock(queueMutex_);
     completionTransform_ = std::move(hook);
+}
+
+// ---------------------------------------------------------------------------
+// PipelineCache：MSL 编译缓存（E03）
+// ---------------------------------------------------------------------------
+
+PipelineCache::PipelineCache(Device& device) : device_(device) {}
+
+PipelineCache::~PipelineCache() = default;
+
+Status PipelineCache::get(const std::string& kernelSource, const std::string& kernelName,
+                          const CompileOptions& options, Kernel& out) {
+    // 一把 mutex_ 保护全程（查找 → 未命中时编译 → 入表）：编译不碰缓冲池 /
+    // 提交器 / 队列（§1.3 锁纪律），锁内编译不引入嵌套锁。get 无 task 形参
+    // （设计 §1.2），错误与 compileKernel 都传空 task。
+    out = Kernel{};
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // 设备优先于输入校验：设备不可用属「Device 创建失败」一类，早退且不动
+    // 计数器（§2.6：DeviceLost 不计编译、不计命中）。
+    if (!device_.available()) {
+        return makeStatus(Status::Code::DeviceLost, kStagePipeline, "", 0,
+                          "device unavailable: cannot compile kernel");
+    }
+
+    const std::string key =
+        detail::makeKey(device_.deviceKey(), kernelName, kernelSource, options);
+    const auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        ++hitCount_;
+        out = it->second.kernel;
+        return ok();
+    }
+
+    // 未命中：先做不发起编译就能判定的拒收（重复宏 key / 选项越界）。这类
+    // 失败不算「真正发起编译」，compileCount 不 +1（§2.6 计数口径）。
+    std::string duplicate;
+    if (findDuplicateMacroKey(options, duplicate)) {
+        return makeStatus(
+            Status::Code::InvalidArgument, kStagePipeline, "", 0,
+            "compile options: duplicate preprocessor macro key '" + duplicate + "'");
+    }
+    if (Status st = validateCompileOptions(options, ""); st.code != Status::Code::Ok) {
+        return st;
+    }
+
+    // 进入编译例程后，只有真正发起 newLibraryWithSource 才算「真正发起编译」
+    // （compileCount +1）；例程内因输入不是合法 UTF-8 而在发起编译前早退的不算。
+    // DeviceLost 仍直接透传（计数器不动）；失败不入缓存、out 保持空（开头已置）。
+    std::shared_ptr<void> handle;
+    bool attempted = false;
+    Status st = detail::compileKernel(device_, kernelSource, kernelName, options, handle, "",
+                                      &attempted);
+    if (st.code == Status::Code::DeviceLost) {
+        return st;
+    }
+    if (attempted) ++compileCount_;
+    if (st.code != Status::Code::Ok) {
+        return st;
+    }
+    Kernel kernel{std::move(handle)};
+    out = kernel;
+    entries_[key] = CacheEntry{std::move(kernel), kernelName};
+    return ok();
+}
+
+Status PipelineCache::invalidate(const std::string& kernelName) {
+    // 删除该内核名下所有键的缓存项（键是纯哈希、不含明文名，靠表项存的
+    // kernelName 比对）；名字不存在也返 Ok（幂等，§2.6）。
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (it->second.kernelName == kernelName) {
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return ok();
+}
+
+std::uint64_t PipelineCache::compileCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return compileCount_;
+}
+
+std::uint64_t PipelineCache::hitCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return hitCount_;
 }
 
 }  // namespace rt
