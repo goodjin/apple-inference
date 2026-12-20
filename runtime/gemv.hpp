@@ -1,9 +1,9 @@
 // runtime/gemv.hpp —— E05 gemv 的产品入口（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-gemv.md（v2）。gemv：边读边解量化的单向量乘
-// y[r] = Σ_{i<n} dequant(W[r][i])·x[i]（设计 §1.1）。本头声明两个入口：
-// gemv_f32（F32 权重）、gemv_bf16（BF16 权重）；Q8_0 / IQ4_NL / Q4_K 由后续
-// 实现卡各自追加。
+// 权威设计：docs/engine/design/E-gemv.md（v2.1）。gemv：边读边解量化的单向量乘
+// y[r] = Σ_{i<n} dequant(W[r][i])·x[i]（设计 §1.1）。本头声明已实现的四个入口：
+// gemv_f32（F32 权重）、gemv_bf16（BF16 权重）、gemv_q8_0（Q8_0 权重）、
+// gemv_iq4_nl（IQ4_NL 权重）；Q4_K 由后续实现卡追加。
 //
 // 缓冲由调用方持有：调用方向 BufferPool 借（allocate），入口返回后才 release；
 // 入口返回非 Ok 时输出缓冲内容无意义、不得读（设计 §6.1）。
@@ -38,6 +38,25 @@ Status gemv_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, 
 Status gemv_bf16(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
                  std::uint32_t n, std::uint32_t rows,
                  std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// Q8_0 权重的 gemv（设计 §1.1 / §6.3.3）：块 34 字节 / 32 元素；d = 块内
+// [0:2] 的小端 fp16（先转 float32），元素 j = 块内 [2+j] 的有符号 int8，
+// 值 = d·q；stride = ceil(n/32)·34。
+//   - 校验同 gemv_f32，stride 换成 ceil(n/32)·34。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（拒收路径不写）。
+Status gemv_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows,
+                 std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// IQ4_NL 权重的 gemv（设计 §1.1 / §6.3.4）：块 18 字节 / 32 元素；d = 块内
+// [0:2] 的小端 fp16（先转 float32）；块内 j < 16 取 qs[j] 低 nibble、
+// j ≥ 16 取 qs[j−16] 高 nibble；值 = d·LUT[nibble]，LUT 是 MSL 源码里的
+// 16 项常量（设计 §6.3.4）；stride = ceil(n/32)·18。
+//   - 校验同 gemv_f32，stride 换成 ceil(n/32)·18。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（拒收路径不写）。
+Status gemv_iq4_nl(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                   std::uint32_t n, std::uint32_t rows,
+                   std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
 
 }  // namespace rt
 

@@ -1,7 +1,7 @@
 // runtime/gemv.cpp —— E05 gemv 产品入口的实现（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-gemv.md（v2.1）。本文件实现 gemv_f32 与
-// gemv_bf16 两个入口；Q8_0 / IQ4_NL / Q4_K 由后续实现卡追加。
+// 权威设计：docs/engine/design/E-gemv.md（v2.1）。本文件实现 gemv_f32、
+// gemv_bf16、gemv_q8_0、gemv_iq4_nl 四个入口；Q4_K 由后续实现卡追加。
 //
 // 入口内部顺序（设计 §6.1 / §6.4，固定）：提交前校验（设计 §5.2，全部
 // InvalidArgument(stage=queue)）→ 赋 weightBytesRead（非空时；通过全部校验后、
@@ -110,6 +110,168 @@ kernel void gemv_bf16(device const uchar* w [[buffer(0)]],
 }
 )METAL";
 
+// Q8_0 内核（设计 §2.1 / §6.3.3）：块 34 字节 / 32 元素；d = 块内 [0:2] 的
+// 小端 fp16（先转 float32），元素 j = 块内 [2+j] 的有符号 int8，值 = d·q。
+constexpr const char* kGemvQ8_0Msl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemv_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确：
+// 正规数直接搬指数与尾数；次正规数（指数全 0）按 mantissa·2^-24 规格化成
+// 1.f·2^(e-127)；Inf / NaN 走 IEEE 保留编码。设计 §4.2 要求「先转 float32
+// 再参与运算」且转换精确——这里不依赖硬件 half 运算对次正规的处理。
+float gemv_f16_to_f32(uint bits) {
+    const uint sign = (bits >> 15) & 1u;
+    const uint exponent = (bits >> 10) & 0x1Fu;
+    const uint mantissa = bits & 0x3FFu;
+    uint out;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            out = sign << 31;  // ±0
+        } else {
+            // 次正规：值 = mantissa · 2^-24；规格化成 1.f · 2^(e-127)。
+            uint m = mantissa;
+            int e = -14;
+            while ((m & 0x400u) == 0u) {
+                m <<= 1;
+                e -= 1;
+            }
+            out = (sign << 31) | (uint(e + 127) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (exponent == 0x1Fu) {
+        out = (sign << 31) | (0xFFu << 23) | (mantissa << 13);  // Inf / NaN
+    } else {
+        out = (sign << 31) | ((exponent - 15u + 127u) << 23) | (mantissa << 13);
+    }
+    return as_type<float>(out);
+}
+
+kernel void gemv_q8_0(device const uchar* w [[buffer(0)]],
+                      device const float* x [[buffer(1)]],
+                      device float* y [[buffer(2)]],
+                      device const uchar* params [[buffer(3)]],
+                      uint tid [[thread_position_in_grid]]) {
+    const uint n = gemv_load_u32(params, 0);
+    const uint rows = gemv_load_u32(params, 4);
+    const uint row = tid;
+    if (row >= rows) {
+        return;
+    }
+    const uint blocks = (n + 31u) / 32u;
+    const uint stride = blocks * 34u;
+    // 行内指针必须用 64 位乘法定位（row·stride 可达 2^30）。
+    device const uchar* wrow = w + static_cast<size_t>(row) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 34u;
+        const float d = gemv_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const uint first = b * 32u;
+        uint count = n - first;
+        if (count > 32u) {
+            count = 32u;
+        }
+        // 尾块里下标 ≥ n 的元素不读（设计 §1.4 / §6.3.3）。
+        for (uint j = 0; j < count; ++j) {
+            const uint raw = uint(block[2u + j]);
+            const int q = int(raw & 0x7Fu) - int(raw & 0x80u);  // 有符号 int8
+            acc += (d * float(q)) * x[first + j];
+        }
+    }
+    y[row] = acc;
+}
+)METAL";
+
+// IQ4_NL 内核（设计 §2.1 / §6.3.4）：块 18 字节 / 32 元素；d = 块内 [0:2] 的
+// 小端 fp16（先转 float32）；块内 j < 16 取 qs[j] 的低 nibble、j ≥ 16 取
+// qs[j−16] 的高 nibble；值 = d·LUT[nibble]，LUT 是 MSL 源码里的常量。
+constexpr const char* kGemvIq4NlMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// IQ4_NL 的 16 项非线性表（设计 §6.3.4；照 ggml-common.h 的 kvalues_iq4nl）。
+// 源码常量，不进参数块。
+constant int kGemvIq4NlLut[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,   13,   25,   38,   53,   69,   89,   113};
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemv_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确
+//（设计 §4.2：先转 float32 再参与运算，转换精确）。
+float gemv_f16_to_f32(uint bits) {
+    const uint sign = (bits >> 15) & 1u;
+    const uint exponent = (bits >> 10) & 0x1Fu;
+    const uint mantissa = bits & 0x3FFu;
+    uint out;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            out = sign << 31;  // ±0
+        } else {
+            // 次正规：值 = mantissa · 2^-24；规格化成 1.f · 2^(e-127)。
+            uint m = mantissa;
+            int e = -14;
+            while ((m & 0x400u) == 0u) {
+                m <<= 1;
+                e -= 1;
+            }
+            out = (sign << 31) | (uint(e + 127) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (exponent == 0x1Fu) {
+        out = (sign << 31) | (0xFFu << 23) | (mantissa << 13);  // Inf / NaN
+    } else {
+        out = (sign << 31) | ((exponent - 15u + 127u) << 23) | (mantissa << 13);
+    }
+    return as_type<float>(out);
+}
+
+kernel void gemv_iq4_nl(device const uchar* w [[buffer(0)]],
+                        device const float* x [[buffer(1)]],
+                        device float* y [[buffer(2)]],
+                        device const uchar* params [[buffer(3)]],
+                        uint tid [[thread_position_in_grid]]) {
+    const uint n = gemv_load_u32(params, 0);
+    const uint rows = gemv_load_u32(params, 4);
+    const uint row = tid;
+    if (row >= rows) {
+        return;
+    }
+    const uint blocks = (n + 31u) / 32u;
+    const uint stride = blocks * 18u;
+    // 行内指针必须用 64 位乘法定位（row·stride 可达 2^30）。
+    device const uchar* wrow = w + static_cast<size_t>(row) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 18u;
+        const float d = gemv_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const uint first = b * 32u;
+        uint count = n - first;
+        if (count > 32u) {
+            count = 32u;
+        }
+        // 尾块里下标 ≥ n 的元素不读（设计 §1.4 / §6.3.4）。
+        for (uint j = 0; j < count; ++j) {
+            // j < 16 → qs[j] 低 nibble；j ≥ 16 → qs[j−16] 高 nibble（设计 §6.3.4）。
+            const uint index = (j < 16u) ? j : (j - 16u);
+            const uint byte = uint(block[2u + index]);
+            const uint nibble = (j < 16u) ? (byte & 0xFu) : (byte >> 4);
+            acc += (d * float(kGemvIq4NlLut[nibble])) * x[first + j];
+        }
+    }
+    y[row] = acc;
+}
+)METAL";
+
 // InvalidArgument(stage=queue) 的统一构造（照 E04 kernels.cpp:300–308）。
 Status invalidArgument(std::string_view task, std::string message) {
     Status st;
@@ -142,34 +304,77 @@ Dispatch gemvDispatch(std::uint32_t rows) {
     return dispatch;
 }
 
-// 提交 + 等真实完成 + 收尾（设计 §6.1；照 E04 kernels.cpp:343–381 的
-// submitAndWait 形状，等待常量换成 kGemvWaitTimeoutMs）。
+// 提交前校验（设计 §5.2；五个入口共用同一份，顺序固定）：
+// n → rows → rows×stride（64 位算）→ 别名。全部 InvalidArgument(stage=queue)，
+// 失败发生在 cache.get 之前（不碰 GPU，缓存计数与在途计数不变）。
+// 通过时返回 Ok；失败时返回带参数名与实际值的 Status。
+Status validateGemv(std::string_view task, std::uint32_t n, std::uint32_t rows,
+                     std::uint64_t stride, BufferId w, BufferId x, BufferId y) {
+    if (n == 0 || n > kGemvMaxN) {
+        return invalidArgument(task, "n out of range: " + std::to_string(n));
+    }
+    if (rows == 0 || rows > kGemvMaxRows) {
+        return invalidArgument(task, "rows out of range: " + std::to_string(rows));
+    }
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * stride;
+    if (total > kGemvMaxWeightBytes) {
+        return invalidArgument(task, "weight buffer too large: " + std::to_string(total) + " bytes");
+    }
+    if (w == x) {
+        return invalidArgument(task, "buffer alias: W == x");
+    }
+    if (w == y) {
+        return invalidArgument(task, "buffer alias: W == y");
+    }
+    if (x == y) {
+        return invalidArgument(task, "buffer alias: x == y");
+    }
+    return ok();
+}
+
+// 校验通过后的公共路径（设计 §6.1 / §6.4；照 E04 kernels.cpp:343–381 的
+// submitAndWait 形状，等待常量换成 kGemvWaitTimeoutMs）：
 //
-//   - args 的顺序 = buffer 索引顺序；参数块（ConstBytes）固定追加在最后。
-//   - 参数块字节在 submit 的同步编码段里被拷走，submit 返回后即可丢。
-//   - 调度几何由调用方给（gemvDispatch）。
-//   - Ok 或失败（批次已结束）→ forget 清批次记录，forget 的返回值不影响入口返回。
-//   - Timeout → 不 forget：批次仍在途，调用方不得 release 缓冲，可稍后自行
-//     wait + forget。
-Status gemvSubmitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
-                         const char* kernelName, std::vector<KernelArgDesc> args,
-                         const unsigned char* paramBytes, std::size_t paramLen,
-                         const Dispatch& dispatch, std::string_view task) {
+//   - 赋 weightBytesRead（非空时；通过全部校验后、cache.get 之前）；
+//   - cache.get（源码在前，CompileOptions{} 默认 → fastMath 恒 false）；
+//   - 栈上拼 8 字节参数块（n、rows 各 4 字节小端）；ConstBytes 不参与别名
+//     比较（R7）；参数块字节在 submit 的同步编码段里被拷走，submit 返回后即可丢；
+//   - args 的顺序 = buffer 索引顺序：W（Read）、x（Read）、y（ReadWrite）、
+//     参数块（ConstBytes，固定在最后）；
+//   - submit → wait(kGemvWaitTimeoutMs) → 收尾：Ok 或失败（批次已结束）→
+//     forget 清批次记录（forget 的返回值不影响入口返回）；Timeout → 不 forget，
+//     批次仍在途，调用方不得 release 缓冲，可稍后自行 wait + forget。
+Status gemvRun(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
+               const char* kernelName, BufferId w, BufferId x, BufferId y, std::uint32_t n,
+               std::uint32_t rows, std::uint64_t weightBytes, std::uint64_t* weightBytesRead,
+               std::string_view task) {
+    if (weightBytesRead != nullptr) {
+        *weightBytesRead = weightBytes;
+    }
     Kernel kernel;
     Status st = cache.get(kernelSource, kernelName, CompileOptions{}, kernel);
     if (st.code != Status::Code::Ok) {
         st.task = std::string(task);
         return st;
     }
-    KernelArgDesc param;
-    param.kind = KernelArgDesc::Kind::ConstBytes;
-    param.buffer = 0;
-    param.access = Access::Read;
-    param.bytes = paramBytes;
-    param.byteLen = static_cast<Bytes>(paramLen);
-    args.push_back(param);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(w, Access::Read));
+    args.push_back(bufferArg(x, Access::Read));
+    args.push_back(bufferArg(y, Access::ReadWrite));
+    unsigned char param[kGemvParamBytes];  // 栈上 8 字节（设计 §2.3 / §6.4）。
+    const std::uint32_t paramN = n;
+    const std::uint32_t paramRows = rows;
+    std::memcpy(param, &paramN, sizeof(paramN));
+    std::memcpy(param + 4, &paramRows, sizeof(paramRows));
+    KernelArgDesc paramDesc;
+    paramDesc.kind = KernelArgDesc::Kind::ConstBytes;
+    paramDesc.buffer = 0;
+    paramDesc.access = Access::Read;
+    paramDesc.bytes = param;
+    paramDesc.byteLen = static_cast<Bytes>(kGemvParamBytes);
+    args.push_back(paramDesc);
     BatchId batch = 0;
-    st = queues.submit(1, args, kernel, dispatch, batch, task);
+    st = queues.submit(1, args, kernel, gemvDispatch(rows), batch, task);
     if (st.code != Status::Code::Ok) {
         st.task = std::string(task);
         return st;
@@ -186,86 +391,68 @@ Status gemvSubmitAndWait(PipelineCache& cache, QueueSet& queues, const char* ker
     return st;
 }
 
+// 量化格式的行步长（设计 §1.2）：stride = ceil(n / 块元素数) · 块字节数。
+std::uint64_t gemvQuantStride(std::uint32_t n, std::uint64_t blockBytes) {
+    const std::uint64_t blocks = (static_cast<std::uint64_t>(n) + 31u) / 32u;
+    return blocks * blockBytes;
+}
+
 }  // namespace
 
 // F32 权重的 gemv（设计 §1.1 / §6.3.1 / §6.4）。
 Status gemv_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
                 std::uint32_t n, std::uint32_t rows, std::uint64_t* weightBytesRead,
                 std::string_view task) {
-    if (n == 0 || n > kGemvMaxN) {
-        return invalidArgument(task, "n out of range: " + std::to_string(n));
-    }
-    if (rows == 0 || rows > kGemvMaxRows) {
-        return invalidArgument(task, "rows out of range: " + std::to_string(rows));
-    }
     const std::uint64_t stride = static_cast<std::uint64_t>(n) * 4u;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * stride;
-    if (total > kGemvMaxWeightBytes) {
-        return invalidArgument(task, "weight buffer too large: " + std::to_string(total) + " bytes");
+    const Status invalid = validateGemv(task, n, rows, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
     }
-    if (w == x) {
-        return invalidArgument(task, "buffer alias: W == x");
-    }
-    if (w == y) {
-        return invalidArgument(task, "buffer alias: W == y");
-    }
-    if (x == y) {
-        return invalidArgument(task, "buffer alias: x == y");
-    }
-    if (weightBytesRead != nullptr) {
-        *weightBytesRead = total;  // rows·n·4（设计 §6.1）。
-    }
-    std::vector<KernelArgDesc> args;
-    args.push_back(bufferArg(w, Access::Read));
-    args.push_back(bufferArg(x, Access::Read));
-    args.push_back(bufferArg(y, Access::ReadWrite));
-    unsigned char param[kGemvParamBytes];  // 栈上 8 字节（设计 §2.3 / §6.4）。
-    const std::uint32_t paramN = n;
-    const std::uint32_t paramRows = rows;
-    std::memcpy(param, &paramN, sizeof(paramN));
-    std::memcpy(param + 4, &paramRows, sizeof(paramRows));
-    return gemvSubmitAndWait(cache, queues, kGemvF32Msl, "gemv_f32", std::move(args), param,
-                             kGemvParamBytes, gemvDispatch(rows), task);
+    // weightBytesRead = rows·n·4（设计 §6.1）。
+    return gemvRun(cache, queues, kGemvF32Msl, "gemv_f32", w, x, y, n, rows,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
 }
 
 // BF16 权重的 gemv（设计 §1.1 / §6.3.2 / §6.4）。
 Status gemv_bf16(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
                  std::uint32_t n, std::uint32_t rows, std::uint64_t* weightBytesRead,
                  std::string_view task) {
-    if (n == 0 || n > kGemvMaxN) {
-        return invalidArgument(task, "n out of range: " + std::to_string(n));
-    }
-    if (rows == 0 || rows > kGemvMaxRows) {
-        return invalidArgument(task, "rows out of range: " + std::to_string(rows));
-    }
     const std::uint64_t stride = static_cast<std::uint64_t>(n) * 2u;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * stride;
-    if (total > kGemvMaxWeightBytes) {
-        return invalidArgument(task, "weight buffer too large: " + std::to_string(total) + " bytes");
+    const Status invalid = validateGemv(task, n, rows, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
     }
-    if (w == x) {
-        return invalidArgument(task, "buffer alias: W == x");
+    // weightBytesRead = rows·n·2（设计 §6.1）。
+    return gemvRun(cache, queues, kGemvBf16Msl, "gemv_bf16", w, x, y, n, rows,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// Q8_0 权重的 gemv（设计 §1.1 / §6.3.3 / §6.4）。
+Status gemv_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint64_t* weightBytesRead,
+                 std::string_view task) {
+    const std::uint64_t stride = gemvQuantStride(n, 34u);
+    const Status invalid = validateGemv(task, n, rows, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
     }
-    if (w == y) {
-        return invalidArgument(task, "buffer alias: W == y");
+    // weightBytesRead = rows·stride（设计 §6.1：量化格式 = rows·stride）。
+    return gemvRun(cache, queues, kGemvQ8_0Msl, "gemv_q8_0", w, x, y, n, rows,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// IQ4_NL 权重的 gemv（设计 §1.1 / §6.3.4 / §6.4）。
+Status gemv_iq4_nl(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                   std::uint32_t n, std::uint32_t rows, std::uint64_t* weightBytesRead,
+                   std::string_view task) {
+    const std::uint64_t stride = gemvQuantStride(n, 18u);
+    const Status invalid = validateGemv(task, n, rows, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
     }
-    if (x == y) {
-        return invalidArgument(task, "buffer alias: x == y");
-    }
-    if (weightBytesRead != nullptr) {
-        *weightBytesRead = total;  // rows·n·2（设计 §6.1）。
-    }
-    std::vector<KernelArgDesc> args;
-    args.push_back(bufferArg(w, Access::Read));
-    args.push_back(bufferArg(x, Access::Read));
-    args.push_back(bufferArg(y, Access::ReadWrite));
-    unsigned char param[kGemvParamBytes];  // 栈上 8 字节（设计 §2.3 / §6.4）。
-    const std::uint32_t paramN = n;
-    const std::uint32_t paramRows = rows;
-    std::memcpy(param, &paramN, sizeof(paramN));
-    std::memcpy(param + 4, &paramRows, sizeof(paramRows));
-    return gemvSubmitAndWait(cache, queues, kGemvBf16Msl, "gemv_bf16", std::move(args), param,
-                             kGemvParamBytes, gemvDispatch(rows), task);
+    // weightBytesRead = rows·stride（设计 §6.1：量化格式 = rows·stride）。
+    return gemvRun(cache, queues, kGemvIq4NlMsl, "gemv_iq4_nl", w, x, y, n, rows,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
 }
 
 }  // namespace rt
