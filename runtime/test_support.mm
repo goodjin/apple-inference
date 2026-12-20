@@ -15,6 +15,8 @@
 //                      实参是 `device volatile uint*`（设计 §6 的字面形式），
 //                      保证每次自旋都真读内存、循环不被编译器优化掉。
 //   rt_quick_kernel —— 立即写完成标记并退出，用于「正常完成」路径。
+//   rt_copy_word_kernel —— 把源块的结果字拷到输出块的结果字（E02 用例 1/2 的
+//                      第二批：Read 源块 + Write 输出块，验证同队列串行）。
 //
 // 与设计 §6 的一处偏离（已在 E01 报告写明，理由与探针依据见
 // .runs/E01.runtime.01/gate-findings.md）：§6 要求宿主用因果开关放行闸门；
@@ -25,8 +27,10 @@
 #import <Metal/Metal.h>
 
 #include "test_support.hpp"
+#include "queue.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -81,6 +85,22 @@ kernel void rt_quick_kernel(device uint* words [[buffer(0)]],
     if (tid == 0) {
         words[1] = 42u;
         words[2] = 1u;
+    }
+}
+)MSL";
+
+// 拷贝核的 MSL：把源块的结果字（kResultWordIndex）拷进输出块的结果字。
+// E02 用例 1/2 的第二批：同一命令队列上排在自旋核之后，若在途重叠抢跑，
+// 拷到的就是自旋核写入前的值，会被断言抓住。
+constexpr const char* kCopyWordMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void rt_copy_word_kernel(device const uint* src [[buffer(0)]],
+                                device uint* dst [[buffer(1)]],
+                                uint tid [[thread_position_in_grid]]) {
+    if (tid == 0) {
+        dst[1] = src[1];
     }
 }
 )MSL";
@@ -167,6 +187,10 @@ Status compileQuickKernel(Device& device, Kernel& out, std::string_view task) {
     return compileMsl(device, kQuickMsl, "rt_quick_kernel", out, task);
 }
 
+Status compileCopyWordKernel(Device& device, Kernel& out, std::string_view task) {
+    return compileMsl(device, kCopyWordMsl, "rt_copy_word_kernel", out, task);
+}
+
 void flushSharedCacheLine(const void* addr) {
     if (addr == nullptr) return;
     // ARM64：清数据缓存到 PoC（清理 + 作废），保证随后读到的是 GPU 写进内存的值。
@@ -205,5 +229,28 @@ void* test_support_access::deviceNative(Device& device) { return device.nativeDe
 Bytes test_support_access::deviceMaxBufferLength(Device& device) { return device.maxBufferLength(); }
 
 Kernel test_support_access::makeKernel(std::shared_ptr<void> handle) { return Kernel(handle); }
+
+void test_support_access::setQueueCompletionObserver(
+    QueueSet& queueSet, std::function<void(BatchId, const Completion&)> observer) {
+    queueSet.setCompletionObserverForTest(std::move(observer));
+}
+
+void test_support_access::setQueueCompletionTransform(
+    QueueSet& queueSet, std::function<Completion(const Completion&)> transform) {
+    queueSet.setCompletionTransformForTest(std::move(transform));
+}
+
+void test_support_access::setQueuePreRegistrationHook(
+    QueueSet& queueSet, std::function<void(const QueueSet::PreRegistrationGate&)> hook) {
+    queueSet.setPreRegistrationHookForTest(std::move(hook));
+}
+
+std::uint64_t test_support_access::queueDeferredHookCount(QueueSet& queueSet) {
+    return queueSet.deferredHookCountForTest();
+}
+
+std::size_t test_support_access::queueBatchCount(QueueSet& queueSet) {
+    return queueSet.batchCountForTest();
+}
 
 }  // namespace rt

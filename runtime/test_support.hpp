@@ -29,14 +29,21 @@
 #ifndef RT_TEST_SUPPORT_HPP
 #define RT_TEST_SUPPORT_HPP
 
+#include "queue.hpp"
 #include "runtime.hpp"
 
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string_view>
 
 namespace rt {
+
+// E02 批次层类型（定义在 queue.hpp）。本卡新增的测试后门要提到
+// QueueSet::PreRegistrationGate（登记前闸门句柄）与批次计数的只读入口，
+// 需要 QueueSet 的完整类型，故直接引该头（E02 自测本来就引它）。
 
 // 测试后门（设计 §1.2 注：BufferPool 的三个 private 方法只给 Submitter、
 // QueueSet、test_support_access 用）。核心头里只前置声明并授权为 friend。
@@ -53,6 +60,25 @@ struct test_support_access {
     static Bytes deviceMaxBufferLength(Device& device);
     // 直调 Kernel 的 private 构造（测试支撑直编的原生句柄 → rt::Kernel）。
     static Kernel makeKernel(std::shared_ptr<void> handle);
+    // 给 QueueSet 装只给测试用的完成观察钩子（设计 §10.2 用例 3：数回调次数、
+    // 读 rawStatus；生产路径不设置）。
+    static void setQueueCompletionObserver(
+        QueueSet& queueSet,
+        std::function<void(BatchId, const Completion&)> observer);
+    // 给 QueueSet 装只给测试用的完成事实变换钩子（设计 §3.5，v5.1：把回调
+    // 送来的 Completion 换成合成 Completion 再走真实 finishBatch 链；用于
+    // 失败回调路径的确定性测试与取消粘住验证）。
+    static void setQueueCompletionTransform(
+        QueueSet& queueSet, std::function<Completion(const Completion&)> transform);
+    // 给 QueueSet 装只给测试用的登记前闸门钩子（设计 §3.2：submitOnce 成功
+    // 返回后、取队列锁登记之前调用；钩子里可等「该批的真实完成回调已进入
+    // finishBatch」，用来确定性覆盖「回调早于登记」这条路径）。
+    static void setQueuePreRegistrationHook(
+        QueueSet& queueSet,
+        std::function<void(const QueueSet::PreRegistrationGate&)> hook);
+    // 只读入口（锁内读）：登记段走过推迟路径的次数、当前批次记录数。
+    static std::uint64_t queueDeferredHookCount(QueueSet& queueSet);
+    static std::size_t queueBatchCount(QueueSet& queueSet);
 };
 
 namespace test_support {
@@ -73,6 +99,14 @@ inline constexpr std::uint32_t kCompletedMarker = 42u;
 // 等的是真实完成，不会误判成超时失败。需要「特意等超时」的用例另取 100 ms 量级的
 // 短超时。
 inline constexpr std::uint64_t kCompletionWaitMs = 60000;
+
+// 「特意等超时」用例的短超时档（设计 §6 v5 第三条：短超时必须紧跟在提交之后
+// 开始；自旋上界墙钟 ≥10 s，远大于从提交到短超时结束的时间，所以必然超时）。
+// 短超时档（特意等超时的用例用）：设计上界墙钟的保守下界是 10 s（设计 §6 第 1 条），
+// 短超时必须远小于它，「等超时」才是确定的（§6 第 3 条）。改 kSpinCap 时一并核这条。
+inline constexpr std::uint64_t kShortWaitTimeoutMs = 100;
+static_assert(kShortWaitTimeoutMs <= 1000,
+              "短超时档必须远小于上界墙钟的保守下界（10 s）");
 
 // 完成钩子 + 带超时的等待器（设计 §1.1 / §3.4 G5）。
 class CompletionWaiter {
@@ -96,9 +130,12 @@ class CompletionWaiter {
 // 直编测试内核 → rt::Kernel（设计 §5.4：不经 PipelineCache）。
 //   compileSpinKernel：纯有界自旋核（自旋到上界后写完成标记并正常退出）。
 //   compileQuickKernel：立即写完成标记并退出的核（用于「正常完成」路径）。
+//   compileCopyWordKernel：把源块结果字拷到输出块结果字的核（E02 用例 1/2 的
+//     第二批，Read 源块 + Write 输出块，E02 落地）。
 // 失败按设计 §4 归类：stage="pipeline"。
 Status compileSpinKernel(Device& device, Kernel& out, std::string_view task = {});
 Status compileQuickKernel(Device& device, Kernel& out, std::string_view task = {});
+Status compileCopyWordKernel(Device& device, Kernel& out, std::string_view task = {});
 
 // 读 GPU 写过的字之前刷掉 CPU 侧的 cache line（保证读到命令缓冲完成边界上的值）。
 void flushSharedCacheLine(const void* addr);

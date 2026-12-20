@@ -1102,3 +1102,34 @@ target_compile_options(runtime_core_selftest PRIVATE
 # E01 registers one test only (no runtime_e02_selftest / runtime_e03_selftest:
 # those belong to the E02 / E03 cards).
 add_test(NAME runtime_core_selftest COMMAND runtime_core_selftest)
+
+# --- E02 batch queue layer (card E02, instance E02.core.01) ---------------
+# Design of record: docs/engine/design/E-runtime-core.md (v5).
+#
+# runtime_e02_selftest : the batch-layer acceptance suite (design 10.2 cases
+#                         1/2/3/4/7/9: same-buffer serialization, the in-flight
+#                         window, the completion observer, the expected
+#                         short-timeout path, pre-pool rejection of empty
+#                         kernels / zero-dimension dispatches plus the
+#                         classify table sweep, and single-queue set
+#                         enforcement). Cancel semantics (cases 5/6), the
+#                         synthesized-failure path (case 3's completed=false
+#                         branch) and the device-injection seam (case 8)
+#                         belong to the E02.cancel.01 card and are NOT built
+#                         here. Exit codes are 0/2/4/5 via src/exit_codes.h
+#                         unchanged; it reuses the E01 object libraries
+#                         (QueueSet is implemented in runtime/runtime.mm) and
+#                         registers one ctest entry running the whole suite
+#                         without arguments.
+add_executable(runtime_e02_selftest
+  runtime/runtime_e02_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(runtime_e02_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_e02_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_e02_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_e02_selftest COMMAND runtime_e02_selftest)
