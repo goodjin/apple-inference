@@ -37,7 +37,7 @@ struct Expectation {
     std::uint32_t n = 0;
     std::uint32_t rows = 0;
     std::uint64_t weight_bytes = 0;       // weights 段的总字节数
-    std::uint64_t weight_bytes_read = 0;  // 入口出参的期望值（0 = 用例不断言它）
+    std::uint64_t weight_bytes_read = 0;  // 入口出参的期望值；缺省 0 = 按格式现算 rows·stride（见 gemvExpectedRead）
     std::uint32_t x_nnz = 0;              // > 0 时 input x 段是稀疏写法（K 行 index value）
     double atol = 0.0;
     double rtol = 0.0;
@@ -45,6 +45,35 @@ struct Expectation {
     std::vector<unsigned char> weights;   // rows × stride 的连续字节流（小端原样）
     std::vector<double> expected;         // rows 个
 };
+
+// 权重段步长（字节，设计 §1.2 / §6.1）：F32 = n·4；BF16 = n·2；
+// Q8_0 = ceil(n/32)·34；IQ4_NL = ceil(n/32)·18。未知 kernel 返回 0。
+inline std::uint64_t gemvStrideBytes(const std::string& kernel, std::uint32_t n) {
+    if (kernel == "gemv_f32") {
+        return static_cast<std::uint64_t>(n) * 4u;
+    }
+    if (kernel == "gemv_bf16") {
+        return static_cast<std::uint64_t>(n) * 2u;
+    }
+    if (kernel == "gemv_q8_0") {
+        return ((static_cast<std::uint64_t>(n) + 31u) / 32u) * 34u;
+    }
+    if (kernel == "gemv_iq4_nl") {
+        return ((static_cast<std::uint64_t>(n) + 31u) / 32u) * 18u;
+    }
+    return 0;
+}
+
+// weightBytesRead 的期望值（设计 §6.1）：期望文件头给了 weight_bytes_read 就用
+// 文件值；没给就按格式现算 rows·stride —— 量化格式的 stride 是
+// ceil(n/32)·块字节，不是 rows·n·元素大小。
+inline std::uint64_t gemvExpectedRead(std::uint64_t readFromFile, const std::string& kernel,
+                                      std::uint32_t n, std::uint32_t rows) {
+    if (readFromFile != 0) {
+        return readFromFile;
+    }
+    return gemvStrideBytes(kernel, n) * static_cast<std::uint64_t>(rows);
+}
 
 // 特判 nan / inf / +inf / -inf；其余用 strtod 全串消费。
 inline double parseFloatToken(const std::string& token, const std::string& path,
