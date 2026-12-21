@@ -335,11 +335,11 @@ kernel void gemv_q4_k(device const uchar* w [[buffer(0)]],
             const float m2 = dmin * float(gemv_q4k_min(block, 2u * g + 1u));
             for (uint k = 0; k < 32u; ++k) {
                 const uint byte = uint(qs[k]);
-                if (first + k < n) {
-                    acc += (d1 * float(byte & 0xFu) - m1) * x[first + k];
+                if (first + g * 64u + k < n) {
+                    acc += (d1 * float(byte & 0xFu) - m1) * x[first + g * 64u + k];
                 }
-                if (first + 32u + k < n) {
-                    acc += (d2 * float(byte >> 4) - m2) * x[first + 32u + k];
+                if (first + g * 64u + 32u + k < n) {
+                    acc += (d2 * float(byte >> 4) - m2) * x[first + g * 64u + 32u + k];
                 }
             }
         }

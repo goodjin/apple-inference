@@ -61,6 +61,10 @@ inline std::uint64_t gemvStrideBytes(const std::string& kernel, std::uint32_t n)
     if (kernel == "gemv_iq4_nl") {
         return ((static_cast<std::uint64_t>(n) + 31u) / 32u) * 18u;
     }
+    // Q4_K：256 元素 / 144 字节块（.03；设计 §1.2 公式补全到 Q4_K）。
+    if (kernel == "gemv_q4_k") {
+        return ((static_cast<std::uint64_t>(n) + 255u) / 256u) * 144u;
+    }
     return 0;
 }
 
