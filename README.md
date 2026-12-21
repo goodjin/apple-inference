@@ -4,9 +4,9 @@
 
 当前状态：
 
-- `main`：A–D 四个阶段与 E01–E04（运行时核心 + 六个逐点内核）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来。
+- `main`：A–D 四个阶段与 E01–E05（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05。
 - `integration` 分支停在 `4eeda27`（A–D 合入后的状态），只用来放非版本化的运行产物与证据（`.runs/`）。D 阶段 2026-12-18 独立验收通过（报告在 `.runs/D-accept/report.md`），门禁已在 main 上重跑全绿。
-- E 阶段 2026-12-18 开始：E01–E04 已合入 main；E05（量化矩阵向量乘）在实现中；生成与服务入口（E06、E07）未开工，也没有任何性能结论。
+- E 阶段 2026-12-18 开始：E01–E05 已合入 main；E06 的设计稿在写，E07 未开工，也没有任何性能结论。
 
 ## 仓库里有什么
 
@@ -46,14 +46,15 @@ Python 参照链，核心包 `gguf/`：
 
 测试在 `tests/test_gguf/`。
 
-### E 阶段（运行时与基础内核，E01–E04 已合入 main）
+### E 阶段（运行时与基础内核，E01–E05 已合入 main）
 
 - **E01 缓冲池与提交**：`runtime/buffer.hpp`、`runtime/submitter.hpp`、`runtime/device.hpp`（页对齐的缓冲池、配额、在途引用记账、单次提交）。
 - **E02 批次与取消**：`runtime/queue.hpp`（多批登记、等待、取消、失败分类、`forget`、析构 drain）。
 - **E03 编译缓存**：`runtime/pipeline.hpp`（运行时编译 MSL，按源码与选项缓存，编译/命中计数）。
 - **E04 逐点内核**：`runtime/kernels.hpp` + `runtime/kernels.cpp`（rmsnorm、l2norm、rope、silu、swiglu、residual 六个内核的产品入口，MSL 源码内嵌）。
+- **E05 量化矩阵向量乘**：`runtime/gemv.hpp` + `runtime/gemv.cpp`（F32、BF16、Q8_0、IQ4_NL、Q4_K 五种格式边读边解量化的单向量乘入口，MSL 源码内嵌）。
 
-测试在 `runtime/runtime_e0{1,2,3,4}_selftest.cpp`，E04 的期望文件与生成脚本在 `tests/runtime/e04/`。
+测试在 `runtime/runtime_e0{1,2,3,4,5}_selftest.cpp`，E04 / E05 的期望文件与生成脚本在 `tests/runtime/e04/` 与 `tests/runtime/e05/`。
 
 ## 构建与测试
 
@@ -107,14 +108,14 @@ cmake --build .runs/full-build --parallel 2
 ctest --test-dir .runs/full-build -E matbench --output-on-failure
 ```
 
-`-E matbench` 排除 B06 的 GPU 基准自测；其余 34 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E04 四个运行时自测）应全部通过。
+`-E matbench` 排除 B06 的 GPU 基准自测；其余 35 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E05 五个运行时自测）应全部通过。
 
 ### Python 测试
 
 本机 PATH 上没有 `python`，一律写全路径 `/Users/good/local-ai/envs/qwen3.8/bin/python`：
 
 ```sh
-# D 阶段套件（2026-12-21 实测：612 passed, 32 skipped）
+# D 阶段套件（2026-12-21 实测：612 passed, 32 skipped；32 条全是真模型用例，按门控分布：D07 16、D02 5、D04 4、D01 3、D05 4）
 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
 
 # C 阶段与 D03 套件（2026-12-21 实测：220 passed, 2 skipped）
@@ -144,9 +145,10 @@ D04_RUN_REAL=1 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test
 
 ## 还没有什么
 
-- 生成与服务入口——E05（量化矩阵向量乘）在实现中，E06（生成）与 E07（服务入口）未开工；运行时核心与六个逐点内核（E01–E04）已合入。
+- 生成与服务入口——E06（生成）在写设计稿，E07（服务入口）未开工；运行时核心、六个逐点内核与五格式量化矩阵向量乘（E01–E05）已合入。
 - 性能结论——B 阶段的复测与正式测量欠账等机器空闲，仓库里只有基准工具，没有测量结论。
 
 ## 已知局限
 
 - D04 独有张量的转置查不出（形状绑定不校验独有张量的转置）。
+- E05：行尾不整除且跨多块时，「不读越界元素」的守卫没有能判别的用例（单块尾有毒值用例；多块尾只有数值用例，去掉守卫结果不变）。真实张量行长是块大小的整数倍，不受影响。

@@ -1201,17 +1201,18 @@ target_compile_options(runtime_e04_selftest PRIVATE
 add_test(NAME runtime_e04_selftest
   COMMAND runtime_e04_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e04/expected)
 
-# --- E05 gemv (card E05, instance E05.01) ----------------------------------
-# Design of record: docs/engine/design/E-gemv.md (v2).
+# --- E05 gemv (card E05, instances E05.01 / E05.02 / E05.03) ---------------
+# Design of record: docs/engine/design/E-gemv.md (v2.3).
 #
 # runtime_gemv : the gemv product module (pure C++20). It holds the MSL
 #                sources as C++ raw strings and the public entry points
-#                rt::gemv_f32 / rt::gemv_bf16 (each does the pre-submit
+#                rt::gemv_f32 / rt::gemv_bf16 / rt::gemv_q8_0 /
+#                rt::gemv_iq4_nl / rt::gemv_q4_k (each does the pre-submit
 #                validation, PipelineCache::get, QueueSet::submit and wait).
 #                Buffers stay owned by the caller.
-# runtime_e05_selftest : the gemv acceptance suite (134 cases: 118 numeric
+# runtime_e05_selftest : the gemv acceptance suite (570 cases: 530 numeric
 #                cases compared against the frozen expectation files,
-#                16 pre-submit rejection cases). It uses only the public API
+#                40 pre-submit rejection cases). It uses only the public API
 #                and does NOT link runtime_test_support. Exit codes are 0/2/4/5
 #                via src/exit_codes.h unchanged. The expectation directory is
 #                passed as argv[1].
