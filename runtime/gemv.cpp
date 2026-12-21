@@ -110,24 +110,13 @@ kernel void gemv_bf16(device const uchar* w [[buffer(0)]],
 }
 )METAL";
 
-// Q8_0 内核（设计 §2.1 / §6.3.3）：块 34 字节 / 32 元素；d = 块内 [0:2] 的
-// 小端 fp16（先转 float32），元素 j = 块内 [2+j] 的有符号 int8，值 = d·q。
-constexpr const char* kGemvQ8_0Msl = R"METAL(
-#include <metal_stdlib>
-using namespace metal;
-
-// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32）。
-// 逐字节读出（小端），不做对齐或严格别名假设。
-uint gemv_load_u32(device const uchar* p, uint offset) {
-    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
-           (uint(p[offset + 3]) << 24);
-}
-
-// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确：
-// 正规数直接搬指数与尾数；次正规数（指数全 0）按 mantissa·2^-24 规格化成
-// 1.f·2^(e-127)；Inf / NaN 走 IEEE 保留编码。设计 §4.2 要求「先转 float32
-// 再参与运算」且转换精确——这里不依赖硬件 half 运算对次正规的处理。
-float gemv_f16_to_f32(uint bits) {
+// fp16 → float32 的 MSL 辅助函数：Q8_0 与 IQ4_NL 内核共用同一份字节流（.02 评审
+// 非阻断②：原来在两个内核源码串里各有一份拷贝，函数体逐字节相同、只有注释不同）。
+// 这是 C++ 源码组织用的宏：展开成一段原始字符串字面量，与前后两段相邻字面量在
+// 编译期拼接；Q8_0 / IQ4_NL 拼回的完整源码串与抽取前逐字节相同（一次性比对脚本
+// 见 .runs/E05.03/fp16-dedup-check.py）。它不给 MSL 源码引入任何预处理定义——
+// 设计 §6.1 要求 E05 不用编译期宏（宏会进缓存键）。
+#define GEMV_MSL_F16_TO_F32 R"METAL(float gemv_f16_to_f32(uint bits) {
     const uint sign = (bits >> 15) & 1u;
     const uint exponent = (bits >> 10) & 0x1Fu;
     const uint mantissa = bits & 0x3FFu;
@@ -152,7 +141,29 @@ float gemv_f16_to_f32(uint bits) {
     }
     return as_type<float>(out);
 }
+)METAL"
 
+// Q8_0 内核（设计 §2.1 / §6.3.3）：块 34 字节 / 32 元素；d = 块内 [0:2] 的
+// 小端 fp16（先转 float32），元素 j = 块内 [2+j] 的有符号 int8，值 = d·q。
+constexpr const char* kGemvQ8_0Msl =
+    R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemv_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确：
+// 正规数直接搬指数与尾数；次正规数（指数全 0）按 mantissa·2^-24 规格化成
+// 1.f·2^(e-127)；Inf / NaN 走 IEEE 保留编码。设计 §4.2 要求「先转 float32
+// 再参与运算」且转换精确——这里不依赖硬件 half 运算对次正规的处理。
+)METAL"
+    GEMV_MSL_F16_TO_F32
+    R"METAL(
 kernel void gemv_q8_0(device const uchar* w [[buffer(0)]],
                       device const float* x [[buffer(1)]],
                       device float* y [[buffer(2)]],
@@ -191,7 +202,8 @@ kernel void gemv_q8_0(device const uchar* w [[buffer(0)]],
 // IQ4_NL 内核（设计 §2.1 / §6.3.4）：块 18 字节 / 32 元素；d = 块内 [0:2] 的
 // 小端 fp16（先转 float32）；块内 j < 16 取 qs[j] 的低 nibble、j ≥ 16 取
 // qs[j−16] 的高 nibble；值 = d·LUT[nibble]，LUT 是 MSL 源码里的常量。
-constexpr const char* kGemvIq4NlMsl = R"METAL(
+constexpr const char* kGemvIq4NlMsl =
+    R"METAL(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -209,32 +221,9 @@ uint gemv_load_u32(device const uchar* p, uint offset) {
 
 // 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确
 //（设计 §4.2：先转 float32 再参与运算，转换精确）。
-float gemv_f16_to_f32(uint bits) {
-    const uint sign = (bits >> 15) & 1u;
-    const uint exponent = (bits >> 10) & 0x1Fu;
-    const uint mantissa = bits & 0x3FFu;
-    uint out;
-    if (exponent == 0u) {
-        if (mantissa == 0u) {
-            out = sign << 31;  // ±0
-        } else {
-            // 次正规：值 = mantissa · 2^-24；规格化成 1.f · 2^(e-127)。
-            uint m = mantissa;
-            int e = -14;
-            while ((m & 0x400u) == 0u) {
-                m <<= 1;
-                e -= 1;
-            }
-            out = (sign << 31) | (uint(e + 127) << 23) | ((m & 0x3FFu) << 13);
-        }
-    } else if (exponent == 0x1Fu) {
-        out = (sign << 31) | (0xFFu << 23) | (mantissa << 13);  // Inf / NaN
-    } else {
-        out = (sign << 31) | ((exponent - 15u + 127u) << 23) | (mantissa << 13);
-    }
-    return as_type<float>(out);
-}
-
+)METAL"
+    GEMV_MSL_F16_TO_F32
+    R"METAL(
 kernel void gemv_iq4_nl(device const uchar* w [[buffer(0)]],
                         device const float* x [[buffer(1)]],
                         device float* y [[buffer(2)]],
