@@ -4,8 +4,8 @@
 // y[t][r] = Σ_{i<n} dequant(W[r][i])·x[t][i]（设计 §1.1）。x 是 [tokens][n]
 // 行主序 float32，y 是 [tokens][rows] 行主序 float32，T 个位置共用一份 W。
 //
-// .01 实现 F32 与 BF16 两个入口；.02（本卡）追加 Q8_0 与 IQ4_NL 两个入口；Q4_K
-// （.03）在后续卡里追加声明与实现（设计 §8.1 的文件归属表）。
+// .01 实现 F32 与 BF16 两个入口；.02 追加 Q8_0 与 IQ4_NL 两个入口；.03（本卡）
+// 追加 Q4_K 的声明与实现（设计 §8.1 的文件归属表）。
 //
 // 缓冲由调用方持有：调用方向 BufferPool 借（allocate），入口返回后才 release；
 // 入口返回非 Ok 时输出缓冲内容无意义、不得读（设计 §6.1）。
@@ -59,6 +59,17 @@ Status gemm_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
 Status gemm_iq4_nl(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
                    std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
                    std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// Q4_K 权重的 gemm（设计 §1.1 / §6.3.5）：块 144 字节 / 256 元素；d = 块内
+// [0:2]、dmin = 块内 [2:4] 的小端 fp16（先转 float32）；块内 [4:16] 的 12 字节
+// scales 解包成 8 个 6 位刻度 sc[0..7] 与 8 个 6 位极小值 m[0..7]；一行 256 个
+// 元素分 4 组（每组 64 个），组内前 32 个用低 nibble（sc[2g]/m[2g]）、后 32 个
+// 用高 nibble（sc[2g+1]/m[2g+1]）；值 = d·sc·q − dmin·m（两步乘法，位置照 E05）。
+//   - 校验同 gemm_f32，stride 换成 ceil(n/256)·144。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（与 tokens 无关）。
+Status gemm_q4_k(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
 
 }  // namespace rt
 

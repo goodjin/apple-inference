@@ -1,8 +1,8 @@
 // runtime/gemm.cpp —— E06 gemm 产品入口的实现（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-gemm.md（v3）。本文件实现 gemm_f32 与
-// gemm_bf16 两个入口（产品卡 .01 的范围），并在 .02（本卡）追加 gemm_q8_0 与
-// gemm_iq4_nl 两个入口；.03 追加 Q4_K（设计 §8.1）。
+// 权威设计：docs/engine/design/E-gemm.md（v3.1）。本文件实现 gemm_f32 与
+// gemm_bf16 两个入口（产品卡 .01 的范围），.02 追加 gemm_q8_0 与 gemm_iq4_nl
+// 两个入口，.03（本卡）追加 gemm_q4_k（设计 §8.1）。
 //
 // 入口内部顺序（设计 §6.1 / §6.4，固定）：提交前校验（设计 §5.2，全部
 // InvalidArgument(stage=queue)）→ 赋 weightBytesRead（非空时；通过全部校验后、
@@ -286,6 +286,101 @@ kernel void gemm_iq4_nl(device const uchar* w [[buffer(0)]],
 }
 )METAL";
 
+// Q4_K 内核（设计 §2.1 / §6.3.5）：块 144 字节 / 256 元素；d = 块内 [0:2]、
+// dmin = 块内 [2:4] 的小端 fp16（先转 float32）；块内 [4:16] 的 12 字节 scales
+// 解包成 8 个 6 位刻度 sc[0..7] 与 8 个 6 位极小值 m[0..7]；4 个 64 元素大组，
+// 组内前 32 个元素低 nibble（sc[2g]/m[2g]）、后 32 个高 nibble
+//（sc[2g+1]/m[2g+1]）；值 = d·sc·q − dmin·m。
+//
+// 算术部分与 E05 的 gemv_q4_k 逐字相同，只有设计 §4.5 的寻址五处不同：参数块多读
+// tokens（offset 8）、row = tid 换成 t = tid/rows 与 r = tid%rows、守卫换成
+// t >= tokens、x 下标换成 x[t·n + …]、写回换成 y[t·rows + r]。两个 6 位解包辅助
+// 沿用 E05 的原名（gemv_q4k_scale / gemv_q4k_min）：设计 §6.3.5 要求「逐字照 E05
+// 的 MSL」，函数名不改才使「只有寻址五处不同」这句话成立；名字不影响数值。
+constexpr const char* kGemmQ4KMsl =
+    R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32），offset 8 = tokens（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemm_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确
+//（设计 §4.3：先转 float32 再算，转换精确）。
+)METAL"
+    GEMM_MSL_F16_TO_F32
+    R"METAL(
+// 6 位刻度 sc[j]（设计 §6.3.5，逐字照 gguf/types/q4_k.py 的 _unpack_scales，
+// 与 ggml-quants.c 的 get_scale_min_k4 同形：j < 4 取 [4+j] 低 6 位，
+// j ≥ 4 取 [8+j] 低 4 位拼 [j] 的高 2 位）。
+uint gemv_q4k_scale(device const uchar* block, uint j) {
+    if (j < 4u) {
+        return uint(block[4u + j]) & 0x3Fu;
+    }
+    return (uint(block[8u + j]) & 0x0Fu) | ((uint(block[j]) >> 6) << 4);
+}
+
+// 6 位极小值 m[j]（同上：j < 4 取 [8+j] 低 6 位，j ≥ 4 取 [8+j] 高 4 位拼
+// [4+j] 的高 2 位）。
+uint gemv_q4k_min(device const uchar* block, uint j) {
+    if (j < 4u) {
+        return uint(block[8u + j]) & 0x3Fu;
+    }
+    return (uint(block[8u + j]) >> 4) | ((uint(block[4u + j]) >> 6) << 4);
+}
+
+kernel void gemm_q4_k(device const uchar* w [[buffer(0)]],
+                      device const float* x [[buffer(1)]],
+                      device float* y [[buffer(2)]],
+                      device const uchar* params [[buffer(3)]],
+                      uint tid [[thread_position_in_grid]]) {
+    const uint n = gemm_load_u32(params, 0);
+    const uint rows = gemm_load_u32(params, 4);
+    const uint tokens = gemm_load_u32(params, 8);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    const uint blocks = (n + 255u) / 256u;
+    const uint stride = blocks * 144u;
+    // 行内指针必须用 64 位乘法定位（r·stride 可达 2^30）。
+    device const uchar* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 144u;
+        const float d = gemm_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const float dmin = gemm_f16_to_f32(uint(block[2]) | (uint(block[3]) << 8));
+        const uint first = b * 256u;
+        // 4 个 64 元素大组（设计 §6.3.5）：组 g 用块内 [16+g·32 : +32] 的 32
+        // 字节，组内元素 k（0–63）→ 字节 16+g·32+(k mod 32)，k < 32 低 nibble
+        // 用 sc[2g]/m[2g]、k ≥ 32 高 nibble 用 sc[2g+1]/m[2g+1]；值 =
+        // d·sc·q − dmin·m。尾块里下标 ≥ n 的元素不读（设计 §1.4 / §6.3.5）。
+        for (uint g = 0; g < 4u; ++g) {
+            device const uchar* qs = block + 16u + g * 32u;
+            const float d1 = d * float(gemv_q4k_scale(block, 2u * g));
+            const float m1 = dmin * float(gemv_q4k_min(block, 2u * g));
+            const float d2 = d * float(gemv_q4k_scale(block, 2u * g + 1u));
+            const float m2 = dmin * float(gemv_q4k_min(block, 2u * g + 1u));
+            for (uint k = 0; k < 32u; ++k) {
+                const uint byte = uint(qs[k]);
+                if (first + g * 64u + k < n) {
+                    acc += (d1 * float(byte & 0xFu) - m1) * x[t * n + first + g * 64u + k];
+                }
+                if (first + g * 64u + 32u + k < n) {
+                    acc += (d2 * float(byte >> 4) - m2) * x[t * n + first + g * 64u + 32u + k];
+                }
+            }
+        }
+    }
+    y[t * rows + r] = acc;
+}
+)METAL";
+
 #undef GEMM_MSL_F16_TO_F32
 
 // InvalidArgument(stage=queue) 的统一构造（照 E04 kernels.cpp:300–308）。
@@ -489,6 +584,21 @@ Status gemm_iq4_nl(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId 
     }
     // weightBytesRead = rows·stride（设计 §6.1；与 tokens 无关）。
     return gemmRun(cache, queues, kGemmIq4NlMsl, "gemm_iq4_nl", w, x, y, n, rows, tokens,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// Q4_K 权重的 gemm（设计 §1.1 / §6.3.5 / §6.4）。
+Status gemm_q4_k(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead, std::string_view task) {
+    // stride = ceil(n/256)·144（设计 §1.2）。
+    const std::uint64_t stride = ((static_cast<std::uint64_t>(n) + 255u) / 256u) * 144u;
+    const Status invalid = validateGemm(task, n, rows, tokens, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    // weightBytesRead = rows·stride（设计 §6.1；与 tokens 无关）。
+    return gemmRun(cache, queues, kGemmQ4KMsl, "gemm_q4_k", w, x, y, n, rows, tokens,
                    static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
 }
 

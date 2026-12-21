@@ -1,22 +1,26 @@
 // runtime/runtime_e06_selftest.cpp —— E06 gemm 自测（设计 E-gemm.md v3 §7）。
 //
-// 用例清单（本卡 .02 的范围：F32、BF16、Q8_0、IQ4_NL 四种格式）：
-//   - 328 条数据用例（期望文件 tests/runtime/e06/expected/<name>.txt）：
+// 用例清单（本卡 .03 的范围：F32、BF16、Q8_0、IQ4_NL、Q4_K 五种格式）：
+//   - 638 条数据用例（期望文件 tests/runtime/e06/expected/<name>.txt）：
 //     F32 / BF16 各 80 条（族一 读取量 20、族二 A 2、族二 B 1、族二 C 1、
 //     族C 7、族C-rows1 3、族F 1、族G 41、族H1/H2/H3 各 1、族K 1）；
 //     Q8_0 87 条（上面 80 条 + 族二 A′ 1 + 族D 1 + 族E 1 + 族I 4）；
-//     IQ4_NL 81 条（80 条 + 族二 A′ 1）。
+//     IQ4_NL 81 条（80 条 + 族二 A′ 1）；
+//     Q4_K 310 条（族一 20、族二 A 2、族二 B 1、族二 C 1、族二 A′ 1、
+//     族C 7、族C-rows1 3、族F 1、族G 265、族H1/H2/H3 各 1、族K 1、族D 1、
+//     族I 4）。
 //     名字按设计 §8.1 的命名规则 <族>_<格式>_n<n>_r<rows>_t<T>[_<变体>]，
-//     按名字显式登记（不扫目录）。
-//   - 48 条非法用例（族J）：每格式 12 条 = n=0 / n>8192 / rows=0 /
+//     按名字显式登记（不扫目录）。各族的 n 按格式的块元素数派生
+//     （FormatSpec::blockN：Q8_0 / IQ4_NL / BF16 / F32 取 32，Q4_K 取 256）。
+//   - 60 条非法用例（族J）：每格式 12 条 = n=0 / n>8192 / rows=0 /
 //     rows>1048576 / T=0 / T>2097152 / rows·stride>2^30 / T·n=2^32 /
 //     T·rows=2^32 / W==x / W==y / x==y。判定：InvalidArgument、stage=queue、
 //     object=0、task 正确、缓存计数与在途计数不变（证明没碰 GPU）、拒收路径
 //     不写 weightBytesRead。非法用例不分配大缓冲。
-//   - 族二 A′（n 的尾块）只对有块格式存在：Q8_0 / IQ4_NL 各 1 条（n=33）；
-//     F32 / BF16 无块、跳过（设计 §8.1；证据里写明）。Q4_K 的 A′ 在 .03 卡。
-//   - 族 D（大 tokens 串位）只有 Q8_0（本卡）+ Q4_K（.03）；族 E 只有 Q8_0；
-//     族 I（fp16 标度）本卡只做 Q8_0 的四条，Q4_K 的四条在 .03 卡。
+//   - 族二 A′（n 的尾块）只对有块格式存在：Q8_0 / IQ4_NL 各 1 条（n=33）、
+//     Q4_K 1 条（n=257）；F32 / BF16 无块、跳过（设计 §8.1；证据里写明）。
+//   - 族 D（大 tokens 串位）只有 Q8_0 + Q4_K；族 E 只有 Q8_0；
+//     族 I（fp16 标度）Q8_0 与 Q4_K 各四条。
 //
 // 判定口径：|double(actual) − expected| ≤ atol + rtol·|expected|（double 域），
 // 两边都 NaN 算相等、±0 不区分、Inf 不测；期望、容差、输入全部来自期望文件
@@ -69,7 +73,8 @@ std::string statusText(const Status& status) {
            "' object=" + std::to_string(status.object);
 }
 
-// 本卡覆盖的四种格式（设计 §8.1：.01 是 F32 / BF16，.02 追加 Q8_0 / IQ4_NL）。
+// 本卡覆盖的五种格式（设计 §8.1：.01 是 F32 / BF16，.02 追加 Q8_0 / IQ4_NL，
+// .03（本卡）追加 Q4_K）。
 struct FormatSpec {
     const char* token;   // 用例名里的格式段
     const char* kernel;  // 期望文件头的 kernel 字段
@@ -80,12 +85,17 @@ struct FormatSpec {
     bool hasFamD;           // 族D（大 tokens 不串位）只有 Q8_0 + Q4_K
     bool hasFamE;           // 族E（大 tokens 末位置 + 读取量）只有 Q8_0
     bool hasFamI;           // 族I（fp16 标度）Q8_0 四条 + Q4_K 四条
+    std::uint32_t blockN;   // 本格式的「块元素数」口径（设计 §7.2）：Q8_0 / IQ4_NL /
+                            // BF16 / F32 取 32，Q4_K 取 256。族一 / 族二 / 族C /
+                            // 族C-rows1 / 族D / 族G / 族H1 / 族H2 / 族F / 族K 的 n
+                            // 都按它派生（族一取 块−1 / 块 / 块+1 / 2块−1 / 2块）。
 };
 const FormatSpec kFormats[] = {
-    {"f32", "gemm_f32", 8192, 0, false, false, false},
-    {"bf16", "gemm_bf16", 8192, 0, false, false, false},
-    {"q8_0", "gemm_q8_0", 8192, 33, true, true, true},
-    {"iq4_nl", "gemm_iq4_nl", 2048, 33, false, false, false},
+    {"f32", "gemm_f32", 8192, 0, false, false, false, 32},
+    {"bf16", "gemm_bf16", 8192, 0, false, false, false, 32},
+    {"q8_0", "gemm_q8_0", 8192, 33, true, true, true, 32},
+    {"iq4_nl", "gemm_iq4_nl", 2048, 33, false, false, false, 32},
+    {"q4_k", "gemm_q4_k", 2048, 257, true, false, true, 256},
 };
 
 // 用例名（设计 §8.1 的命名规则）：<族>_<格式>_n<n>_r<rows>_t<T>[_<变体>]。
@@ -462,10 +472,13 @@ std::vector<Case> buildCases(const std::string& directory) {
 
     for (const FormatSpec& format : kFormats) {
         const std::string f = format.token;
+        // 本格式的块元素数（设计 §7.2）：Q8_0 / IQ4_NL / BF16 / F32 取 32，
+        // Q4_K 取 256。各族的 n 都按它派生，四个旧格式的取值与 .01 / .02 一致。
+        const std::uint32_t blockN = format.blockN;
         // 族二 A 末位置不越读 x、不越写 y（哨兵尾；设计 §7.2）。放在最前面，
         // 变异验证（去掉 t >= tokens 守卫）时这些用例先跑、FAIL 行先出现。
         for (std::uint32_t tokens : {2u, 4u}) {
-            addNumeric(caseName("fam2a", f.c_str(), 32, 2, tokens), e06test::E06Tail::Both);
+            addNumeric(caseName("fam2a", f.c_str(), blockN, 2, tokens), e06test::E06Tail::Both);
         }
         // 族二 A′ n 的尾块（只有有块格式有；F32 / BF16 无块、跳过）。
         // x 恰为 tokens·n 个 float、y 带哨兵尾（设计 §7.2 的 E06Tail::YOnly）。
@@ -473,12 +486,14 @@ std::vector<Case> buildCases(const std::string& directory) {
             addNumeric(caseName("fam2ap", f.c_str(), format.fam2apN, 2, 2), e06test::E06Tail::YOnly);
         }
         // 族二 B 矩阵后毒：权重段 = 矩阵 + 256 字节毒；x / y 带哨兵尾。
-        addNumeric(caseName("fam2b", f.c_str(), 32, 2, 2), e06test::E06Tail::Both);
+        addNumeric(caseName("fam2b", f.c_str(), blockN, 2, 2), e06test::E06Tail::Both);
         // 族二 C 恰好长度：x / y 都恰为有效长度。
-        addNumeric(caseName("fam2c", f.c_str(), 32, 2, 2), e06test::E06Tail::None);
-        // 族一 读取量：n ∈ {31,32,33,63,64} × rows ∈ {1,2} × tokens ∈ {1,2}。
-        static const std::uint32_t kReadN[] = {31, 32, 33, 63, 64};
-        for (std::uint32_t n : kReadN) {
+        addNumeric(caseName("fam2c", f.c_str(), blockN, 2, 2), e06test::E06Tail::None);
+        // 族一 读取量：n ∈ {块−1, 块, 块+1, 2块−1, 2块} × rows ∈ {1,2} ×
+        // tokens ∈ {1,2}（设计 §7.2）。
+        const std::uint32_t readN[5] = {blockN - 1u, blockN, blockN + 1u, 2u * blockN - 1u,
+                                        2u * blockN};
+        for (std::uint32_t n : readN) {
             for (std::uint32_t rows : {1u, 2u}) {
                 for (std::uint32_t tokens : {1u, 2u}) {
                     addNumeric(caseName("fam1", f.c_str(), n, rows, tokens), e06test::E06Tail::Both);
@@ -487,37 +502,40 @@ std::vector<Case> buildCases(const std::string& directory) {
         }
         // 族C 位置数落在线程组边界前后（rows=2）：tokens ∈ {1,2,255,256,257,511,512}。
         for (std::uint32_t tokens : {1u, 2u, 255u, 256u, 257u, 511u, 512u}) {
-            addNumeric(caseName("famc", f.c_str(), 32, 2, tokens), e06test::E06Tail::Both);
+            addNumeric(caseName("famc", f.c_str(), blockN, 2, tokens), e06test::E06Tail::Both);
         }
         // 族C-rows1 位置数本身跨线程组边界（rows=1）。
         for (std::uint32_t tokens : {255u, 256u, 257u}) {
-            addNumeric(caseName("famc1", f.c_str(), 32, 1, tokens), e06test::E06Tail::Both);
+            addNumeric(caseName("famc1", f.c_str(), blockN, 1, tokens), e06test::E06Tail::Both);
         }
         // 族D 大 tokens 下不跨位置串位（只有 Q8_0 + Q4_K；设计 §7.2）。
         if (format.hasFamD) {
-            addNumeric(caseName("famd", f.c_str(), 32, 2, 4096), e06test::E06Tail::Both);
+            addNumeric(caseName("famd", f.c_str(), blockN, 2, 4096), e06test::E06Tail::Both);
         }
         // 族E 大 tokens 的末位置 + 读取量（只有 Q8_0；设计 §7.2）。
         if (format.hasFamE) {
-            addNumeric(caseName("fame", f.c_str(), 32, 1, 8192), e06test::E06Tail::Both);
+            addNumeric(caseName("fame", f.c_str(), blockN, 1, 8192), e06test::E06Tail::Both);
         }
-        // 族G 冲激扫描：n=32 扫 p=0..31；n=64 八个点；n=33 的 p=32。
-        for (std::uint32_t p = 0; p <= 31; ++p) {
-            addNumeric(caseName("famg", f.c_str(), 32, 2, 2, ("p" + std::to_string(p)).c_str()),
+        // 族G 冲激扫描：n=块 扫 p=0..块−1；n=2块 八个点；n=块+1 的 p=块。
+        for (std::uint32_t p = 0; p <= blockN - 1u; ++p) {
+            addNumeric(caseName("famg", f.c_str(), blockN, 2, 2, ("p" + std::to_string(p)).c_str()),
                        e06test::E06Tail::Both);
         }
         static const std::uint32_t kImpulse2P[] = {0, 15, 31, 32, 33, 47, 48, 63};
         for (std::uint32_t p : kImpulse2P) {
-            addNumeric(caseName("famg", f.c_str(), 64, 2, 2, ("p" + std::to_string(p)).c_str()),
+            addNumeric(caseName("famg", f.c_str(), 2u * blockN, 2, 2,
+                                ("p" + std::to_string(p)).c_str()),
                        e06test::E06Tail::Both);
         }
-        addNumeric(caseName("famg", f.c_str(), 33, 2, 2, "p32"), e06test::E06Tail::Both);
+        addNumeric(caseName("famg", f.c_str(), blockN + 1u, 2, 2,
+                            ("p" + std::to_string(blockN)).c_str()),
+                   e06test::E06Tail::Both);
         // 族H1 稀疏多点 / 族H2 稠密小 n / 族H3 稠密真实 n。
-        addNumeric(caseName("famh1", f.c_str(), 32, 2, 2), e06test::E06Tail::Both);
-        addNumeric(caseName("famh2", f.c_str(), 32, 4, 2), e06test::E06Tail::Both);
+        addNumeric(caseName("famh1", f.c_str(), blockN, 2, 2), e06test::E06Tail::Both);
+        addNumeric(caseName("famh2", f.c_str(), blockN, 4, 2), e06test::E06Tail::Both);
         addNumeric(caseName("famh3", f.c_str(), format.famh3N, 1, 128), e06test::E06Tail::Both);
-        // 族I fp16 标度：Q8_0 的 d 覆盖 0 / 次正规 2^-24 / 负值 -0.5 / 最大有限
-        // 65504，四条独立用例（设计 §7.2；Q4_K 的四条在 .03 卡）。
+        // 族I fp16 标度：Q8_0 与 Q4_K 的 d 覆盖 0 / 次正规 2^-24 / 负值 -0.5 /
+        // 最大有限 65504，四条独立用例（设计 §7.2；n 一律 256）。
         if (format.hasFamI) {
             for (int j = 0; j < 4; ++j) {
                 addNumeric(caseName("fami", f.c_str(), 256, 2, 2, ("d" + std::to_string(j)).c_str()),
@@ -525,17 +543,17 @@ std::vector<Case> buildCases(const std::string& directory) {
             }
         }
         // 族F 与 E05 交叉对照（tokens=1，逐位相同）。
-        addCross(caseName("famf", f.c_str(), 32, 2, 1));
+        addCross(caseName("famf", f.c_str(), blockN, 2, 1));
         // 族K 缓存命中不重编 / 重复提交结果一致。
         {
-            const std::string name = caseName("famk", f.c_str(), 32, 2, 2);
+            const std::string name = caseName("famk", f.c_str(), blockN, 2, 2);
             cases.push_back(Case{name, [directory, name](std::string& failure) {
                              return caseCacheRepeat(directory, name, failure);
                          }});
         }
     }
 
-    // 非法用例：24 条（族J，每格式 12 条）。
+    // 非法用例：60 条（族J，每格式 12 条 × 5 格式）。
     const std::pair<const char*, IllegalKind> kRejects[] = {
         {"_n0", IllegalKind::N0},
         {"_ntoo_big", IllegalKind::NTooBig},
