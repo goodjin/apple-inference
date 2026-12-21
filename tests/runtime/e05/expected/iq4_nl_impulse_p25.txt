@@ -1,0 +1,15 @@
+kernel gemv_iq4_nl
+n 32
+rows 2
+weight_bytes 36
+x_nnz 1
+atol 0x1.77b8000000000p-23
+rtol 0x1.0000000000000p-23
+input x
+25 0x1.0000000000000p+0
+weights
+45248eda1d1059ec780b9c655e9c1bbb5add8421d7b757416ca2d20a539ac40c
+e4c623b1
+expected
+-0x1.77b8000000000p-2
+0x1.1ed0000000000p-3
