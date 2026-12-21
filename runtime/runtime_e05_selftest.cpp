@@ -1,4 +1,4 @@
-// runtime/runtime_e05_selftest.cpp —— E05 gemv 自测（设计 E-gemv.md v2.1 §7）。
+// runtime/runtime_e05_selftest.cpp —— E05 gemv 自测（设计 E-gemv.md v2.2 §7）。
 //
 // 用例清单（274 条，注册表见 buildCases）：
 //   - 242 条数值用例：期望文件 tests/runtime/e05/expected/<name>.txt，按文件头
@@ -124,7 +124,7 @@ bool formatFromKernel(const std::string& kernel, GemvFormat& out) {
 }
 
 // 每个量化块覆盖的元素数（块元素数）：F32 / BF16 = 1（没有块）；Q8_0 / IQ4_NL = 32；
-// Q4_K = 256（E05.03 卡片追加）。按 kernel 名查表，不把 32 写死。
+// Q4_K = 256（.03 直接复用这一行）。按 kernel 名查表，不把 32 写死。
 std::uint32_t blockElemsForKernel(const std::string& kernel) {
     if (kernel == "gemv_q8_0" || kernel == "gemv_iq4_nl") return 32u;
     if (kernel == "gemv_q4_k") return 256u;
