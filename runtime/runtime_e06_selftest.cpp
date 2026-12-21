@@ -1,0 +1,590 @@
+// runtime/runtime_e06_selftest.cpp —— E06 gemm 自测（设计 E-gemm.md v3 §7）。
+//
+// 用例清单（本卡 .01 的范围：F32 与 BF16 两种格式）：
+//   - 160 条数据用例（期望文件 tests/runtime/e06/expected/<name>.txt）：
+//     族一 读取量 20×2、族二 A 2×2、族二 B 1×2、族二 C 1×2、族C 7×2、
+//     族C-rows1 3×2、族F 1×2、族G 41×2、族H1/H2/H3 各 1×2、族K 1×2。
+//     名字按设计 §8.1 的命名规则 <族>_<格式>_n<n>_r<rows>_t<T>[_<变体>]，
+//     按名字显式登记（不扫目录）。
+//   - 24 条非法用例（族J）：每格式 12 条 = n=0 / n>8192 / rows=0 /
+//     rows>1048576 / T=0 / T>2097152 / rows·stride>2^30 / T·n=2^32 /
+//     T·rows=2^32 / W==x / W==y / x==y。判定：InvalidArgument、stage=queue、
+//     object=0、task 正确、缓存计数与在途计数不变（证明没碰 GPU）、拒收路径
+//     不写 weightBytesRead。非法用例不分配大缓冲。
+//   - 族二 A′（n 的尾块）只对有块格式（Q8_0 / IQ4_NL / Q4_K）存在，F32 / BF16
+//     无块，本卡跳过（设计 §8.1；证据里写明）。
+//   - 族 D（大 tokens 串位）只有 Q8_0 + Q4_K、族 E 只有 Q8_0，本卡不涉及。
+//
+// 判定口径：|double(actual) − expected| ≤ atol + rtol·|expected|（double 域），
+// 两边都 NaN 算相等、±0 不区分、Inf 不测；期望、容差、输入全部来自期望文件
+// （生成脚本现算冻结），自测不生成输入、不重算参照与容差。族 F 走「逐位相同」。
+// 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误（缺期望目录 / 未知用例名）、
+// 4=有失败、5=无用例。
+// GPU 用例必须跑在真实 Metal 后端上（打印 deviceName 与 deviceKey），不做 CPU 回退。
+#include "e06_test_support.hpp"
+#include "gemm.hpp"
+#include "gemv.hpp"
+#include "pipeline.hpp"
+#include "queue.hpp"
+#include "runtime.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "exit_codes.h"
+
+namespace {
+
+using rt::BufferId;
+using rt::BufferPool;
+using rt::Device;
+using rt::Status;
+
+constexpr const char* kTask = "e06.selftest";
+
+// 一个用例一份全新运行时：自己的 Device / BufferPool / QueueSet /
+// PipelineCache。声明顺序不得调整，析构按逆序进行（cache → queues → pool →
+// device）。
+struct Fixture {
+    Device device;
+    rt::BufferPool pool;
+    rt::QueueSet queues;
+    rt::PipelineCache cache;
+
+    Fixture() : device(), pool(device), queues(device, pool), cache(device) {
+        queues.createQueue(kTask);
+    }
+};
+
+std::string statusText(const Status& status) {
+    return "code=" + std::to_string(static_cast<int>(status.code)) + " stage='" + status.stage +
+           "' object=" + std::to_string(status.object);
+}
+
+// 本卡覆盖的两种格式（设计 §8.1 的 .01 范围）。
+struct FormatSpec {
+    const char* token;   // 用例名里的格式段
+    const char* kernel;  // 期望文件头的 kernel 字段
+};
+const FormatSpec kFormats[] = {
+    {"f32", "gemm_f32"},
+    {"bf16", "gemm_bf16"},
+};
+
+// 用例名（设计 §8.1 的命名规则）：<族>_<格式>_n<n>_r<rows>_t<T>[_<变体>]。
+std::string caseName(const char* family, const char* format, std::uint32_t n, std::uint32_t rows,
+                     std::uint32_t tokens, const char* variant = nullptr) {
+    std::string name = std::string(family) + "_" + format + "_n" + std::to_string(n) + "_r" +
+                       std::to_string(rows) + "_t" + std::to_string(tokens);
+    if (variant != nullptr && *variant != '\0') {
+        name += "_";
+        name += variant;
+    }
+    return name;
+}
+
+// 数值用例：装 W / x / y → 调产品入口 → 断言 weightBytesRead → 与期望文件逐元素
+// 对照 → 断言哨兵尾未变。
+bool runNumericCase(const std::string& directory, const std::string& name, e06test::E06Tail tail,
+                     std::string& failure) {
+    e06test::E06Expectation e;
+    std::string error;
+    if (!e06test::loadE06Expectation(directory, name, e, error)) {
+        failure = error;
+        return false;
+    }
+
+    Fixture fixture;
+    BufferId wId = 0;
+    BufferId xId = 0;
+    BufferId yId = 0;
+    float* xHost = nullptr;
+    float* yHost = nullptr;
+    if (!e06test::fillE06Buffers(fixture.device, fixture.pool, e, tail, wId, xId, yId, error, xHost,
+                                 yHost)) {
+        failure = error;
+        return false;
+    }
+
+    std::uint64_t weightBytesRead = 0xDEADBEEFDEADBEEFull;
+    const Status status = e06test::callGemm(e.kernel, fixture.cache, fixture.queues, wId, xId, yId,
+                                            e.n, e.rows, e.tokens, &weightBytesRead, kTask);
+    if (status.code != Status::Code::Ok) {
+        failure = "gemm entry returned non-Ok: " + statusText(status);
+        return false;
+    }
+    if (status.task != std::string(kTask)) {
+        failure = "expected task=" + std::string(kTask) + ", got " + status.task;
+        return false;
+    }
+    const std::uint64_t wantRead =
+        e06test::e06ExpectedRead(e.weightBytesRead, e.kernel, e.n, e.rows);
+    if (weightBytesRead != wantRead) {
+        failure = "weightBytesRead=" + std::to_string(weightBytesRead) + ", expected " +
+                  std::to_string(wantRead);
+        return false;
+    }
+    const std::size_t yCount =
+        static_cast<std::size_t>(e.tokens) * static_cast<std::size_t>(e.rows);
+    if (!e06test::compareE06Numeric(yHost, yCount, e, error)) {
+        failure = error;
+        return false;
+    }
+    const std::size_t xCount = static_cast<std::size_t>(e.tokens) * static_cast<std::size_t>(e.n);
+    const std::size_t xTotal = xCount + (tail == e06test::E06Tail::Both
+                                             ? e06test::kE06SentinelFloats
+                                             : 0);
+    const std::size_t yTotal = yCount + (tail == e06test::E06Tail::None
+                                             ? 0
+                                             : e06test::kE06SentinelFloats);
+    if (!e06test::checkE06Sentinels(xHost, xTotal, yHost, yTotal, tail, error)) {
+        failure = error;
+        return false;
+    }
+    if (fixture.pool.stats().inFlightCount != 0) {
+        failure = "pool in-flight count is not zero after a completed batch";
+        return false;
+    }
+
+    fixture.pool.release(yId, kTask);
+    fixture.pool.release(xId, kTask);
+    fixture.pool.release(wId, kTask);
+    return true;
+}
+
+// 族 F：tokens=1 时 E06 与 E05 的结果必须逐位相同（设计 §4.5）。
+bool runCrossCase(const std::string& directory, const std::string& name, std::string& failure) {
+    e06test::E06Expectation e;
+    std::string error;
+    if (!e06test::loadE06Expectation(directory, name, e, error)) {
+        failure = error;
+        return false;
+    }
+    if (e.mode != "e05_cross") {
+        failure = "expected mode e05_cross, got '" + e.mode + "'";
+        return false;
+    }
+    Fixture fixture;
+    if (!e06test::runE06Cross(fixture.device, fixture.pool, fixture.queues, fixture.cache, e,
+                              error)) {
+        failure = error;
+        return false;
+    }
+    if (fixture.pool.stats().inFlightCount != 0) {
+        failure = "pool in-flight count is not zero after a completed batch";
+        return false;
+    }
+    return true;
+}
+
+// 族 K：同一夹具连续两次调用同参。全新缓存下第一次必编译（compile +1、hit +0），
+// 第二次必须命中（compile 不变、hit +1）；两次输出逐位一致，且都过数值判定。
+bool caseCacheRepeat(const std::string& directory, const std::string& name, std::string& failure) {
+    e06test::E06Expectation e;
+    std::string error;
+    if (!e06test::loadE06Expectation(directory, name, e, error)) {
+        failure = error;
+        return false;
+    }
+    Fixture fixture;
+    BufferId wId = 0;
+    BufferId xId = 0;
+    BufferId firstId = 0;
+    BufferId secondId = 0;
+    float* xHost = nullptr;
+    float* first = nullptr;
+    float* second = nullptr;
+    if (!e06test::fillE06Buffers(fixture.device, fixture.pool, e, e06test::E06Tail::Both, wId, xId,
+                                 firstId, error, xHost, first)) {
+        failure = error;
+        return false;
+    }
+    if (!e06test::allocFloats(fixture.pool,
+                              static_cast<std::size_t>(e.tokens) * static_cast<std::size_t>(e.rows),
+                              secondId, second, error)) {
+        failure = error;
+        return false;
+    }
+    const std::size_t yCount =
+        static_cast<std::size_t>(e.tokens) * static_cast<std::size_t>(e.rows);
+    for (std::size_t i = 0; i < yCount; ++i) {
+        second[i] = e06test::e06YSentinel();
+    }
+
+    const std::uint64_t compile0 = fixture.cache.compileCount();
+    const std::uint64_t hit0 = fixture.cache.hitCount();
+    std::uint64_t read1 = 0xDEADBEEFDEADBEEFull;
+    std::uint64_t read2 = 0xDEADBEEFDEADBEEFull;
+
+    const Status firstStatus = e06test::callGemm(e.kernel, fixture.cache, fixture.queues, wId, xId,
+                                                 firstId, e.n, e.rows, e.tokens, &read1, kTask);
+    if (firstStatus.code != Status::Code::Ok) {
+        failure = "first call returned non-Ok: " + statusText(firstStatus);
+        return false;
+    }
+    if (fixture.cache.compileCount() != compile0 + 1 || fixture.cache.hitCount() != hit0) {
+        failure = "first call did not compile exactly once (compile " +
+                  std::to_string(fixture.cache.compileCount()) + ", hit " +
+                  std::to_string(fixture.cache.hitCount()) + ")";
+        return false;
+    }
+
+    std::vector<unsigned char> snapshot(yCount * sizeof(float));
+    std::memcpy(snapshot.data(), first, snapshot.size());
+
+    const Status secondStatus = e06test::callGemm(e.kernel, fixture.cache, fixture.queues, wId, xId,
+                                                  secondId, e.n, e.rows, e.tokens, &read2, kTask);
+    if (secondStatus.code != Status::Code::Ok) {
+        failure = "second call returned non-Ok: " + statusText(secondStatus);
+        return false;
+    }
+    if (fixture.cache.compileCount() != compile0 + 1 || fixture.cache.hitCount() != hit0 + 1) {
+        failure = "second call did not hit the cache exactly once (compile " +
+                  std::to_string(fixture.cache.compileCount()) + ", hit " +
+                  std::to_string(fixture.cache.hitCount()) + ")";
+        return false;
+    }
+    if (std::memcmp(snapshot.data(), second, snapshot.size()) != 0) {
+        failure = "repeated run differs bitwise";
+        return false;
+    }
+    const std::uint64_t wantRead =
+        e06test::e06ExpectedRead(e.weightBytesRead, e.kernel, e.n, e.rows);
+    if (read1 != wantRead || read2 != wantRead) {
+        failure = "weightBytesRead=" + std::to_string(read1) + "/" + std::to_string(read2) +
+                  ", expected " + std::to_string(wantRead);
+        return false;
+    }
+    if (!e06test::compareE06Numeric(second, yCount, e, error)) {
+        failure = error;
+        return false;
+    }
+    if (fixture.pool.stats().inFlightCount != 0) {
+        failure = "pool in-flight count is not zero after a completed batch";
+        return false;
+    }
+
+    fixture.pool.release(secondId, kTask);
+    fixture.pool.release(firstId, kTask);
+    fixture.pool.release(xId, kTask);
+    fixture.pool.release(wId, kTask);
+    return true;
+}
+
+// 非法用例的共同判定（设计 §5.2 / §7.2 族J）：拒收在碰 GPU 之前。
+bool checkRejected(const Fixture& fixture, std::uint64_t compileBefore, std::uint64_t hitBefore,
+                   const Status& status, std::string& failure) {
+    if (status.code != Status::Code::InvalidArgument) {
+        failure = "expected InvalidArgument, got " + statusText(status);
+        return false;
+    }
+    if (status.stage != "queue") {
+        failure = "expected stage=queue, got " + statusText(status);
+        return false;
+    }
+    if (status.object != 0) {
+        failure = "expected object=0, got " + statusText(status);
+        return false;
+    }
+    if (status.task != std::string(kTask)) {
+        failure = "expected task=" + std::string(kTask) + ", got " + status.task;
+        return false;
+    }
+    if (fixture.cache.compileCount() != compileBefore || fixture.cache.hitCount() != hitBefore) {
+        failure = "cache counters changed (compile " +
+                  std::to_string(fixture.cache.compileCount()) + ", hit " +
+                  std::to_string(fixture.cache.hitCount()) + ")";
+        return false;
+    }
+    if (fixture.pool.stats().inFlightCount != 0) {
+        failure = "pool in-flight count is not zero after a rejected call";
+        return false;
+    }
+    return true;
+}
+
+// 族J 的十二种拒收形态（每格式一组）。
+enum class IllegalKind {
+    N0,
+    NTooBig,
+    Rows0,
+    RowsTooBig,
+    Tokens0,
+    TokensTooBig,
+    WeightTooBig,
+    XIndexOverflow,
+    YIndexOverflow,
+    AliasWx,
+    AliasWy,
+    AliasXy,
+};
+
+bool runIllegalCase(const std::string& kernel, IllegalKind kind, std::string& failure) {
+    Fixture fixture;
+    // 小占位缓冲：拒收发生在碰 GPU 之前，参数越界不要求缓冲真实够大。
+    BufferId wId = 0;
+    float* w = nullptr;
+    BufferId xId = 0;
+    float* x = nullptr;
+    BufferId yId = 0;
+    float* y = nullptr;
+    std::string error;
+    if (!e06test::allocFloats(fixture.pool, 32, wId, w, error)) {
+        failure = error;
+        return false;
+    }
+    if (!e06test::allocFloats(fixture.pool, 32, xId, x, error)) {
+        failure = error;
+        return false;
+    }
+    if (!e06test::allocFloats(fixture.pool, 2, yId, y, error)) {
+        failure = error;
+        return false;
+    }
+
+    const std::uint64_t compile0 = fixture.cache.compileCount();
+    const std::uint64_t hit0 = fixture.cache.hitCount();
+    std::uint64_t weightBytesRead = 0xDEADBEEFDEADBEEFull;
+
+    std::uint32_t n = 32;
+    std::uint32_t rows = 2;
+    std::uint32_t tokens = 2;
+    BufferId callW = wId;
+    BufferId callY = yId;
+    switch (kind) {
+        case IllegalKind::N0:
+            n = 0;
+            break;
+        case IllegalKind::NTooBig:
+            n = 8193;  // kGemmMaxN + 1。
+            break;
+        case IllegalKind::Rows0:
+            rows = 0;
+            break;
+        case IllegalKind::RowsTooBig:
+            rows = 1048577;  // kGemmMaxRows + 1。
+            break;
+        case IllegalKind::Tokens0:
+            tokens = 0;
+            break;
+        case IllegalKind::TokensTooBig:
+            tokens = 2097153;  // kGemmMaxTokens + 1。
+            break;
+        case IllegalKind::WeightTooBig:
+            // n = 8192、rows 使 rows·stride 超过 2^30（64 位算；设计 §5.2）。
+            // F32 stride = 32768 → rows 65536；BF16 stride = 16384 → rows 131072。
+            n = 8192;
+            rows = (kernel == "gemm_f32") ? 65536u : 131072u;
+            tokens = 1;
+            break;
+        case IllegalKind::XIndexOverflow:
+            // tokens·n = 2^32（n = 2048、tokens = 2^21）：32 位下会回绕成 0。
+            n = 2048;
+            rows = 1;
+            tokens = 2097152;
+            break;
+        case IllegalKind::YIndexOverflow:
+            // tokens·rows = 2^32（rows = 2048、tokens = 2^21）。
+            n = 1;
+            rows = 2048;
+            tokens = 2097152;
+            break;
+        case IllegalKind::AliasWx:
+            callW = xId;  // W == x。
+            break;
+        case IllegalKind::AliasWy:
+            callW = yId;  // W == y。
+            break;
+        case IllegalKind::AliasXy:
+            callY = xId;  // x == y。
+            break;
+    }
+
+    const Status status = e06test::callGemm(kernel, fixture.cache, fixture.queues, callW, xId, callY,
+                                            n, rows, tokens, &weightBytesRead, kTask);
+    if (!checkRejected(fixture, compile0, hit0, status, failure)) {
+        return false;
+    }
+    if (weightBytesRead != 0xDEADBEEFDEADBEEFull) {
+        failure = "rejected call wrote weightBytesRead";
+        return false;
+    }
+
+    fixture.pool.release(yId, kTask);
+    fixture.pool.release(xId, kTask);
+    fixture.pool.release(wId, kTask);
+    return true;
+}
+
+struct Case {
+    std::string name;
+    std::function<bool(std::string&)> run;
+};
+
+std::vector<Case> buildCases(const std::string& directory) {
+    std::vector<Case> cases;
+    auto addNumeric = [&cases, &directory](const std::string& name, e06test::E06Tail tail) {
+        cases.push_back(Case{name, [directory, name, tail](std::string& failure) {
+                         return runNumericCase(directory, name, tail, failure);
+                     }});
+    };
+    auto addCross = [&cases, &directory](const std::string& name) {
+        cases.push_back(Case{name, [directory, name](std::string& failure) {
+                         return runCrossCase(directory, name, failure);
+                     }});
+    };
+
+    for (const FormatSpec& format : kFormats) {
+        const std::string f = format.token;
+        // 族二 A 末位置不越读 x、不越写 y（哨兵尾；设计 §7.2）。放在最前面，
+        // 变异验证（去掉 t >= tokens 守卫）时这些用例先跑、FAIL 行先出现。
+        for (std::uint32_t tokens : {2u, 4u}) {
+            addNumeric(caseName("fam2a", f.c_str(), 32, 2, tokens), e06test::E06Tail::Both);
+        }
+        // 族二 B 矩阵后毒：权重段 = 矩阵 + 256 字节毒；x / y 带哨兵尾。
+        addNumeric(caseName("fam2b", f.c_str(), 32, 2, 2), e06test::E06Tail::Both);
+        // 族二 C 恰好长度：x / y 都恰为有效长度。
+        addNumeric(caseName("fam2c", f.c_str(), 32, 2, 2), e06test::E06Tail::None);
+        // 族一 读取量：n ∈ {31,32,33,63,64} × rows ∈ {1,2} × tokens ∈ {1,2}。
+        static const std::uint32_t kReadN[] = {31, 32, 33, 63, 64};
+        for (std::uint32_t n : kReadN) {
+            for (std::uint32_t rows : {1u, 2u}) {
+                for (std::uint32_t tokens : {1u, 2u}) {
+                    addNumeric(caseName("fam1", f.c_str(), n, rows, tokens), e06test::E06Tail::Both);
+                }
+            }
+        }
+        // 族C 位置数落在线程组边界前后（rows=2）：tokens ∈ {1,2,255,256,257,511,512}。
+        for (std::uint32_t tokens : {1u, 2u, 255u, 256u, 257u, 511u, 512u}) {
+            addNumeric(caseName("famc", f.c_str(), 32, 2, tokens), e06test::E06Tail::Both);
+        }
+        // 族C-rows1 位置数本身跨线程组边界（rows=1）。
+        for (std::uint32_t tokens : {255u, 256u, 257u}) {
+            addNumeric(caseName("famc1", f.c_str(), 32, 1, tokens), e06test::E06Tail::Both);
+        }
+        // 族G 冲激扫描：n=32 扫 p=0..31；n=64 八个点；n=33 的 p=32。
+        for (std::uint32_t p = 0; p <= 31; ++p) {
+            addNumeric(caseName("famg", f.c_str(), 32, 2, 2, ("p" + std::to_string(p)).c_str()),
+                       e06test::E06Tail::Both);
+        }
+        static const std::uint32_t kImpulse2P[] = {0, 15, 31, 32, 33, 47, 48, 63};
+        for (std::uint32_t p : kImpulse2P) {
+            addNumeric(caseName("famg", f.c_str(), 64, 2, 2, ("p" + std::to_string(p)).c_str()),
+                       e06test::E06Tail::Both);
+        }
+        addNumeric(caseName("famg", f.c_str(), 33, 2, 2, "p32"), e06test::E06Tail::Both);
+        // 族H1 稀疏多点 / 族H2 稠密小 n / 族H3 稠密真实 n。
+        addNumeric(caseName("famh1", f.c_str(), 32, 2, 2), e06test::E06Tail::Both);
+        addNumeric(caseName("famh2", f.c_str(), 32, 4, 2), e06test::E06Tail::Both);
+        addNumeric(caseName("famh3", f.c_str(), 8192, 1, 128), e06test::E06Tail::Both);
+        // 族F 与 E05 交叉对照（tokens=1，逐位相同）。
+        addCross(caseName("famf", f.c_str(), 32, 2, 1));
+        // 族K 缓存命中不重编 / 重复提交结果一致。
+        {
+            const std::string name = caseName("famk", f.c_str(), 32, 2, 2);
+            cases.push_back(Case{name, [directory, name](std::string& failure) {
+                             return caseCacheRepeat(directory, name, failure);
+                         }});
+        }
+    }
+
+    // 非法用例：24 条（族J，每格式 12 条）。
+    const std::pair<const char*, IllegalKind> kRejects[] = {
+        {"_n0", IllegalKind::N0},
+        {"_ntoo_big", IllegalKind::NTooBig},
+        {"_rows0", IllegalKind::Rows0},
+        {"_rows_too_big", IllegalKind::RowsTooBig},
+        {"_tokens0", IllegalKind::Tokens0},
+        {"_tokens_too_big", IllegalKind::TokensTooBig},
+        {"_weight_too_big", IllegalKind::WeightTooBig},
+        {"_x_index_overflow", IllegalKind::XIndexOverflow},
+        {"_y_index_overflow", IllegalKind::YIndexOverflow},
+        {"_alias_wx", IllegalKind::AliasWx},
+        {"_alias_wy", IllegalKind::AliasWy},
+        {"_alias_xy", IllegalKind::AliasXy},
+    };
+    for (const FormatSpec& format : kFormats) {
+        for (const auto& reject : kRejects) {
+            const std::string name =
+                std::string("famj_") + format.token + reject.first;
+            const std::string kernel = format.kernel;
+            const IllegalKind kind = reject.second;
+            cases.push_back(Case{name, [kernel, kind](std::string& failure) {
+                             return runIllegalCase(kernel, kind, failure);
+                         }});
+        }
+    }
+    return cases;
+}
+
+int g_ran = 0;
+int g_failures = 0;
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // 真实后端证明（设计 §7 / verification.md）：打印设备名与 deviceKey。
+    {
+        Device probe;
+        std::printf("device: name=%s key=%s available=%d\n", probe.deviceName().c_str(),
+                    probe.deviceKey().c_str(), probe.available() ? 1 : 0);
+    }
+
+    if (argc < 2) {
+        std::printf("usage: runtime_e06_selftest <expectation-dir> [case-name ...]\n");
+        return a04::kExitInvalidUsage;
+    }
+    const std::string directory = argv[1];
+
+    const std::vector<Case> cases = buildCases(directory);
+
+    std::vector<std::string> wanted;
+    for (int i = 2; i < argc; ++i) wanted.emplace_back(argv[i]);
+    for (const std::string& name : wanted) {
+        bool known = false;
+        for (const Case& entry : cases) {
+            if (name == entry.name) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            std::printf("unknown case name: %s\n", name.c_str());
+            return a04::kExitInvalidUsage;
+        }
+    }
+
+    for (const Case& entry : cases) {
+        if (!wanted.empty()) {
+            bool selected = false;
+            for (const std::string& name : wanted) {
+                if (name == entry.name) {
+                    selected = true;
+                    break;
+                }
+            }
+            if (!selected) continue;
+        }
+
+        std::string failure;
+        const bool passed = entry.run(failure);
+        ++g_ran;
+        if (passed) {
+            std::printf("PASS %s\n", entry.name.c_str());
+        } else {
+            ++g_failures;
+            std::printf("FAIL %s: %s\n", entry.name.c_str(), failure.c_str());
+        }
+        std::fflush(stdout);
+    }
+
+    std::printf("cases=%d failures=%d\n", g_ran, g_failures);
+    if (g_ran == 0) return a04::kExitNoTestsRun;
+    if (g_failures != 0) return a04::kExitTestFailure;
+    return a04::kExitOk;
+}

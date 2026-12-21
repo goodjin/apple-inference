@@ -1,0 +1,301 @@
+// runtime/gemm.cpp —— E06 gemm 产品入口的实现（纯 C++20，不含 ObjC 类型）。
+//
+// 权威设计：docs/engine/design/E-gemm.md（v3）。本文件实现 gemm_f32 与
+// gemm_bf16 两个入口（产品卡 .01 的范围；.02 追加 Q8_0 / IQ4_NL，.03 追加
+// Q4_K，设计 §8.1）。
+//
+// 入口内部顺序（设计 §6.1 / §6.4，固定）：提交前校验（设计 §5.2，全部
+// InvalidArgument(stage=queue)）→ 赋 weightBytesRead（非空时；通过全部校验后、
+// cache.get 之前）→ cache.get（源码在前）→ 栈上拼参数块 → 构造 args（顺序 =
+// buffer 索引顺序）→ submit → wait → 收尾（Ok 或失败 → forget；Timeout →
+// 不 forget）。每个返回路径补 task。
+//
+// 参数块（设计 §2.3）：12 字节 = n（uint32）+ rows（uint32）+ tokens（uint32）。
+// 全部用「字节数组 + memcpy」逐字段写入（不用 reinterpret_cast 严格别名）；
+// MSL 侧按偏移逐字节读出。ConstBytes 不参与 §5.2 的别名比较（R7）。
+//
+// 调度几何（设计 §3.1）：每（行, 位置）一个线程，grid =
+// {ceil(tokens·rows/256),1,1} × {256,1,1}；线程号 tid → t = tid / rows、
+// r = tid % rows；t ≥ tokens 的线程直接返回。行内 i 从 0 到 n−1 串行累加，
+// 不用线程组内存、无跨线程归约、无两遍。
+//
+// 与 E05 的差异只有寻址五处（设计 §4.5 不变式）：参数块多读 tokens（offset 8）；
+// row = tid 换成 t = tid/rows 与 r = tid%rows；守卫换成 t >= tokens；x 下标换成
+// x[t·n + i]；写回换成 y[t·rows + r]。T=1 时五处退化成 E05 的写法。
+
+#include "gemm.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace rt {
+
+namespace {
+
+// 范围上限（设计 §5.2）。
+constexpr std::uint32_t kGemmMaxN = 8192;
+constexpr std::uint32_t kGemmMaxRows = 1048576u;
+constexpr std::uint32_t kGemmMaxTokens = 2097152u;
+constexpr std::uint64_t kGemmMaxWeightBytes = 1ull << 30;
+// 联合上限：tokens·n 与 tokens·rows 各自 ≤ 2^32−1（64 位算，防 32 位溢出）。
+constexpr std::uint64_t kGemmMaxIndex = 0xFFFFFFFFull;
+// 每个线程组的线程数（设计 §3.1）。
+constexpr std::uint32_t kGemmThreads = 256;
+// 参数块字节数（设计 §2.3）。
+constexpr std::size_t kGemmParamBytes = 12;
+
+// ---- MSL 源码（运行时编译；E06 不用任何编译期宏，宏会进缓存键） ----
+
+// F32 内核（设计 §2.1 / §6.3.1）：元素 i = 行内偏移 4·i 处的 float32，免解码。
+constexpr const char* kGemmF32Msl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32），offset 8 = tokens（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemm_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+kernel void gemm_f32(device const float* w [[buffer(0)]],
+                     device const float* x [[buffer(1)]],
+                     device float* y [[buffer(2)]],
+                     device const uchar* params [[buffer(3)]],
+                     uint tid [[thread_position_in_grid]]) {
+    const uint n = gemm_load_u32(params, 0);
+    const uint rows = gemm_load_u32(params, 4);
+    const uint tokens = gemm_load_u32(params, 8);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    // 行内指针必须用 64 位乘法定位（r·n 可达 2^33）。
+    device const float* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(n);
+    float acc = 0.0f;
+    for (uint i = 0; i < n; ++i) {
+        acc += wrow[i] * x[t * n + i];
+    }
+    y[t * rows + r] = acc;
+}
+)METAL";
+
+// BF16 内核（设计 §2.1 / §6.3.2）：元素 i = 行内偏移 2·i 处的 2 字节小端 uint16，
+// 位模式左移 16 位塞进 float32 高位（转换精确，先转 float32 再算）。
+constexpr const char* kGemmBf16Msl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32），offset 8 = tokens（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemm_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+kernel void gemm_bf16(device const uchar* w [[buffer(0)]],
+                      device const float* x [[buffer(1)]],
+                      device float* y [[buffer(2)]],
+                      device const uchar* params [[buffer(3)]],
+                      uint tid [[thread_position_in_grid]]) {
+    const uint n = gemm_load_u32(params, 0);
+    const uint rows = gemm_load_u32(params, 4);
+    const uint tokens = gemm_load_u32(params, 8);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    // 行内指针必须用 64 位乘法定位（r·n·2 可达 2^34）。
+    device const uchar* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(n) * 2u;
+    float acc = 0.0f;
+    for (uint i = 0; i < n; ++i) {
+        const uint lo = uint(wrow[2u * i]);
+        const uint hi = uint(wrow[2u * i + 1u]);
+        const uint bits16 = lo | (hi << 8);
+        acc += as_type<float>(bits16 << 16) * x[t * n + i];
+    }
+    y[t * rows + r] = acc;
+}
+)METAL";
+
+// InvalidArgument(stage=queue) 的统一构造（照 E04 kernels.cpp:300–308）。
+Status invalidArgument(std::string_view task, std::string message) {
+    Status st;
+    st.code = Status::Code::InvalidArgument;
+    st.stage = "queue";
+    st.task = std::string(task);
+    st.object = 0;
+    st.message = std::move(message);
+    return st;
+}
+
+// BufferRef 实参描述符（照 E04 kernels.cpp:305–311 的 bufferArg 形状）。
+KernelArgDesc bufferArg(BufferId id, Access access) {
+    KernelArgDesc arg;
+    arg.kind = KernelArgDesc::Kind::BufferRef;
+    arg.buffer = id;
+    arg.access = access;
+    return arg;
+}
+
+// 调度几何（设计 §3.1）：每（行, 位置）一个线程，grid 向上取整到整组。
+// grid.x 用 64 位算（tokens·rows ≤ 2^32−1，故 groups ≤ 2^24，装得进 uint32）。
+Dispatch gemmDispatch(std::uint32_t tokens, std::uint32_t rows) {
+    const std::uint64_t total =
+        static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(rows);
+    const std::uint64_t groups = (total + kGemmThreads - 1) / kGemmThreads;
+    Dispatch dispatch;
+    dispatch.groupsPerGrid[0] = static_cast<std::uint32_t>(groups);
+    dispatch.groupsPerGrid[1] = 1;
+    dispatch.groupsPerGrid[2] = 1;
+    dispatch.threadsPerGroup[0] = kGemmThreads;
+    dispatch.threadsPerGroup[1] = 1;
+    dispatch.threadsPerGroup[2] = 1;
+    return dispatch;
+}
+
+// 提交前校验（设计 §5.2；两个入口共用同一份，顺序固定）：
+// n → rows → T → rows×stride（64 位算）→ T·n → T·rows → 别名。全部
+// InvalidArgument(stage=queue)，失败发生在 cache.get 之前（不碰 GPU，缓存计数
+// 与在途计数不变）。
+// 通过时返回 Ok；失败时返回带参数名与实际值的 Status。
+Status validateGemm(std::string_view task, std::uint32_t n, std::uint32_t rows,
+                     std::uint32_t tokens, std::uint64_t stride, BufferId w, BufferId x,
+                     BufferId y) {
+    if (n == 0 || n > kGemmMaxN) {
+        return invalidArgument(task, "n out of range: " + std::to_string(n));
+    }
+    if (rows == 0 || rows > kGemmMaxRows) {
+        return invalidArgument(task, "rows out of range: " + std::to_string(rows));
+    }
+    if (tokens == 0 || tokens > kGemmMaxTokens) {
+        return invalidArgument(task, "T out of range: " + std::to_string(tokens));
+    }
+    const std::uint64_t weightTotal = static_cast<std::uint64_t>(rows) * stride;
+    if (weightTotal > kGemmMaxWeightBytes) {
+        return invalidArgument(task,
+                               "weight buffer too large: " + std::to_string(weightTotal) + " bytes");
+    }
+    // 联合上限（设计 §5.2）：消息里的字节数 = 元素数 × 4（float32 缓冲的实际
+    // 字节数）；判定用的是元素数（tokens·n / tokens·rows ≤ 2^32−1）。
+    const std::uint64_t xElements = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(n);
+    if (xElements > kGemmMaxIndex) {
+        return invalidArgument(task, "x buffer too large: " + std::to_string(xElements * 4u) +
+                                         " bytes");
+    }
+    const std::uint64_t yElements =
+        static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(rows);
+    if (yElements > kGemmMaxIndex) {
+        return invalidArgument(task, "y buffer too large: " + std::to_string(yElements * 4u) +
+                                         " bytes");
+    }
+    if (w == x) {
+        return invalidArgument(task, "buffer alias: W == x");
+    }
+    if (w == y) {
+        return invalidArgument(task, "buffer alias: W == y");
+    }
+    if (x == y) {
+        return invalidArgument(task, "buffer alias: x == y");
+    }
+    return ok();
+}
+
+// 校验通过后的公共路径（设计 §6.1 / §6.4；照 E05 gemvRun 的形状，等待常量换成
+// kGemmWaitTimeoutMs、参数块换成 12 字节）：
+//
+//   - 赋 weightBytesRead（非空时；通过全部校验后、cache.get 之前）；
+//   - cache.get（源码在前，CompileOptions{} 默认 → fastMath 恒 false）；
+//   - 栈上拼 12 字节参数块（n、rows、tokens 各 4 字节小端）；ConstBytes 不参与
+//     别名比较（R7）；参数块字节在 submit 的同步编码段里被拷走，submit 返回后即可丢；
+//   - args 的顺序 = buffer 索引顺序：W（Read）、x（Read）、y（ReadWrite）、
+//     参数块（ConstBytes，固定在最后）；
+//   - submit → wait(kGemmWaitTimeoutMs) → 收尾：Ok 或失败（批次已结束）→
+//     forget 清批次记录（forget 的返回值不影响入口返回）；Timeout → 不 forget，
+//     批次仍在途，调用方不得 release 缓冲，可稍后自行 wait + forget。
+Status gemmRun(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
+               const char* kernelName, BufferId w, BufferId x, BufferId y, std::uint32_t n,
+               std::uint32_t rows, std::uint32_t tokens, std::uint64_t weightBytes,
+               std::uint64_t* weightBytesRead, std::string_view task) {
+    if (weightBytesRead != nullptr) {
+        *weightBytesRead = weightBytes;
+    }
+    Kernel kernel;
+    Status st = cache.get(kernelSource, kernelName, CompileOptions{}, kernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(w, Access::Read));
+    args.push_back(bufferArg(x, Access::Read));
+    args.push_back(bufferArg(y, Access::ReadWrite));
+    unsigned char param[kGemmParamBytes];  // 栈上 12 字节（设计 §2.3 / §6.4）。
+    const std::uint32_t paramN = n;
+    const std::uint32_t paramRows = rows;
+    const std::uint32_t paramTokens = tokens;
+    std::memcpy(param, &paramN, sizeof(paramN));
+    std::memcpy(param + 4, &paramRows, sizeof(paramRows));
+    std::memcpy(param + 8, &paramTokens, sizeof(paramTokens));
+    KernelArgDesc paramDesc;
+    paramDesc.kind = KernelArgDesc::Kind::ConstBytes;
+    paramDesc.buffer = 0;
+    paramDesc.access = Access::Read;
+    paramDesc.bytes = param;
+    paramDesc.byteLen = static_cast<Bytes>(kGemmParamBytes);
+    args.push_back(paramDesc);
+    BatchId batch = 0;
+    st = queues.submit(1, args, kernel, gemmDispatch(tokens, rows), batch, task);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    BatchInfo info;
+    st = queues.wait(batch, kGemmWaitTimeoutMs, info);
+    if (st.code == Status::Code::Timeout) {
+        // 批次仍在途：调用方不得 release 缓冲，可稍后自行 wait + forget。
+        st.task = std::string(task);
+        return st;
+    }
+    queues.forget(batch, task);
+    st.task = std::string(task);
+    return st;
+}
+
+}  // namespace
+
+// F32 权重的 gemm（设计 §1.1 / §6.3.1 / §6.4）。
+Status gemm_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                std::uint64_t* weightBytesRead, std::string_view task) {
+    const std::uint64_t stride = static_cast<std::uint64_t>(n) * 4u;
+    const Status invalid = validateGemm(task, n, rows, tokens, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    // weightBytesRead = rows·n·4（设计 §6.1；与 tokens 无关）。
+    return gemmRun(cache, queues, kGemmF32Msl, "gemm_f32", w, x, y, n, rows, tokens,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// BF16 权重的 gemm（设计 §1.1 / §6.3.2 / §6.4）。
+Status gemm_bf16(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead, std::string_view task) {
+    const std::uint64_t stride = static_cast<std::uint64_t>(n) * 2u;
+    const Status invalid = validateGemm(task, n, rows, tokens, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    // weightBytesRead = rows·n·2（设计 §6.1；与 tokens 无关）。
+    return gemmRun(cache, queues, kGemmBf16Msl, "gemm_bf16", w, x, y, n, rows, tokens,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+}  // namespace rt

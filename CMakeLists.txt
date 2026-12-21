@@ -1235,3 +1235,38 @@ target_compile_options(runtime_e05_selftest PRIVATE
 
 add_test(NAME runtime_e05_selftest
   COMMAND runtime_e05_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e05/expected)
+
+# --- E06 gemm (card E06, instances E06.01 / E06.02 / E06.03) ---------------
+# Design of record: docs/engine/design/E-gemm.md (v3).
+#
+# runtime_gemm : the gemm product module (pure C++20). It holds the MSL
+#                sources as C++ raw strings and the public entry points
+#                rt::gemm_f32 / rt::gemm_bf16 (each does the pre-submit
+#                validation, PipelineCache::get, QueueSet::submit and wait).
+#                Buffers stay owned by the caller.
+# runtime_e06_selftest : the gemm acceptance suite. It uses only the public
+#                API and does NOT link runtime_test_support. Exit codes are
+#                0/2/4/5 via src/exit_codes.h unchanged. The expectation
+#                directory is passed as argv[1]. runtime_gemv is linked in
+#                because the T=1 cross-check compares against E05's gemv
+#                entry points bit for bit.
+add_library(runtime_gemm OBJECT runtime/gemm.cpp)
+target_include_directories(runtime_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_gemm PUBLIC "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_gemm PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(runtime_e06_selftest
+  runtime/runtime_e06_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemv>)
+target_include_directories(runtime_e06_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_e06_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_e06_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_e06_selftest
+  COMMAND runtime_e06_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e06/expected)
