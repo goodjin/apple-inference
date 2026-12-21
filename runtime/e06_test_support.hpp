@@ -694,6 +694,12 @@ inline rt::Status callGemm(const std::string& kernel, rt::PipelineCache& cache, 
     if (kernel == "gemm_bf16") {
         return rt::gemm_bf16(cache, queues, w, x, y, n, rows, tokens, weightBytesRead, task);
     }
+    if (kernel == "gemm_q8_0") {
+        return rt::gemm_q8_0(cache, queues, w, x, y, n, rows, tokens, weightBytesRead, task);
+    }
+    if (kernel == "gemm_iq4_nl") {
+        return rt::gemm_iq4_nl(cache, queues, w, x, y, n, rows, tokens, weightBytesRead, task);
+    }
     rt::Status unknown;
     unknown.code = rt::Status::Code::InvalidArgument;
     unknown.stage = "queue";
@@ -712,6 +718,12 @@ inline rt::Status callGemv(const std::string& kernel, rt::PipelineCache& cache, 
     }
     if (kernel == "gemm_bf16") {
         return rt::gemv_bf16(cache, queues, w, x, y, n, rows, weightBytesRead, task);
+    }
+    if (kernel == "gemm_q8_0") {
+        return rt::gemv_q8_0(cache, queues, w, x, y, n, rows, weightBytesRead, task);
+    }
+    if (kernel == "gemm_iq4_nl") {
+        return rt::gemv_iq4_nl(cache, queues, w, x, y, n, rows, weightBytesRead, task);
     }
     rt::Status unknown;
     unknown.code = rt::Status::Code::InvalidArgument;

@@ -4,8 +4,8 @@
 // y[t][r] = Σ_{i<n} dequant(W[r][i])·x[t][i]（设计 §1.1）。x 是 [tokens][n]
 // 行主序 float32，y 是 [tokens][rows] 行主序 float32，T 个位置共用一份 W。
 //
-// 本卡（.01）实现 F32 与 BF16 两个入口；Q8_0 / IQ4_NL（.02）与 Q4_K（.03）
-// 在后续卡里追加声明与实现（设计 §8.1 的文件归属表）。
+// .01 实现 F32 与 BF16 两个入口；.02（本卡）追加 Q8_0 与 IQ4_NL 两个入口；Q4_K
+// （.03）在后续卡里追加声明与实现（设计 §8.1 的文件归属表）。
 //
 // 缓冲由调用方持有：调用方向 BufferPool 借（allocate），入口返回后才 release；
 // 入口返回非 Ok 时输出缓冲内容无意义、不得读（设计 §6.1）。
@@ -42,6 +42,23 @@ Status gemm_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, 
 Status gemm_bf16(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
                  std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
                  std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// Q8_0 权重的 gemm（设计 §1.1 / §6.3.3）：块 34 字节 / 32 元素；d = 块内 [0:2]
+// 的小端 fp16（先转 float32），元素 j = 块内 [2+j] 的有符号 int8，值 = d·q。
+//   - 校验同 gemm_f32，stride 换成 ceil(n/32)·34。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（与 tokens 无关）。
+Status gemm_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// IQ4_NL 权重的 gemm（设计 §1.1 / §6.3.4）：块 18 字节 / 32 元素；d = 块内
+// [0:2] 的小端 fp16（先转 float32）；块内 j < 16 取 qs[j] 低 nibble、j ≥ 16 取
+// qs[j−16] 高 nibble；值 = d·LUT[nibble]（LUT 是 MSL 源码里的常量）。
+//   - 校验同 gemm_f32，stride 换成 ceil(n/32)·18。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（与 tokens 无关）。
+Status gemm_iq4_nl(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                   std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                   std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
 
 }  // namespace rt
 

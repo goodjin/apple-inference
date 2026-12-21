@@ -1,8 +1,8 @@
 // runtime/gemm.cpp —— E06 gemm 产品入口的实现（纯 C++20，不含 ObjC 类型）。
 //
 // 权威设计：docs/engine/design/E-gemm.md（v3）。本文件实现 gemm_f32 与
-// gemm_bf16 两个入口（产品卡 .01 的范围；.02 追加 Q8_0 / IQ4_NL，.03 追加
-// Q4_K，设计 §8.1）。
+// gemm_bf16 两个入口（产品卡 .01 的范围），并在 .02（本卡）追加 gemm_q8_0 与
+// gemm_iq4_nl 两个入口；.03 追加 Q4_K（设计 §8.1）。
 //
 // 入口内部顺序（设计 §6.1 / §6.4，固定）：提交前校验（设计 §5.2，全部
 // InvalidArgument(stage=queue)）→ 赋 weightBytesRead（非空时；通过全部校验后、
@@ -123,6 +123,170 @@ kernel void gemm_bf16(device const uchar* w [[buffer(0)]],
     y[t * rows + r] = acc;
 }
 )METAL";
+
+// fp16 → float32 的 MSL 辅助函数：Q8_0 与 IQ4_NL 内核共用同一份字节流。
+//
+// 设计 §9 的 Q5 定案：E06 不抽共用片段，自放一份 fp16 辅助（E05 的任何文件
+// 一个字节都不改，R5）。这是 C++ 源码组织用的宏：展开成一段原始字符串字面量，
+// 与前后两段相邻字面量在编译期拼接；Q8_0 / IQ4_NL 拼回的完整源码串各自自足
+// （MSL 串之间不能共享代码段，设计 §6.2）。它不给 MSL 源码引入任何预处理
+// 定义——设计 §2.3 要求 E06 不用编译期宏（宏会进缓存键）。
+//
+// 与 E05 的 GEMV_MSL_F16_TO_F32 的差别只有函数名（设计 §4.5 不变式 2 把它写作
+// gemm_f16_to_f32）：函数体逐字节相同，名字不影响数值——族 F 的逐位对照就是
+// 这个不变式的直接证据。
+#define GEMM_MSL_F16_TO_F32 R"METAL(float gemm_f16_to_f32(uint bits) {
+    const uint sign = (bits >> 15) & 1u;
+    const uint exponent = (bits >> 10) & 0x1Fu;
+    const uint mantissa = bits & 0x3FFu;
+    uint out;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            out = sign << 31;  // ±0
+        } else {
+            // 次正规：值 = mantissa · 2^-24；规格化成 1.f · 2^(e-127)。
+            uint m = mantissa;
+            int e = -14;
+            while ((m & 0x400u) == 0u) {
+                m <<= 1;
+                e -= 1;
+            }
+            out = (sign << 31) | (uint(e + 127) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (exponent == 0x1Fu) {
+        out = (sign << 31) | (0xFFu << 23) | (mantissa << 13);  // Inf / NaN
+    } else {
+        out = (sign << 31) | ((exponent - 15u + 127u) << 23) | (mantissa << 13);
+    }
+    return as_type<float>(out);
+}
+)METAL"
+
+// Q8_0 内核（设计 §2.1 / §6.3.3）：块 34 字节 / 32 元素；d = 块内 [0:2] 的
+// 小端 fp16（先转 float32），元素 j = 块内 [2+j] 的有符号 int8，值 = d·q。
+// 算术部分与 E05 的 gemv_q8_0 逐字相同，只有设计 §4.5 的寻址五处不同。
+constexpr const char* kGemmQ8_0Msl =
+    R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32），offset 8 = tokens（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemm_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确：
+// 正规数直接搬指数与尾数；次正规数（指数全 0）按 mantissa·2^-24 规格化成
+// 1.f·2^(e-127)；Inf / NaN 走 IEEE 保留编码。设计 §4.3 要求「先转 float32
+// 再参与运算」且转换精确——这里不依赖硬件 half 运算对次正规的处理。
+)METAL"
+    GEMM_MSL_F16_TO_F32
+    R"METAL(
+kernel void gemm_q8_0(device const uchar* w [[buffer(0)]],
+                      device const float* x [[buffer(1)]],
+                      device float* y [[buffer(2)]],
+                      device const uchar* params [[buffer(3)]],
+                      uint tid [[thread_position_in_grid]]) {
+    const uint n = gemm_load_u32(params, 0);
+    const uint rows = gemm_load_u32(params, 4);
+    const uint tokens = gemm_load_u32(params, 8);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    const uint blocks = (n + 31u) / 32u;
+    const uint stride = blocks * 34u;
+    // 行内指针必须用 64 位乘法定位（r·stride 可达 2^30）。
+    device const uchar* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 34u;
+        const float d = gemm_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const uint first = b * 32u;
+        uint count = n - first;
+        if (count > 32u) {
+            count = 32u;
+        }
+        // 尾块里下标 ≥ n 的元素不读（设计 §1.4 / §6.3.3）。
+        for (uint j = 0; j < count; ++j) {
+            const uint raw = uint(block[2u + j]);
+            const int q = int(raw & 0x7Fu) - int(raw & 0x80u);  // 有符号 int8
+            acc += (d * float(q)) * x[t * n + first + j];
+        }
+    }
+    y[t * rows + r] = acc;
+}
+)METAL";
+
+// IQ4_NL 内核（设计 §2.1 / §6.3.4）：块 18 字节 / 32 元素；d = 块内 [0:2] 的
+// 小端 fp16（先转 float32）；块内 j < 16 取 qs[j] 的低 nibble、j ≥ 16 取
+// qs[j−16] 的高 nibble；值 = d·LUT[nibble]，LUT 是 MSL 源码里的常量。
+// 算术部分与 E05 的 gemv_iq4_nl 逐字相同，只有设计 §4.5 的寻址五处不同。
+constexpr const char* kGemmIq4NlMsl =
+    R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// IQ4_NL 的 16 项非线性表（设计 §6.3.4；照 ggml-common.h 的 kvalues_iq4nl）。
+// 源码常量，不进参数块。
+constant int kGemmIq4NlLut[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,   13,   25,   38,   53,   69,   89,   113};
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32），offset 8 = tokens（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemm_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确
+//（设计 §4.3：先转 float32 再参与运算，转换精确）。
+)METAL"
+    GEMM_MSL_F16_TO_F32
+    R"METAL(
+kernel void gemm_iq4_nl(device const uchar* w [[buffer(0)]],
+                        device const float* x [[buffer(1)]],
+                        device float* y [[buffer(2)]],
+                        device const uchar* params [[buffer(3)]],
+                        uint tid [[thread_position_in_grid]]) {
+    const uint n = gemm_load_u32(params, 0);
+    const uint rows = gemm_load_u32(params, 4);
+    const uint tokens = gemm_load_u32(params, 8);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    const uint blocks = (n + 31u) / 32u;
+    const uint stride = blocks * 18u;
+    // 行内指针必须用 64 位乘法定位（r·stride 可达 2^30）。
+    device const uchar* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 18u;
+        const float d = gemm_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const uint first = b * 32u;
+        uint count = n - first;
+        if (count > 32u) {
+            count = 32u;
+        }
+        // 尾块里下标 ≥ n 的元素不读（设计 §1.4 / §6.3.4）。
+        for (uint j = 0; j < count; ++j) {
+            // j < 16 → qs[j] 低 nibble；j ≥ 16 → qs[j−16] 高 nibble（设计 §6.3.4）。
+            const uint index = (j < 16u) ? j : (j - 16u);
+            const uint byte = uint(block[2u + index]);
+            const uint nibble = (j < 16u) ? (byte & 0xFu) : (byte >> 4);
+            acc += (d * float(kGemmIq4NlLut[nibble])) * x[t * n + first + j];
+        }
+    }
+    y[t * rows + r] = acc;
+}
+)METAL";
+
+#undef GEMM_MSL_F16_TO_F32
 
 // InvalidArgument(stage=queue) 的统一构造（照 E04 kernels.cpp:300–308）。
 Status invalidArgument(std::string_view task, std::string message) {
@@ -295,6 +459,36 @@ Status gemm_bf16(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
     }
     // weightBytesRead = rows·n·2（设计 §6.1；与 tokens 无关）。
     return gemmRun(cache, queues, kGemmBf16Msl, "gemm_bf16", w, x, y, n, rows, tokens,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// Q8_0 权重的 gemm（设计 §1.1 / §6.3.3 / §6.4）。
+Status gemm_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead, std::string_view task) {
+    // stride = ceil(n/32)·34（设计 §1.2）。
+    const std::uint64_t stride = ((static_cast<std::uint64_t>(n) + 31u) / 32u) * 34u;
+    const Status invalid = validateGemm(task, n, rows, tokens, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    // weightBytesRead = rows·stride（设计 §6.1；与 tokens 无关）。
+    return gemmRun(cache, queues, kGemmQ8_0Msl, "gemm_q8_0", w, x, y, n, rows, tokens,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// IQ4_NL 权重的 gemm（设计 §1.1 / §6.3.4 / §6.4）。
+Status gemm_iq4_nl(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                   std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                   std::uint64_t* weightBytesRead, std::string_view task) {
+    // stride = ceil(n/32)·18（设计 §1.2）。
+    const std::uint64_t stride = ((static_cast<std::uint64_t>(n) + 31u) / 32u) * 18u;
+    const Status invalid = validateGemm(task, n, rows, tokens, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    // weightBytesRead = rows·stride（设计 §6.1；与 tokens 无关）。
+    return gemmRun(cache, queues, kGemmIq4NlMsl, "gemm_iq4_nl", w, x, y, n, rows, tokens,
                    static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
 }
 
