@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""E05 gemv 期望文件生成器：F32 + BF16（E05.01）+ Q8_0 + IQ4_NL（E05.02）。
+"""E05 gemv 期望文件生成器：F32 + BF16（E05.01）+ Q8_0 + IQ4_NL（E05.02）+ Q4_K（E05.03）。
 
-依据设计 docs/engine/design/E-gemv.md（v2.1）：
+依据设计 docs/engine/design/E-gemv.md（v2.3）：
 
 - §4.1 / §7.3：参照只来自仓库已合入的 gguf.scalar.matmul（f64 顺序点积）
   与 gguf.types.bf16.dequantize_row_bf16（BF16 权重读回值 = GPU 读到的
@@ -56,6 +56,26 @@ E05.02 追加 Q8_0 + IQ4_NL（设计 §7.2 的族表，量化格式的块元素�
 - 族九 {fmt}_cache_repeat：n=32、rows=2 → 1 条/格式。
 Q8_0 = 12+3+41+1+1+1+4+1 = 64 条，IQ4_NL = 12+3+41+1+1+1+1 = 60 条，
 本卡共 124 条；连同 .01 的 118 条共 242 个期望文件。
+
+E05.03 追加 Q4_K（设计 §7.2 的族表，块元素数 = 256、块字节 = 144）：
+- 族一 q4_k_read_n{n}_r{rows}：n ∈ {255,256,257,511,512} × rows ∈ {1,2} 共 10 条，
+  n ∈ {255,256} × rows = 257 共 2 条 → 12 条；
+- 族二 q4_k_tail_poison（族 A 尾块毒，n=255：末块 scales 与 qs 填 0xFF、
+  d/dmin 非零）、q4_k_poison_after（族 B 矩阵后毒）、q4_k_exact_len（族 C
+  恰好长度），后两条 n=256、rows=2（与 .02 同族口径）→ 3 条；
+- 族三 q4_k_impulse_p{p}（n=256，p=0..255）、q4_k_impulse2_p{p}（n=512，
+  p ∈ {0,15,31,32,33,47,48,63}）、q4_k_impulse_tail_p256（n=257，p=256），
+  x 稀疏 x_nnz=1、x[p]=1.0，nibble ∈ [1,15] → 265 条；
+- 族四 q4_k_sparse_multi：n=96、rows=2、x_nnz=8 → 1 条；
+- 族五 q4_k_dense_small：n=100、rows=3 → 1 条；
+- 族六 q4_k_dense_real：n=2048、rows=1、x 稠密 → 1 条；
+- 族七 q4_k_scale_*：d 与 dmin 交叉配对（设计 v2.3）：① d=0、dmin=2^-24；
+  ② d=2^-24、dmin=-0.5；③ d=-0.5、dmin=65504；④ d=65504、dmin=0 → 4 条；
+- 族九 q4_k_cache_repeat：n=32、rows=2 → 1 条。
+Q4_K = 12+3+265+1+1+1+4+1 = 288 条；连同 .01 的 118 条与 .02 的 124 条共 530 个
+期望文件。Q4_K 的容差按设计 §4.2 用 A_i = |d·sc·q| + |dmin·m|（float64 算、
+f32_ceil；A 与 nnz 都从毒化后的最终矩阵字节算），其余格式仍是 tolerances()
+的 |w| 口径。
 """
 
 from __future__ import annotations
@@ -74,6 +94,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from gguf.scalar.matmul import matmul  # noqa: E402
 from gguf.types.bf16 import dequantize_row_bf16  # noqa: E402
 from gguf.types.iq4_nl import dequantize_row_iq4_nl  # noqa: E402
+from gguf.types.q4_k import dequantize_q4_k_block  # noqa: E402
 from gguf.types.q8_0 import dequantize_row_q8_0  # noqa: E402
 
 EXPECTED_DIR = THIS_DIR / "expected"
@@ -87,12 +108,14 @@ X_GUARD = 1e-30                       # |x| 低于它重抽（非 0、非次正�
 POISON_BYTES = 256                    # 族二 B：权重段尾部 0xFF 的字节数
 
 ELEM_BYTES = {"f32": 4, "bf16": 2}
-KERNEL_NAME = {"f32": "gemv_f32", "bf16": "gemv_bf16",
+KERNEL_NAME = {"f32": "gemv_f32", "bf16": "gemv_bf16", "q4_k": "gemv_q4_k",
                "q8_0": "gemv_q8_0", "iq4_nl": "gemv_iq4_nl"}
 
-# 量化格式块几何（设计 §1.2）：Q8_0 = 32 元素 / 34 字节；IQ4_NL = 32 元素 / 18 字节。
+# 量化格式块几何（设计 §1.2）：Q8_0 = 32 元素 / 34 字节；IQ4_NL = 32 元素 / 18 字节；
+# Q4_K = 256 元素 / 144 字节。QUANT_BLOCK_ELEMS 仅供 Q8_0 / IQ4_NL 的打包函数用。
 QUANT_BLOCK_ELEMS = 32
-QUANT_BLOCK_BYTES = {"q8_0": 34, "iq4_nl": 18}
+QUANT_BLOCK_ELEMS_BY_FMT = {"q8_0": 32, "iq4_nl": 32, "q4_k": 256}
+QUANT_BLOCK_BYTES = {"q8_0": 34, "iq4_nl": 18, "q4_k": 144}
 # 量化格式的 fp16 标度 d 的幅值域（|w| = |d|·|量化值| 落在 O(1)）。
 SCALE_LOW, SCALE_HIGH = 0.005, 0.02
 # 族七的四个 fp16 标度（设计 §4.2 R13）：0 / 次正规 2^-24 / 负值 / 最大有限 65504。
@@ -146,10 +169,11 @@ def random_weights(rng: random.Random, count: int) -> list[float]:
 
 
 def stride_bytes(fmt: str, n: int) -> int:
-    """权重段的行步长（字节）：F32 / BF16 = n·元素字节；量化格式 = ceil(n/32)·块字节。"""
+    """权重段的行步长（字节）：F32 / BF16 = n·元素字节；量化格式 = ceil(n/块元素)·块字节。"""
     if fmt in ELEM_BYTES:
         return ELEM_BYTES[fmt] * n
-    return ((n + QUANT_BLOCK_ELEMS - 1) // QUANT_BLOCK_ELEMS) * QUANT_BLOCK_BYTES[fmt]
+    elems = QUANT_BLOCK_ELEMS_BY_FMT[fmt]
+    return ((n + elems - 1) // elems) * QUANT_BLOCK_BYTES[fmt]
 
 
 def pack_weights(fmt: str, values: list[float]) -> bytes:
@@ -170,6 +194,11 @@ def dequant_rows(fmt: str, data: bytes, n: int, rows: int) -> list[list[float]]:
             out.append(dequantize_row_bf16(chunk, n))
         elif fmt == "q8_0":
             out.append(dequantize_row_q8_0(chunk, n))
+        elif fmt == "q4_k":
+            row_out: list[float] = []
+            for b in range((n + 255) // 256):
+                row_out += dequantize_q4_k_block(chunk[b * 144:(b + 1) * 144])
+            out.append(row_out[:n])
         else:
             out.append(dequantize_row_iq4_nl(chunk, n))
     return out
@@ -188,6 +217,41 @@ def tolerances(x: list[float], w_rows: list[list[float]]) -> tuple[float, float]
         row_nnz = 0
         for xi, wi in zip(x, row):
             s_r += abs(xi) * abs(wi)
+            if xi != 0.0 and wi != 0.0:
+                row_nnz += 1
+        s_a = max(s_a, s_r)
+        nnz = max(nnz, row_nnz)
+    atol = f32_ceil(4.0 * U * (nnz + 1) * s_a)
+    return atol, RTOL
+
+
+def tolerances_q4_k(x: list[float], matrix: bytes, n: int, rows: int) -> tuple[float, float]:
+    """Q4_K 的冻结容差（设计 §4.2）：atol = f32_ceil(4u·(nnz+1)·S_A)，rtol = 2u。
+
+    Q4_K 的 A_{r,i} = |d·sc·q| + |dmin·m|（反量化各项绝对值之和，float64 算）；
+    S_A = max_r Σ_i |x_i|·A_{r,i}；nnz = max_r #{i : x_i ≠ 0 且 w ≠ 0}（w 是反量化
+    后的值）。A 与 nnz 都从毒化后的最终矩阵字节算：|d·sc·q| 用 dmin 置 0 的块解码
+    读回、|dmin·m| 用 d 置 0 的块解码读回，全部走仓库解码器，不手写解包。
+    """
+    blocks = (n + 255) // 256
+    stride = blocks * 144
+    s_a = 0.0
+    nnz = 0
+    for r in range(rows):
+        row = matrix[r * stride:(r + 1) * stride]
+        w_row = dequant_rows("q4_k", row, n, 1)[0]
+        a_row: list[float] = []
+        for b in range(blocks):
+            blk = row[b * 144:(b + 1) * 144]
+            d_part = dequantize_q4_k_block(blk[:2] + b"\x00\x00" + blk[4:])
+            m_part = dequantize_q4_k_block(b"\x00\x00" + blk[2:])
+            count = min(256, n - b * 256)
+            for i in range(count):
+                a_row.append(abs(d_part[i]) + abs(m_part[i]))
+        s_r = 0.0
+        row_nnz = 0
+        for xi, wi, ai in zip(x, w_row, a_row):
+            s_r += abs(xi) * ai
             if xi != 0.0 and wi != 0.0:
                 row_nnz += 1
         s_a = max(s_a, s_r)
@@ -294,14 +358,58 @@ def pack_iq4_nl_blocks(rng: random.Random, block_count: int, scale: float | None
     return bytes(out)
 
 
+def pack_q4_k_blocks(rng: random.Random, block_count: int, d: float | None = None,
+                     dmin: float | None = None,
+                     nibble_range: tuple[int, int] = (0, 15)) -> bytes:
+    """Q4_K 块字节流：每块 144 字节（E-gemv.md §1.2 / llama.cpp q4_K 布局）。
+
+    布局：d（fp16, [0:2]）、dmin（fp16, [2:4]）、scales（12 字节, [4:16]）、qs（128 字节,
+    [16:144]）。元素 e 的量化值 q ∈ [0,15]，反量化 w = d·sc[q%4?] − dmin·ms[...]：仓库
+    解码器是唯一权威，本函数只保证「字节流 ↔ 解码器」一致，不做自己的语义解释。
+
+    scales 的 12 字节来自 8 个 6 位 sc 与 8 个 6 位 ms 的位拼接（j = 0..3）：
+        block[4+j]  = sc[j]   的低 6 位 | sc[j+4] 的高 2 位（<<6）
+        block[8+j]  = ms[j]   的低 6 位 | ms[j+4] 的高 2 位（<<6）
+        block[12+j] = sc[j+4] 的低 4 位 | ms[j+4] 的低 4 位（<<4）
+
+    qs 的 128 字节装 256 个 nibble：组 g = 0..3、组内 k = 0..31 每字节装元素
+    64g+k（低半）与 64g+32+k（高半），字节下标 16+g·32+k，值 = (high<<4)|low。
+    """
+    out = bytearray()
+    for _ in range(block_count):
+        dv = random_scale(rng) if d is None else d
+        mn = random_scale(rng) if dmin is None else dmin
+        out += struct.pack("<ee", dv, mn)
+        sc = [rng.randint(0, 63) for _ in range(8)]
+        ms = [rng.randint(0, 63) for _ in range(8)]
+        # scales 12 字节按块内偏移 4..15 自然序写（与 docstring 的三段公式、
+        # 解码器 _unpack_scales 及 llama.cpp get_scale_min_k4 的读取顺序一致；
+        # 不能按 j 逐轮 append 三字节，那会把三段交错打乱）。
+        sb = bytearray(12)
+        for j in range(4):
+            sb[j] = (sc[j] & 0x3F) | ((sc[j + 4] >> 4) << 6)
+            sb[4 + j] = (ms[j] & 0x3F) | ((ms[j + 4] >> 4) << 6)
+            sb[8 + j] = (sc[j + 4] & 0x0F) | ((ms[j + 4] & 0x0F) << 4)
+        out += sb
+        for g in range(4):
+            for k in range(32):
+                low = rng.randint(nibble_range[0], nibble_range[1])   # 元素 64g+k
+                high = rng.randint(nibble_range[0], nibble_range[1])  # 元素 64g+32+k
+                out.append((high << 4) | low)
+    return bytes(out)
+
+
 def quant_matrix(fmt: str, rng: random.Random, n: int, rows: int, scale: float | None = None,
+                 dmin: float | None = None,
                  quant_range: tuple[int, int] = (-127, 127),
                  nibble_range: tuple[int, int] = (0, 15)) -> bytes:
     """量化格式的矩阵字节（rows 行 × stride 字节，连续存放）。"""
-    blocks_per_row = (n + QUANT_BLOCK_ELEMS - 1) // QUANT_BLOCK_ELEMS
+    blocks_per_row = (n + QUANT_BLOCK_ELEMS_BY_FMT[fmt] - 1) // QUANT_BLOCK_ELEMS_BY_FMT[fmt]
     block_count = blocks_per_row * rows
     if fmt == "q8_0":
         return pack_q8_0_blocks(rng, block_count, scale, quant_range)
+    if fmt == "q4_k":
+        return pack_q4_k_blocks(rng, block_count, scale, dmin, nibble_range)
     return pack_iq4_nl_blocks(rng, block_count, scale, nibble_range)
 
 
@@ -311,7 +419,18 @@ def poison_tail(fmt: str, matrix: bytes, n: int, rows: int) -> bytes:
     Q8_0：每个元素独占 1 字节 → 该字节填 0xFF。
     IQ4_NL：一个字节装两个 nibble（块内 0–15 用低半、16–31 用高半）→ 只把属于
     无效元素的那一半填 0xF，同字节的另一半保留原值（否则会连带改到有效元素）。
+    Q4_K（E05.03）：末块 byte[4:144] 整体填 0xFF（140 字节，scales + qs 一并毒化，
+    设计 §7.2 族 A「qs 与 scales 填 0xFF 且 d、dmin 非零」）；块头的 d、dmin
+    （byte[0:4]）不动，保证解码不产生 NaN/Inf。
     """
+    if fmt == "q4_k":
+        blocks = (n + 255) // 256
+        stride = blocks * 144
+        data = bytearray(matrix)
+        for r in range(rows):
+            base = r * stride + (blocks - 1) * 144
+            data[base + 4:base + 144] = b"\xff" * 140
+        return bytes(data)
     block_bytes = QUANT_BLOCK_BYTES[fmt]
     blocks = (n + QUANT_BLOCK_ELEMS - 1) // QUANT_BLOCK_ELEMS
     stride = blocks * block_bytes
@@ -338,7 +457,10 @@ def make_quant_case(fmt: str, name: str, n: int, rows: int, x: list[float], matr
     blob = matrix + extra_weight_bytes
     w_rows = dequant_rows(fmt, matrix, n, rows)
     y = matmul([list(x)], w_rows)[0]
-    atol, rtol = tolerances(x, w_rows)
+    if fmt == "q4_k":
+        atol, rtol = tolerances_q4_k(x, matrix, n, rows)
+    else:
+        atol, rtol = tolerances(x, w_rows)
     case = {
         "name": name,
         "kernel": KERNEL_NAME[fmt],
@@ -447,7 +569,7 @@ def family_dense_small_quant(fmt: str) -> list[dict]:
 
 
 def family_dense_real_quant(fmt: str) -> list[dict]:
-    """族六：n 取该格式在主模型里的最大行长（Q8_0 = 8192、IQ4_NL 合成 = 2048）。"""
+    """族六：n 取该格式在主模型里的最大行长（Q8_0 = 8192、IQ4_NL 合成 = 2048、Q4_K = 2048）。"""
     name = f"{fmt}_dense_real"
     n = 8192 if fmt == "q8_0" else 2048
     rows = 1
@@ -477,6 +599,94 @@ def family_cache_repeat_quant(fmt: str) -> list[dict]:
     x = random_x(rng, n)
     matrix = quant_matrix(fmt, rng, n, rows)
     return [make_quant_case(fmt, name, n, rows, x, matrix)]
+
+
+def family_read_q4_k() -> list[dict]:
+    """族一（Q4_K）：n ∈ {255,256,257,511,512} × rows ∈ {1,2} + rows=257 的两条。"""
+    cases: list[dict] = []
+    for n in (255, 256, 257, 511, 512):
+        for rows in (1, 2):
+            name = f"q4_k_read_n{n}_r{rows}"
+            rng = random.Random(f"e05/{name}")
+            x = random_x(rng, n)
+            matrix = quant_matrix("q4_k", rng, n, rows)
+            cases.append(make_quant_case("q4_k", name, n, rows, x, matrix, with_read=True))
+    for n in (255, 256):
+        name = f"q4_k_read_n{n}_r257"
+        rng = random.Random(f"e05/{name}")
+        x = random_x(rng, n)
+        matrix = quant_matrix("q4_k", rng, n, 257)
+        cases.append(make_quant_case("q4_k", name, n, 257, x, matrix, with_read=True))
+    return cases
+
+
+def family_poison_q4_k() -> list[dict]:
+    """族二（Q4_K）：族 A 尾块毒 / 族 B 矩阵后毒 / 族 C 恰好长度。"""
+    cases: list[dict] = []
+    # 族 A：n=255 → 末块里有 1 个下标 ≥ n 的元素；0xFF 覆盖 byte[4:144]，d/dmin 不动。
+    n, rows = 255, 2
+    name = "q4_k_tail_poison"
+    rng = random.Random(f"e05/{name}")
+    x = random_x(rng, n)
+    matrix = quant_matrix("q4_k", rng, n, rows)
+    matrix = poison_tail("q4_k", matrix, n, rows)
+    cases.append(make_quant_case("q4_k", name, n, rows, x, matrix, with_read=True))
+    # 族 B：权重段 = rows×stride 矩阵 + 256 字节 0xFF。
+    n, rows = 256, 2
+    name = "q4_k_poison_after"
+    rng = random.Random(f"e05/{name}")
+    x = random_x(rng, n)
+    matrix = quant_matrix("q4_k", rng, n, rows)
+    cases.append(make_quant_case("q4_k", name, n, rows, x, matrix,
+                                 extra_weight_bytes=b"\xff" * POISON_BYTES, with_read=True))
+    # 族 C：缓冲长度恰为 rows×stride。
+    name = "q4_k_exact_len"
+    rng = random.Random(f"e05/{name}")
+    x = random_x(rng, n)
+    matrix = quant_matrix("q4_k", rng, n, rows)
+    cases.append(make_quant_case("q4_k", name, n, rows, x, matrix, with_read=True))
+    return cases
+
+
+def family_impulse_q4_k() -> list[dict]:
+    """族三（Q4_K）：单点冲激，x 稀疏 x_nnz=1、x[p]=1.0（float32 精确）。"""
+    cases: list[dict] = []
+
+    def impulse(name: str, n: int, p: int) -> None:
+        rows = 2
+        rng = random.Random(f"e05/{name}")
+        x = [0.0] * n
+        x[p] = 1.0
+        # 量化值非 0 → 反量化后的权重非 0，保证 nnz = 1（设计 §4.2 的容差口径）。
+        matrix = quant_matrix("q4_k", rng, n, rows, nibble_range=(1, 15))
+        cases.append(make_quant_case("q4_k", name, n, rows, x, matrix))
+
+    for p in range(256):
+        impulse(f"q4_k_impulse_p{p}", 256, p)
+    for p in (0, 15, 31, 32, 33, 47, 48, 63):
+        impulse(f"q4_k_impulse2_p{p}", 512, p)
+    impulse("q4_k_impulse_tail_p256", 257, 256)
+    return cases
+
+
+def family_scale_q4_k() -> list[dict]:
+    """族七（Q4_K）：d 与 dmin 交叉配对（设计 v2.3）。"""
+    cases: list[dict] = []
+    n, rows = 256, 2
+    pairs = (
+        ("d_zero_dmin_subnormal", 0.0, 2.0 ** -24),
+        ("d_subnormal_dmin_negative", 2.0 ** -24, -0.5),
+        ("d_negative_dmin_max", -0.5, 65504.0),
+        ("d_max_dmin_zero", 65504.0, 0.0),
+    )
+    for label, scale, dmin in pairs:
+        name = f"q4_k_scale_{label}"
+        rng = random.Random(f"e05/{name}")
+        x = random_x(rng, n)
+        matrix = quant_matrix("q4_k", rng, n, rows, scale=scale, dmin=dmin,
+                              nibble_range=(1, 15))
+        cases.append(make_quant_case("q4_k", name, n, rows, x, matrix))
+    return cases
 
 
 def family_read(fmt: str) -> list[dict]:
@@ -592,9 +802,18 @@ def build_all() -> list[str]:
         cases += family_dense_real_quant(fmt)
         cases += family_cache_repeat_quant(fmt)
     cases += family_scale_q8_0()  # 族七（只 Q8_0 的 d）
+    # Q4_K（E05.03）：族一到族七全做，n 按 256 元素块对齐。
+    cases += family_read_q4_k()
+    cases += family_poison_q4_k()
+    cases += family_impulse_q4_k()
+    cases += family_sparse_multi_quant("q4_k")
+    cases += family_dense_small_quant("q4_k")
+    cases += family_dense_real_quant("q4_k")
+    cases += family_cache_repeat_quant("q4_k")
+    cases += family_scale_q4_k()
     names = [case["name"] for case in cases]
-    # .01 的 118 条 + 本卡 124 条（Q8_0 64 + IQ4_NL 60）。
-    if len(names) != 242 or len(set(names)) != len(names):
+    # .01 的 118 条 + .02 的 124 条（Q8_0 64 + IQ4_NL 60）+ .03 的 288 条（Q4_K）。
+    if len(names) != 530 or len(set(names)) != len(names):
         raise SystemExit(
             f"用例条数或名字唯一性不对：{len(names)} 条 / {len(set(names))} 个唯一名")
     for case in cases:
