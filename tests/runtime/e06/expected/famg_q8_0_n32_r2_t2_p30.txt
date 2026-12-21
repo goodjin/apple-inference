@@ -1,0 +1,21 @@
+kernel gemm_q8_0
+mode numeric
+n 32
+rows 2
+tokens 2
+weight_bytes 68
+x_nnz 2
+atol 0x1.d3da000000000p-22
+rtol 0x1.0000000000000p-23
+input x
+30 1
+62 1
+weights
+af2219027babaa129470508c8e0957f864da1503988e78567fd8083865ba98cb
+ba23af22e0bdba81762ff978912d6438b5f0999bddb1489f83ccf32c5aa6eb7a
+8d61eb41
+expected
+-0x1.d3da000000000p-1
+-0x1.18b6000000000p-2
+-0x1.d3da000000000p-1
+-0x1.18b6000000000p-2
