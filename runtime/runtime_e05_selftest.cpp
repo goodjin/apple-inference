@@ -123,6 +123,14 @@ bool formatFromKernel(const std::string& kernel, GemvFormat& out) {
     return false;
 }
 
+// 每个量化块覆盖的元素数（块元素数）：F32 / BF16 = 1（没有块）；Q8_0 / IQ4_NL = 32；
+// Q4_K = 256（E05.03 卡片追加）。按 kernel 名查表，不把 32 写死。
+std::uint32_t blockElemsForKernel(const std::string& kernel) {
+    if (kernel == "gemv_q8_0" || kernel == "gemv_iq4_nl") return 32u;
+    if (kernel == "gemv_q4_k") return 256u;
+    return 1u;
+}
+
 // 调产品入口（四个格式走同一条调用路径）。
 Status callGemv(GemvFormat format, rt::PipelineCache& cache, rt::QueueSet& queues, BufferId w,
                 BufferId x, BufferId y, std::uint32_t n, std::uint32_t rows,
@@ -175,8 +183,22 @@ bool runNumericCase(const std::string& directory, const std::string& name, std::
 
     BufferId xId = 0;
     float* x = nullptr;
-    if (!allocFloats(fixture.pool, expected.n, xId, x, failure)) return false;
+    // 族 A（尾块毒，设计 v2.2 §7.2）：x 缓冲按块元素数补齐到整数倍，下标 ≥ n 的
+    // 位置填 1.0e18f。内核若越过 i<n 读了末块的毒元素，就会把这一个大数乘进 y，
+    // 与「期望只按矩阵算」差一个量级 → 族 A 由此有判别力。
+    // 其它用例（族九、非法用例等）的 x 仍恰好 n 个。
+    const std::string kFamilyASuffix = "_tail_poison";
+    const bool familyA = name.size() > kFamilyASuffix.size() &&
+                         name.compare(name.size() - kFamilyASuffix.size(), kFamilyASuffix.size(),
+                                      kFamilyASuffix) == 0;
+    const std::uint32_t blockElems = blockElemsForKernel(expected.kernel);
+    const std::uint32_t xCount =
+        familyA ? ((expected.n + blockElems - 1u) / blockElems) * blockElems : expected.n;
+    if (!allocFloats(fixture.pool, xCount, xId, x, failure)) return false;
     e05test::copyInput(x, expected.x);
+    if (familyA) {
+        for (std::uint32_t i = expected.n; i < xCount; ++i) x[i] = 1.0e18f;
+    }
 
     BufferId yId = 0;
     float* y = nullptr;
