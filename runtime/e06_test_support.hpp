@@ -1,6 +1,6 @@
 // runtime/e06_test_support.hpp —— E06 gemm 自测专用（只给测试用的头）。
 //
-// 权威设计：docs/engine/design/E-gemm.md（v3）§7.1（公开接口签名、缓冲口径）、
+// 权威设计：docs/engine/design/E-gemm.md（v3.2）§7.1（公开接口签名、缓冲口径）、
 // §7.2（用例表与缓冲口径）、§7.3（期望文件格式）、§4.3（比对口径）。
 //
 // 职责（四类操作，入参出参都以 E06Expectation 为中心）：

@@ -1,4 +1,4 @@
-// runtime/runtime_e06_selftest.cpp —— E06 gemm 自测（设计 E-gemm.md v3 §7）。
+// runtime/runtime_e06_selftest.cpp —— E06 gemm 自测（设计 E-gemm.md v3.2 §7）。
 //
 // 用例清单（本卡 .03 的范围：F32、BF16、Q8_0、IQ4_NL、Q4_K 五种格式）：
 //   - 638 条数据用例（期望文件 tests/runtime/e06/expected/<name>.txt）：
@@ -21,6 +21,13 @@
 //     Q4_K 1 条（n=257）；F32 / BF16 无块、跳过（设计 §8.1；证据里写明）。
 //   - 族 D（大 tokens 串位）只有 Q8_0 + Q4_K；族 E 只有 Q8_0；
 //     族 I（fp16 标度）Q8_0 与 Q4_K 各四条。
+//   - 8 条解析器错路径用例（找茬 N1）：bad_unknown_kernel / bad_unknown_key /
+//     bad_duplicate_key / bad_missing_key / bad_cross_with_atol /
+//     bad_x_nnz_mismatch / bad_sparse_index_out_of_range /
+//     bad_sparse_index_duplicate。每条在 TMPDIR 下的唯一子目录里写一个坏掉
+//     的期望文件，断言 loadE06Expectation 返回 false 且 error 非空；临时文件
+//     跑完就删，不写进期望目录。
+// 合计 706 条（638 数据 + 60 非法 + 8 解析器错路径）。
 //
 // 判定口径：|double(actual) − expected| ≤ atol + rtol·|expected|（double 域），
 // 两边都 NaN 算相等、±0 不区分、Inf 不测；期望、容差、输入全部来自期望文件
@@ -35,11 +42,15 @@
 #include "queue.hpp"
 #include "runtime.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -452,6 +463,147 @@ bool runIllegalCase(const std::string& kernel, IllegalKind kind, std::string& fa
     return true;
 }
 
+// ---- 解析器错路径用例（找茬 N1）------------------------------------
+// loadE06Expectation 的错误路径此前零覆盖。这里给八条内联用例：每条在临时
+// 目录里写一个坏掉的期望文件，断言加载器返回 false 且 error 非空。临时文件
+// 写在 TMPDIR 下的唯一子目录里，跑完就删；绝不写进期望目录。
+
+// 一份最小可用的 numeric F32 期望文件（n=2、rows=1、tokens=2）。八条坏用例
+// 各自拿它当底稿，只坏一处。
+constexpr const char* kBadBase =
+    "kernel gemm_f32\n"
+    "mode numeric\n"
+    "n 2\n"
+    "rows 1\n"
+    "tokens 2\n"
+    "weight_bytes 8\n"
+    "atol 0x1.0p-30\n"
+    "rtol 0x1.0p-23\n"
+    "weights\n"
+    "0000000000000000\n"
+    "input x\n"
+    "0x1.0p+0\n"
+    "0x1.8p+0\n"
+    "0x1.0p+0\n"
+    "0x1.8p+0\n"
+    "expected\n"
+    "0x1.0p+0\n"
+    "0x1.8p+0\n";
+
+// 稀疏写法：x_nnz 声明 + "index value" 行（tokens·n = 4，下标 0..3）。
+constexpr const char* kBadSparseHead =
+    "kernel gemm_f32\n"
+    "mode numeric\n"
+    "n 2\n"
+    "rows 1\n"
+    "tokens 2\n"
+    "weight_bytes 8\n"
+    "x_nnz 2\n"
+    "atol 0x1.0p-30\n"
+    "rtol 0x1.0p-23\n"
+    "weights\n"
+    "0000000000000000\n"
+    "input x\n";
+
+// e05_cross 写法（只有五项头 + weights / input x 两段，没有 expected 段）。
+// 这里比合法 cross 文件多一行 atol，是它唯一的毛病。
+constexpr const char* kBadCross =
+    "kernel gemm_f32\n"
+    "mode e05_cross\n"
+    "n 2\n"
+    "rows 1\n"
+    "tokens 2\n"
+    "atol 0x1.0p-30\n"
+    "weights\n"
+    "0000000000000000\n"
+    "input x\n"
+    "0x1.0p+0\n"
+    "0x1.8p+0\n"
+    "0x1.0p+0\n"
+    "0x1.8p+0\n";
+
+std::string replaceOnce(std::string text, const std::string& from, const std::string& to) {
+    const auto pos = text.find(from);
+    if (pos == std::string::npos) {
+        return text;
+    }
+    text.replace(pos, from.size(), to);
+    return text;
+}
+
+struct BadExpectation {
+    const char* name;
+    std::string content;
+};
+
+std::vector<BadExpectation> buildBadExpectations() {
+    const std::string base = kBadBase;
+    const std::string sparseHead = kBadSparseHead;
+    const std::string tail = "expected\n0x1.0p+0\n0x1.8p+0\n";
+    std::vector<BadExpectation> out;
+    // 1. 头里的 kernel 不在清单内。
+    out.push_back({"bad_unknown_kernel", replaceOnce(base, "kernel gemm_f32", "kernel gemm_q9_9")});
+    // 2. 头里多一个清单外的 key。
+    out.push_back({"bad_unknown_key", replaceOnce(base, "weights\n", "foo 1\nweights\n")});
+    // 3. 同一个 key 出现两次。
+    out.push_back({"bad_duplicate_key", replaceOnce(base, "n 2\n", "n 2\nn 32\n")});
+    // 4. numeric 缺 atol。
+    out.push_back({"bad_missing_key", replaceOnce(base, "atol 0x1.0p-30\n", "")});
+    // 5. mode e05_cross 却带 atol 行。
+    out.push_back({"bad_cross_with_atol", kBadCross});
+    // 6. x_nnz 声明 3 行，input x 段一行也没有（声明与实际行数不一致）。
+    out.push_back({"bad_x_nnz_mismatch", replaceOnce(sparseHead + tail, "x_nnz 2", "x_nnz 3")});
+    // 7. 稀疏下标 4 ≥ tokens·n = 4。
+    out.push_back({"bad_sparse_index_out_of_range",
+                   sparseHead + "0 0x1.0p+0\n4 0x1.0p+0\n" + tail});
+    // 8. 稀疏下标重复（0, 0），不是严格升序。
+    out.push_back({"bad_sparse_index_duplicate",
+                   sparseHead + "0 0x1.0p+0\n0 0x1.0p+0\n" + tail});
+    return out;
+}
+
+bool runBadExpectationCase(const std::string& name, const std::string& content, std::string& failure) {
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+        failure = "temp_directory_path failed: " + ec.message();
+        return false;
+    }
+    // 唯一子目录：TMPDIR 下的 e06-bad-<时刻>-<用例名>。
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path dir = base / ("e06-bad-" + std::to_string(stamp) + "-" + name);
+    std::filesystem::remove_all(dir, ec);
+    ec.clear();
+    if (!std::filesystem::create_directory(dir, ec) || ec) {
+        failure = "cannot create " + dir.string() + ": " + ec.message();
+        return false;
+    }
+    {
+        std::ofstream out(dir / (name + ".txt"), std::ios::binary);
+        if (!out) {
+            failure = "cannot write the bad expectation file";
+            std::filesystem::remove_all(dir, ec);
+            return false;
+        }
+        out << content;
+    }
+    e06test::E06Expectation parsed;
+    std::string error;
+    const bool loaded = e06test::loadE06Expectation(dir.string(), name, parsed, error);
+    std::filesystem::remove_all(dir, ec);
+    if (loaded) {
+        failure = "loadE06Expectation accepted a malformed file";
+        return false;
+    }
+    if (error.empty()) {
+        failure = "loadE06Expectation returned false but the error text is empty";
+        return false;
+    }
+    // 触发了哪条加载器检查：写 stderr，不干扰 stdout 的 PASS / FAIL 格式。
+    std::fprintf(stderr, "note %s: %s\n", name.c_str(), error.c_str());
+    return true;
+}
+
 struct Case {
     std::string name;
     std::function<bool(std::string&)> run;
@@ -578,6 +730,14 @@ std::vector<Case> buildCases(const std::string& directory) {
                              return runIllegalCase(kernel, kind, failure);
                          }});
         }
+    }
+    // 解析器错路径用例：8 条（找茬 N1）。每条喂一个坏文件，断言加载器拒绝。
+    for (const BadExpectation& bad : buildBadExpectations()) {
+        const std::string name = bad.name;
+        const std::string content = bad.content;
+        cases.push_back(Case{name, [name, content](std::string& failure) {
+                         return runBadExpectationCase(name, content, failure);
+                     }});
     }
     return cases;
 }

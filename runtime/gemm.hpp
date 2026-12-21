@@ -1,6 +1,6 @@
 // runtime/gemm.hpp —— E06 gemm 的产品入口（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-gemm.md（v3）。gemm：边读边解量化的多位置矩阵乘
+// 权威设计：docs/engine/design/E-gemm.md（v3.2）。gemm：边读边解量化的多位置矩阵乘
 // y[t][r] = Σ_{i<n} dequant(W[r][i])·x[t][i]（设计 §1.1）。x 是 [tokens][n]
 // 行主序 float32，y 是 [tokens][rows] 行主序 float32，T 个位置共用一份 W。
 //

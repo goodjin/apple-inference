@@ -1,6 +1,6 @@
 // runtime/gemm.cpp —— E06 gemm 产品入口的实现（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-gemm.md（v3.1）。本文件实现 gemm_f32 与
+// 权威设计：docs/engine/design/E-gemm.md（v3.2）。本文件实现 gemm_f32 与
 // gemm_bf16 两个入口（产品卡 .01 的范围），.02 追加 gemm_q8_0 与 gemm_iq4_nl
 // 两个入口，.03（本卡）追加 gemm_q4_k（设计 §8.1）。
 //
