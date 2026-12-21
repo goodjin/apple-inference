@@ -1,0 +1,21 @@
+kernel gemm_iq4_nl
+mode numeric
+n 64
+rows 2
+tokens 2
+weight_bytes 72
+x_nnz 2
+atol 0x1.facc000000000p-23
+rtol 0x1.0000000000000p-23
+input x
+33 1
+97 1
+weights
+891d309d8de9279ee43e72b77f5763572602cc1fec73cb323c2552d53911c399
+af00584cee22f9cfe26cb2c9389696caafa4b18f26d0c222f9fa7a9221cab9b4
+c5b7b7bb4c5c2752
+expected
+-0x1.facc000000000p-2
+0x1.51e4000000000p-2
+-0x1.facc000000000p-2
+0x1.51e4000000000p-2

@@ -1,0 +1,22 @@
+kernel gemm_bf16
+mode numeric
+n 32
+rows 2
+tokens 2
+weight_bytes 128
+x_nnz 2
+atol 0x1.4800000000000p-21
+rtol 0x1.0000000000000p-23
+input x
+26 1
+58 1
+weights
+ba3e91bef6becf3ebdbf3bbf3b3f46be07bf383fb33fb83ff9be68bdd23d673e
+453f24bea13e823ee1be85be8cbfd93e193fb1bd93bfe83da83f5d3f783f1d3f
+6d3f5d3f79be9a3feb3d8f3f403fa6bfa63f923f803f553f6ebf08be4b3f343f
+b7bd75be923f8abf8fbf6fbf8d3f69bd6b3f87bfa43f95bf843f33beb33e9a3f
+expected
+-0x1.2600000000000p+0
+0x1.4800000000000p+0
+-0x1.2600000000000p+0
+0x1.4800000000000p+0

@@ -1,0 +1,95 @@
+kernel gemm_f32
+mode numeric
+n 32
+rows 2
+tokens 2
+weight_bytes 512
+atol 0x1.e8e3660000000p-13
+rtol 0x1.0000000000000p-23
+input x
+0x1.22d2e20000000p-1
+0x1.0e4f440000000p-1
+-0x1.66bf9e0000000p+0
+-0x1.8b2fe40000000p-5
+-0x1.74a3fa0000000p-2
+0x1.4eaada0000000p+0
+0x1.c6d0100000000p-1
+-0x1.be89760000000p-1
+0x1.bced9a0000000p+0
+-0x1.3c54ca0000000p-2
+-0x1.a134ec0000000p+0
+0x1.49e4c40000000p-4
+0x1.e19cda0000000p-2
+-0x1.28ff620000000p-4
+0x1.d2f3a00000000p+0
+-0x1.78935a0000000p-2
+0x1.61f02e0000000p+0
+-0x1.dfeb960000000p+0
+-0x1.2e45540000000p-3
+0x1.757f720000000p+0
+-0x1.880ce80000000p+0
+0x1.7d582e0000000p+0
+0x1.9f39960000000p+0
+-0x1.25412c0000000p-7
+-0x1.bcbfb60000000p-1
+-0x1.22bd940000000p+0
+-0x1.4430060000000p+0
+0x1.e54fe00000000p-2
+-0x1.ed1cfe0000000p+0
+0x1.6cdab00000000p+0
+0x1.d816ca0000000p-1
+0x1.c8bc4c0000000p+0
+-0x1.77d9920000000p-1
+0x1.41704c0000000p-4
+0x1.ddacf40000000p-1
+0x1.e073420000000p+0
+0x1.f6cc6c0000000p+0
+0x1.e5ac220000000p+0
+-0x1.6054640000000p-1
+0x1.9f75c40000000p-9
+-0x1.ec720c0000000p-4
+-0x1.3c43020000000p+0
+0x1.ae1a960000000p-1
+0x1.c255e60000000p+0
+-0x1.f05a380000000p+0
+-0x1.62a5b60000000p+0
+-0x1.f282340000000p-1
+0x1.6d33c40000000p+0
+0x1.aaf0f40000000p-1
+-0x1.40b8540000000p-4
+0x1.49f1800000000p+0
+0x1.9bbdb00000000p-1
+-0x1.58bf2c0000000p+0
+-0x1.5b213e0000000p+0
+0x1.d3aa7a0000000p-1
+-0x1.b9d2420000000p-1
+-0x1.7b5d320000000p-3
+-0x1.7d049e0000000p+0
+0x1.f9e0720000000p+0
+-0x1.e2115e0000000p+0
+-0x1.8586140000000p+0
+0x1.18959a0000000p+0
+0x1.330c9a0000000p-1
+0x1.4b1f840000000p+0
+weights
+89ed53bfd2ad8dbf2c4ed9beb02fb23f7e85a2bf3794babf310ccebee845a63f
+901b1a3fa3089abf8dbc2fbfbd5c393fa29f82bfda8aa9bd9950ba3ee26da93f
+8915753e924ea4bf4e6e483f7d5198bf925cd3be3b47e8be6171a8bfeba7053f
+1380f6bef9397fbee46b8c3f0483ccbea8559ebfc6e71fbf290c543e427692bf
+a2c6bf3f3fa5963fd0d62dbfb5b5bebf91c3a7bde6d681bf3f08483ed694be3f
+d86c593f2550bc3eed4f7fbee357aebf4c1a1d3f751935bf8529a8bfc8437cbf
+d3cf913fcecf07be0bd8a8bf877f993f1b890f3e136c01bf8f675f3fe85e98be
+d4bf973f876a67bfca79b7bf5658813ec66e663f4eac7d3fadeb10bfede3003f
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+expected
+-0x1.d8fd4d33c27a3p+1
+0x1.8fa3defb15884p+2
+0x1.a5cd74d1e22d8p+2
+-0x1.50f2d7e868f3cp+3
