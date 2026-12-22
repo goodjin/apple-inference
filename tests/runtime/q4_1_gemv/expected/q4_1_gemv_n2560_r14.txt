@@ -1,0 +1,14 @@
+# Q4_1 gemv expectation (T=1). tolerance frozen before test: atol = f32_ceil(4u*(nnz+1)*S_A), rtol = 2u, u = 2^-24, S_A = max_r sum_i |x_i|*|A[r,i]|, nnz = max_r #{i: x_i!=0 and A[r,i]!=0}; see tests/runtime/q4_1_gemv/gen_q4_1_gemv_expectations.py
+# gemv_q4_1, T=1, rows outputs; n must be a multiple of 32
+kernel gemv_q4_1
+mode numeric
+n 2560
+rows 14
+weights_file q4_1_gemv_n2560_r14.w.bin
+weight_bytes 22400
+x_file q4_1_gemv_n2560_r14.x.bin
+x_bytes 10240
+y_file q4_1_gemv_n2560_r14.y.bin
+y_bytes 112
+atol 0x1.510b860000001p-3
+rtol 0x1.0000000000000p-23

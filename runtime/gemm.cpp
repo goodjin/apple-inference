@@ -25,6 +25,8 @@
 
 #include "gemm.hpp"
 
+#include "q4_1_msl.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -381,7 +383,8 @@ kernel void gemm_q4_k(device const uchar* w [[buffer(0)]],
 }
 )METAL";
 
-// Q4_1 内核（卡 F03-pre-Q4_1.gemm.01；设计 F-engine.md v2.1 §5.1）：
+// Q4_1 内核（卡 F03-pre-Q4_1.gemm.01；设计 F-engine.md v2.3 §5.1；解码片段与
+// gemv_q4_1 共用 runtime/q4_1_msl.hpp）：
 // 块 20 字节 / 32 元素；d = 块内 [0:2]、m = 块内 [2:4] 的小端 fp16（先转
 // float32）；块内 [4:20] 是 16 字节 qs。块内元素 j：j < 16 取 qs[j] 的低
 // nibble（值 = (qs[j]&0xF)·d + m），j ≥ 16 取 qs[j−16] 的高 nibble
@@ -392,7 +395,9 @@ kernel void gemm_q4_k(device const uchar* w [[buffer(0)]],
 // t >= tokens、x 下标换成 x[t·n + …]、写回换成 y[t·rows + r]。
 //
 // 累加顺序：按元素序（块内 0..15 低 nibble、16..31 高 nibble），与 Python 参考
-// （gguf.scalar.matmul 的 f64 顺序点积）的元素序一致。
+// （gguf.scalar.matmul 的 f64 顺序点积）的元素序一致；解码与累加在共享片段
+// rt_q4_1_accumulate_block 里，gemv_q4_1 调同一段代码（F03-pre.Q4_1.gemv.01
+// 验收：T=1 逐位相同）。
 constexpr const char* kGemmQ4_1Msl =
     R"METAL(
 #include <metal_stdlib>
@@ -404,11 +409,8 @@ uint gemm_load_u32(device const uchar* p, uint offset) {
     return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
            (uint(p[offset + 3]) << 24);
 }
-
-// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确
-//（设计 §4.3：先转 float32 再参与运算，转换精确）。
 )METAL"
-    GEMM_MSL_F16_TO_F32
+    RT_MSL_Q4_1_ACCUMULATE
     R"METAL(
 kernel void gemm_q4_1(device const uchar* w [[buffer(0)]],
                       device const float* x [[buffer(1)]],
@@ -431,26 +433,14 @@ kernel void gemm_q4_1(device const uchar* w [[buffer(0)]],
     float acc = 0.0f;
     for (uint b = 0; b < blocks; ++b) {
         device const uchar* block = wrow + static_cast<size_t>(b) * 20u;
-        const float d = gemm_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
-        const float m = gemm_f16_to_f32(uint(block[2]) | (uint(block[3]) << 8));
         const uint first = b * 32u;
-        // 前 16 个元素 = 低 nibble（元素序在前）。
-        for (uint j = 0; j < 16u; ++j) {
-            const uint byte = uint(block[4u + j]);
-            const float value = float(byte & 0xFu) * d + m;
-            acc += value * x[t * n + first + j];
-        }
-        // 后 16 个元素 = 高 nibble。
-        for (uint j = 0; j < 16u; ++j) {
-            const uint byte = uint(block[4u + j]);
-            const float value = float(byte >> 4) * d + m;
-            acc += value * x[t * n + first + 16u + j];
-        }
+        acc = rt_q4_1_accumulate_block(block, x, t * n + first, acc);
     }
     y[t * rows + r] = acc;
 }
 )METAL";
 
+#undef RT_MSL_Q4_1_ACCUMULATE
 #undef GEMM_MSL_F16_TO_F32
 
 // InvalidArgument(stage=queue) 的统一构造（照 E04 kernels.cpp:300–308）。
