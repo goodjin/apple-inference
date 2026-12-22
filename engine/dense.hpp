@@ -1,9 +1,11 @@
 // engine/dense.hpp —— qwen3 小模型逐层接通：
-//   F06.dense.single.01（单层 layer 0，run_layer0）与
-//   F06.dense.stack.01（堆叠 28 层，run_layers + 每层一个 KvSession）。
+//   F06.dense.single.01（单层 layer 0，run_layer0）、
+//   F06.dense.stack.01（堆叠 28 层，run_layers + 每层一个 KvSession）与
+//   F06.dense.final.01（最终 RMSNorm + tied-embedding 输出头，run_final）。
 //
 // 权威设计：docs/engine/design/F-engine.md（v2.3）§7.1（F06.01 范围与顺序、
-// F06.02 run_layers 堆叠 28 层）、§7.1.1（swiglu 分块 2048/512，逐位等价）、
+// F06.02 run_layers 堆叠 28 层、F06.03 run_final = final RMSNorm + output
+// gemv/gemm）、§7.1.1（swiglu 分块 2048/512，逐位等价）、
 // §7.2/§7.3（参照来源与首偏差报告格式）、§6.1（qwen3 注意力语义：GQA 14/2、
 // head_dim 64、scale=0.125、q/k norm 在 rope 前、全 64 维 NEOX freq_base=1e6）、
 // §6.3（KV 布局 [2, n_kv_heads, max_ctx, head_dim] f32，每层 40MB）、§14.7
@@ -145,7 +147,10 @@ struct DenseLayer {
 
 // 解析并校验后的模型描述（layer 0 的 11 个张量 + token_embd；F06.02 起另含
 // 全部 block_count 层的张量表 layers，layer0_* 与 layers[0] 相同，保留给
-// F06.01 既有调用方）。output_norm 本卡不读（留给 F06.03）。
+// F06.01 既有调用方；F06.03 起另含全局 output_norm.weight（F32 [n_embd]））。
+// token_embd 既是嵌入表（gather_embedding）也是 tied 输出头权重（run_final；
+// 无 output.weight）：spec dims [n_embd, vocab_size] = rows=vocab_size 行 ×
+// n=n_embd 列，行主序（GGUF ne0=n_embd、ne1=vocab_size）。
 struct DenseModel {
     std::string gguf_path;
     std::string spec_path;
@@ -164,6 +169,7 @@ struct DenseModel {
     DenseTensor layer0_ffn_up;
     DenseTensor layer0_ffn_down;
     DenseTensor token_embd;
+    DenseTensor output_norm;         // F06.03：final RMSNorm 权重（F32 [n_embd]）
     std::vector<DenseLayer> layers;  // 长度 = block_count（小模型 28）
 };
 
@@ -197,9 +203,13 @@ struct LayerWeights {
     rt::BufferId ffn_down = 0;
 };
 
-// 全部层的权重句柄（load_dense_weights 填，release_dense_weights 释放）。
+// 全部层的权重句柄 + 全局张量（load_dense_weights 填，release_dense_weights 释放）。
+// F06.03 起 output_norm（F32 896）与 token_embd（Q4_1 tied 输出头，65536 行 ×
+// 896 列）也由 load_dense_weights 上传到 GPU 缓冲（run_final 用）；0 表示未加载。
 struct DenseWeights {
     std::vector<LayerWeights> layers;  // 长度 = model.layers.size()
+    rt::BufferId output_norm = 0;      // F06.03：output_norm.weight（F32 [n_embd]）
+    rt::BufferId token_embd = 0;       // F06.03：token_embd.weight（Q4_1，tied 输出头）
 };
 
 // 每层一个 KvSession（§6.3；小模型 28 × 40MB = 1.12GB；每层独立 position）。
@@ -230,8 +240,9 @@ struct Layer0Outputs {
 };
 
 // 解析 spec.json 并校验：架构 qwen3、spec_version=1、单分片、必需 kv 字段、
-// 12 个张量的类型/形状/字节数（对照 kv 几何）与 offset+nbytes 落在分片内；
-// GGUF 文件必须存在且大小等于 spec 的 shard bytes。
+// layer 0 的 11 个张量 + token_embd.weight（[n_embd, vocab_size] Q4_1）+
+// output_norm.weight（[n_embd] F32，F06.03）的类型/形状/字节数（对照 kv 几何）
+// 与 offset+nbytes 落在分片内；GGUF 文件必须存在且大小等于 spec 的 shard bytes。
 // 失败：spec 不可读 → IoError(object=spec_path)；spec/张量不一致 →
 // InvalidArgument(stage="spec", object=字段名或张量名)；GGUF 缺失/大小不符 →
 // IoError(object=gguf_path) / InvalidArgument(object="gguf_path")。
@@ -303,13 +314,16 @@ DenseStatus run_layer_core(rt::PipelineCache& cache, rt::QueueSet& queues, rt::B
                            const AttentionPrefillFn& attentionPrefill,
                            std::string_view task = {});
 
-// 按 model.layers 把全部 28 层（每层 11 个张量）读进 GPU 缓冲（Shared 存储）；
+// 按 model.layers 把全部 28 层（每层 11 个张量）读进 GPU 缓冲（Shared 存储），
+// 并上传 F06.03 的全局张量：output_norm.weight（F32 [n_embd]）与
+// token_embd.weight（Q4_1 tied 输出头，[n_embd, vocab_size] 行主序）；
 // Q4_1 原始字节上传、F32 norm 权重原样（不折叠 1+delta）。失败时释放本次
 // 已分配的全部缓冲并返回错误（object=张量名或 gguf_path）。
 DenseStatus load_dense_weights(rt::BufferPool& pool, const DenseModel& model,
                                DenseWeights* out, std::string_view task = {});
 
-// 释放 load_dense_weights 分配的缓冲（幂等；之后 weights.layers 清空）。
+// 释放 load_dense_weights 分配的缓冲（幂等；之后 weights.layers 清空，
+// output_norm / token_embd 置 0）。
 void release_dense_weights(rt::BufferPool& pool, DenseWeights* weights);
 
 // KvStatus → DenseStatus（F06.02：KvSession 路径的错误转换）。
@@ -600,6 +614,37 @@ inline DenseStatus run_layers(rt::PipelineCache& cache, rt::QueueSet& queues, rt
 // 的 f64 值最多差 1 ulp）。token id 越界 → InvalidArgument(object="token_ids")。
 DenseStatus gather_embedding(const DenseModel& model, const std::uint32_t* token_ids,
                              std::uint32_t count, float* out, std::string_view task = {});
+
+// ---- F06.dense.final.01：最终 RMSNorm + 输出头（run_final） ----
+//
+// 设计 §7.1 F06.03：engine::run_final(pipeline_cache, queues, session, hidden)
+// -> logits。本实现的 session 参数取 rt::BufferPool& pool（临时缓冲的来源）——
+// **run_final 不依赖任何 KvSession、不读写 KV 状态**（KV 无关）：输入是已跑完
+// 全部 28 层后的 hidden，而不是 session。
+//   hidden [T, n_embd] f32 主机内存（= run_layers 的 output；调用方负责先跑完
+//     28 层；本函数不跑层、不校验 hidden 是否真的来自 run_layers）；
+//   logits [T, vocab_size] f32 主机内存（行主序 [T, 65536]，完整维度）；
+//   finalNormOut 非空时写入 final_norm [T, n_embd] f32（供对照 F06-pre 的
+//     final_norm 张量）。
+// 计算顺序（与 F06-pre 参照 gen_f06_expectations.py 一致）：
+//   final_norm[t] = rmsnorm(hidden[t], eps=rms_eps) * output_norm.weight
+//     （逐 token，n=n_embd=896；权重**直接乘存储值，不折叠 1+delta**，§14.7
+//     第 7 条）；
+//   logits[t] = token_embd · final_norm[t]（tied 输出头，无 output.weight；
+//     W=token_embd，rows=vocab_size=65536、n=n_embd=896，行主序 [rows, n]；
+//     与 F06.01/02 的 project 同一口径：y[t][r] = Σ_i W[r][i]·x[t][i]，不转置）；
+//     T=1 走 rt::gemv_q4_1，T>1 走 rt::gemm_q4_1。
+// 校验：hidden/logits 非空（object=hidden/logits）；seq_len ∈ [1, context_length]
+//   （object=seq_len）；geometry 有效（object=geometry）；weights.output_norm 与
+//   weights.token_embd 非 0（object=weights，未 load_dense_weights 或只加载了
+//   层权重）。全部 InvalidArgument(stage="engine")；底层 rt 错误 → RuntimeError
+//   （object="rmsnorm" 或 "output_head"，runtime 原样保留）。
+// 临时缓冲（三块暂存 + final_norm 输入/输出头结果）由本函数向 pool 借、返回前
+// 释放；hidden/logits/finalNormOut 与权重缓冲由调用方持有。
+DenseStatus run_final(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                      const DenseModel& model, const DenseWeights& weights, const float* hidden,
+                      std::uint32_t seq_len, float* logits, float* finalNormOut = nullptr,
+                      std::string_view task = {});
 
 }  // namespace engine
 

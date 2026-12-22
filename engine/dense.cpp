@@ -1,8 +1,9 @@
-// engine/dense.cpp —— F06.dense.single.01 的实现（纯 C++20，不含 ObjC 类型）。
+// engine/dense.cpp —— F06.dense.single.01 / F06.dense.stack.01 /
+// F06.dense.final.01 的实现（纯 C++20，不含 ObjC 类型）。
 //
 // 权威设计：docs/engine/design/F-engine.md（v2.3）§7.1 / §7.1.1 / §7.2 / §7.3 /
 // §6.1 / §14.7 第 7 条 / §4.7。实现说明（权重加载、单层顺序、分块与暂存拷贝、
-// 错误码）见 engine/dense.hpp 的文件头注释。
+// 错误码、run_final 契约）见 engine/dense.hpp 的文件头注释。
 #include "dense.hpp"
 
 #include "json.hpp"
@@ -1274,6 +1275,17 @@ DenseStatus load_dense_model(const std::string& spec_path, const std::string& gg
         g.vocab_size = static_cast<std::uint32_t>(model.token_embd.dims[1]);
         model.geometry = g;
     }
+    // F06.03：全局 output_norm.weight（F32 [n_embd]），final RMSNorm 权重。
+    {
+        DenseStatus st = requireTensor(table, "output_norm.weight", &model.output_norm, task);
+        if (!st.ok()) {
+            return st;
+        }
+        st = validateTensor(model.output_norm, "F32", kTypeIdF32, dEmbd, task);
+        if (!st.ok()) {
+            return st;
+        }
+    }
     // F06.02：校验全部 block_count 层（每层 11 个张量，blk.{l}.* 命名，类型/形状
     // 与 layer 0 相同几何）；layer 0 复用上面已校验的 layer0_* 字段。
     model.layers.resize(blockCount);
@@ -1428,6 +1440,24 @@ DenseStatus load_dense_weights(rt::BufferPool& pool, const DenseModel& model,
             }
         }
     }
+    // F06.03：全局张量 output_norm（F32 [n_embd]，final RMSNorm 权重）与
+    // token_embd（Q4_1 tied 输出头，rows=vocab_size、n=n_embd 行主序）。
+    {
+        const DenseStatus st =
+            uploadTensor(in, pool, model, model.output_norm, &w.output_norm, task);
+        if (!st.ok()) {
+            release_dense_weights(pool, &w);
+            return st;
+        }
+    }
+    {
+        const DenseStatus st =
+            uploadTensor(in, pool, model, model.token_embd, &w.token_embd, task);
+        if (!st.ok()) {
+            release_dense_weights(pool, &w);
+            return st;
+        }
+    }
     *out = std::move(w);
     return okStatus(task);
 }
@@ -1453,6 +1483,14 @@ void release_dense_weights(rt::BufferPool& pool, DenseWeights* weights) {
         lw = LayerWeights{};
     }
     weights->layers.clear();
+    if (weights->output_norm != 0) {
+        pool.release(weights->output_norm, "engine.dense.weights");
+        weights->output_norm = 0;
+    }
+    if (weights->token_embd != 0) {
+        pool.release(weights->token_embd, "engine.dense.weights");
+        weights->token_embd = 0;
+    }
 }
 
 DenseStatus run_layer0(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
@@ -1614,6 +1652,92 @@ DenseStatus gather_embedding(const DenseModel& model, const std::uint32_t* token
             return invalidArg("token_embd", "token_embd 行 Q4_1 解码失败", task);
         }
     }
+    return okStatus(task);
+}
+
+DenseStatus run_final(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                      const DenseModel& model, const DenseWeights& weights, const float* hidden,
+                      std::uint32_t seq_len, float* logits, float* finalNormOut,
+                      std::string_view task) {
+    const Layer0Geometry& g = model.geometry;
+    if (hidden == nullptr || logits == nullptr) {
+        return invalidArg(hidden == nullptr ? "hidden" : "logits", "输入/输出指针为空", task);
+    }
+    if (seq_len == 0) {
+        return invalidArg("seq_len", "seq_len 必须 >= 1", task);
+    }
+    if (seq_len > g.context_length) {
+        return invalidArg("seq_len",
+                          "seq_len " + std::to_string(seq_len) + " 超过 context_length " +
+                              std::to_string(g.context_length),
+                          task);
+    }
+    if (g.n_embd == 0 || g.vocab_size == 0) {
+        return invalidArg("geometry", "模型几何无效（未 load_dense_model）", task);
+    }
+    if (weights.output_norm == 0 || weights.token_embd == 0) {
+        return invalidArg("weights", "output_norm/token_embd 权重缓冲未加载（含 0 句柄）", task);
+    }
+
+    const std::uint32_t T = seq_len;
+    const std::uint32_t n_embd = g.n_embd;
+    const std::uint32_t vocab = g.vocab_size;
+    const std::size_t embCount = static_cast<std::size_t>(T) * n_embd;
+    const std::size_t logitCount = static_cast<std::size_t>(T) * vocab;
+
+    TempAlloc tmp;
+    tmp.pool = &pool;
+
+    // 暂存缓冲：rmsnorm 逐 token 用 stageA/B，长度取 max(2048, n_embd)。
+    std::size_t stageCount = kSwiGLUChunk;
+    if (n_embd > stageCount) {
+        stageCount = n_embd;
+    }
+    Stages s;
+    DenseStatus st = allocStages(tmp, stageCount, &s, task);
+    if (!st.ok()) {
+        return st;
+    }
+
+    // 1) final_norm = rmsnorm(hidden, eps) * output_norm.weight（逐 token，
+    //    n=n_embd=896 ≤ 2049；权重直接乘存储值，不折叠 1+delta，§14.7 第 7 条）。
+    std::vector<float> finalNorm(embCount, 0.0f);
+    st = rmsnormRows(cache, queues, s, hidden, finalNorm.data(), T, n_embd, weights.output_norm,
+                     g.rms_eps, task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (finalNormOut != nullptr) {
+        std::memcpy(finalNormOut, finalNorm.data(), embCount * sizeof(float));
+    }
+
+    // 2) 输出头投影（tied token_embd：W 行主序 [rows=vocab_size, n=n_embd]；
+    //    T=1 走 gemv_q4_1、T>1 走 gemm_q4_1）。
+    rt::BufferId xBuf = 0;
+    rt::BufferId yBuf = 0;
+    float* xPtr = nullptr;
+    float* yPtr = nullptr;
+    st = tmp.allocFloats(embCount, &xBuf, &xPtr, "buffers", task);
+    if (!st.ok()) {
+        return st;
+    }
+    st = tmp.allocFloats(logitCount, &yBuf, &yPtr, "buffers", task);
+    if (!st.ok()) {
+        return st;
+    }
+    std::memcpy(xPtr, finalNorm.data(), embCount * sizeof(float));
+    rt::Status rs;
+    if (T == 1) {
+        rs = rt::gemv_q4_1(cache, queues, weights.token_embd, xBuf, yBuf, n_embd, vocab, nullptr,
+                           task);
+    } else {
+        rs = rt::gemm_q4_1(cache, queues, weights.token_embd, xBuf, yBuf, n_embd, vocab, T,
+                           nullptr, task);
+    }
+    if (rs.code != rt::Status::Code::Ok) {
+        return runtimeError(rs, "output_head", task);
+    }
+    std::memcpy(logits, yPtr, logitCount * sizeof(float));
     return okStatus(task);
 }
 
