@@ -4,9 +4,10 @@
 
 当前状态：
 
-- `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`）。
+- `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`），同日合入 F 阶段前 4 张前置/实现卡（`merge-F-20261222`）：F-pre.spec.export.01、F03-pre.Q4_1.gemm.01、F06-pre.expectations.01、F01.ir.01。
 - `integration` 分支停在 `4eeda27`（A–D 合入后的状态），只用来放非版本化的运行产物与证据（`.runs/`）。D 阶段 2026-12-18 独立验收通过（报告在 `.runs/D-accept/report.md`），门禁已在 main 上重跑全绿。
 - E 阶段 2026-12-18 开始：E01–E07 已合入 main（E07 为 `1d3d6b8`）；没有任何性能结论（E07 是正确性压力，不做计时）。
+- F 阶段（编译器与小模型端到端）2026-12-22 开始：设计稿 `docs/engine/design/F-engine.md`（v2.3，不入 git）已定稿；前 4 张卡（spec.json 导出器、Q4_1 gemm 内核 + CPU 解码辅助、小模型逐层参照期望、IR 图与校验器）已合入 main；F02 及之后的正式卡待开工。
 
 ## 仓库里有什么
 
@@ -46,7 +47,7 @@ Python 参照链，核心包 `gguf/`：
 
 测试在 `tests/test_gguf/`。
 
-### E 阶段（运行时与基础内核，E01–E05 已合入 main）
+### E 阶段（运行时与基础内核，E01–E07 已合入 main）
 
 - **E01 缓冲池与提交**：`runtime/buffer.hpp`、`runtime/submitter.hpp`、`runtime/device.hpp`（页对齐的缓冲池、配额、在途引用记账、单次提交）。
 - **E02 批次与取消**：`runtime/queue.hpp`（多批登记、等待、取消、失败分类、`forget`、析构 drain）。
@@ -57,6 +58,15 @@ Python 参照链，核心包 `gguf/`：
 - **E07 压力与回收自测**：`runtime/runtime_e07_selftest.cpp`（30 条压力用例：重复提交 100 轮、取消含在途、资源不足与回收记录、gemm 适配；无产品模块改动），逐轮期望文件在 `tests/runtime/e07/`（176 个文件、约 5.5 MB）。
 
 测试在 `runtime/runtime_e0{1,2,3,4,5,6,7}_selftest.cpp`，E04 / E05 / E06 / E07 的期望文件与生成脚本在 `tests/runtime/e04/`、`tests/runtime/e05/`、`tests/runtime/e06/` 与 `tests/runtime/e07/`。
+
+### F 阶段（编译器与小模型端到端，前 4 张卡已合入 main）
+
+设计稿：`docs/engine/design/F-engine.md`（v2.3，不入 git）。
+
+- **F-pre.spec.export.01**：`gguf/spec_export.py`（spec.json 导出器：模型结构、张量清单、tokenizer 与量化参数，供 compile/generate 消费）+ `tests/test_gguf/test_spec_export.py`。
+- **F03-pre.Q4_1.gemm.01**：`runtime/q4_1_cpu.cpp`（CPU 侧 Q4_1 行解码辅助）+ `runtime/runtime_q4_1_selftest.cpp`（Q4_1 gemm 内核自测，32 cases）+ 期望数据在 `tests/runtime/q4_1/`；引擎侧 swiglu 的 2560 元素按 E04 2049 上限分块调用（逐位等价）。
+- **F06-pre.expectations.01**：`tests/engine/fixtures/`（小模型逐层参照期望：CPU 参照 + llama-debug oracle + 128 步贪心）+ `tests/engine/test_f06_expectations.py`（4 passed）。
+- **F01.ir.01**：`compiler/ir.hpp` + `compiler/ir.cpp`（qwen3 计算图 IR 与校验器：环、未定义输入、形状不符，Kahn 拓扑序稳定）+ `tests/compiler/f01_ir_test.cpp`（15 cases）。
 
 ## 构建与测试
 
@@ -110,7 +120,7 @@ cmake --build .runs/full-build --parallel 2
 ctest --test-dir .runs/full-build -E matbench --output-on-failure
 ```
 
-`-E matbench` 排除 B06 的 GPU 基准自测；其余 37 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E07 七个运行时自测）应全部通过。
+`-E matbench` 排除 B06 的 GPU 基准自测；其余 39 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E07 七个运行时自测、F01 IR 自测、Q4_1 gemm 自测）应全部通过。
 
 `runtime_e06_selftest` / `runtime_e07_selftest` 的部分用例走系统临时目录；若 `TMPDIR` 指向不存在的目录，先建目录再跑（`mkdir -p "$TMPDIR"`）。
 
@@ -121,6 +131,13 @@ ctest --test-dir .runs/full-build -E matbench --output-on-failure
 ```sh
 # D 阶段套件（2026-12-21 实测：612 passed, 32 skipped；32 条全是真模型用例，按门控分布：D07 16、D02 5、D04 4、D01 3、D05 4）
 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+
+# 2026-12-22 合入 F 前置卡后：默认 633 passed, 35 skipped；
+# F_PRE_SPEC_RUN_REAL=1 时 636 passed, 32 skipped（多出 4 条真模型 spec 导出用例）
+/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+
+# F06 小模型逐层参照套件（2026-12-22 实测：4 passed）
+/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/engine -q -p no:cacheprovider
 
 # C 阶段与 D03 套件（2026-12-21 实测：220 passed, 2 skipped）
 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/adapters tests/test_metrics tests/test_limits tests/test_tokenizer -q
@@ -149,7 +166,7 @@ D04_RUN_REAL=1 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test
 
 ## 还没有什么
 
-- 生成与服务入口——运行时核心、六个逐点内核、五格式量化矩阵向量乘与五格式多位置矩阵乘（E01–E06）与压力回收自测（E07）已合入；生成与服务入口仍未开工。
+- 生成与服务入口——spec.json 导出器、Q4_1 gemm 内核、逐层参照期望、IR 图与校验器（F 前 4 卡）已合入；运行时核心、六个逐点内核、五格式量化矩阵向量乘与五格式多位置矩阵乘（E01–E06）与压力回收自测（E07）已合入；generate/compile/serve 命令仍未开工。
 - 性能结论——B 阶段的复测与正式测量欠账等机器空闲，仓库里只有基准工具，没有测量结论。
 
 ## 已知局限
