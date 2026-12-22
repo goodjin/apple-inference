@@ -5,9 +5,11 @@
 // Metal work and inference belong to A05 and later cards.
 #include "build_info.h"
 #include "cli_options.h"
+#include "compile_cmd.hpp"
 #include "exit_codes.h"
 
 #include <cstdio>
+#include <string_view>
 
 namespace {
 
@@ -29,6 +31,10 @@ int runReady(int inputCount) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // F03：compile 子命令先分派（其余命令/选项行为不变）。
+    if (argc >= 2 && std::string_view(argv[1]) == "compile") {
+        return a04::compile::compileMain(argc, argv);
+    }
     a04::cli::ParseResult parsed = a04::cli::parseArguments(argc, argv);
     if (parsed.exitCode != a04::kExitOk) {
         std::fprintf(stderr, "a04: unknown option '%s'\n", parsed.unknownOption.c_str());

@@ -1474,3 +1474,75 @@ target_compile_options(runtime_f04_attention_selftest PRIVATE
 
 add_test(NAME runtime_f04_attention_selftest
   COMMAND runtime_f04_attention_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/f04_attention/expected)
+
+# --- F03 Plan + compile subcommand (card F03, instance F03.plan.01) -------
+# Design of record: docs/engine/design/F-engine.md (v2.3) §1.3 (compile),
+# §4.2 (256-byte header), §4.3 (key), §4.4 (atomic publish), §4.5 (payload),
+# §4.7 (exit codes), §11.1 F03 row, §16 (representative path).
+#
+# compiler_json        : minimal JSON parser (depth <= 64) + deterministic writer.
+# compiler_plan        : versioned Plan serialize/deserialize/validate, SHA-256
+#                        (CommonCrypto, one implementation for the card),
+#                        plan_key, atomic publish (.tmp.<pid> -> fsync -> rename),
+#                        stale temp cleanup.
+# compiler_fingerprint : model_sha256 from spec shards + GGUF header/tensor
+#                        directory (no tensor bytes read).
+# a04 compile          : src/compile_cmd.cpp wired into the a04 target (main.cpp
+#                        dispatches argv[1] == "compile"; other CLI behavior
+#                        unchanged). a04 now links runtime_core for
+#                        rt::Device::deviceKey().
+# f03_plan_selftest    : 16 cases (JSON, header layout, roundtrip/self-checks,
+#                        op/kernel split, key changes, idempotent publish,
+#                        unknown version, bad magic, payload/plan sha tamper,
+#                        model mismatch, truncated half-write, temp cleanup +
+#                        atomic failure, compile exit codes 0/2/3/4, CLI usage,
+#                        real-model smoke gated by F03_PLAN_RUN_REAL=1).
+#                        Exit codes are 0/2/4/5 via src/exit_codes.h unchanged.
+add_library(compiler_json OBJECT compiler/json.cpp)
+target_include_directories(compiler_json PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+target_compile_options(compiler_json PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_library(compiler_plan OBJECT compiler/plan.cpp)
+target_include_directories(compiler_plan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+target_compile_options(compiler_plan PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_library(compiler_fingerprint OBJECT compiler/fingerprint.cpp)
+target_include_directories(compiler_fingerprint PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+target_compile_options(compiler_fingerprint PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+# Wire the compile subcommand and compiler modules into a04 (minimal hookup:
+# main.cpp keeps all other commands/options unchanged).
+target_sources(a04 PRIVATE
+  src/compile_cmd.cpp
+  $<TARGET_OBJECTS:compiler_json>
+  $<TARGET_OBJECTS:compiler_plan>
+  $<TARGET_OBJECTS:compiler_fingerprint>
+  $<TARGET_OBJECTS:compiler_ir>
+  $<TARGET_OBJECTS:compiler_planner>
+  $<TARGET_OBJECTS:runtime_core>)
+target_include_directories(a04 PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(a04 PRIVATE "-framework Metal" "-framework Foundation")
+
+add_executable(f03_plan_selftest
+  tests/compiler/f03_plan_test.cpp
+  src/compile_cmd.cpp
+  $<TARGET_OBJECTS:compiler_json>
+  $<TARGET_OBJECTS:compiler_plan>
+  $<TARGET_OBJECTS:compiler_fingerprint>
+  $<TARGET_OBJECTS:compiler_ir>
+  $<TARGET_OBJECTS:compiler_planner>
+  $<TARGET_OBJECTS:runtime_core>)
+target_include_directories(f03_plan_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(f03_plan_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(f03_plan_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME f03_plan_selftest COMMAND f03_plan_selftest)
