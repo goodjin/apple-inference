@@ -381,6 +381,76 @@ kernel void gemm_q4_k(device const uchar* w [[buffer(0)]],
 }
 )METAL";
 
+// Q4_1 内核（卡 F03-pre-Q4_1.gemm.01；设计 F-engine.md v2.1 §5.1）：
+// 块 20 字节 / 32 元素；d = 块内 [0:2]、m = 块内 [2:4] 的小端 fp16（先转
+// float32）；块内 [4:20] 是 16 字节 qs。块内元素 j：j < 16 取 qs[j] 的低
+// nibble（值 = (qs[j]&0xF)·d + m），j ≥ 16 取 qs[j−16] 的高 nibble
+// （值 = (qs[j−16]>>4)·d + m）——与 gguf/types/q4_1.py 的权威口径一致。
+//
+// 与 E06 的五个入口的差别只有寻址五处（与 E05/E06 的不变式同型）：参数块多读
+// tokens（offset 8）、row = tid 换成 t = tid/rows 与 r = tid%rows、守卫换成
+// t >= tokens、x 下标换成 x[t·n + …]、写回换成 y[t·rows + r]。
+//
+// 累加顺序：按元素序（块内 0..15 低 nibble、16..31 高 nibble），与 Python 参考
+// （gguf.scalar.matmul 的 f64 顺序点积）的元素序一致。
+constexpr const char* kGemmQ4_1Msl =
+    R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32），offset 8 = tokens（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemm_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+// 小端 fp16（IEEE-754 binary16）位模式 → float32。纯位运算，转换精确
+//（设计 §4.3：先转 float32 再参与运算，转换精确）。
+)METAL"
+    GEMM_MSL_F16_TO_F32
+    R"METAL(
+kernel void gemm_q4_1(device const uchar* w [[buffer(0)]],
+                      device const float* x [[buffer(1)]],
+                      device float* y [[buffer(2)]],
+                      device const uchar* params [[buffer(3)]],
+                      uint tid [[thread_position_in_grid]]) {
+    const uint n = gemm_load_u32(params, 0);
+    const uint rows = gemm_load_u32(params, 4);
+    const uint tokens = gemm_load_u32(params, 8);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    // n 必是 32 的整数倍（入口在提交前拒收非整块），故块数就是 n/32。
+    const uint blocks = n / 32u;
+    const uint stride = blocks * 20u;
+    // 行内指针必须用 64 位乘法定位（r·stride 可达 2^30）。
+    device const uchar* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 20u;
+        const float d = gemm_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const float m = gemm_f16_to_f32(uint(block[2]) | (uint(block[3]) << 8));
+        const uint first = b * 32u;
+        // 前 16 个元素 = 低 nibble（元素序在前）。
+        for (uint j = 0; j < 16u; ++j) {
+            const uint byte = uint(block[4u + j]);
+            const float value = float(byte & 0xFu) * d + m;
+            acc += value * x[t * n + first + j];
+        }
+        // 后 16 个元素 = 高 nibble。
+        for (uint j = 0; j < 16u; ++j) {
+            const uint byte = uint(block[4u + j]);
+            const float value = float(byte >> 4) * d + m;
+            acc += value * x[t * n + first + 16u + j];
+        }
+    }
+    y[t * rows + r] = acc;
+}
+)METAL";
+
 #undef GEMM_MSL_F16_TO_F32
 
 // InvalidArgument(stage=queue) 的统一构造（照 E04 kernels.cpp:300–308）。
@@ -599,6 +669,28 @@ Status gemm_q4_k(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
     }
     // weightBytesRead = rows·stride（设计 §6.1；与 tokens 无关）。
     return gemmRun(cache, queues, kGemmQ4KMsl, "gemm_q4_k", w, x, y, n, rows, tokens,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// Q4_1 权重的 gemm（卡 F03-pre-Q4_1.gemm.01；设计 F-engine.md v2.1 §5.1）。
+// 校验顺序：通用形状校验（validateGemm）→ Q4_1 的整块校验（n % 32 == 0）。
+// 两者都在碰 GPU 之前，拒收路径不写 weightBytesRead。
+Status gemm_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead, std::string_view task) {
+    // stride = ceil(n/32)·20（Q4_1 每块 32 元素 / 20 字节）。
+    const std::uint64_t stride = ((static_cast<std::uint64_t>(n) + 31u) / 32u) * 20u;
+    const Status invalid = validateGemm(task, n, rows, tokens, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    // Q4_1 的权威解码以整块为前提（n 是 32 的整数倍）；非整块拒收。
+    if (n % 32u != 0u) {
+        return invalidArgument(task, "n must be a multiple of 32 for Q4_1: " +
+                                          std::to_string(n));
+    }
+    // weightBytesRead = rows·stride（与 tokens 无关）。
+    return gemmRun(cache, queues, kGemmQ4_1Msl, "gemm_q4_1", w, x, y, n, rows, tokens,
                    static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
 }
 

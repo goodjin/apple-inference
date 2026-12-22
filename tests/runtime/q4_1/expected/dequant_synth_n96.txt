@@ -1,0 +1,9 @@
+kernel gemm_q4_1
+mode dequant
+n 96
+weights_file dequant_synth_n96.w.bin
+weight_bytes 60
+y_file dequant_synth_n96.y.bin
+y_bytes 768
+atol 0x1.d800000000000p-20
+rtol 0x1.0000000000000p-22

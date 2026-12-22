@@ -71,6 +71,18 @@ Status gemm_q4_k(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
                  std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
                  std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
 
+// Q4_1 权重的 gemm（卡 F03-pre.Q4_1.gemm.01；设计 F-engine.md v2.1 §5.1）：
+// 块 20 字节 / 32 元素；d = 块内 [0:2]、m = 块内 [2:4] 的小端 fp16（先转
+// float32）；块内前 16 个元素取 qs[j] 的低 nibble、后 16 个取 qs[j] 的高
+// nibble；值 = nibble·d + m。累加按元素序（块内 0..15 低、16..31 高）。
+//   - 校验同 gemm_f32，stride 换成 ceil(n/32)·20；额外要求 n 是 32 的整数倍
+//     （Q4_1 的权威解码以整块为前提，非整块按 InvalidArgument(stage=queue)
+//     拒收，在碰 GPU 之前）。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（与 tokens 无关）。
+Status gemm_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
 }  // namespace rt
 
 #endif  // RT_GEMM_HPP
