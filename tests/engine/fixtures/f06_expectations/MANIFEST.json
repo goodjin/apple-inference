@@ -1,0 +1,106 @@
+{
+  "schema": "f06_expectations/1",
+  "generator": "tests/engine/fixtures/gen_f06_expectations.py",
+  "design": "docs/engine/design/F-engine.md v2.1（§7.2 / §7.3 / §8.3 / §14）",
+  "model_path": "/Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf",
+  "model": {
+    "architecture": "qwen3",
+    "block_count": 28,
+    "embedding_length": 896,
+    "feed_forward_length": 2560,
+    "head_count": 14,
+    "head_count_kv": 2,
+    "head_dim": 64,
+    "rms_eps": 9.999999974752427e-07,
+    "rope_freq_base": 1000000.0,
+    "eos_token_id": 65512,
+    "padding_token_id": 65510,
+    "vocab_size": 65536
+  },
+  "tolerances": {
+    "gpu_vs_cpu_reference": {
+      "atol": 0.0001,
+      "rtol": 0.001,
+      "note": "GPU（f32 累加）对本参照（f64 累加）的判据；量级依据是本卡的 f32-vs-f64 实测（见 f32_vs_f64 段）"
+    },
+    "llama_debug": {
+      "atol": 0.5,
+      "rtol": 0.05,
+      "note": "CPU 参照与 llama-debug 的判据。差距来源：llama.cpp 的 Q4_1 点积把激活量化到 Q8_0（ggml vec_dot_type），每次矩阵乘带 ~1e-3 相对误差，逐层放大后到 ~1e-2；因此本项容差只用于「同一实现族的一致性」，不能用来判 GPU 内核的精度——GPU 内核应与本参照比（见 gpu_vs_cpu_reference）"
+    }
+  },
+  "cases": [
+    {
+      "name": "case_hello",
+      "description": "逐层中间张量（CPU 参照，float32）+ 末位置 logits",
+      "prompt_text": "hello",
+      "json": "case_hello.json",
+      "binary": "case_hello.bin",
+      "tensors": 198,
+      "bytes": 796160,
+      "md5": "d3bcc18fd657daf281507a83ea2046a8",
+      "command": "python tests/engine/fixtures/gen_f06_expectations.py --model /Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf --out-dir <OUT_DIR>",
+      "oracle": {
+        "file": "case_hello_llama_logits.bin",
+        "bytes": 262144,
+        "md5": "39359e72f576e13f6ea34c13b70a5d94",
+        "command": "llama-debug -m /Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf -p 'hello' -n 1 -ngl 0 -t 4 --no-warmup -s 1234 --save-logits --logits-output-dir <dir>",
+        "comparison_cpu_vs_oracle": {
+          "max_abs": 0.13505789089527065,
+          "mean_abs": 0.02655338023690137,
+          "max_rel": 360.93602544076595,
+          "argmax_cpu": 4229,
+          "argmax_oracle": 4229,
+          "argmax_equal": true,
+          "cosine": 0.9999136955907811
+        }
+      }
+    },
+    {
+      "name": "case_capital",
+      "description": "逐层中间张量（CPU 参照，float32）+ 末位置 logits",
+      "prompt_text": "The capital of France is",
+      "json": "case_capital.json",
+      "binary": "case_capital.bin",
+      "tensors": 982,
+      "bytes": 2917888,
+      "md5": "f98d0151e3ad9775e2fb375a59be8ece",
+      "command": "python tests/engine/fixtures/gen_f06_expectations.py --model /Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf --out-dir <OUT_DIR>",
+      "oracle": {
+        "file": "case_capital_llama_logits.bin",
+        "bytes": 262144,
+        "md5": "c9e8f9ce481c084581a7a12e90a70f10",
+        "command": "llama-debug -m /Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf -p 'The capital of France is' -n 1 -ngl 0 -t 4 --no-warmup -s 1234 --save-logits --logits-output-dir <dir>",
+        "comparison_cpu_vs_oracle": {
+          "max_abs": 0.3547077121377582,
+          "mean_abs": 0.06280769843229236,
+          "max_rel": 429.3709811351247,
+          "argmax_cpu": 264,
+          "argmax_oracle": 264,
+          "argmax_equal": true,
+          "cosine": 0.9998350813946367
+        }
+      }
+    }
+  ],
+  "greedy": {
+    "file": "greedy_128.json",
+    "bytes": 6577,
+    "md5": "615c87f671f56dd869046514b2e8b068",
+    "steps": 128,
+    "llama_cpp_text_equal": true
+  },
+  "f32_vs_f64": {
+    "case": "hello",
+    "comparison": {
+      "max_abs": 2.7446538588549174e-06,
+      "mean_abs": 2.3266586620419817e-07,
+      "max_rel": 0.0039060781663851365,
+      "argmax_cpu": 4229,
+      "argmax_oracle": 4229,
+      "argmax_equal": true,
+      "cosine": 0.9999999999999926
+    },
+    "note": "同一套算法、同一份权重，只改累加精度（f32 vs f64）。GPU 内核按 f32 累加，因此「GPU vs 本参照」的容差应按这个量级冻结；与 llama-debug 的差距另有来源（llama.cpp 的 Q4_1 点积把激活量化到 Q8_0，见 tolerances.llama_debug 说明）"
+  }
+}
