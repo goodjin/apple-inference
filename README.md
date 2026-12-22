@@ -4,9 +4,9 @@
 
 当前状态：
 
-- `main`：A–D 四个阶段与 E01–E06（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06。
+- `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`）。
 - `integration` 分支停在 `4eeda27`（A–D 合入后的状态），只用来放非版本化的运行产物与证据（`.runs/`）。D 阶段 2026-12-18 独立验收通过（报告在 `.runs/D-accept/report.md`），门禁已在 main 上重跑全绿。
-- E 阶段 2026-12-18 开始：E01–E06 已合入 main；E07（压力与回收）设计稿已定稿、未开工，也没有任何性能结论。
+- E 阶段 2026-12-18 开始：E01–E07 已合入 main（E07 为 `1d3d6b8`）；没有任何性能结论（E07 是正确性压力，不做计时）。
 
 ## 仓库里有什么
 
@@ -54,8 +54,9 @@ Python 参照链，核心包 `gguf/`：
 - **E04 逐点内核**：`runtime/kernels.hpp` + `runtime/kernels.cpp`（rmsnorm、l2norm、rope、silu、swiglu、residual 六个内核的产品入口，MSL 源码内嵌）。
 - **E05 量化矩阵向量乘**：`runtime/gemv.hpp` + `runtime/gemv.cpp`（F32、BF16、Q8_0、IQ4_NL、Q4_K 五种格式边读边解量化的单向量乘入口，MSL 源码内嵌）。
 - **E06 多位置矩阵乘**：`runtime/gemm.hpp` + `runtime/gemm.cpp`（F32、BF16、Q8_0、IQ4_NL、Q4_K 五种格式边读边解量化的多位置矩阵乘入口，一次提交算完 T 个位置，MSL 源码内嵌）。
+- **E07 压力与回收自测**：`runtime/runtime_e07_selftest.cpp`（30 条压力用例：重复提交 100 轮、取消含在途、资源不足与回收记录、gemm 适配；无产品模块改动），逐轮期望文件在 `tests/runtime/e07/`（176 个文件、约 5.5 MB）。
 
-测试在 `runtime/runtime_e0{1,2,3,4,5,6}_selftest.cpp`，E04 / E05 / E06 的期望文件与生成脚本在 `tests/runtime/e04/`、`tests/runtime/e05/` 与 `tests/runtime/e06/`。
+测试在 `runtime/runtime_e0{1,2,3,4,5,6,7}_selftest.cpp`，E04 / E05 / E06 / E07 的期望文件与生成脚本在 `tests/runtime/e04/`、`tests/runtime/e05/`、`tests/runtime/e06/` 与 `tests/runtime/e07/`。
 
 ## 构建与测试
 
@@ -109,7 +110,9 @@ cmake --build .runs/full-build --parallel 2
 ctest --test-dir .runs/full-build -E matbench --output-on-failure
 ```
 
-`-E matbench` 排除 B06 的 GPU 基准自测；其余 36 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E06 六个运行时自测）应全部通过。
+`-E matbench` 排除 B06 的 GPU 基准自测；其余 37 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E07 七个运行时自测）应全部通过。
+
+`runtime_e06_selftest` / `runtime_e07_selftest` 的部分用例走系统临时目录；若 `TMPDIR` 指向不存在的目录，先建目录再跑（`mkdir -p "$TMPDIR"`）。
 
 ### Python 测试
 
@@ -146,7 +149,7 @@ D04_RUN_REAL=1 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test
 
 ## 还没有什么
 
-- 生成与服务入口——E07（压力与回收）设计稿已定稿、未开工；运行时核心、六个逐点内核、五格式量化矩阵向量乘与五格式多位置矩阵乘（E01–E06）已合入。
+- 生成与服务入口——运行时核心、六个逐点内核、五格式量化矩阵向量乘与五格式多位置矩阵乘（E01–E06）与压力回收自测（E07）已合入；生成与服务入口仍未开工。
 - 性能结论——B 阶段的复测与正式测量欠账等机器空闲，仓库里只有基准工具，没有测量结论。
 
 ## 已知局限
@@ -154,3 +157,4 @@ D04_RUN_REAL=1 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test
 - D04 独有张量的转置查不出（形状绑定不校验独有张量的转置）。
 - E05：行尾不整除且跨多块时，「不读越界元素」的守卫没有能判别的用例（单块尾有毒值用例；多块尾只有数值用例，去掉守卫结果不变）。真实张量行长是块大小的整数倍，不受影响。
 - E06：17 条位置可分性用例按设计 §7.3 做了豁免（见 `docs/engine/design/E-gemm.md`）；不做计时与 GPU 性能测量、不做真模型端到端。
+- E07：取消族用例为单批；在途块外发只验同尺寸；析构后 `freeCount` 公开 API 读不到，用例以析构前等价判据断言；期望目录 176 文件约 5.5 MB；自旋窗口对 60 s 等待上限约 3 倍余量（机器极慢时有超时风险）；不做计时与 GPU 性能测量。
