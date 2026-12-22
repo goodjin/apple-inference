@@ -22,8 +22,11 @@
 //                              逐位；否则按 §9.1 跨 dispatch 容差 rtol≤4u +
 //                              atol=f32ceil(4u·Vmax) 并报告）
 //   5. illegal_arguments       缺 spec / 缺 GGUF / dims 不匹配 / 架构不支持 /
-//                              type_id 不匹配 / seq_len=0 / 空指针 / token 越界
-//                              均拒收且带对象
+//                              type_id 不匹配 / spec_version 不支持 /
+//                              rope_sections 非 null / value_length≠head_dim /
+//                              head_count 不整除 / tensor_count 不符 /
+//                              合成 GGUF 头截断与 n_tensors 不符 / seq_len=0 /
+//                              空指针 / input/output 短缓冲 / token 越界 均拒收且带对象
 //   6. device_info（main 打印） 真实 Metal 后端证明：deviceName / deviceKey
 //
 // 容差来源与冻结（先分析后冻结，MANIFEST.json tolerances.gpu_vs_cpu_reference）：
@@ -37,10 +40,16 @@
 //   GPU metal::exp 与 libm expf 的实现差异在 1–2 ulp（实测 hello T=1：
 //   max_abs=1.49e-8、max_rel=2.25e-7、逐位 2261/2560；capital T=5：
 //   max_abs=2.98e-8、max_rel=2.38e-7、逐位 11482/12800；块边界 2047/2048
-//   逐位相同），冻结 atol=1e-6、rtol=1e-5（留约 40× 裕度）；分块不改变元素
-//   运算顺序的论证见 §7.1.1。
+//   逐位相同），冻结 atol=1e-6、rtol=1e-5（约 35–40× 裕度：atol 1e-6/2.98e-8
+//   ≈ 33.5×、rtol 1e-5/2.38e-7 ≈ 42×）；分块不改变元素运算顺序的论证见
+//   §7.1.1。
 //   跨 dispatch（前缀对照）按 §9.1：rtol = 4u（u = 2^-24）、atol =
 //   f32ceil(4u·Vmax)。
+//
+// 判据口径（评审 N3 / 找茬 N3）：hello/capital 的「首偏差 0」指在冻结容差
+// （atol=1e-4、rtol=1e-3）内 0 元素超差，**不是端到端逐位相同**（GPU f32
+// 累加 vs 参照 f64 累加有 ~1e-6 量级差）。§9.1 分层：逐位只在同 dispatch /
+// 因果性 / 前缀（同一路径）/ swiglu 分块边界断言；跨 dispatch 用冻结容差。
 //
 // 参照输入 h：与 F06-pre 参照 gen_f06_expectations.py 的 embed() 同口径——
 // token_embd 行 Q4_1 解量化（CPU，rt::q4_1_dequantize_row；参照用 f64 解码后
@@ -185,6 +194,13 @@ ModelPaths prepareModelPaths() {
     ModelPaths p;
     const char* envModel = std::getenv("F06_DENSE_MODEL");
     p.model = envModel != nullptr ? envModel : kDefaultModel;
+    {
+        // 临时目录总是创建（spec 导出与非法参数用例的临时文件都放这里）。
+        std::error_code ec;
+        p.tempDir = fs::temp_directory_path() /
+                    ("f06_dense_single_" + std::to_string(static_cast<long>(::getpid())));
+        fs::create_directories(p.tempDir, ec);
+    }
     const char* envSpec = std::getenv("F06_DENSE_SPEC");
     if (envSpec != nullptr && envSpec[0] != '\0') {
         p.spec = envSpec;
@@ -200,13 +216,6 @@ ModelPaths prepareModelPaths() {
         std::error_code ec;
         if (!fs::exists(p.model, ec)) {
             p.note = "模型不存在: " + p.model;
-            return p;
-        }
-        p.tempDir = fs::temp_directory_path() /
-                    ("f06_dense_single_" + std::to_string(static_cast<long>(::getpid())));
-        fs::create_directories(p.tempDir, ec);
-        if (ec) {
-            p.note = "临时目录创建失败: " + ec.message();
             return p;
         }
         const fs::path specPath = p.tempDir / "spec.json";
@@ -427,8 +436,9 @@ bool runLayer(Fixture& f, const DenseModel& model, const Layer0Weights& weights,
         return false;
     }
     out->hidden.assign(static_cast<std::size_t>(n) * n_embd, 0.0f);
-    st = engine::run_layer0(f.cache, f.queues, f.pool, model, weights, h.data(), n,
-                            out->hidden.data(), capture ? &out->outputs : nullptr, kTask);
+    st = engine::run_layer0(f.cache, f.queues, f.pool, model, weights, h.data(), h.size(), n,
+                            out->hidden.data(), out->hidden.size(),
+                            capture ? &out->outputs : nullptr, kTask);
     if (!st.ok()) {
         failure = "run_layer0 失败: " + denseText(st);
         return false;
@@ -873,6 +883,169 @@ compiler::json::Value* findTensorEntry(compiler::json::Value& root, const std::s
     return nullptr;
 }
 
+// ---- 合成小模型（只用于 GGUF 头扫描与 n_tensors 负例） ----
+//
+// 真小模型 191MB 不便复制/截断，这里在临时目录写一份极小的合成 spec.json +
+// GGUF v3 文件（n_embd=64、n_ff=64、2 Q 头 / 1 KV 头、head_dim=32、
+// context_length=16、12 个张量、数据区全 0），只用于验证 load_dense_model 的
+// GGUF 头扫描 / 张量数一致性校验（不跑前向）。
+// mode: 0=合法；1=GGUF 头 n_tensors=11（少一条目录）→ 与 spec 不符；
+//       2=GGUF 头 n_kv=1000000、其余全 0 → KV 截断；3=全 0 文件（magic 错）。
+
+struct SynthTensorDesc {
+    const char* name;
+    std::uint32_t typeId;
+    const char* type;
+    std::vector<std::uint64_t> dims;
+    std::uint64_t nbytes;
+};
+
+std::vector<SynthTensorDesc> syntheticTensors() {
+    return {
+        {"blk.0.attn_norm.weight", 0, "F32", {64}, 256},
+        {"blk.0.attn_q.weight", 3, "Q4_1", {64, 64}, 2560},
+        {"blk.0.attn_k.weight", 3, "Q4_1", {64, 32}, 1280},
+        {"blk.0.attn_v.weight", 3, "Q4_1", {64, 32}, 1280},
+        {"blk.0.attn_q_norm.weight", 0, "F32", {32}, 128},
+        {"blk.0.attn_k_norm.weight", 0, "F32", {32}, 128},
+        {"blk.0.attn_output.weight", 3, "Q4_1", {64, 64}, 2560},
+        {"blk.0.ffn_norm.weight", 0, "F32", {64}, 256},
+        {"blk.0.ffn_gate.weight", 3, "Q4_1", {64, 64}, 2560},
+        {"blk.0.ffn_up.weight", 3, "Q4_1", {64, 64}, 2560},
+        {"blk.0.ffn_down.weight", 3, "Q4_1", {64, 64}, 2560},
+        {"token_embd.weight", 3, "Q4_1", {64, 64}, 2560},
+    };
+}
+
+void appendU32(std::string& out, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    }
+}
+
+void appendU64(std::string& out, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    }
+}
+
+void appendGgufString(std::string& out, const std::string& text) {
+    appendU64(out, text.size());
+    out += text;
+}
+
+std::uint64_t alignUp64(std::uint64_t v, std::uint64_t a) {
+    return ((v + a - 1) / a) * a;
+}
+
+bool writeSyntheticModel(int mode, const std::string& tag, std::string* specPath,
+                         std::string* ggufPath, std::string* err) {
+    const auto tensors = syntheticTensors();
+    std::vector<std::uint64_t> offsets;
+    std::uint64_t dataBytes = 0;
+    for (const auto& t : tensors) {
+        offsets.push_back(dataBytes);
+        dataBytes += t.nbytes;
+    }
+    const std::size_t nDir = mode == 1 ? tensors.size() - 1 : tensors.size();
+    std::uint64_t dirBytes = 0;
+    for (std::size_t i = 0; i < nDir; ++i) {
+        const auto& t = tensors[i];
+        dirBytes += 8 + std::strlen(t.name) + 4 + 8 * t.dims.size() + 4 + 8;
+    }
+    const std::uint64_t dataBase = alignUp64(24 + dirBytes, 32);
+    const std::uint64_t fileSize = dataBase + dataBytes;
+    const std::string shardName = tag + ".gguf";
+
+    std::string gguf;
+    if (mode == 3) {
+        gguf.assign(static_cast<std::size_t>(fileSize), '\0');
+    } else {
+        gguf = "GGUF";
+        appendU32(gguf, 3);
+        appendU64(gguf, mode == 1 ? 11 : tensors.size());
+        appendU64(gguf, mode == 2 ? 1000000ull : 0ull);
+        if (mode != 2) {
+            for (std::size_t i = 0; i < nDir; ++i) {
+                const auto& t = tensors[i];
+                appendGgufString(gguf, t.name);
+                appendU32(gguf, static_cast<std::uint32_t>(t.dims.size()));
+                for (std::uint64_t d : t.dims) {
+                    appendU64(gguf, d);
+                }
+                appendU32(gguf, t.typeId);
+                appendU64(gguf, offsets[i]);
+            }
+        }
+        gguf.resize(static_cast<std::size_t>(dataBase), '\0');
+        gguf.append(static_cast<std::size_t>(dataBytes), '\0');
+    }
+    const fs::path gp = g_paths.tempDir / (tag + ".gguf");
+    if (!writeFileText(gp, gguf)) {
+        *err = "写合成 GGUF 失败: " + gp.string();
+        return false;
+    }
+
+    compiler::json::Value root = compiler::json::Value::object();
+    root.set("spec_version", compiler::json::Value::integer(1));
+    root.set("model_label", compiler::json::Value::string("synthetic"));
+    root.set("architecture", compiler::json::Value::string("qwen3"));
+    compiler::json::Value shards = compiler::json::Value::array();
+    compiler::json::Value shard = compiler::json::Value::object();
+    shard.set("name", compiler::json::Value::string(shardName));
+    shard.set("bytes", compiler::json::Value::integer(static_cast<std::int64_t>(fileSize)));
+    shard.set("sha256", compiler::json::Value::string(std::string(64, '0')));
+    shards.push(shard);
+    root.set("shards", shards);
+    root.set("tensor_count",
+             compiler::json::Value::integer(static_cast<std::int64_t>(tensors.size())));
+    compiler::json::Value tarr = compiler::json::Value::array();
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        const auto& t = tensors[i];
+        compiler::json::Value obj = compiler::json::Value::object();
+        obj.set("name", compiler::json::Value::string(t.name));
+        compiler::json::Value dims = compiler::json::Value::array();
+        for (std::uint64_t d : t.dims) {
+            dims.push(compiler::json::Value::integer(static_cast<std::int64_t>(d)));
+        }
+        obj.set("dims", dims);
+        obj.set("type", compiler::json::Value::string(t.type));
+        obj.set("type_id", compiler::json::Value::integer(static_cast<std::int64_t>(t.typeId)));
+        obj.set("offset", compiler::json::Value::integer(static_cast<std::int64_t>(offsets[i])));
+        obj.set("nbytes", compiler::json::Value::integer(static_cast<std::int64_t>(t.nbytes)));
+        obj.set("shard", compiler::json::Value::string(shardName));
+        tarr.push(obj);
+    }
+    root.set("tensors", tarr);
+    compiler::json::Value kv = compiler::json::Value::object();
+    kv.set("block_count", compiler::json::Value::integer(1));
+    kv.set("embedding_length", compiler::json::Value::integer(64));
+    kv.set("feed_forward_length", compiler::json::Value::integer(64));
+    kv.set("head_count", compiler::json::Value::integer(2));
+    kv.set("head_count_kv", compiler::json::Value::integer(1));
+    kv.set("head_dim", compiler::json::Value::integer(32));
+    kv.set("value_length", compiler::json::Value::integer(32));
+    kv.set("context_length", compiler::json::Value::integer(16));
+    kv.set("rms_eps", compiler::json::Value::number(1e-6));
+    kv.set("rope_freq_base", compiler::json::Value::number(1e6));
+    kv.set("rope_sections", compiler::json::Value::null());
+    root.set("kv", kv);
+    compiler::json::Value tok = compiler::json::Value::object();
+    tok.set("eos_id", compiler::json::Value::integer(1));
+    tok.set("add_bos", compiler::json::Value::boolean(false));
+    tok.set("add_eos", compiler::json::Value::boolean(false));
+    root.set("tokenizer", tok);
+
+    const fs::path sp = g_paths.tempDir / (tag + ".spec.json");
+    if (!writeFileText(sp, compiler::json::serialize(root, true))) {
+        *err = "写合成 spec 失败: " + sp.string();
+        return false;
+    }
+    *specPath = sp.string();
+    *ggufPath = gp.string();
+    return true;
+}
+
 void caseIllegalArguments() {
     std::string failure;
     DenseModel model;
@@ -980,6 +1153,144 @@ void caseIllegalArguments() {
                 }
             }
         }
+        // 5b) 其余 spec 参数校验负例（实现已拒收，补测试锁定）。
+        const auto expectSpecReject =
+            [&](const std::string& fileName,
+                const std::function<bool(compiler::json::Value&)>& mutate,
+                const std::string& expectedObject, const std::string& what) {
+                if (!failure.empty()) {
+                    return;
+                }
+                std::string path;
+                std::string err;
+                if (!writeModifiedSpec(g_paths.spec, fileName, mutate, &path, &err)) {
+                    failure = what + " 用例构造失败: " + err;
+                    return;
+                }
+                DenseModel bad;
+                const DenseStatus st = engine::load_dense_model(path, g_paths.model, &bad, kTask);
+                if (st.ok() || st.code != DenseCode::InvalidArgument ||
+                    st.object != expectedObject) {
+                    failure = what + " 应 InvalidArgument(object=" + expectedObject + ")，实为 " +
+                              denseText(st);
+                }
+            };
+        expectSpecReject(
+            "spec_bad_version.json",
+            [](compiler::json::Value& root) {
+                compiler::json::Value* v = findMutable(root, "spec_version");
+                if (v == nullptr) {
+                    return false;
+                }
+                *v = compiler::json::Value::integer(2);
+                return true;
+            },
+            "spec_version", "spec_version 不支持");
+        expectSpecReject(
+            "spec_rope_sections.json",
+            [](compiler::json::Value& root) {
+                compiler::json::Value* kv = findMutable(root, "kv");
+                if (kv == nullptr) {
+                    return false;
+                }
+                compiler::json::Value* sec = findMutable(*kv, "rope_sections");
+                if (sec == nullptr) {
+                    return false;
+                }
+                compiler::json::Value arr = compiler::json::Value::array();
+                arr.push(compiler::json::Value::integer(16));
+                arr.push(compiler::json::Value::integer(0));
+                arr.push(compiler::json::Value::integer(0));
+                arr.push(compiler::json::Value::integer(0));
+                *sec = arr;
+                return true;
+            },
+            "rope_sections", "rope_sections 非 null");
+        expectSpecReject(
+            "spec_value_length.json",
+            [](compiler::json::Value& root) {
+                compiler::json::Value* kv = findMutable(root, "kv");
+                if (kv == nullptr) {
+                    return false;
+                }
+                compiler::json::Value* v = findMutable(*kv, "value_length");
+                if (v == nullptr) {
+                    return false;
+                }
+                *v = compiler::json::Value::integer(32);
+                return true;
+            },
+            "value_length", "value_length≠head_dim");
+        expectSpecReject(
+            "spec_head_count.json",
+            [](compiler::json::Value& root) {
+                compiler::json::Value* kv = findMutable(root, "kv");
+                if (kv == nullptr) {
+                    return false;
+                }
+                compiler::json::Value* v = findMutable(*kv, "head_count");
+                if (v == nullptr) {
+                    return false;
+                }
+                *v = compiler::json::Value::integer(15);
+                return true;
+            },
+            "head_count_kv", "head_count 不整除 head_count_kv");
+        expectSpecReject(
+            "spec_tensor_count.json",
+            [](compiler::json::Value& root) {
+                compiler::json::Value* v = findMutable(root, "tensor_count");
+                if (v == nullptr) {
+                    return false;
+                }
+                *v = compiler::json::Value::integer(999);
+                return true;
+            },
+            "tensor_count", "tensor_count 不符");
+
+        // 5c) 合成 GGUF 头扫描负例（合法合成模型先能加载；n_tensors 不符 /
+        // KV 截断 / magic 错均拒收，object=gguf_path）。
+        if (failure.empty()) {
+            std::string specPath;
+            std::string ggufPath;
+            std::string err;
+            DenseModel synth;
+            if (!writeSyntheticModel(0, "synth_ok", &specPath, &ggufPath, &err)) {
+                failure = "合成模型构造失败: " + err;
+            } else {
+                const DenseStatus st = engine::load_dense_model(specPath, ggufPath, &synth, kTask);
+                if (!st.ok()) {
+                    failure = "合法合成模型应加载成功，实为 " + denseText(st);
+                }
+            }
+            struct SynthCase {
+                int mode;
+                const char* tag;
+                const char* what;
+            };
+            const SynthCase synthCases[] = {
+                {1, "synth_ntensors", "GGUF n_tensors 与 spec tensor_count 不符"},
+                {2, "synth_truncated_kv", "GGUF 头 KV 截断"},
+                {3, "synth_bad_magic", "GGUF magic 错"},
+            };
+            for (const SynthCase& sc : synthCases) {
+                if (!failure.empty()) {
+                    break;
+                }
+                std::string sp;
+                std::string gp;
+                if (!writeSyntheticModel(sc.mode, sc.tag, &sp, &gp, &err)) {
+                    failure = std::string(sc.what) + " 用例构造失败: " + err;
+                    break;
+                }
+                DenseModel bad;
+                const DenseStatus st = engine::load_dense_model(sp, gp, &bad, kTask);
+                if (st.ok() || st.code != DenseCode::InvalidArgument || st.object != "gguf_path") {
+                    failure = std::string(sc.what) +
+                              " 应 InvalidArgument(object=gguf_path)，实为 " + denseText(st);
+                }
+            }
+        }
         // 6) run_layer0 / gather_embedding 非法参数。
         if (failure.empty()) {
             Fixture f;
@@ -1018,6 +1329,28 @@ void caseIllegalArguments() {
                     }
                 }
                 if (failure.empty()) {
+                    std::vector<float> shortIn(n - 1, 0.0f);
+                    st = engine::run_layer0(f.cache, f.queues, f.pool, good, weights,
+                                            shortIn.data(), shortIn.size(), 1, out.data(),
+                                            out.size(), nullptr, kTask);
+                    if (st.ok() || st.code != DenseCode::InvalidArgument ||
+                        st.object != "input") {
+                        failure = "input 短缓冲应 InvalidArgument(object=input)，实为 " +
+                                  denseText(st);
+                    }
+                }
+                if (failure.empty()) {
+                    std::vector<float> shortOut(n - 1, 0.0f);
+                    st = engine::run_layer0(f.cache, f.queues, f.pool, good, weights, h.data(),
+                                            h.size(), 1, shortOut.data(), shortOut.size(),
+                                            nullptr, kTask);
+                    if (st.ok() || st.code != DenseCode::InvalidArgument ||
+                        st.object != "output") {
+                        failure = "output 短缓冲应 InvalidArgument(object=output)，实为 " +
+                                  denseText(st);
+                    }
+                }
+                if (failure.empty()) {
                     const std::uint32_t badToken = good.geometry.vocab_size;
                     st = engine::gather_embedding(good, &badToken, 1, h.data(), kTask);
                     if (st.ok() || st.code != DenseCode::InvalidArgument ||
@@ -1032,8 +1365,10 @@ void caseIllegalArguments() {
     }
     if (failure.empty()) {
         std::printf("  illegal_arguments: missing spec/GGUF, dims mismatch, bad architecture, "
-                    "bad type_id, seq_len=0, null input, token out of range all rejected with "
-                    "object names\n");
+                    "bad type_id, bad spec_version, rope_sections non-null, value_length, "
+                    "head_count divisibility, tensor_count, synthetic GGUF n_tensors/KV "
+                    "truncation/bad magic, seq_len=0, null input, short input/output buffers, "
+                    "token out of range all rejected with object names\n");
     }
     report("illegal_arguments", failure.empty(), failure);
 }

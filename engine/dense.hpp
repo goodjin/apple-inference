@@ -192,6 +192,27 @@ void release_layer0_weights(rt::BufferPool& pool, Layer0Weights* weights);
 // 临时缓冲（三块暂存 + 层内张量 + 临时 kv_state）由本函数向 pool 借、返回前
 // 释放；输入/输出与权重缓冲由调用方持有。seq_len 取 1..context_length；
 // 逐头 norm / rope / residual / swiglu 分块按 §7.1.1 在 engine 层切片调用 E04。
+//
+// 位置口径（找茬 N6）：只支持从位置 0 开始的一次性前向——attention_prefill
+// 的 pos_start 恒 0、临时 kv_state 写 [0, T)、RoPE 位置为 0..T-1；**不支持
+// pos_start≠0 的局部段**（子段 / 会话由 F06.02 堆叠 + F05 KvSession 承接）。
+//
+// outputs 契约（找茬 N9）：outputs 仅在返回 OK 时有效；中途失败时已填部分
+// 可能残留（内容未定义），调用方不得读。
+//
+// 容量校验（找茬 N1 / 评审 N2）：推荐用下面的「带容量」重载，inputFloats /
+// outputFloats 是调用方缓冲的元素个数（f32）；不足 seq_len·n_embd →
+// INVALID_ARGUMENT（object="input"/"output"），不读写任何元素。按 T 计算的
+// 内部缓冲元素数也在 64 位下检查不溢出 uint32 下标（超限 → object="seq_len"）。
+DenseStatus run_layer0(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                       const DenseModel& model, const Layer0Weights& weights,
+                       const float* input, std::size_t inputFloats, std::uint32_t seq_len,
+                       float* output, std::size_t outputFloats,
+                       Layer0Outputs* outputs = nullptr, std::string_view task = {});
+
+// 兼容旧签名（无容量信息，等价于容量无限、不做容量校验；新代码用上面的
+// 带容量重载）。保留它是为了让基于 3db770c 堆叠的分支（F06.02/03/F07）在
+// 合并前不改调用点即可编译；合并时建议统一改用带容量重载。
 DenseStatus run_layer0(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
                        const DenseModel& model, const Layer0Weights& weights,
                        const float* input, std::uint32_t seq_len, float* output,

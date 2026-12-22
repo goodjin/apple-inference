@@ -1110,8 +1110,9 @@ void release_layer0_weights(rt::BufferPool& pool, Layer0Weights* weights) {
 
 DenseStatus run_layer0(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
                        const DenseModel& model, const Layer0Weights& weights,
-                       const float* input, std::uint32_t seq_len, float* output,
-                       Layer0Outputs* outputs, std::string_view task) {
+                       const float* input, std::size_t inputFloats, std::uint32_t seq_len,
+                       float* output, std::size_t outputFloats, Layer0Outputs* outputs,
+                       std::string_view task) {
     const Layer0Geometry& g = model.geometry;
     if (input == nullptr || output == nullptr) {
         return invalidArg(input == nullptr ? "input" : "output", "输入/输出指针为空", task);
@@ -1133,6 +1134,44 @@ DenseStatus run_layer0(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffe
         weights.attn_output == 0 || weights.ffn_norm == 0 || weights.ffn_gate == 0 ||
         weights.ffn_up == 0 || weights.ffn_down == 0) {
         return invalidArg("weights", "权重缓冲未加载（weights 含 0 句柄）", task);
+    }
+    // 容量校验（找茬 N1）：input/output 至少 seq_len·n_embd 个 f32，不足则
+    // 在读写任何元素之前拒收（不越界）。
+    const std::uint64_t requiredEmb =
+        static_cast<std::uint64_t>(seq_len) * static_cast<std::uint64_t>(g.n_embd);
+    if (static_cast<std::uint64_t>(inputFloats) < requiredEmb) {
+        return invalidArg("input",
+                          "input 缓冲容量不足：需要 " + std::to_string(requiredEmb) +
+                              " 个 f32（seq_len=" + std::to_string(seq_len) + " × n_embd=" +
+                              std::to_string(g.n_embd) + "），实为 " +
+                              std::to_string(inputFloats),
+                          task);
+    }
+    if (static_cast<std::uint64_t>(outputFloats) < requiredEmb) {
+        return invalidArg("output",
+                          "output 缓冲容量不足：需要 " + std::to_string(requiredEmb) +
+                              " 个 f32（seq_len=" + std::to_string(seq_len) + " × n_embd=" +
+                              std::to_string(g.n_embd) + "），实为 " +
+                              std::to_string(outputFloats),
+                          task);
+    }
+    // 按 T 计算的内部必需缓冲：元素数在 64 位下检查不溢出 uint32 下标与
+    // 单块分配上限（MSL 用 uint 下标，E04/attention 同口径 2^32−1）。
+    {
+        const std::uint64_t maxElems = 0xFFFFFFFFull;
+        const std::uint64_t qWidth = static_cast<std::uint64_t>(g.n_heads) * g.head_dim;
+        const std::uint64_t kvWidth = static_cast<std::uint64_t>(g.n_kv_heads) * g.head_dim;
+        const std::uint64_t perT = requiredEmb;
+        const std::uint64_t perQ = static_cast<std::uint64_t>(seq_len) * qWidth;
+        const std::uint64_t perKV = static_cast<std::uint64_t>(seq_len) * kvWidth;
+        const std::uint64_t perFF = static_cast<std::uint64_t>(seq_len) * g.n_ff;
+        const std::uint64_t kvState = 2ull * g.n_kv_heads * seq_len * g.head_dim;
+        if (perT > maxElems || perQ > maxElems || perKV > maxElems || perFF > maxElems ||
+            kvState > maxElems) {
+            return invalidArg("seq_len",
+                              "seq_len 使按 T 计算的内部缓冲元素数超过 uint32 下标上限",
+                              task);
+        }
     }
 
     const std::uint32_t T = seq_len;
@@ -1323,6 +1362,17 @@ DenseStatus run_layer0(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffe
         copyFloats(output, embCount, &outputs->hidden);
     }
     return okStatus(task);
+}
+
+DenseStatus run_layer0(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                       const DenseModel& model, const Layer0Weights& weights,
+                       const float* input, std::uint32_t seq_len, float* output,
+                       Layer0Outputs* outputs, std::string_view task) {
+    // 兼容旧签名：无容量信息 → 容量按无限处理（不校验容量）；新代码用带容量
+    // 重载（见 dense.hpp 注释）。
+    constexpr std::size_t kUnbounded = (std::numeric_limits<std::size_t>::max)();
+    return run_layer0(cache, queues, pool, model, weights, input, kUnbounded, seq_len, output,
+                      kUnbounded, outputs, task);
 }
 
 DenseStatus gather_embedding(const DenseModel& model, const std::uint32_t* token_ids,
