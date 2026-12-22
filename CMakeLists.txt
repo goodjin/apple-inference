@@ -1400,3 +1400,36 @@ target_compile_options(runtime_q4_1_gemv_selftest PRIVATE
 
 add_test(NAME runtime_q4_1_gemv_selftest
   COMMAND runtime_q4_1_gemv_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/q4_1_gemv/expected)
+# --- F02 Planner (card F02, instance F02.planner.01) ----------------------
+# Design of record: docs/engine/design/F-engine.md (v2.3) §3 / §2 / §11.2.
+#
+# compiler_planner : the product-side planner module (pure C++20, no runtime/
+#                dependency): scratch liveness [birth_op, death_op], aligned
+#                offsets/slot sizes (kDefaultAlignment = 4096), slot reuse by
+#                interval-graph coloring (first-fit), state buffers (never
+#                reused), and the overlapping-write check (OVERLAPPING_WRITE).
+# f02_planner_selftest : the F02 acceptance suite (11 cases: 28-layer graph
+#                liveness and slot stats, alignment boundaries, reuse vs no-
+#                reuse byte savings, bitwise numeric equivalence via a small
+#                Residual interpreter, overlapping-write rejection, determinism,
+#                empty/single-op graphs, interleaved lifetimes, the one-writer-
+#                per-slot-position invariant, state non-reuse, invalid inputs).
+#                It uses only the public API. Exit codes are 0/2/4/5 via
+#                src/exit_codes.h unchanged.
+add_library(compiler_planner OBJECT compiler/planner.cpp)
+target_include_directories(compiler_planner PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+target_compile_options(compiler_planner PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(f02_planner_selftest
+  tests/compiler/f02_planner_test.cpp
+  $<TARGET_OBJECTS:compiler_planner>
+  $<TARGET_OBJECTS:compiler_ir>)
+target_include_directories(f02_planner_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(f02_planner_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME f02_planner_selftest COMMAND f02_planner_selftest)
+
