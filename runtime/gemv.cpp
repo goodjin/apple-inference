@@ -1,7 +1,8 @@
 // runtime/gemv.cpp —— E05 gemv 产品入口的实现（纯 C++20，不含 ObjC 类型）。
 //
-// 权威设计：docs/engine/design/E-gemv.md（v2.3）。本文件实现 gemv_f32、
-// gemv_bf16、gemv_q8_0、gemv_iq4_nl、gemv_q4_k 五个入口。
+// 权威设计：docs/engine/design/E-gemv.md（v2.3）与 F-engine.md（v2.3）§5.1。
+// 本文件实现 gemv_f32、gemv_bf16、gemv_q8_0、gemv_iq4_nl、gemv_q4_k 五个
+// E05 入口，以及卡 F03-pre.Q4_1.gemv.01 追加的 gemv_q4_1。
 //
 // 入口内部顺序（设计 §6.1 / §6.4，固定）：提交前校验（设计 §5.2，全部
 // InvalidArgument(stage=queue)）→ 赋 weightBytesRead（非空时；通过全部校验后、
@@ -17,6 +18,8 @@
 // 行内 i 从 0 到 n−1 串行累加，不用线程组内存、无跨线程归约、无两遍。
 
 #include "gemv.hpp"
+
+#include "q4_1_msl.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -348,6 +351,55 @@ kernel void gemv_q4_k(device const uchar* w [[buffer(0)]],
 }
 )METAL";
 
+// Q4_1 内核（卡 F03-pre.Q4_1.gemv.01；设计 F-engine.md v2.3 §5.1 / §11.1）：
+// 解码与累加直接拼接 runtime/q4_1_msl.hpp 的共享片段（与 gemm_q4_1 同一段
+// MSL 代码：块 20 字节 / 32 元素、fp16 d/m、低 nibble 前 16 元素、高 nibble
+// 后 16 元素、值 = nibble·d + m、按元素序累加），因此 T=1 时与 gemm_q4_1
+// 的浮点运算序列逐字相同（验收：逐位相同）。
+// 与 E05 五个内核的差别只有寻址：n 必是 32 的整数倍（入口提交前拒收非整块），
+// blocks = n/32、stride = blocks·20，每行一个线程，行内按块调用共享片段。
+constexpr const char* kGemvQ4_1Msl =
+    R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+// 参数块：offset 0 = n（uint32），offset 4 = rows（uint32）。
+// 逐字节读出（小端），不做对齐或严格别名假设。
+uint gemv_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+)METAL"
+    RT_MSL_Q4_1_ACCUMULATE
+    R"METAL(
+kernel void gemv_q4_1(device const uchar* w [[buffer(0)]],
+                      device const float* x [[buffer(1)]],
+                      device float* y [[buffer(2)]],
+                      device const uchar* params [[buffer(3)]],
+                      uint tid [[thread_position_in_grid]]) {
+    const uint n = gemv_load_u32(params, 0);
+    const uint rows = gemv_load_u32(params, 4);
+    const uint row = tid;
+    if (row >= rows) {
+        return;
+    }
+    // n 必是 32 的整数倍（入口在提交前拒收非整块），故块数就是 n/32。
+    const uint blocks = n / 32u;
+    const uint stride = blocks * 20u;
+    // 行内指针必须用 64 位乘法定位（row·stride 可达 2^30）。
+    device const uchar* wrow = w + static_cast<size_t>(row) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 20u;
+        const uint first = b * 32u;
+        acc = rt_q4_1_accumulate_block(block, x, first, acc);
+    }
+    y[row] = acc;
+}
+)METAL";
+
+#undef RT_MSL_Q4_1_ACCUMULATE
+
 // InvalidArgument(stage=queue) 的统一构造（照 E04 kernels.cpp:300–308）。
 Status invalidArgument(std::string_view task, std::string message) {
     Status st;
@@ -544,6 +596,29 @@ Status gemv_q4_k(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
     }
     // weightBytesRead = rows·stride（设计 §6.1：量化格式 = rows·stride）。
     return gemvRun(cache, queues, kGemvQ4KMsl, "gemv_q4_k", w, x, y, n, rows,
+                   static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// Q4_1 权重的 gemv（卡 F03-pre.Q4_1.gemv.01；设计 F-engine.md v2.3 §5.1 / §11.1）。
+// 校验顺序：通用校验（validateGemv）→ Q4_1 的整块校验（n % 32 == 0）；两者都在
+// 碰 GPU 之前，拒收路径不写 weightBytesRead。
+Status gemv_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint64_t* weightBytesRead,
+                 std::string_view task) {
+    // stride = ceil(n/32)·20（Q4_1 每块 32 元素 / 20 字节）；n 是 32 的倍数时
+    // 即 (n/32)·20，与 rt::q4_1_row_bytes(n) 同式。
+    const std::uint64_t stride = gemvQuantStride(n, 32u, 20u);
+    const Status invalid = validateGemv(task, n, rows, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    // Q4_1 的权威解码以整块为前提（n 是 32 的整数倍）；非整块拒收。
+    if (n % 32u != 0u) {
+        return invalidArgument(task, "n must be a multiple of 32 for Q4_1: " +
+                                          std::to_string(n));
+    }
+    // weightBytesRead = rows·stride（与 gemm_q4_1 同式）。
+    return gemvRun(cache, queues, kGemvQ4_1Msl, "gemv_q4_1", w, x, y, n, rows,
                    static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
 }
 
