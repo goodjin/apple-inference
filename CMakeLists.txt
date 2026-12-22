@@ -1302,3 +1302,34 @@ target_compile_options(runtime_e07_selftest PRIVATE
 
 add_test(NAME runtime_e07_selftest
   COMMAND runtime_e07_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e07/expected)
+
+# --- F01 IR graph (card F01, instance F01.ir.01) --------------------------
+# Design of record: docs/engine/design/F-engine.md (v2.1) §1.2 / §2 / §6.4.
+#
+# compiler_ir  : the product-side IR module (pure C++20, no runtime/ dependency).
+#                It builds the qwen3 graph from a Spec (the C++ view of the
+#                spec.json fields) and validates it: cycles, undefined inputs,
+#                shape mismatches. The op order is a Kahn topological order with
+#                an ID-lexicographic tie-break, so the same spec always yields
+#                the same op order and the same Plan bytes.
+# f01_ir_selftest : the F01 acceptance suite (12 cases: legal graph, rebuild
+#                determinism, diamond tie-break, the three error classes with
+#                their object localisation, q/k norm per-head parameters, full-
+#                dimension RoPE parameters, the SwiGLU chunking record, and the
+#                empty/malformed spec rejections). It uses only the public API.
+#                Exit codes are 0/2/4/5 via src/exit_codes.h unchanged.
+add_library(compiler_ir OBJECT compiler/ir.cpp)
+target_include_directories(compiler_ir PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+target_compile_options(compiler_ir PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(f01_ir_selftest
+  tests/compiler/f01_ir_test.cpp
+  $<TARGET_OBJECTS:compiler_ir>)
+target_include_directories(f01_ir_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(f01_ir_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME f01_ir_selftest COMMAND f01_ir_selftest)
