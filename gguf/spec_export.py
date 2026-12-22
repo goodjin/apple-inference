@@ -22,9 +22,11 @@
     python -m gguf.spec_export <模型路径> [--out <spec.json>]
 
 - ``--out`` 与 ``--spec-out`` 等价（同一参数的两个名字）；都不给时把
-  spec.json 本身打到 stdout。给了 ``--out`` 时 stdout 打印一份摘要 JSON
-  （``ok``/``spec_out``/``model_label``/``architecture``/``tensor_count``/
-  ``shard_count``）。
+  spec.json 本身打到 stdout（**stdout 只有这份 JSON，可直接管道给解析器**），
+  同时在 **stderr** 另打一行提示「spec.json 体积较大，建议用 --out <路径>
+  写文件」——提示走 stderr，不污染 stdout。给了 ``--out`` 时 stdout 打印一份
+  摘要 JSON（``ok``/``spec_out``/``model_label``/``architecture``/
+  ``tensor_count``/``shard_count``）。
 - 同一输入重复导出，两份 spec.json **逐字节相同**（字段顺序固定、张量按名
   排序、JSON 缩进与行尾固定）。
 
@@ -44,21 +46,37 @@ input|view|spec|io。副作用：只有 ``--out`` 指定的路径被写（先写
 
 字段取值口径（与 §1.2 冻结表一致）：
 
+- ``tensors`` 每条除 ``type``（GGML 类型名字符串，如 "Q4_1"、"F32"）外还带
+  ``type_id``（同一枚举的整数 id，如 Q4_1=3、BF16=30），两者一一对应；
+  ``type_id`` 取自 ``gguf.view.TensorEntry.type_id``（即 GGUF 文件里写的类型
+  码，与 ``gguf.spec.GGML_TYPES`` 同表），不另写魔数表。
 - ``kv`` 子表的键一律按 ``<arch>.<后缀>`` 取（不跨架构照抄键名）；
   ``head_dim`` 取 ``attention.key_length``，``value_length`` 另列（两者由
   F01 在加载时校验一致，导出器不做拒绝）。
 - ``rope_sections`` 取 ``rope.dimension_sections``；没有该键时导出 ``null``
   （qwen3 走 §14.2 的退化约定）。
 - ``tokenizer.add_bos`` / ``add_eos`` 取 ``tokenizer.ggml.add_bos_token`` /
-  ``add_eos_token``；键缺失时按 GGUF 惯例取 ``False``。
+  ``add_eos_token``；键缺失时取 ``False``——**沿用本仓库 ``tokenizer/vocab.py``
+  的既有口径**（``bool(kv.get("tokenizer.ggml.add_bos_token", False))``，见
+  vocab.py:88）：这是 GGUF 转换器的常见惯例，**本卡未对照 GGUF 规范做实测
+  核对**，两个真模型上键都存在（小模型 add_bos=false、主模型 add_bos=false 且
+  add_eos=false），故「缺失取 False」这一分支只由约定支撑。
 - ``tokenizer.eos_id`` 取 ``tokenizer.ggml.eos_token_id``；键缺失时导出
   ``null``（此时 generate 必须显式给 ``--eos-id``，见设计稿 §1.3）。
 - 必需 KV 缺失（按架构判定）→ 拒收并退出 3。
+- **值域校验**：``block_count`` / ``embedding_length`` /
+  ``feed_forward_length`` / ``head_count`` / ``head_count_kv`` /
+  ``head_dim`` / ``value_length`` / ``context_length`` 必须 > 0；
+  ``rms_eps`` 与 ``rope_freq_base`` 必须 > 0 且有限。违反 → 拒收并退出 3
+  （错误对象给出具体 KV 键名）。
+- ``tensor_count`` 与 ``tensors`` 长度恒等（同一个列表的长度，写入时即成立，
+  无独立校验分支）。
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -215,8 +233,26 @@ def _kv_int_list(kv: Dict[str, object], key: str) -> Optional[List[int]]:
     return out
 
 
+def _check_positive_int(key: str, value: int) -> int:
+    """整数 KV 的值域：必须 > 0（0 或负数都是坏头部，拒收）。"""
+    if value <= 0:
+        raise SpecExportError(
+            "spec", "KV_VALUE_OUT_OF_RANGE", key,
+            f"KV {key} 必须 > 0，实际是 {value}")
+    return value
+
+
+def _check_positive_float(key: str, value: float) -> float:
+    """浮点 KV 的值域：必须 > 0 且有限（inf/NaN 拒收）。"""
+    if not math.isfinite(value) or value <= 0.0:
+        raise SpecExportError(
+            "spec", "KV_VALUE_OUT_OF_RANGE", key,
+            f"KV {key} 必须是正的有限数，实际是 {value!r}")
+    return value
+
+
 def _kv_section(kv: Dict[str, object], arch: str) -> Dict[str, object]:
-    """按 §1.2 的 kv 子表从头部 KV 取构图超参。"""
+    """按 §1.2 的 kv 子表从头部 KV 取构图超参（含值域校验）。"""
     section: Dict[str, object] = {}
     for field_name, suffix, required in _KV_INT_FIELDS:
         key = f"{arch}.{suffix}"
@@ -228,7 +264,7 @@ def _kv_section(kv: Dict[str, object], arch: str) -> Dict[str, object]:
                     f"必需 KV {key} 缺失，架构 {arch} 不满足导出条件")
             section[field_name] = None
             continue
-        section[field_name] = value
+        section[field_name] = _check_positive_int(key, value)
     for field_name, suffix, required in _KV_FLOAT_FIELDS:
         key = f"{arch}.{suffix}"
         value = _kv_float(kv, key)
@@ -239,7 +275,7 @@ def _kv_section(kv: Dict[str, object], arch: str) -> Dict[str, object]:
                     f"必需 KV {key} 缺失，架构 {arch} 不满足导出条件")
             section[field_name] = None
             continue
-        section[field_name] = value
+        section[field_name] = _check_positive_float(key, value)
     section["rope_sections"] = _kv_int_list(kv, f"{arch}.rope.dimension_sections")
     return section
 
@@ -337,6 +373,7 @@ def _spec_from_view(view: ShardedGgufView, label: str) -> dict:
             "name": entry.name,
             "dims": [int(d) for d in entry.dims],
             "type": entry.type,
+            "type_id": int(entry.type_id),
             "offset": int(entry.offset),
             "nbytes": int(entry.nbytes),
             "shard": entry.shard,
@@ -452,6 +489,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         model, out = _parse_args(args)
         spec = export_spec(model)
         if out is None:
+            # stdout 只放 spec.json 本身（可直接管道给解析器）；提示走 stderr。
+            sys.stderr.write(
+                "提示：spec.json 体积较大（张量目录全量展开），"
+                "建议用 --out <spec.json> 写文件。\n")
             sys.stdout.write(spec_to_bytes(spec).decode("utf-8"))
             return EXIT_OK
         path = write_spec(spec, out)

@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from gguf.spec import GGML_TYPES
 from gguf.spec_export import (
     EXIT_IO,
     EXIT_MODEL_REJECTED,
@@ -41,6 +42,9 @@ from gguf.spec_export import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# GGML 类型名 → 枚举 id（用仓库既有映射 gguf.spec.GGML_TYPES 反查，不手写魔数）。
+GGML_TYPES_BY_NAME = {name: tid for tid, name in GGML_TYPES.items()}
 
 # 真模型门控（本卡专用；不设则真模型用例 skip）。
 REAL_GATE = "F_PRE_SPEC_RUN_REAL"
@@ -204,7 +208,7 @@ def test_export_synthetic_qwen3_fields(tmp_path):
     assert shard["bytes"] == model.stat().st_size
     assert shard["sha256"] == hashlib.sha256(model.read_bytes()).hexdigest()
 
-    # 张量目录：按名排序，字段齐（dims/type/offset/nbytes/shard）
+    # 张量目录：按名排序，字段齐（dims/type/type_id/offset/nbytes/shard）
     names = [t["name"] for t in spec["tensors"]]
     assert names == sorted(names)
     first = spec["tensors"][0]
@@ -213,6 +217,23 @@ def test_export_synthetic_qwen3_fields(tmp_path):
     assert first["type"] == "F32"
     assert first["nbytes"] == 896 * 4
     assert first["shard"] == "m.gguf"
+    # type_id 与 type 一一对应（取 gguf.spec.GGML_TYPES 这张既有映射，不手写魔数）
+    for entry in spec["tensors"]:
+        assert entry["type_id"] == GGML_TYPES_BY_NAME[entry["type"]], entry
+
+
+def test_export_type_id_matches_ggml_type_table(tmp_path):
+    """type_id 取自文件里的 GGML 类型码，与 gguf.spec.GGML_TYPES 同表。"""
+    model = build_model(tmp_path / "m.gguf", qwen3_kv(), SYNTH_TENSORS)
+    spec = export_spec(model)
+    by_name = {t["name"]: t for t in spec["tensors"]}
+    assert by_name["blk.0.attn_norm.weight"]["type"] == "F32"
+    assert by_name["blk.0.attn_norm.weight"]["type_id"] == 0
+    assert by_name["blk.0.attn_q.weight"]["type"] == "Q4_1"
+    assert by_name["blk.0.attn_q.weight"]["type_id"] == 3
+    # GGML_TYPES 反查也一致（不依赖本测试写死的数字）
+    for entry in spec["tensors"]:
+        assert GGML_TYPES[entry["type_id"]] == entry["type"]
 
 
 def test_export_synthetic_is_byte_stable(tmp_path):
@@ -308,6 +329,42 @@ def test_export_rejects_invalid_kv_type(tmp_path):
     assert excinfo.value.exit_code == EXIT_MODEL_REJECTED
 
 
+def test_export_rejects_non_positive_int_kv(tmp_path):
+    """必需整数 KV 必须 > 0：0 即拒收（退出码 3，错误对象给出 KV 键名）。"""
+    kv = qwen3_kv()
+    kv["qwen3.block_count"] = 0
+    model = build_model(tmp_path / "m.gguf", kv, SYNTH_TENSORS)
+    with pytest.raises(SpecExportError) as excinfo:
+        export_spec(model)
+    assert excinfo.value.code == "KV_VALUE_OUT_OF_RANGE"
+    assert excinfo.value.object == "qwen3.block_count"
+    assert excinfo.value.exit_code == EXIT_MODEL_REJECTED
+
+
+def test_export_rejects_non_positive_float_kv(tmp_path):
+    """rms_eps / rope_freq_base 必须 > 0。"""
+    for key in ("qwen3.attention.layer_norm_rms_epsilon", "qwen3.rope.freq_base"):
+        kv = qwen3_kv()
+        kv[key] = 0.0
+        model = build_model(tmp_path / "m.gguf", kv, SYNTH_TENSORS)
+        with pytest.raises(SpecExportError) as excinfo:
+            export_spec(model)
+        assert excinfo.value.code == "KV_VALUE_OUT_OF_RANGE"
+        assert excinfo.value.object == key
+        assert excinfo.value.exit_code == EXIT_MODEL_REJECTED
+
+
+def test_export_rejects_non_finite_float_kv(tmp_path):
+    """rms_eps 必须是有限数（inf 拒收）。"""
+    kv = qwen3_kv()
+    kv["qwen3.attention.layer_norm_rms_epsilon"] = float("inf")
+    model = build_model(tmp_path / "m.gguf", kv, SYNTH_TENSORS)
+    with pytest.raises(SpecExportError) as excinfo:
+        export_spec(model)
+    assert excinfo.value.code == "KV_VALUE_OUT_OF_RANGE"
+    assert excinfo.value.object == "qwen3.attention.layer_norm_rms_epsilon"
+
+
 def test_export_rejects_missing_architecture(tmp_path):
     """头部没有 general.architecture → 拒收（MISSING_KV）。"""
     kv = qwen3_kv()
@@ -384,12 +441,14 @@ def test_cli_writes_spec_file_and_prints_summary(capsys, tmp_path):
 
 
 def test_cli_stdout_prints_spec(capsys, tmp_path):
-    """不给 ``--out``：spec.json 本身打到 stdout，退出码 0。"""
+    """不给 ``--out``：spec.json 本身打到 stdout（stdout 只有 JSON），提示走 stderr。"""
     model = build_model(tmp_path / "m.gguf", qwen3_kv(), SYNTH_TENSORS)
     assert main([str(model)]) == EXIT_OK
-    spec = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    spec = json.loads(captured.out)
     assert spec["spec_version"] == SPEC_VERSION
     assert spec["architecture"] == "qwen3"
+    assert "建议用 --out" in captured.err
 
 
 def test_cli_subprocess_exit_codes(tmp_path):
@@ -464,6 +523,15 @@ def test_real_small_model_spec_fields():
     assert names == sorted(names)
     assert len(set(names)) == 310
 
+    # type_id 与 type 一一对应（抽样：F32 与 Q4_1 两种类型都要有）
+    by_name = {t["name"]: t for t in spec["tensors"]}
+    assert by_name["blk.0.attn_norm.weight"]["type"] == "F32"
+    assert by_name["blk.0.attn_norm.weight"]["type_id"] == GGML_TYPES_BY_NAME["F32"]
+    assert by_name["blk.0.attn_q.weight"]["type"] == "Q4_1"
+    assert by_name["blk.0.attn_q.weight"]["type_id"] == GGML_TYPES_BY_NAME["Q4_1"]
+    for entry in spec["tensors"]:
+        assert GGML_TYPES[entry["type_id"]] == entry["type"], entry["name"]
+
 
 @pytest.mark.skipif(
     not os.environ.get(REAL_GATE),
@@ -499,3 +567,8 @@ def test_real_main_model_qwen4exp_export(tmp_path):
     assert spec["kv"]["rope_sections"] == [11, 11, 10, 0]
     # qwen4exp 没有稠密 feed_forward_length（MoE）→ null
     assert spec["kv"]["feed_forward_length"] is None
+    # type_id 与 type 一一对应（主模型上的 Q4_K / F32 / BF16 抽样）
+    types = {t["type"] for t in spec["tensors"]}
+    assert "Q4_K" in types
+    for entry in spec["tensors"]:
+        assert GGML_TYPES[entry["type_id"]] == entry["type"], entry["name"]
