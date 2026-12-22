@@ -75,7 +75,9 @@ struct Q41Expectation {
     std::uint64_t weightBytes = 0;      // 权重文件字节数
     std::uint64_t xBytes = 0;           // x 文件字节数
     std::uint64_t yBytes = 0;           // y 文件字节数
-    std::uint64_t weightBytesRead = 0;  // 期望的读取量；0 = 按 rows·stride 现算
+    std::uint64_t weightBytesRead = 0;  // 文件里的参考读取量（仅供人读；本卡不对
+                                        // 产品的 weightBytesRead 出参做恒等断言——
+                                        // 它的期望值恒等于 rows·stride，见评审意见 1）
     std::vector<std::uint8_t> weights;  // 权重原始字节
     std::vector<float> x;               // tokens·n 个（numeric 模式）
     std::vector<double> expected;       // numeric：tokens·rows 个；dequant：n 个
@@ -93,10 +95,8 @@ inline float q41YSentinel() {
     return value;
 }
 
-// Q4_1 的行步长：ceil(n/32)·20。
-inline std::uint64_t q41StrideBytes(std::uint32_t n) {
-    return ((static_cast<std::uint64_t>(n) + 31u) / 32u) * 20u;
-}
+// 行步长用产品函数 rt::q4_1_row_bytes（评审意见 2：测试头不另写一份同公式的
+// 实现，避免两处公式漂移）。
 
 inline std::string trim(const std::string& text) {
     const auto first = text.find_first_not_of(" \t\r");
@@ -382,7 +382,7 @@ inline bool loadQ41Expectation(const std::string& dir, const std::string& name, 
             return false;
         }
         const std::uint64_t wantWeightBytes =
-            q41StrideBytes(out.n) * static_cast<std::uint64_t>(out.rows);
+            rt::q4_1_row_bytes(out.n) * static_cast<std::uint64_t>(out.rows);
         if (out.weightBytes != wantWeightBytes) {
             error = path + ": weight_bytes " + std::to_string(out.weightBytes) +
                     " != rows·stride " + std::to_string(wantWeightBytes);

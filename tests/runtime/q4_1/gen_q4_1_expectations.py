@@ -316,8 +316,9 @@ def real_check(model_path: str, out_dir: str, rows: int) -> int:
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    view = gguf_view._parse(Path(model_path))  # 仓库没有公开的单文件视图入口
-    try:
+    # 只关已打开的对象（评审意见 4）：视图没打开成功时不会拿未定义的变量去 close，
+    # close 时的异常也不会盖掉真正的错误。GgufView 自带 __enter__/__exit__，用 with。
+    with gguf_view._parse(Path(model_path)) as view:  # 仓库没有公开的单文件视图入口
         entry = view.tensor("token_embd.weight")
         n = int(entry.dims[0])
         n_vocab = int(entry.dims[1])
@@ -337,9 +338,10 @@ def real_check(model_path: str, out_dir: str, rows: int) -> int:
         rng = random.Random(20261222)
         x_row = random_x(rng, n)
         reference = matmul([x_row], decoded_rows)[0]
+        # 真权重对拍的容差是「端到端 sanity」的量级（atol 到 1e-3 量级，因为真实
+        # 权重的 Σ|x|·|A| 远大于合成用例），不是精度验收判据——精度判据在合成用例
+        # （容差 1e-6 量级）。见设计 §5.1。
         atol, rtol = tolerance_for([x_row], decoded_rows)
-    finally:
-        view.close()
 
     (out / "weights.bin").write_bytes(bytes(raw))
     with (out / "dequant.txt").open("w") as stream:

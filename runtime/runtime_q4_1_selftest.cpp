@@ -113,23 +113,17 @@ bool runNumericCase(const std::string& directory, const std::string& name, std::
         failure = error;
         return false;
     }
-    std::uint64_t weightBytesRead = 0xDEADBEEFDEADBEEFull;
+    // weightBytesRead 的出参不做恒等断言：它的期望值恒等于 rows·stride，与文件里
+    // 的 weight_bytes 是同一个式子，断言没有独立校验力（评审意见 1）。该出参的
+    // 独立价值在拒收路径——见 runIllegalCase：被拒收的调用不得写它。
     const Status status = rt::gemm_q4_1(fixture.cache, fixture.queues, wId, xId, yId, e.n, e.rows,
-                                         e.tokens, &weightBytesRead, kTask);
+                                         e.tokens, nullptr, kTask);
     if (status.code != Status::Code::Ok) {
         failure = "gemm_q4_1 returned non-Ok: " + statusText(status);
         return false;
     }
     if (status.task != std::string(kTask)) {
         failure = "expected task=" + std::string(kTask) + ", got " + status.task;
-        return false;
-    }
-    const std::uint64_t wantRead =
-        e.weightBytesRead != 0 ? e.weightBytesRead
-                               : q41test::q41StrideBytes(e.n) * static_cast<std::uint64_t>(e.rows);
-    if (weightBytesRead != wantRead) {
-        failure = "weightBytesRead=" + std::to_string(weightBytesRead) + ", expected " +
-                  std::to_string(wantRead);
         return false;
     }
     const std::size_t yCount =
@@ -432,7 +426,10 @@ bool runRealWeightCheck(const std::string& directory, std::string& failure) {
         failure = error;
         return false;
     }
-    // 容差。
+    // 容差（评审意见 3）：这里的 atol 是「端到端 sanity」的量级——真实权重的
+    // Σ|x|·|A| 远大于合成用例，atol 会到 1e-3 量级。它只回答「真权重的解码与
+    // 乘加与 Python 参照同量级、没有系统性错位」，不是精度验收判据；精度判据在
+    // 合成用例（容差 1e-6 量级，见各期望文件头的冻结 atol/rtol）。
     double atol = 0.0;
     double rtol = 0.0;
     {
@@ -452,7 +449,7 @@ bool runRealWeightCheck(const std::string& directory, std::string& failure) {
         }
     }
     const std::uint32_t n = 896;
-    const std::uint64_t rowBytes = q41test::q41StrideBytes(n);
+    const std::uint64_t rowBytes = rt::q4_1_row_bytes(n);
     if (weights.size() % rowBytes != 0 || weights.empty()) {
         failure = "weights.bin size is not a multiple of the row size";
         return false;
