@@ -1592,3 +1592,54 @@ target_compile_options(f05_kv_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 
 add_test(NAME f05_kv_selftest COMMAND f05_kv_selftest)
+
+# --- F06.dense.single.01 : qwen3 small-model layer 0 wiring ------------------
+# Design of record: docs/engine/design/F-engine.md (v2.3) §7.1 (F06.01 scope
+# and order: single layer, no F05 dependency, temporary KV buffer), §7.1.1
+# (swiglu chunking 2048/512, bitwise equivalent), §7.2/§7.3 (reference and
+# first-deviation report), §6.1 (qwen3 attention semantics), §14.7 item 7
+# (norm weights multiplied directly, no 1+delta fold), §4.7.
+#
+# engine_dense : engine-layer layer-0 module (pure C++20, no Metal types).
+#                Loads the 11 layer-0 tensors from the spec.json tensor table
+#                into GPU buffers, runs the single-layer forward on the real
+#                Metal backend (E04 kernels, Q4_1 gemv/gemm, F04 attention),
+#                and gathers token embeddings on CPU via rt::q4_1_dequantize_row.
+# f06_dense_single_selftest : acceptance suite (tests/engine/f06_dense_single_test.cpp):
+#                hello (T=1) and capital (T=5) layer-0 tensors + hidden vs the
+#                F06-pre fixtures, swiglu chunking vs CPU f32 reference,
+#                causality + prefix consistency, illegal arguments. Real model
+#                path defaults to the small model; spec.json is exported to a
+#                temp dir with python -m gguf.spec_export. Exit codes 0/2/4/5
+#                via src/exit_codes.h unchanged.
+add_library(engine_dense OBJECT engine/dense.cpp)
+target_include_directories(engine_dense PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+target_compile_options(engine_dense PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(f06_dense_single_selftest
+  tests/engine/f06_dense_single_test.cpp
+  $<TARGET_OBJECTS:engine_dense>
+  $<TARGET_OBJECTS:compiler_json>
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_q4_1_cpu>)
+target_include_directories(f06_dense_single_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(f06_dense_single_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(f06_dense_single_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_compile_definitions(f06_dense_single_selftest PRIVATE
+  F06_DENSE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/fixtures/f06_expectations"
+  F06_DENSE_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_test(NAME f06_dense_single_selftest COMMAND f06_dense_single_selftest)
