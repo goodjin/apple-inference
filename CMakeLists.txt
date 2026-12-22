@@ -1643,3 +1643,45 @@ target_compile_definitions(f06_dense_single_selftest PRIVATE
   F06_DENSE_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_test(NAME f06_dense_single_selftest COMMAND f06_dense_single_selftest)
+
+# --- F06.dense.stack.01 : qwen3 small-model 28-layer stack (F06.02) ----------
+# Design of record: docs/engine/design/F-engine.md (v2.3) §7.1 (F06.02:
+# engine::run_layers loops the single-layer chain over 28 layers, per-layer
+# F05 KvSession), §6.3 (KV layout, 28 x 40 MB = 1.12 GB), §7.1.1 (swiglu
+# chunking 2048/512), §7.2/§7.3 (reference + first-deviation report), §6.1
+# (qwen3 attention semantics), §14.7 item 7 (norm weights multiplied directly),
+# §9.1 (tiered criteria), §4.7.
+#
+# f06_dense_stack_selftest : acceptance suite (tests/engine/f06_dense_stack_test.cpp):
+#                stack_hello / stack_capital (28 layers x 7 tensors + hidden vs
+#                F06-pre fixtures), layer0_crosscheck (run_layer0 temporary-KV
+#                path vs run_layers KvSession path), causality_prefix (strict
+#                causality + prefix k=1..4), determinism_clear (bitwise rerun +
+#                per-layer KvSession position/clear), illegal_arguments.
+#                Real model path defaults to the small model; spec.json is
+#                exported to a temp dir with python -m gguf.spec_export.
+#                Exit codes 0/2/4/5 via src/exit_codes.h unchanged.
+add_executable(f06_dense_stack_selftest
+  tests/engine/f06_dense_stack_test.cpp
+  $<TARGET_OBJECTS:engine_dense>
+  $<TARGET_OBJECTS:engine_kv>
+  $<TARGET_OBJECTS:compiler_json>
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_q4_1_cpu>)
+target_include_directories(f06_dense_stack_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(f06_dense_stack_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(f06_dense_stack_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_compile_definitions(f06_dense_stack_selftest PRIVATE
+  F06_STACK_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/fixtures/f06_expectations"
+  F06_STACK_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_test(NAME f06_dense_stack_selftest COMMAND f06_dense_stack_selftest)

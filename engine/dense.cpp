@@ -30,6 +30,7 @@ constexpr std::uint32_t kMaxE04Len = 2049;  // E04 rmsnorm/residual/swiglu/rope 
 constexpr std::uint32_t kMaxAttentionHeads = 1024;
 constexpr std::uint32_t kMaxHeadDim = 256;
 constexpr std::uint32_t kMaxContext = 1u << 24;
+constexpr std::uint32_t kMaxLayers = 4096;  // block_count 上限（小模型 28）
 
 DenseStatus okStatus(std::string_view task) {
     DenseStatus st;
@@ -737,6 +738,224 @@ DenseStatus project(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferId
 
 }  // namespace
 
+// 单层前向核心（F06.01 run_layer0 与 F06.02 run_layers 共用，算子链完全一致；
+// 注意力步骤由调用方通过 attentionPrefill 提供：run_layer0 用临时 KV 缓冲 +
+// rt::attention_prefill，run_layers 用该层 KvSession::append_prefill）。
+DenseStatus run_layer_core(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                           const DenseModel& model, const LayerWeights& weights,
+                           std::uint32_t layerIndex, const float* input, std::uint32_t seq_len,
+                           float* output, LayerOutputs* outputs,
+                           const AttentionPrefillFn& attentionPrefill,
+                           std::string_view task) {
+    const Layer0Geometry& g = model.geometry;
+    if (input == nullptr || output == nullptr) {
+        return invalidArg(input == nullptr ? "input" : "output", "输入/输出指针为空", task);
+    }
+    if (seq_len == 0) {
+        return invalidArg("seq_len", "seq_len 必须 >= 1", task);
+    }
+    if (seq_len > g.context_length) {
+        return invalidArg("seq_len",
+                          "seq_len " + std::to_string(seq_len) + " 超过 context_length " +
+                              std::to_string(g.context_length),
+                          task);
+    }
+    if (g.n_embd == 0 || g.n_ff == 0 || g.head_dim == 0) {
+        return invalidArg("geometry", "模型几何无效（未 load_dense_model）", task);
+    }
+    if (weights.attn_norm == 0 || weights.attn_q == 0 || weights.attn_k == 0 ||
+        weights.attn_v == 0 || weights.attn_q_norm == 0 || weights.attn_k_norm == 0 ||
+        weights.attn_output == 0 || weights.ffn_norm == 0 || weights.ffn_gate == 0 ||
+        weights.ffn_up == 0 || weights.ffn_down == 0) {
+        return invalidArg("weights",
+                          "权重缓冲未加载（layer " + std::to_string(layerIndex) + " 含 0 句柄）",
+                          task);
+    }
+
+    const std::uint32_t T = seq_len;
+    const std::uint32_t n_embd = g.n_embd;
+    const std::uint32_t n_ff = g.n_ff;
+    const std::uint32_t n_heads = g.n_heads;
+    const std::uint32_t n_kv_heads = g.n_kv_heads;
+    const std::uint32_t head_dim = g.head_dim;
+    const std::uint32_t q_width = n_heads * head_dim;
+    const std::uint32_t kv_width = n_kv_heads * head_dim;
+    const std::size_t t = T;
+
+    TempAlloc tmp;
+    tmp.pool = &pool;
+
+    // 暂存缓冲：max(2048, 逐点内核的最大 n)。
+    std::size_t stageCount = kSwiGLUChunk;
+    if (n_embd > stageCount) {
+        stageCount = n_embd;
+    }
+    if (q_width > stageCount) {
+        stageCount = q_width;
+    }
+    Stages s;
+    DenseStatus st = allocStages(tmp, stageCount, &s, task);
+    if (!st.ok()) {
+        return st;
+    }
+
+    // 层内缓冲。
+    rt::BufferId attnNormBuf = 0, qBuf = 0, kBuf = 0, vBuf = 0, ctxBuf = 0;
+    rt::BufferId attnOutBuf = 0, h1Buf = 0, ffnNormBuf = 0, gateBuf = 0, upBuf = 0;
+    rt::BufferId actBuf = 0, ffnOutBuf = 0;
+    float *attnNormP = nullptr, *qP = nullptr, *kP = nullptr, *vP = nullptr, *ctxP = nullptr;
+    float *attnOutP = nullptr, *h1P = nullptr, *ffnNormP = nullptr, *gateP = nullptr;
+    float *upP = nullptr, *actP = nullptr, *ffnOutP = nullptr;
+    const std::size_t qCount = t * q_width;
+    const std::size_t kvCount = t * kv_width;
+    const std::size_t embCount = t * n_embd;
+    const std::size_t ffCount = t * n_ff;
+
+    struct AllocReq {
+        std::size_t count;
+        rt::BufferId* id;
+        float** ptr;
+    };
+    const AllocReq reqs[] = {
+        {embCount, &attnNormBuf, &attnNormP},
+        {qCount, &qBuf, &qP},
+        {kvCount, &kBuf, &kP},
+        {kvCount, &vBuf, &vP},
+        {qCount, &ctxBuf, &ctxP},
+        {embCount, &attnOutBuf, &attnOutP},
+        {embCount, &h1Buf, &h1P},
+        {embCount, &ffnNormBuf, &ffnNormP},
+        {ffCount, &gateBuf, &gateP},
+        {ffCount, &upBuf, &upP},
+        {ffCount, &actBuf, &actP},
+        {embCount, &ffnOutBuf, &ffnOutP},
+    };
+    for (const AllocReq& r : reqs) {
+        st = tmp.allocFloats(r.count, r.id, r.ptr, "buffers", task);
+        if (!st.ok()) {
+            return st;
+        }
+    }
+    // 1) attn_norm = rmsnorm(input, eps) * w_attn_norm（逐 token，n=n_embd）。
+    st = rmsnormRows(cache, queues, s, input, attnNormP, T, n_embd, weights.attn_norm, g.rms_eps,
+                     task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (outputs != nullptr) {
+        copyFloats(attnNormP, embCount, &outputs->attn_norm);
+    }
+
+    // 2) q/k/v 投影（T=1 gemv_q4_1；T>1 gemm_q4_1）。
+    st = project(cache, queues, weights.attn_q, attnNormBuf, qBuf, n_embd, q_width, T, task);
+    if (!st.ok()) {
+        return st;
+    }
+    st = project(cache, queues, weights.attn_k, attnNormBuf, kBuf, n_embd, kv_width, T, task);
+    if (!st.ok()) {
+        return st;
+    }
+    st = project(cache, queues, weights.attn_v, attnNormBuf, vBuf, n_embd, kv_width, T, task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (outputs != nullptr) {
+        copyFloats(qP, qCount, &outputs->attn_q);
+        copyFloats(kP, kvCount, &outputs->attn_k);
+        copyFloats(vP, kvCount, &outputs->attn_v);
+    }
+
+    // 3) q/k per-head RMSNorm（rope 之前），再 RoPE（全 64 维 NEOX）。
+    st = rmsnormHeads(cache, queues, s, qP, T, n_heads, head_dim, weights.attn_q_norm, g.rms_eps,
+                      task);
+    if (!st.ok()) {
+        return st;
+    }
+    st = rmsnormHeads(cache, queues, s, kP, T, n_kv_heads, head_dim, weights.attn_k_norm,
+                      g.rms_eps, task);
+    if (!st.ok()) {
+        return st;
+    }
+    st = ropeRows(cache, queues, s, qP, T, n_heads, head_dim, g.rope_freq_base, task);
+    if (!st.ok()) {
+        return st;
+    }
+    st = ropeRows(cache, queues, s, kP, T, n_kv_heads, head_dim, g.rope_freq_base, task);
+    if (!st.ok()) {
+        return st;
+    }
+
+    // 4) 因果注意力（GQA 14/2、scale=0.125；由 attentionPrefill 实现）。
+    {
+        const DenseStatus att = attentionPrefill(qBuf, kBuf, vBuf, ctxBuf, T);
+        if (!att.ok()) {
+            return att;
+        }
+    }
+    if (outputs != nullptr) {
+        copyFloats(ctxP, qCount, &outputs->attn_ctx);
+    }
+
+    // 5) attn_output 投影 + residual（h1 = input + attn_out）。
+    st = project(cache, queues, weights.attn_output, ctxBuf, attnOutBuf, q_width, n_embd, T,
+                 task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (outputs != nullptr) {
+        copyFloats(attnOutP, embCount, &outputs->attn_out);
+    }
+    st = residualRows(cache, queues, s, input, attnOutP, h1P, T, n_embd, task);
+    if (!st.ok()) {
+        return st;
+    }
+
+    // 6) ffn_norm = rmsnorm(h1, eps) * w_ffn_norm。
+    st = rmsnormRows(cache, queues, s, h1P, ffnNormP, T, n_embd, weights.ffn_norm, g.rms_eps,
+                     task);
+    if (!st.ok()) {
+        return st;
+    }
+
+    // 7) gate/up 投影 + 分块 swiglu（§7.1.1）。
+    st = project(cache, queues, weights.ffn_gate, ffnNormBuf, gateBuf, n_embd, n_ff, T, task);
+    if (!st.ok()) {
+        return st;
+    }
+    st = project(cache, queues, weights.ffn_up, ffnNormBuf, upBuf, n_embd, n_ff, T, task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (outputs != nullptr) {
+        copyFloats(gateP, ffCount, &outputs->ffn_gate);
+        copyFloats(upP, ffCount, &outputs->ffn_up);
+    }
+    st = swigluChunked(cache, queues, s, gateP, upP, actP, T, n_ff, task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (outputs != nullptr) {
+        copyFloats(actP, ffCount, &outputs->ffn_act);
+    }
+
+    // 8) down 投影 + residual（out = h1 + ffn_out）。
+    st = project(cache, queues, weights.ffn_down, actBuf, ffnOutBuf, n_ff, n_embd, T, task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (outputs != nullptr) {
+        copyFloats(ffnOutP, embCount, &outputs->ffn_out);
+    }
+    st = residualRows(cache, queues, s, h1P, ffnOutP, output, T, n_embd, task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (outputs != nullptr) {
+        copyFloats(output, embCount, &outputs->hidden);
+    }
+    return okStatus(task);
+}
+
 const char* to_string(DenseCode code) {
     switch (code) {
         case DenseCode::Ok:
@@ -873,8 +1092,13 @@ DenseStatus load_dense_model(const std::string& spec_path, const std::string& gg
         return specError("head_count_kv",
                          "head_count_kv*head_dim 超过 E04 rope 上限 2049", task);
     }
-    // block_count 已校验 ≥ 1；本卡只跑 layer 0（不依赖层数做循环）。
-    (void)blockCount;
+    // block_count 已校验 ≥ 1；F06.02 起按 block_count 校验全部层（上限 kMaxLayers）。
+    if (blockCount > kMaxLayers) {
+        return specError("block_count",
+                         "block_count " + std::to_string(blockCount) + " 超过上限 " +
+                             std::to_string(kMaxLayers),
+                         task);
+    }
     g.rms_eps = static_cast<float>(rmsEps);
     g.rope_freq_base = ropeFreqBase;
     g.attention_scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(g.head_dim)));
@@ -1050,6 +1274,58 @@ DenseStatus load_dense_model(const std::string& spec_path, const std::string& gg
         g.vocab_size = static_cast<std::uint32_t>(model.token_embd.dims[1]);
         model.geometry = g;
     }
+    // F06.02：校验全部 block_count 层（每层 11 个张量，blk.{l}.* 命名，类型/形状
+    // 与 layer 0 相同几何）；layer 0 复用上面已校验的 layer0_* 字段。
+    model.layers.resize(blockCount);
+    {
+        DenseLayer& l0 = model.layers[0];
+        l0.attn_norm = model.layer0_attn_norm;
+        l0.attn_q = model.layer0_attn_q;
+        l0.attn_k = model.layer0_attn_k;
+        l0.attn_v = model.layer0_attn_v;
+        l0.attn_q_norm = model.layer0_attn_q_norm;
+        l0.attn_k_norm = model.layer0_attn_k_norm;
+        l0.attn_output = model.layer0_attn_output;
+        l0.ffn_norm = model.layer0_ffn_norm;
+        l0.ffn_gate = model.layer0_ffn_gate;
+        l0.ffn_up = model.layer0_ffn_up;
+        l0.ffn_down = model.layer0_ffn_down;
+    }
+    for (std::uint32_t l = 1; l < blockCount; ++l) {
+        const std::string prefix = "blk." + std::to_string(l) + ".";
+        DenseLayer& dl = model.layers[l];
+        const std::string names[11] = {
+            prefix + "attn_norm.weight",   prefix + "attn_q.weight",
+            prefix + "attn_k.weight",      prefix + "attn_v.weight",
+            prefix + "attn_q_norm.weight", prefix + "attn_k_norm.weight",
+            prefix + "attn_output.weight", prefix + "ffn_norm.weight",
+            prefix + "ffn_gate.weight",    prefix + "ffn_up.weight",
+            prefix + "ffn_down.weight",
+        };
+        const Check layerChecks[] = {
+            {names[0].c_str(), &dl.attn_norm, "F32", kTypeIdF32, &dEmbd},
+            {names[1].c_str(), &dl.attn_q, "Q4_1", kTypeIdQ4_1, &dQ},
+            {names[2].c_str(), &dl.attn_k, "Q4_1", kTypeIdQ4_1, &dKV},
+            {names[3].c_str(), &dl.attn_v, "Q4_1", kTypeIdQ4_1, &dKV},
+            {names[4].c_str(), &dl.attn_q_norm, "F32", kTypeIdF32, &dHead},
+            {names[5].c_str(), &dl.attn_k_norm, "F32", kTypeIdF32, &dHead},
+            {names[6].c_str(), &dl.attn_output, "Q4_1", kTypeIdQ4_1, &dOut},
+            {names[7].c_str(), &dl.ffn_norm, "F32", kTypeIdF32, &dEmbd},
+            {names[8].c_str(), &dl.ffn_gate, "Q4_1", kTypeIdQ4_1, &dGateUp},
+            {names[9].c_str(), &dl.ffn_up, "Q4_1", kTypeIdQ4_1, &dGateUp},
+            {names[10].c_str(), &dl.ffn_down, "Q4_1", kTypeIdQ4_1, &dDown},
+        };
+        for (const Check& c : layerChecks) {
+            DenseStatus st = requireTensor(table, c.name, c.target, task);
+            if (!st.ok()) {
+                return st;
+            }
+            st = validateTensor(*c.target, c.typeName, c.typeId, *c.dims, task);
+            if (!st.ok()) {
+                return st;
+            }
+        }
+    }
     *out = std::move(model);
     return okStatus(task);
 }
@@ -1108,221 +1384,122 @@ void release_layer0_weights(rt::BufferPool& pool, Layer0Weights* weights) {
     }
 }
 
+// ---- F06.dense.stack.01：全部层权重 / 每层 KvSession / run_layers ----
+
+DenseStatus load_dense_weights(rt::BufferPool& pool, const DenseModel& model,
+                               DenseWeights* out, std::string_view task) {
+    if (out == nullptr) {
+        return invalidArg("out", "out 为空指针", task);
+    }
+    if (model.layers.empty()) {
+        return invalidArg("model", "model.layers 为空（未 load_dense_model）", task);
+    }
+    std::ifstream in(model.gguf_path, std::ios::binary);
+    if (!in) {
+        return ioError(model.gguf_path, "GGUF 文件不可打开", task);
+    }
+    DenseWeights w;
+    w.layers.resize(model.layers.size());
+    for (std::size_t l = 0; l < model.layers.size(); ++l) {
+        const DenseLayer& lt = model.layers[l];
+        LayerWeights& lw = w.layers[l];
+        struct Entry {
+            const DenseTensor* tensor;
+            rt::BufferId* id;
+        };
+        const Entry entries[] = {
+            {&lt.attn_norm, &lw.attn_norm},
+            {&lt.attn_q, &lw.attn_q},
+            {&lt.attn_k, &lw.attn_k},
+            {&lt.attn_v, &lw.attn_v},
+            {&lt.attn_q_norm, &lw.attn_q_norm},
+            {&lt.attn_k_norm, &lw.attn_k_norm},
+            {&lt.attn_output, &lw.attn_output},
+            {&lt.ffn_norm, &lw.ffn_norm},
+            {&lt.ffn_gate, &lw.ffn_gate},
+            {&lt.ffn_up, &lw.ffn_up},
+            {&lt.ffn_down, &lw.ffn_down},
+        };
+        for (const Entry& e : entries) {
+            const DenseStatus st = uploadTensor(in, pool, model, *e.tensor, e.id, task);
+            if (!st.ok()) {
+                release_dense_weights(pool, &w);
+                return st;
+            }
+        }
+    }
+    *out = std::move(w);
+    return okStatus(task);
+}
+
+void release_dense_weights(rt::BufferPool& pool, DenseWeights* weights) {
+    if (weights == nullptr) {
+        return;
+    }
+    for (LayerWeights& lw : weights->layers) {
+        Layer0Weights tmp;
+        tmp.attn_norm = lw.attn_norm;
+        tmp.attn_q = lw.attn_q;
+        tmp.attn_k = lw.attn_k;
+        tmp.attn_v = lw.attn_v;
+        tmp.attn_q_norm = lw.attn_q_norm;
+        tmp.attn_k_norm = lw.attn_k_norm;
+        tmp.attn_output = lw.attn_output;
+        tmp.ffn_norm = lw.ffn_norm;
+        tmp.ffn_gate = lw.ffn_gate;
+        tmp.ffn_up = lw.ffn_up;
+        tmp.ffn_down = lw.ffn_down;
+        release_layer0_weights(pool, &tmp);
+        lw = LayerWeights{};
+    }
+    weights->layers.clear();
+}
+
 DenseStatus run_layer0(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
                        const DenseModel& model, const Layer0Weights& weights,
                        const float* input, std::uint32_t seq_len, float* output,
                        Layer0Outputs* outputs, std::string_view task) {
+    LayerWeights lw;
+    lw.attn_norm = weights.attn_norm;
+    lw.attn_q = weights.attn_q;
+    lw.attn_k = weights.attn_k;
+    lw.attn_v = weights.attn_v;
+    lw.attn_q_norm = weights.attn_q_norm;
+    lw.attn_k_norm = weights.attn_k_norm;
+    lw.attn_output = weights.attn_output;
+    lw.ffn_norm = weights.ffn_norm;
+    lw.ffn_gate = weights.ffn_gate;
+    lw.ffn_up = weights.ffn_up;
+    lw.ffn_down = weights.ffn_down;
+    // F06.01 单层路径：自建临时 kv_state [2, n_kv_heads, T, head_dim]（不依赖 F05），
+    // rt::attention_prefill(max_ctx=T, pos_start=0)。
     const Layer0Geometry& g = model.geometry;
-    if (input == nullptr || output == nullptr) {
-        return invalidArg(input == nullptr ? "input" : "output", "输入/输出指针为空", task);
-    }
-    if (seq_len == 0) {
-        return invalidArg("seq_len", "seq_len 必须 >= 1", task);
-    }
-    if (seq_len > g.context_length) {
-        return invalidArg("seq_len",
-                          "seq_len " + std::to_string(seq_len) + " 超过 context_length " +
-                              std::to_string(g.context_length),
-                          task);
-    }
-    if (g.n_embd == 0 || g.n_ff == 0 || g.head_dim == 0) {
-        return invalidArg("geometry", "模型几何无效（未 load_dense_model）", task);
-    }
-    if (weights.attn_norm == 0 || weights.attn_q == 0 || weights.attn_k == 0 ||
-        weights.attn_v == 0 || weights.attn_q_norm == 0 || weights.attn_k_norm == 0 ||
-        weights.attn_output == 0 || weights.ffn_norm == 0 || weights.ffn_gate == 0 ||
-        weights.ffn_up == 0 || weights.ffn_down == 0) {
-        return invalidArg("weights", "权重缓冲未加载（weights 含 0 句柄）", task);
-    }
-
-    const std::uint32_t T = seq_len;
-    const std::uint32_t n_embd = g.n_embd;
-    const std::uint32_t n_ff = g.n_ff;
-    const std::uint32_t n_heads = g.n_heads;
-    const std::uint32_t n_kv_heads = g.n_kv_heads;
-    const std::uint32_t head_dim = g.head_dim;
-    const std::uint32_t q_width = n_heads * head_dim;
-    const std::uint32_t kv_width = n_kv_heads * head_dim;
-    const std::size_t t = T;
-
-    TempAlloc tmp;
-    tmp.pool = &pool;
-
-    // 暂存缓冲：max(2048, 逐点内核的最大 n)。
-    std::size_t stageCount = kSwiGLUChunk;
-    if (n_embd > stageCount) {
-        stageCount = n_embd;
-    }
-    if (q_width > stageCount) {
-        stageCount = q_width;
-    }
-    Stages s;
-    DenseStatus st = allocStages(tmp, stageCount, &s, task);
-    if (!st.ok()) {
-        return st;
-    }
-
-    // 层内缓冲。
-    rt::BufferId attnNormBuf = 0, qBuf = 0, kBuf = 0, vBuf = 0, ctxBuf = 0;
-    rt::BufferId attnOutBuf = 0, h1Buf = 0, ffnNormBuf = 0, gateBuf = 0, upBuf = 0;
-    rt::BufferId actBuf = 0, ffnOutBuf = 0, kvBuf = 0;
-    float *attnNormP = nullptr, *qP = nullptr, *kP = nullptr, *vP = nullptr, *ctxP = nullptr;
-    float *attnOutP = nullptr, *h1P = nullptr, *ffnNormP = nullptr, *gateP = nullptr;
-    float *upP = nullptr, *actP = nullptr, *ffnOutP = nullptr, *kvP = nullptr;
-    const std::size_t qCount = t * q_width;
-    const std::size_t kvCount = t * kv_width;
-    const std::size_t embCount = t * n_embd;
-    const std::size_t ffCount = t * n_ff;
-    const std::size_t kvStateCount = 2ull * n_kv_heads * T * head_dim;
-
-    struct AllocReq {
-        std::size_t count;
-        rt::BufferId* id;
-        float** ptr;
-    };
-    const AllocReq reqs[] = {
-        {embCount, &attnNormBuf, &attnNormP},
-        {qCount, &qBuf, &qP},
-        {kvCount, &kBuf, &kP},
-        {kvCount, &vBuf, &vP},
-        {qCount, &ctxBuf, &ctxP},
-        {embCount, &attnOutBuf, &attnOutP},
-        {embCount, &h1Buf, &h1P},
-        {embCount, &ffnNormBuf, &ffnNormP},
-        {ffCount, &gateBuf, &gateP},
-        {ffCount, &upBuf, &upP},
-        {ffCount, &actBuf, &actP},
-        {embCount, &ffnOutBuf, &ffnOutP},
-        {kvStateCount, &kvBuf, &kvP},
-    };
-    for (const AllocReq& r : reqs) {
-        st = tmp.allocFloats(r.count, r.id, r.ptr, "buffers", task);
-        if (!st.ok()) {
-            return st;
+    const AttentionPrefillFn prefill = [&](rt::BufferId q, rt::BufferId k, rt::BufferId v,
+                                           rt::BufferId out,
+                                           std::uint32_t seqLen) -> DenseStatus {
+        const std::uint64_t count = 2ull * g.n_kv_heads * seqLen * g.head_dim;
+        rt::BufferDesc desc;
+        desc.bytes = static_cast<rt::Bytes>(count) * sizeof(float);
+        desc.access = rt::Access::ReadWrite;
+        rt::BufferId kvBuf = 0;
+        void* ptr = nullptr;
+        rt::Bytes outBytes = 0;
+        const rt::Status alloc = pool.allocate(desc, kvBuf, ptr, outBytes, task);
+        if (alloc.code != rt::Status::Code::Ok) {
+            return runtimeError(alloc, "buffers", task);
         }
-    }
-    std::memset(kvP, 0, kvStateCount * sizeof(float));
-
-    // 1) attn_norm = rmsnorm(input, eps) * w_attn_norm（逐 token，n=n_embd）。
-    st = rmsnormRows(cache, queues, s, input, attnNormP, T, n_embd, weights.attn_norm, g.rms_eps,
-                     task);
-    if (!st.ok()) {
-        return st;
-    }
-    if (outputs != nullptr) {
-        copyFloats(attnNormP, embCount, &outputs->attn_norm);
-    }
-
-    // 2) q/k/v 投影（T=1 gemv_q4_1；T>1 gemm_q4_1）。
-    st = project(cache, queues, weights.attn_q, attnNormBuf, qBuf, n_embd, q_width, T, task);
-    if (!st.ok()) {
-        return st;
-    }
-    st = project(cache, queues, weights.attn_k, attnNormBuf, kBuf, n_embd, kv_width, T, task);
-    if (!st.ok()) {
-        return st;
-    }
-    st = project(cache, queues, weights.attn_v, attnNormBuf, vBuf, n_embd, kv_width, T, task);
-    if (!st.ok()) {
-        return st;
-    }
-    if (outputs != nullptr) {
-        copyFloats(qP, qCount, &outputs->attn_q);
-        copyFloats(kP, kvCount, &outputs->attn_k);
-        copyFloats(vP, kvCount, &outputs->attn_v);
-    }
-
-    // 3) q/k per-head RMSNorm（rope 之前），再 RoPE（全 64 维 NEOX）。
-    st = rmsnormHeads(cache, queues, s, qP, T, n_heads, head_dim, weights.attn_q_norm, g.rms_eps,
-                      task);
-    if (!st.ok()) {
-        return st;
-    }
-    st = rmsnormHeads(cache, queues, s, kP, T, n_kv_heads, head_dim, weights.attn_k_norm,
-                      g.rms_eps, task);
-    if (!st.ok()) {
-        return st;
-    }
-    st = ropeRows(cache, queues, s, qP, T, n_heads, head_dim, g.rope_freq_base, task);
-    if (!st.ok()) {
-        return st;
-    }
-    st = ropeRows(cache, queues, s, kP, T, n_kv_heads, head_dim, g.rope_freq_base, task);
-    if (!st.ok()) {
-        return st;
-    }
-
-    // 4) 因果注意力（GQA 14/2、scale=0.125；临时 kv_state，max_ctx = T）。
-    {
-        const rt::Status rs = rt::attention_prefill(
-            cache, queues, qBuf, kBuf, vBuf, kvBuf, ctxBuf, n_heads, n_kv_heads, head_dim, T,
-            0u, T, g.attention_scale, task);
+        std::memset(ptr, 0, static_cast<std::size_t>(desc.bytes));
+        const rt::Status rs =
+            rt::attention_prefill(cache, queues, q, k, v, kvBuf, out, g.n_heads, g.n_kv_heads,
+                                  g.head_dim, seqLen, 0u, seqLen, g.attention_scale, task);
+        pool.release(kvBuf, "engine.dense.tmp");
         if (rs.code != rt::Status::Code::Ok) {
             return runtimeError(rs, "attention_prefill", task);
         }
-    }
-    if (outputs != nullptr) {
-        copyFloats(ctxP, qCount, &outputs->attn_ctx);
-    }
-
-    // 5) attn_output 投影 + residual（h1 = input + attn_out）。
-    st = project(cache, queues, weights.attn_output, ctxBuf, attnOutBuf, q_width, n_embd, T,
-                 task);
-    if (!st.ok()) {
-        return st;
-    }
-    if (outputs != nullptr) {
-        copyFloats(attnOutP, embCount, &outputs->attn_out);
-    }
-    st = residualRows(cache, queues, s, input, attnOutP, h1P, T, n_embd, task);
-    if (!st.ok()) {
-        return st;
-    }
-
-    // 6) ffn_norm = rmsnorm(h1, eps) * w_ffn_norm。
-    st = rmsnormRows(cache, queues, s, h1P, ffnNormP, T, n_embd, weights.ffn_norm, g.rms_eps,
-                     task);
-    if (!st.ok()) {
-        return st;
-    }
-
-    // 7) gate/up 投影 + 分块 swiglu（§7.1.1）。
-    st = project(cache, queues, weights.ffn_gate, ffnNormBuf, gateBuf, n_embd, n_ff, T, task);
-    if (!st.ok()) {
-        return st;
-    }
-    st = project(cache, queues, weights.ffn_up, ffnNormBuf, upBuf, n_embd, n_ff, T, task);
-    if (!st.ok()) {
-        return st;
-    }
-    if (outputs != nullptr) {
-        copyFloats(gateP, ffCount, &outputs->ffn_gate);
-        copyFloats(upP, ffCount, &outputs->ffn_up);
-    }
-    st = swigluChunked(cache, queues, s, gateP, upP, actP, T, n_ff, task);
-    if (!st.ok()) {
-        return st;
-    }
-    if (outputs != nullptr) {
-        copyFloats(actP, ffCount, &outputs->ffn_act);
-    }
-
-    // 8) down 投影 + residual（out = h1 + ffn_out）。
-    st = project(cache, queues, weights.ffn_down, actBuf, ffnOutBuf, n_ff, n_embd, T, task);
-    if (!st.ok()) {
-        return st;
-    }
-    if (outputs != nullptr) {
-        copyFloats(ffnOutP, embCount, &outputs->ffn_out);
-    }
-    st = residualRows(cache, queues, s, h1P, ffnOutP, output, T, n_embd, task);
-    if (!st.ok()) {
-        return st;
-    }
-    if (outputs != nullptr) {
-        copyFloats(output, embCount, &outputs->hidden);
-    }
-    return okStatus(task);
+        return okStatus(task);
+    };
+    return run_layer_core(cache, queues, pool, model, lw, 0u, input, seq_len, output, outputs,
+                          prefill, task);
 }
 
 DenseStatus gather_embedding(const DenseModel& model, const std::uint32_t* token_ids,
