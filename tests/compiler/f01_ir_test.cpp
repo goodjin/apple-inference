@@ -1,6 +1,6 @@
 // tests/compiler/f01_ir_test.cpp —— F01 IR 图与校验器自测（卡 F01.ir.01）。
 //
-// 权威设计：docs/engine/design/F-engine.md v2.1 §1.2 / §2 / §6.4 / §7.1.1。
+// 权威设计：docs/engine/design/F-engine.md v2.3 §1.2 / §2 / §6.4 / §7.1.1。
 //
 // 用例清单：
 //   1. legal_qwen3_graph          合法 qwen3 图（28 层）构建成功，op 总数与每类
@@ -17,6 +17,9 @@
 //  11. error_malformed_spec        畸形 spec 拒收（架构 / kv 超参 / 缺张量）
 //  12. decode_phase_gemv           decode 阶段投影用 Gemv（不是 Gemm）
 //  13. state_write_order_preserved  状态写 op 的相对次序在拓扑排序里保留
+//  14. error_cycle_multiple_pick_smallest
+//                                 多环时报环内字典序最小 ID
+//  15. error_gemv_weight_not_2d    Gemv 权重不是两维 → SHAPE_MISMATCH
 //
 // 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误、4=有失败、5=无用例。
 #include "ir.hpp"
@@ -546,6 +549,76 @@ void test_state_write_order_preserved() {
     report("state_write_order_preserved", failure.empty(), failure);
 }
 
+
+void test_error_cycle_multiple_pick_smallest() {
+    // 两个互不相连的环：报告的必须是「环内字典序最小 ID」，且在多个环之间取
+    // 字典序最小的那一个环的最小 ID（本例应为 op.cyc.a.min）。
+    Ir ir;
+    declare_external(&ir, "x", 4);
+    declare_external(&ir, "y", 4);
+    // 环 1：op.cyc.b.min ↔ op.cyc.b.other
+    Op b1 = make_residual("op.cyc.b.min", "x", "y", "t.b1", 4);
+    Op b2 = make_residual("op.cyc.b.other", "t.b1", "y", "t.b2", 4);
+    b1.inputs[1].name = "t.b2";
+    // 环 2：op.cyc.a.min ↔ op.cyc.a.other
+    Op a1 = make_residual("op.cyc.a.min", "x", "y", "t.a1", 4);
+    Op a2 = make_residual("op.cyc.a.other", "t.a1", "y", "t.a2", 4);
+    a1.inputs[1].name = "t.a2";
+    ir.ops.push_back(b1);
+    ir.ops.push_back(b2);
+    ir.ops.push_back(a1);
+    ir.ops.push_back(a2);
+
+    const Status st = compiler::ir::validate_ir(&ir);
+    std::string failure;
+    if (st.code != Code::CycleDetected) {
+        failure = std::string("期望 CYCLE_DETECTED，实为 ") + compiler::ir::to_string(st.code);
+    } else if (st.object != "op.cyc.a.min") {
+        failure = "object 应为多环中字典序最小的 ID op.cyc.a.min，实为 " + st.object;
+    }
+    report("error_cycle_multiple_pick_smallest", failure.empty(), failure);
+}
+
+void test_error_gemv_weight_not_2d() {
+    // Gemv / Gemm 的权重必须是两维 [in, out]；一维权重拒收，报 SHAPE_MISMATCH。
+    Ir ir;
+    declare_external(&ir, "x", 4);
+    TensorRef w;
+    w.name = "w.bad";
+    w.role = Role::Input;
+    w.dtype = Dtype::F32;
+    w.shape = Shape{4};  // 一维，非法
+    TensorDecl decl;
+    decl.name = w.name;
+    decl.role = Role::Input;
+    decl.dtype = w.dtype;
+    decl.shape = w.shape;
+    ir.tensors[w.name] = decl;
+
+    Op op;
+    op.id = "op.gemv.bad";
+    op.kind = OpKind::Gemv;
+    TensorRef in;
+    in.name = "x";
+    in.role = Role::Input;
+    in.dtype = Dtype::F32;
+    in.shape = Shape{4};
+    TensorRef out = in;
+    out.name = "t.bad";
+    op.inputs = {in, w};
+    op.outputs = {out};
+    ir.ops.push_back(op);
+
+    const Status st = compiler::ir::validate_ir(&ir);
+    std::string failure;
+    if (st.code != Code::ShapeMismatch) {
+        failure = std::string("期望 SHAPE_MISMATCH，实为 ") + compiler::ir::to_string(st.code);
+    } else if (st.object != "op.gemv.bad") {
+        failure = "object 应为 op id op.gemv.bad，实为 " + st.object;
+    }
+    report("error_gemv_weight_not_2d", failure.empty(), failure);
+}
+
 }  // namespace
 
 int main() {
@@ -563,6 +636,8 @@ int main() {
         {"error_malformed_spec", test_error_malformed_spec},
         {"decode_phase_gemv", test_decode_phase_gemv},
         {"state_write_order_preserved", test_state_write_order_preserved},
+        {"error_cycle_multiple_pick_smallest", test_error_cycle_multiple_pick_smallest},
+        {"error_gemv_weight_not_2d", test_error_gemv_weight_not_2d},
     };
 
     for (const auto& entry : cases) {

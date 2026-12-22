@@ -1,4 +1,4 @@
-// compiler/ir.cpp —— F01 IR 图构建与校验的实现（设计 F-engine.md §2）。
+// compiler/ir.cpp —— F01 IR 图构建与校验的实现（设计 F-engine.md v2.3 §2）。
 //
 // 本文件不依赖 runtime/，纯 C++20。构图只做「结构 + 形状」层面的一致性检查，
 // 不做数值验证（数值对照在 F06 / F08）。
@@ -15,8 +15,14 @@ namespace ir {
 
 namespace {
 
-// E04 逐点内核的单次元素数上限（runtime/kernels.cpp 的 kNormMaxLen = 2049）。
-// swiglu 的 n_ff=2560 超过它，engine 层按设计 §7.1.1 分块，IR 只记录块大小。
+// E04 的元素数上限 2049（runtime/kernels.cpp 的 kNormMaxLen）。适用范围要说准：
+//   - rmsnorm / silu / swiglu / residual：校验的是元素数 n ≤ kNormMaxLen
+//     （runtime/kernels.cpp 的 401 / 462 / 487 / 514 行）。
+//   - rope：校验的不是 n ≤ kNormMaxLen，而是 n_heads * head_dim ≤ 2049
+//     （runtime/kernels.cpp 的 548 行），另加 head_dim ≤ 256、n_dims_rot ≤ head_dim。
+// 小模型 rope 的 n_heads * head_dim = 14 * 64 = 896，不受此限。
+// swiglu 的 n_ff=2560 超过 2049 的元素数上限，engine 层按设计 §7.1.1 分块，
+// IR 只记录块大小（chunk_size = 2048 是分块宽度，与 2049 的元素数上限并存）。
 constexpr std::uint32_t kSwigluChunkLimit = 2048;
 
 Status ok_status() { return Status{}; }
@@ -494,6 +500,8 @@ Status validate_ir(Ir* ir) {
         for (std::size_t v = 0; v < n; ++v) {
             if (index[v] == -1) strong(v);
         }
+        // 每个环取环内字典序最小的 ID；多个环之间再取字典序最小的一个环，
+        // 报告它的最小 ID（设计 §2.3「object = 环中 ID 最小的节点」）。
         std::string best;
         for (const std::vector<std::size_t>& comp : components) {
             if (comp.size() < 2) continue;

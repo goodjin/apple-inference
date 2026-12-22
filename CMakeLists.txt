@@ -1304,7 +1304,7 @@ add_test(NAME runtime_e07_selftest
   COMMAND runtime_e07_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e07/expected)
 
 # --- F01 IR graph (card F01, instance F01.ir.01) --------------------------
-# Design of record: docs/engine/design/F-engine.md (v2.1) §1.2 / §2 / §6.4.
+# Design of record: docs/engine/design/F-engine.md (v2.3) §1.2 / §2 / §6.4.
 #
 # compiler_ir  : the product-side IR module (pure C++20, no runtime/ dependency).
 #                It builds the qwen3 graph from a Spec (the C++ view of the
@@ -1312,7 +1312,7 @@ add_test(NAME runtime_e07_selftest
 #                shape mismatches. The op order is a Kahn topological order with
 #                an ID-lexicographic tie-break, so the same spec always yields
 #                the same op order and the same Plan bytes.
-# f01_ir_selftest : the F01 acceptance suite (12 cases: legal graph, rebuild
+# f01_ir_selftest : the F01 acceptance suite (13 cases: legal graph, rebuild
 #                determinism, diamond tie-break, the three error classes with
 #                their object localisation, q/k norm per-head parameters, full-
 #                dimension RoPE parameters, the SwiGLU chunking record, and the

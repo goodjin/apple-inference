@@ -1,6 +1,6 @@
 // compiler/ir.hpp —— F 阶段编译层的 IR 图与校验器（卡 F01.ir.01）。
 //
-// 权威设计：docs/engine/design/F-engine.md v2.1
+// 权威设计：docs/engine/design/F-engine.md v2.3
 //   §1.2  spec.json 字段清单（Spec 结构按此定义，JSON 解析属 F03，本卡不写）
 //   §2.1  操作集合（OpKind）
 //   §2.2  状态读写依赖（TensorRef / Op 的 inputs/outputs/states）
@@ -111,7 +111,9 @@ struct TensorRef {
     Role role = Role::Input;
     Dtype dtype = Dtype::F32;
     Shape shape;
-    int buffer_slot = -1;  // Plan 里的缓冲槽位；planner（F02）填，-1 = 未分配
+    int buffer_slot = -1;  // Plan 里的缓冲槽位；planner（F02）填，-1 = 未分配。
+                          // 设计 §2.2 用独立的 BufferRef 表达缓冲归属，这里以整数槽位
+                          // 占位（合理替代）：-1 表示「尚未分配」，planner 填入非负槽位。
 };
 
 // 全局张量表条目（设计 §2.4 的 TensorDecl）。
@@ -138,8 +140,10 @@ struct Params {
     std::uint32_t n_in = 0;         // Gemv/Gemm：输入宽度
     std::uint32_t n_out = 0;        // Gemv/Gemm：输出宽度
     std::uint32_t n_ff = 0;         // SwiGLU：前馈宽度（小模型 2560）
-    std::uint32_t chunk_size = 0;   // SwiGLU 分块大小（E04 上限 2048）
-    std::uint32_t chunk_count = 0;  // SwiGLU 分块数
+    std::uint32_t chunk_size = 0;   // SwiGLU 分块宽度（小模型 2048：E04 的 2049 是元素数
+                                    // 上限，n_ff=2560 超限，故 engine 层分块；F03/F06 按
+                                    // chunk_size / chunk_count 把分块落进 Plan）
+    std::uint32_t chunk_count = 0;  // SwiGLU 分块数（2560 / 2048 = 2）
     bool per_head = false;          // RmsNorm：按头广播（q_norm / k_norm）
     std::string weight_name;        // 权重张量名
     std::string weight_type;        // 权重 GGUF 类型名（"Q4_1" / "F32" ...）
