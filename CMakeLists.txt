@@ -1270,3 +1270,31 @@ target_compile_options(runtime_e06_selftest PRIVATE
 
 add_test(NAME runtime_e06_selftest
   COMMAND runtime_e06_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e06/expected)
+
+# --- E07 stress (card E07, instance E07.01: repeat submission) -------------
+# Design of record: docs/engine/design/E-stress.md (v2.1).
+#
+# runtime_e07_selftest : the repeat-submission stress suite (14 cases: one
+#                stress_repeat_100_loops, one stress_repeat_distinct_payloads_
+#                <load> per load (11 loads: six E04 point kernels + five E05
+#                gemv entry points), stress_repeat_pipeline_cache and
+#                stress_repeat_release_all). It uses only the public API plus
+#                the E02 completion-observer test hook (a read-only direct
+#                call) to read the batch id sequence. It does NOT change any
+#                E01-E06 file. Exit codes are 0/2/4/5 via src/exit_codes.h
+#                unchanged. The expectation directory is passed as argv[1].
+add_executable(runtime_e07_selftest
+  runtime/runtime_e07_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(runtime_e07_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_e07_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_e07_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_e07_selftest
+  COMMAND runtime_e07_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e07/expected)
