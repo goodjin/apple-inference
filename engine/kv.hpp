@@ -35,18 +35,35 @@
 //
 // 状态与失败语义：
 //   - position = 已写入的 token 数（合法 KV 区 [0, position)）。
+//   - inflight（std::atomic<bool>）：从一次 append 进入 GPU 提交阶段起，到确认
+//     真实完成为止为 true；Timeout 后保持 true（粘性）。append 在途期间与
+//     Timeout 之后，append 与 clear 一律返回 RUNTIME_ERROR（object = "session"）；
+//     clear() 在 inflight 时拒绝且不 memset、position 不变——保证 CPU 不会与在途
+//     GPU 写 kv_state 竞争。只有确认无在途写入（上一次 append 已返回非 Timeout
+//     状态，即 wait 已等到真实完成）才允许 clear()。
 //   - 长度检查先于任何 GPU 提交：append_prefill 的 position + seq_len > max_ctx、
 //     append_decode 的 position >= max_ctx → CAPACITY_EXCEEDED（object =
-//     "position"），position 与 kv_state 全块逐位不变（缓存与在途计数也不动）。
+//     "position"），position 与 kv_state 全块逐位不变（缓存与在途计数也不动；
+//     此路径不置 inflight）。
 //   - 失败 / 取消：position 不前进；合法区 [0, position) 不被破坏（prefill 只写
 //     [position, position+seq_len)、decode 只写 kv_state[position]）。取消按 E02
-//     语义等真实完成才返回（wait 对 Cancelled 批不提前返回），所以返回时 GPU
-//     已不再写 kv_state。
+//     语义等真实完成才返回（wait 对 Cancelled 批不提前返回），所以 append 返回
+//     Cancelled 时 GPU 已不再写 kv_state，inflight 归 false，之后 clear() 合法。
 //   - Timeout（F04 的 wait 上限 60 s）：批次仍在途、未 forget，GPU 可能继续写
-//     kv_state。此时本会话置为 inflight，之后的 append / clear 一律返回
-//     RUNTIME_ERROR（object = "session"），不得继续使用；调用方等真实完成后开
-//     新会话（或丢弃本会话）。
-//   - 单会话单写者：同一 KvSession 的 append / clear 不得并发调用；并发只读
+//     kv_state / out。此时 inflight 粘住为 true，之后的 append / clear 一律返回
+//     RUNTIME_ERROR（object = "session"），不得继续使用本会话。本模块拿不到批次
+//     号，无法等待该批真实完成，恢复方式只有 close() 后开新会话（推荐）；不得
+//     clear()（会与在途 GPU 写竞争）。
+//   - decode 的 Timeout 窗口（两步非原子）：append_decode = ① kv_append_main
+//     把 k/v 逐位写进 kv_state[position] 并等真实完成 + ② rt::attention_decode
+//     读 kv_state[0..position] 算 out。若 ① 成功而 ② Timeout：position 不前进，
+//     kv_state[position] 已写入但属未提交尾（position 之外不被读），inflight
+//     粘住；该批次可能仍在写 out，调用方不得读 out，且只能丢弃本会话开新会话。
+//     F07 generate 指引：捕获 Timeout → 报错退出并按新会话重试，不复用当前
+//     KvSession。两步合并为单 dispatch 需 F04 加「先拷后读」模式，不在 F05 范围
+//     （设计 §6.4 已定 decode 用 attention_decode 单步内核）。
+//   - 单会话单写者：同一 KvSession 的 append / clear 不得并发调用（inflight 检查
+//     只挡「append 在途或 Timeout 后」的 clear，不替代外部串行化）；并发只读
 //     （外部只读 kv_state）在无写入在途时由 BufferPool 的 Access 记账管。
 //
 // 错误返回（KvStatus，contracts.md「错误带对象定位」）：
@@ -63,6 +80,7 @@
 #include "queue.hpp"
 #include "runtime.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -118,7 +136,10 @@ class KvSession {
     // （object = "session"）。
     KvStatus open(const KvConfig& config, std::string_view task = {});
 
-    // 清空：kv_state 全填 0，position = 0（未 open / inflight 返错）。
+    // 清空：kv_state 全填 0，position = 0。未 open → INVALID_ARGUMENT；有在途
+    // 写入（append 执行中或 Timeout 后 inflight 粘住）→ RUNTIME_ERROR
+    // （object = "session"，不 memset、position 不变）。只有确认无在途写入
+    // （上一次 append 已返回非 Timeout 状态，或已 close / 新开会话）才允许清空。
     KvStatus clear(std::string_view task = {});
 
     // 释放 kv_state（析构时也自动调；幂等）。
@@ -164,7 +185,9 @@ class KvSession {
     float* cpu_ = nullptr;
     std::uint64_t elements_ = 0;
     std::uint32_t position_ = 0;
-    bool inflight_ = false;  // 上一次调用 Timeout：GPU 可能仍在写 kv_state
+    // append 在途（已进入 GPU 提交阶段）或 Timeout 后粘住：GPU 可能仍在写
+    // kv_state。clear() 在它为 true 时拒绝（不 memset）。
+    std::atomic<bool> inflight_{false};
 };
 
 }  // namespace engine

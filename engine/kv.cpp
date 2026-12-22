@@ -197,7 +197,7 @@ KvStatus KvSession::open(const KvConfig& config, std::string_view task) {
     cpu_ = static_cast<float*>(pointer);
     elements_ = elements;
     position_ = 0;
-    inflight_ = false;
+    inflight_.store(false);
     std::memset(cpu_, 0, static_cast<std::size_t>(desc.bytes));
     return okStatus(task);
 }
@@ -206,10 +206,10 @@ KvStatus KvSession::clear(std::string_view task) {
     if (kv_state_ == 0) {
         return errorStatus(KvCode::InvalidArgument, "session", task, "session is not open");
     }
-    if (inflight_) {
+    if (inflight_.load()) {
         return errorStatus(KvCode::RuntimeError, "session", task,
-                           "previous dispatch is still in flight after Timeout; "
-                           "create a new session");
+                           "GPU write may still be in flight (append running or previous "
+                           "Timeout); clear() rejected, create a new session");
     }
     std::memset(cpu_, 0, static_cast<std::size_t>(elements_ * sizeof(float)));
     position_ = 0;
@@ -224,7 +224,7 @@ void KvSession::close() {
     cpu_ = nullptr;
     elements_ = 0;
     position_ = 0;
-    inflight_ = false;
+    inflight_.store(false);
 }
 
 KvStatus KvSession::copyKvAppend(rt::BufferId k, rt::BufferId v, std::uint32_t pos,
@@ -292,10 +292,10 @@ KvStatus KvSession::append_prefill(rt::BufferId q, rt::BufferId k, rt::BufferId 
     if (kv_state_ == 0) {
         return errorStatus(KvCode::InvalidArgument, "session", task, "session is not open");
     }
-    if (inflight_) {
+    if (inflight_.load()) {
         return errorStatus(KvCode::RuntimeError, "session", task,
-                           "previous dispatch is still in flight after Timeout; "
-                           "create a new session");
+                           "GPU write may still be in flight (append running or previous "
+                           "Timeout); create a new session");
     }
     if (seq_len == 0) {
         return errorStatus(KvCode::InvalidArgument, "seq_len", task,
@@ -315,15 +315,19 @@ KvStatus KvSession::append_prefill(rt::BufferId q, rt::BufferId k, rt::BufferId 
                            "q, k, v, out and kv_state must be non-zero and pairwise distinct");
     }
 
+    // 进入 GPU 提交阶段：inflight 置真，直到确认真实完成（非 Timeout 返回）。
+    inflight_.store(true);
     const rt::Status rs = rt::attention_prefill(
         cache_, queues_, q, k, v, kv_state_, out, config_.n_heads, config_.n_kv_heads,
         config_.head_dim, config_.max_ctx, position_, seq_len, config_.scale, task);
     if (rs.code != rt::Status::Code::Ok) {
-        if (rs.code == rt::Status::Code::Timeout) {
-            inflight_ = true;
+        if (rs.code != rt::Status::Code::Timeout) {
+            // wait 已等到真实完成（Cancelled / Failed / 提交前拒收）：无在途写入。
+            inflight_.store(false);
         }
         return fromRuntime(rs, "kv_state", task);
     }
+    inflight_.store(false);
     position_ += seq_len;
     return okStatus(task);
 }
@@ -333,10 +337,10 @@ KvStatus KvSession::append_decode(rt::BufferId q, rt::BufferId k, rt::BufferId v
     if (kv_state_ == 0) {
         return errorStatus(KvCode::InvalidArgument, "session", task, "session is not open");
     }
-    if (inflight_) {
+    if (inflight_.load()) {
         return errorStatus(KvCode::RuntimeError, "session", task,
-                           "previous dispatch is still in flight after Timeout; "
-                           "create a new session");
+                           "GPU write may still be in flight (append running or previous "
+                           "Timeout); create a new session");
     }
     if (position_ >= config_.max_ctx) {
         return errorStatus(KvCode::CapacityExceeded, "position", task,
@@ -348,11 +352,13 @@ KvStatus KvSession::append_decode(rt::BufferId q, rt::BufferId k, rt::BufferId v
                            "q, k, v, out and kv_state must be non-zero and pairwise distinct");
     }
 
+    // 进入 GPU 提交阶段：inflight 置真，直到确认真实完成（非 Timeout 返回）。
+    inflight_.store(true);
     // 1) 把本步 k/v 逐位拷进 kv_state[position]（GPU 拷贝内核，等真实完成）。
     KvStatus copy = copyKvAppend(k, v, position_, task);
     if (!copy.ok()) {
-        if (copy.runtime.code == rt::Status::Code::Timeout) {
-            inflight_ = true;
+        if (copy.runtime.code != rt::Status::Code::Timeout) {
+            inflight_.store(false);
         }
         return copy;
     }
@@ -361,11 +367,12 @@ KvStatus KvSession::append_decode(rt::BufferId q, rt::BufferId k, rt::BufferId v
         cache_, queues_, q, kv_state_, out, config_.n_heads, config_.n_kv_heads,
         config_.head_dim, config_.max_ctx, position_, config_.scale, task);
     if (rs.code != rt::Status::Code::Ok) {
-        if (rs.code == rt::Status::Code::Timeout) {
-            inflight_ = true;
+        if (rs.code != rt::Status::Code::Timeout) {
+            inflight_.store(false);
         }
         return fromRuntime(rs, "kv_state", task);
     }
+    inflight_.store(false);
     position_ += 1;
     return okStatus(task);
 }

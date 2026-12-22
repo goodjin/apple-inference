@@ -6,7 +6,7 @@
 // （分层判据：同 dispatch 逐位相同；跨 dispatch rtol ≤ 4u 且 argmax 不变；
 // 因果性逐位严格）、§11.2 F05 行、§13 验收映射。
 //
-// 用例清单（共 11 条）：
+// 用例清单（共 12 条）：
 //   1. real_shape_40mb          小模型配置 [2,2,40960,64] f32 分配 40 MB、全 0、
 //                               close 后池 live 归 0
 //   2. prefill_layout_write     prefill T=3：kv_state 按 [2,n_kv,max_ctx,hd] 布局
@@ -32,6 +32,9 @@
 //  10. determinism             同输入重复跑：输出与 kv_state 逐位相同
 //  11. illegal_arguments        未 open / 非法配置 / seq_len=0 / 缓冲别名 /
 //                               重复 open / 配额 OutOfMemory
+//  12. inflight_clear_rejected  在途（已 cancel、真实完成未回收）时 clear() 被拒、
+//                               kv_state 未被 memset、position 不变；append 同拒；
+//                               真实完成回收后 clear() 正常且重算与干净会话一致
 //
 // 判据：逐位断言用 memcmp；跨 dispatch 对照 rtol = 4u（u = 2^-24）、
 // atol = f32_ceil(4u · Vmax) 且逐 (t, head) 行 argmax 不变（与 F04 同口径）。
@@ -1370,6 +1373,183 @@ bool caseIllegal(std::string& failure, std::string& detail) {
     return true;
 }
 
+// ---- 用例 12：在途/取消未回收时 clear() 被拒且不 memset；回收后 clear 正常 ----
+bool caseInflightClearRejected(std::string& failure, std::string& detail) {
+    Fixture f;
+    const KvConfig config = smallConfig();
+    const Inputs in = makeInputs(config, 6, 101);
+    const std::size_t kvStateCount =
+        static_cast<std::size_t>(2) * config.n_kv_heads * config.max_ctx * config.head_dim;
+
+    KvSession session(f.pool, f.cache, f.queues);
+    if (!expectKvOk(session.open(config, kTask), "open", failure)) {
+        return false;
+    }
+    // 先写 2 个位置，让 kv_state 非零（clear 是否 memset 可观察）。
+    std::vector<float> out;
+    if (!runPrefillChunks(f, session, in, {2}, out, failure)) {
+        return false;
+    }
+    if (session.position() != 2) {
+        failure = "position=" + std::to_string(session.position()) + " expected 2";
+        return false;
+    }
+
+    CancelHooks hooks;
+    rt::test_support_access::setQueuePreRegistrationHook(
+        f.queues, [&hooks](const QueueSet::PreRegistrationGate& gate) {
+            std::lock_guard<std::mutex> lock(hooks.mutex);
+            hooks.batchId = gate.id();
+            hooks.idReady = true;
+            hooks.cv.notify_all();
+        });
+    rt::test_support_access::setQueueCompletionTransform(
+        f.queues, [&hooks](const rt::Completion& c) {
+            for (int i = 0; i < 5000 && !hooks.cancelDone.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return c;
+        });
+
+    SliceBuffers s;
+    std::string error;
+    if (!allocSlice(f, config, 4, s, error)) {
+        failure = error;
+        rt::test_support_access::setQueuePreRegistrationHook(f.queues, {});
+        rt::test_support_access::setQueueCompletionTransform(f.queues, {});
+        return false;
+    }
+    loadSlice(in, 2, 4, s);
+
+    KvStatus workerStatus;
+    std::thread worker([&]() {
+        workerStatus = session.append_prefill(s.q, s.k, s.v, s.out, 4, kTask);
+    });
+
+    BatchId id = 0;
+    {
+        std::unique_lock<std::mutex> lock(hooks.mutex);
+        hooks.cv.wait_for(lock, std::chrono::seconds(10), [&hooks]() { return hooks.idReady; });
+        id = hooks.batchId;
+    }
+    auto abortWorker = [&](std::string why) {
+        hooks.cancelDone.store(true);
+        if (worker.joinable()) {
+            worker.join();
+        }
+        rt::test_support_access::setQueuePreRegistrationHook(f.queues, {});
+        rt::test_support_access::setQueueCompletionTransform(f.queues, {});
+        releaseSlice(f, s);
+        failure = std::move(why);
+        return false;
+    };
+    if (id == 0) {
+        return abortWorker("preRegistration hook did not report a batch id");
+    }
+    bool registered = false;
+    for (int i = 0; i < 5000; ++i) {
+        BatchInfo info;
+        if (f.queues.batchInfo(id, info).code == Status::Code::Ok) {
+            registered = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!registered) {
+        return abortWorker("batch never became visible in batchInfo");
+    }
+    const Status cancelled = f.queues.cancel(id, kTask);
+    if (cancelled.code != Status::Code::Ok) {
+        return abortWorker("cancel(in-flight) failed");
+    }
+
+    // 此刻 wait 尚未返回（completion transform 阻塞 finishBatch）：append 在途。
+    // GPU 已完成（transform 在完成回调里），kv_state 稳定；取快照后 clear() 必须被拒。
+    std::vector<float> during(session.cpu_view(), session.cpu_view() + kvStateCount);
+    const KvStatus clearRejected = session.clear(kTask);
+    if (!expectKvCode(clearRejected, KvCode::RuntimeError, "session", "clear while in flight",
+                      failure)) {
+        return abortWorker(failure);
+    }
+    if (session.position() != 2) {
+        return abortWorker("rejected clear changed position");
+    }
+    if (!bitwiseEqual(during.data(), session.cpu_view(), kvStateCount)) {
+        return abortWorker("rejected clear memset kv_state while a write was in flight");
+    }
+    // 在途时 append 也拒（与 clear 同码）。
+    SliceBuffers s1;
+    std::string error1;
+    if (!allocSlice(f, config, 1, s1, error1)) {
+        return abortWorker(error1);
+    }
+    loadSlice(in, 5, 1, s1);
+    const KvStatus appendRejected = session.append_prefill(s1.q, s1.k, s1.v, s1.out, 1, kTask);
+    releaseSlice(f, s1);
+    if (!expectKvCode(appendRejected, KvCode::RuntimeError, "session",
+                      "append while in flight", failure)) {
+        return abortWorker(failure);
+    }
+
+    // 放行真实完成。
+    hooks.cancelDone.store(true);
+    worker.join();
+    releaseSlice(f, s);
+    rt::test_support_access::setQueuePreRegistrationHook(f.queues, {});
+    rt::test_support_access::setQueueCompletionTransform(f.queues, {});
+
+    if (workerStatus.code != KvCode::RuntimeError ||
+        workerStatus.runtime.code != Status::Code::Cancelled) {
+        failure = "append after cancel: expected RUNTIME_ERROR/Cancelled, got " +
+                  kvText(workerStatus);
+        return false;
+    }
+    if (session.position() != 2) {
+        failure = "position changed after cancelled append: " + std::to_string(session.position());
+        return false;
+    }
+    if (f.pool.stats().inFlightCount != 0) {
+        failure = "in-flight count not zero after cancelled append returned";
+        return false;
+    }
+
+    // 真实完成 / 回收后：clear() 正常，position=0、kv_state 全 0，重算与干净会话一致。
+    if (!expectKvOk(session.clear(kTask), "clear after completion", failure)) {
+        return false;
+    }
+    if (session.position() != 0) {
+        failure = "position after clear=" + std::to_string(session.position()) + " expected 0";
+        return false;
+    }
+    const float* kv = session.cpu_view();
+    for (std::size_t i = 0; i < kvStateCount; ++i) {
+        if (!sameBits(kv[i], 0.0f)) {
+            failure = "kv_state not all zero after clear at index " + std::to_string(i);
+            return false;
+        }
+    }
+    KvSession clean(f.pool, f.cache, f.queues);
+    if (!expectKvOk(clean.open(config, kTask), "open(clean)", failure)) {
+        return false;
+    }
+    std::vector<float> outClean;
+    if (!runPrefillChunks(f, clean, in, {2}, outClean, failure)) {
+        return false;
+    }
+    std::vector<float> outRerun;
+    if (!runPrefillChunks(f, session, in, {2}, outRerun, failure)) {
+        return false;
+    }
+    if (!bitwiseEqual(outRerun.data(), outClean.data(), outClean.size()) ||
+        !bitwiseEqual(session.cpu_view(), clean.cpu_view(), kvStateCount)) {
+        failure = "rerun after completion+clear differs from clean session";
+        return false;
+    }
+    detail = "in_flight_clear_rejected=1 kv_state_not_memset=1 append_rejected=1 "
+             "after_completion_clear_ok=1";
+    return true;
+}
+
 struct CaseEntry {
     const char* name;
     bool (*run)(std::string&, std::string&);
@@ -1404,6 +1584,7 @@ int main(int argc, char** argv) {
         {"cancel_inflight", caseCancelInflight},
         {"determinism", caseDeterminism},
         {"illegal_arguments", caseIllegal},
+        {"inflight_clear_rejected", caseInflightClearRejected},
     };
 
     int ran = 0;
