@@ -322,7 +322,9 @@ Status submitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelS
     BatchInfo info;
     st = queues.wait(batch, kAttentionWaitTimeoutMs, info);
     if (st.code == Status::Code::Timeout) {
-        // 批次仍在途：调用方不得 release 缓冲，可稍后自行 wait + forget。
+        // 批次仍在途、未 forget。Timeout 不代表 GPU 已停止写：调用方仍须等真实
+        // 完成（再次 wait 或经批次完成回调）后才能 release out / kv_state，
+        // 否则 GPU 可能继续写已回收的缓冲（见 attention.hpp 的 Timeout 契约）。
         st.task = std::string(task);
         return st;
     }

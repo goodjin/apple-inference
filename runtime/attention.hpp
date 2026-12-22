@@ -32,8 +32,30 @@
 // kv_head = q_head / (n_heads / n_kv_heads)；scale 由调用方传（小模型
 // 1/sqrt(64) = 0.125）。head_dim 通用（1..256），内核内不做 norm / rope。
 //
-// 缓冲由调用方持有：调用方向 BufferPool 借（allocate），入口返回后才 release；
-// 入口返回非 Ok 时输出缓冲内容无意义、不得读（与 E04/E06 同口径）。
+// §14.2 实测（本卡 selftest 的 rope-neox-imrope 用例）：E04 `rope_imrope` 在
+// sections 退化 [32,0,0,0]、四轴同位置（pos = {p,p,p,p}，文本流广播口径）下
+// 对 qwen3 全 64 维 NEOX（freq_base=1e6，p=0/1/7/100）与 Python NEOX 参照
+// 一致（max_abs ≈ 9e-7，在冻结容差内）；sections=[11,11,10,0] 四轴同位置也
+// 一致。qwen3 的 rope 走该退化调用即可，无需新内核。
+//
+// kv_state 交接约定（给 F05/F06）：
+//   - 分配：由 Session / engine 按 Plan 的 kv 声明向 BufferPool 分配（大小 =
+//     2·n_kv_heads·max_ctx·head_dim·4 字节；小模型 40 MB）；本模块不分配、不释放。
+//   - 初始化 / 清空：Session 创建时与 Session::clear() 时把整块填 0（或 NaN
+//     哨兵，F05 定），并把 position 归 0。未写入的位置不得被读到：decode 只读
+//     [0..pos]，prefill 只读 [0, pos_start) 并写 [pos_start, pos_start+seq_len)。
+//   - 单会话单写者：同一 Session 的写入（prefill 的追加与 F05 Append 的单 token
+//     追加）必须串行，同一时刻不得有两个在途 dispatch 写同一 kv_state 区段。
+//   - 并发只读：decode 只读 kv_state[0..pos]，在没有写入在途时可与其他只读
+//     dispatch 并发（BufferRef 的 Access 记账由 QueueSet / BufferPool 管）。
+//   - pos 范围：0 ≤ pos < max_ctx；prefill 要求 pos_start + seq_len ≤ max_ctx；
+//     max_ctx 上限 2^24（小模型 context_length = 40960），元素数 ≤ 2^32−1。
+//
+// 缓冲归属与等待（Timeout 契约）：q / k / v / out / kv_state 都由调用方借还；
+// 入口返回非 Ok（含 Timeout）时输出内容无意义、不得读。wait 返回 Timeout 时
+// 批次仍在途、未 forget，**不代表 GPU 已停止写 out / kv_state**——调用方必须
+// 等真实完成（再次 wait 或经批次完成回调）后才能 release out / kv_state，否则
+// GPU 可能继续写已回收的缓冲。
 #ifndef RT_ATTENTION_HPP
 #define RT_ATTENTION_HPP
 
@@ -53,6 +75,8 @@ inline constexpr std::uint64_t kAttentionWaitTimeoutMs = 60000;
 // 拒收）：n_heads / n_kv_heads ∈ [1, 1024] 且 n_kv_heads ≤ n_heads、
 // n_heads % n_kv_heads == 0；head_dim ∈ [1, 256]；max_ctx ∈ [1, 2^24]；
 // scale 有限且 > 0；q/k/v/out 与 kv_state 的元素数 ≤ 2^32−1（MSL 用 uint 下标）。
+// 注意：1024 / 256 / 2^24 是入口自设上限（保 uint32 下标与线程组宽度），不是
+// 硬件约束；小模型实际值 14 Q / 2 KV、head_dim=64、max_ctx=40960 远低于它们。
 //
 // 因果 prefill（含 KV 追加）：对 t ∈ [0, seq_len) 计算
 //   out[t, h, :] = softmax_{p ≤ pos_start+t}( scale · q[t,h,:] · K[p, kvh, :] ) · V[p, kvh, :]

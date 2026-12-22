@@ -1,4 +1,5 @@
 name prefill_t2
+mode uniform
 n_heads 14
 n_kv_heads 2
 head_dim 64

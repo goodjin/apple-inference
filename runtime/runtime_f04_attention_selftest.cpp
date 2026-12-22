@@ -7,12 +7,15 @@
 // head_dim]）、§9.1（分层判据：同 dispatch 逐位相同；跨 dispatch rtol ≤ 4u
 // 且 argmax 不变；因果性逐位严格）。
 //
-// 用例清单（共 35 条）：
-//   - 7 条数值 prefill 用例（tests/runtime/f04_attention/expected/）：
+// 用例清单（共 45 条）：
+//   - 15 条数值 prefill 用例（tests/runtime/f04_attention/expected/）：
 //     prefill_t1 / t2 / t3 / t8 / t16 / t64（14 Q / 2 KV、head_dim=64、
-//     scale=0.125；t64 的 pos_start+seq_len == max_ctx 覆盖尾边界）与
-//     gqa_nh4_nkv2_t3（4 Q / 2 KV、scale=0.25，验证 GQA 映射与 scale 传参）。
-//     期望与容差由生成脚本先分析后冻结；自测不生成输入、不重算参照与容差。
+//     scale=0.125；t64 的 pos_start+seq_len == max_ctx 覆盖尾边界）、
+//     prefill_t128（T=128）、gqa_nh4_nkv2_t3（4 Q / 2 KV、scale=0.25，验证
+//     GQA 映射与 scale 传参）、极端 logits 5 条（extreme_large / small /
+//     mixed / uniform / single）、上界恰好合法 2 条（n_heads=1024+head_dim=1、
+//     head_dim=256）。期望与容差由生成脚本先算后冻结；自测不生成输入、不重算
+//     参照与容差（读 smax 键只用于日志）。
 //   - 3 条 decode 用例：prefill_t1 的 pos=0、prefill_t8 的 pos=7、prefill_t64
 //     的 pos=63（max_ctx 尾边界）。decode 只读 kv_state[0..pos]，自测核对
 //     它不写 kv_state。
@@ -22,6 +25,12 @@
 //   - 1 条 KV 跨块：先写 [0,4) 再写 [4,8) 与一次写 [0,8) 对比——前 4 个位置
 //     逐位相同（因果性），后 4 个位置跨 dispatch 容差 + argmax 不变，kv_state
 //     整块逐位相同；第一块写完后 [4,8) 仍是哨兵（不越写）。
+//   - 1 条 decode 与 prefill(seq_len=1) 交叉校验：同一位置两路径按跨 dispatch
+//     判据（rtol=4u、atol=f32_ceil(4u·Vmax)、逐行 argmax 不变）一致；两条路径
+//     是不同内核，逐位相同的行数只作诊断。
+//   - 1 条 §14.2 实测：E04 rope_imrope 在 sections 退化 [32,0,0,0]、四轴同
+//     位置（文本流广播口径）下与 Python NEOX（freq_base=1e6，p=0/1/7/100）
+//     一致；sections=[11,11,10,0] 四轴同位置 p=7 也与 NEOX 一致。
 //   - 2 条因果性（严格逐位）：
 //     (a) 改未来 token 8..15 的 q/k/v，位置 0..7 输出逐位不变（且 8..15 确实变了）；
 //     (b) 只跑前 8 个 token（未来不存在）与跑 16 个 token 的前 8 个输出逐位相同。
@@ -37,6 +46,7 @@
 #include "attention.hpp"
 
 #include "buffer.hpp"
+#include "kernels.hpp"
 #include "device.hpp"
 #include "pipeline.hpp"
 #include "queue.hpp"
@@ -171,6 +181,7 @@ struct Case {
     double atol = 0.0;
     double rtol = 0.0;
     double vmax = 0.0;
+    double smax = 0.0;
     std::vector<float> q;
     std::vector<float> k;
     std::vector<float> v;
@@ -289,7 +300,8 @@ bool loadCase(const std::string& dir, const std::string& name, Case& out, std::s
         !getU32("head_dim", out.head_dim) || !getU32("max_ctx", out.max_ctx) ||
         !getU32("pos_start", out.pos_start) || !getU32("seq_len", out.seq_len) ||
         !getDouble("scale", scale) || !getDouble("atol", out.atol) ||
-        !getDouble("rtol", out.rtol) || !getDouble("vmax", out.vmax)) {
+        !getDouble("rtol", out.rtol) || !getDouble("vmax", out.vmax) ||
+        !getDouble("smax", out.smax)) {
         return false;
     }
     out.scale = static_cast<float>(scale);
@@ -403,13 +415,14 @@ std::size_t kvStateIndex(std::uint32_t n_kv_heads, std::uint32_t max_ctx,
 
 // 数值 prefill 用例：输入来自期望文件，输出与参照对照 + kv_state 写入核对 + 哨兵。
 bool runNumericCase(const std::string& dir, const std::string& name, std::string& failure,
-                    double& maxAbsOut) {
+                    double& maxAbsOut, double& smaxOut) {
     Case c;
     std::string error;
     if (!loadCase(dir, name, c, error)) {
         failure = error;
         return false;
     }
+    smaxOut = c.smax;
     Fixture f;
     const std::size_t qCount = static_cast<std::size_t>(c.seq_len) * c.n_heads * c.head_dim;
     const std::size_t kvInCount =
@@ -1081,6 +1094,270 @@ bool runDeterminism(const std::string& dir, const std::string& name, std::string
     return true;
 }
 
+// decode 与 prefill(seq_len=1) 交叉校验：同一位置（prefill_t8 的 t=0..7），
+// 两条路径输出按跨 dispatch 判据对照（rtol=4u、atol=f32_ceil(4u·Vmax)、逐行
+// argmax 不变）；两条路径是不同内核（attention_prefill_main / decode_main），
+// 不要求逐位相同，逐位相同的行数只作诊断打印。
+bool runPrefill1VsDecode(const std::string& dir, const std::string& name, std::string& failure,
+                         double& maxAbsOut, int& bitwiseRowsOut) {
+    Case c;
+    std::string error;
+    if (!loadCase(dir, name, c, error)) {
+        failure = error;
+        return false;
+    }
+    if (c.seq_len != 8 || c.pos_start != 0) {
+        failure = "prefill(1)-vs-decode case must use prefill_t8";
+        return false;
+    }
+    Fixture f;
+    const std::size_t rowCount = static_cast<std::size_t>(c.n_heads) * c.head_dim;
+    const std::size_t kvRow = static_cast<std::size_t>(c.n_kv_heads) * c.head_dim;
+    const std::size_t qCount = c.seq_len * rowCount;
+    const std::size_t kvInCount = c.seq_len * kvRow;
+    const std::size_t kvStateCount =
+        static_cast<std::size_t>(2) * c.n_kv_heads * c.max_ctx * c.head_dim;
+    BufferId qId = 0;
+    BufferId kId = 0;
+    BufferId vId = 0;
+    BufferId kvId = 0;
+    BufferId outId = 0;
+    BufferId q1Id = 0;
+    BufferId k1Id = 0;
+    BufferId v1Id = 0;
+    BufferId out1Id = 0;
+    BufferId outDecId = 0;
+    float* q = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* kv = nullptr;
+    float* out = nullptr;
+    float* q1 = nullptr;
+    float* k1 = nullptr;
+    float* v1 = nullptr;
+    float* out1 = nullptr;
+    float* outDec = nullptr;
+    if (!allocSentinel(f.pool, qCount, qId, q, error) ||
+        !allocSentinel(f.pool, kvInCount, kId, k, error) ||
+        !allocSentinel(f.pool, kvInCount, vId, v, error) ||
+        !allocSentinel(f.pool, kvStateCount, kvId, kv, error) ||
+        !allocSentinel(f.pool, qCount, outId, out, error) ||
+        !allocSentinel(f.pool, rowCount, q1Id, q1, error) ||
+        !allocSentinel(f.pool, kvRow, k1Id, k1, error) ||
+        !allocSentinel(f.pool, kvRow, v1Id, v1, error) ||
+        !allocSentinel(f.pool, rowCount, out1Id, out1, error) ||
+        !allocSentinel(f.pool, rowCount, outDecId, outDec, error)) {
+        failure = error;
+        return false;
+    }
+    std::memcpy(q, c.q.data(), qCount * sizeof(float));
+    std::memcpy(k, c.k.data(), kvInCount * sizeof(float));
+    std::memcpy(v, c.v.data(), kvInCount * sizeof(float));
+    Status st = rt::attention_prefill(f.cache, f.queues, qId, kId, vId, kvId, outId, c.n_heads,
+                                      c.n_kv_heads, c.head_dim, c.max_ctx, 0, c.seq_len,
+                                      c.scale, kTask);
+    if (st.code != Status::Code::Ok) {
+        failure = "baseline prefill failed: " + statusText(st);
+        return false;
+    }
+    std::vector<float> kvSnapshot(kvStateCount);
+    std::memcpy(kvSnapshot.data(), kv, kvStateCount * sizeof(float));
+    maxAbsOut = 0.0;
+    bitwiseRowsOut = 0;
+    for (std::uint32_t t = 0; t < c.seq_len; ++t) {
+        std::memcpy(q1, q + static_cast<std::size_t>(t) * rowCount, rowCount * sizeof(float));
+        std::memcpy(k1, k + static_cast<std::size_t>(t) * kvRow, kvRow * sizeof(float));
+        std::memcpy(v1, v + static_cast<std::size_t>(t) * kvRow, kvRow * sizeof(float));
+        st = rt::attention_prefill(f.cache, f.queues, q1Id, k1Id, v1Id, kvId, out1Id, c.n_heads,
+                                   c.n_kv_heads, c.head_dim, c.max_ctx, t, 1, c.scale, kTask);
+        if (st.code != Status::Code::Ok) {
+            failure = "prefill(seq_len=1) at t=" + std::to_string(t) + " failed: " +
+                      statusText(st);
+            return false;
+        }
+        st = rt::attention_decode(f.cache, f.queues, q1Id, kvId, outDecId, c.n_heads, c.n_kv_heads,
+                                  c.head_dim, c.max_ctx, t, c.scale, kTask);
+        if (st.code != Status::Code::Ok) {
+            failure = "decode at t=" + std::to_string(t) + " failed: " + statusText(st);
+            return false;
+        }
+        if (std::memcmp(out1, outDec, rowCount * sizeof(float)) == 0) {
+            ++bitwiseRowsOut;
+        }
+        double crossAbs = 0.0;
+        if (!compareCross(out1, outDec, rowCount, c.head_dim, c.vmax, failure, crossAbs)) {
+            failure = "t=" + std::to_string(t) + ": " + failure;
+            return false;
+        }
+        if (crossAbs > maxAbsOut) {
+            maxAbsOut = crossAbs;
+        }
+        // 与完整 prefill 的输出也应一致（同一位置同一因果集合）。
+        double fullAbs = 0.0;
+        if (!compareCross(outDec, out + static_cast<std::size_t>(t) * rowCount, rowCount,
+                          c.head_dim, c.vmax, failure, fullAbs)) {
+            failure = "t=" + std::to_string(t) + " vs full prefill: " + failure;
+            return false;
+        }
+        if (fullAbs > maxAbsOut) {
+            maxAbsOut = fullAbs;
+        }
+    }
+    if (std::memcmp(kv, kvSnapshot.data(), kvStateCount * sizeof(float)) != 0) {
+        failure = "prefill(seq_len=1) rewrote kv_state with different values";
+        return false;
+    }
+    return true;
+}
+
+// §14.2 实测：E04 rope_imrope 在 sections 退化 [32,0,0,0]、四轴同位置
+// （pos = {p,p,p,p}，文本流广播口径）下对 qwen3 全 64 维 NEOX（freq_base=1e6）
+// 的输出与 Python NEOX 参照一致；另核 sections=[11,11,10,0] 四轴同位置时也
+// 与 NEOX 一致（广播位置下轴选择不影响每对的 theta）。
+bool runRopeNeoxCase(const std::string& dir, std::string& failure, double& maxAbsOut) {
+    const std::string metaPath = dir + "/rope_neox.txt";
+    std::ifstream stream(metaPath);
+    if (!stream) {
+        failure = "cannot open " + metaPath;
+        return false;
+    }
+    std::map<std::string, std::string> meta;
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        const std::size_t space = line.find(' ');
+        if (space == std::string::npos) {
+            failure = metaPath + ": malformed line";
+            return false;
+        }
+        meta[line.substr(0, space)] = line.substr(space + 1);
+    }
+    auto getDouble = [&](const char* key, double& value) -> bool {
+        const auto it = meta.find(key);
+        if (it == meta.end() || !parseDouble(it->second, value)) {
+            failure = metaPath + ": bad or missing key '" + key + "'";
+            return false;
+        }
+        return true;
+    };
+    double freqBase = 0.0;
+    double atol = 0.0;
+    double rtol = 0.0;
+    std::uint32_t nDimsRot = 0;
+    std::uint32_t headDim = 0;
+    if (!getDouble("freq_base", freqBase) || !getDouble("atol", atol) ||
+        !getDouble("rtol", rtol)) {
+        return false;
+    }
+    {
+        std::uint64_t parsed = 0;
+        if (!parseUnsigned(meta["n_dims_rot"], parsed)) {
+            failure = metaPath + ": bad n_dims_rot";
+            return false;
+        }
+        nDimsRot = static_cast<std::uint32_t>(parsed);
+        if (!parseUnsigned(meta["head_dim"], parsed)) {
+            failure = metaPath + ": bad head_dim";
+            return false;
+        }
+        headDim = static_cast<std::uint32_t>(parsed);
+    }
+    const auto xIt = meta.find("x_file");
+    if (xIt == meta.end()) {
+        failure = metaPath + ": missing x_file";
+        return false;
+    }
+    const std::size_t n = headDim;
+    std::vector<float> x;
+    std::string error;
+    if (!loadFloats(dir + "/" + xIt->second, n, x, error)) {
+        failure = error;
+        return false;
+    }
+    const std::uint32_t positions[] = {0, 1, 7, 100};
+    Fixture f;
+    BufferId xId = 0;
+    BufferId yId = 0;
+    float* xp = nullptr;
+    float* yp = nullptr;
+    if (!allocSentinel(f.pool, n, xId, xp, error) || !allocSentinel(f.pool, n, yId, yp, error)) {
+        failure = error;
+        return false;
+    }
+    maxAbsOut = 0.0;
+    for (std::uint32_t pos : positions) {
+        std::vector<float> expected;
+        if (!loadFloats(dir + "/rope_neox_p" + std::to_string(pos) + ".bin", n, expected,
+                        error)) {
+            failure = error;
+            return false;
+        }
+        std::memcpy(xp, x.data(), n * sizeof(float));
+        rt::RopeParams p;
+        p.n_heads = 1;
+        p.head_dim = headDim;
+        p.n_dims_rot = nDimsRot;
+        p.freq_base = freqBase;
+        p.sections = {nDimsRot / 2, 0, 0, 0};
+        p.pos = {pos, pos, pos, pos};
+        Status st = rt::rope(f.cache, f.queues, xId, yId, p, kTask);
+        if (st.code != Status::Code::Ok) {
+            failure = "rope_imrope (degenerate sections) failed: " + statusText(st);
+            return false;
+        }
+        double maxAbs = 0.0;
+        if (!compareExpected(yp, expected, atol, rtol, failure, maxAbs)) {
+            failure = "rope neox pos=" + std::to_string(pos) + ": " + failure;
+            return false;
+        }
+        if (maxAbs > maxAbsOut) {
+            maxAbsOut = maxAbs;
+        }
+        if (!checkSentinel(yp, n, "rope out", failure)) {
+            return false;
+        }
+    }
+    // sections=[11,11,10,0]（qwen4exp 布局）在四轴同位置下也应与 NEOX 一致。
+    {
+        std::vector<float> expected;
+        if (!loadFloats(dir + "/rope_neox_p7.bin", n, expected, error)) {
+            failure = error;
+            return false;
+        }
+        std::memcpy(xp, x.data(), n * sizeof(float));
+        rt::RopeParams p;
+        p.n_heads = 1;
+        p.head_dim = headDim;
+        p.n_dims_rot = nDimsRot;
+        p.freq_base = freqBase;
+        p.sections = {11, 11, 10, 0};
+        p.pos = {7, 7, 7, 7};
+        Status st = rt::rope(f.cache, f.queues, xId, yId, p, kTask);
+        if (st.code != Status::Code::Ok) {
+            failure = "rope_imrope (sections 11/11/10/0) failed: " + statusText(st);
+            return false;
+        }
+        double maxAbs = 0.0;
+        if (!compareExpected(yp, expected, atol, rtol, failure, maxAbs)) {
+            failure = "rope neox sections=[11,11,10,0] pos=7: " + failure;
+            return false;
+        }
+        if (maxAbs > maxAbsOut) {
+            maxAbsOut = maxAbs;
+        }
+    }
+    if (f.cache.compileCount() != 1) {
+        failure = "expected rope kernel to compile once, got " +
+                  std::to_string(f.cache.compileCount());
+        return false;
+    }
+    f.pool.release(yId, kTask);
+    f.pool.release(xId, kTask);
+    return true;
+}
+
 // ---- 非法参数用例 ----
 
 enum class IllegalKind {
@@ -1271,17 +1548,21 @@ int main(int argc, char** argv) {
         std::printf("device=%s\n", probe.device.deviceName().c_str());
     }
 
-    const char* numericCases[] = {"prefill_t1", "prefill_t2", "prefill_t3", "prefill_t8",
-                                  "prefill_t16", "prefill_t64", "gqa_nh4_nkv2_t3"};
+    const char* numericCases[] = {"prefill_t1",   "prefill_t2",      "prefill_t3",
+                                  "prefill_t8",   "prefill_t16",     "prefill_t64",
+                                  "prefill_t128", "gqa_nh4_nkv2_t3", "extreme_large",
+                                  "extreme_small", "extreme_mixed",  "extreme_uniform",
+                                  "extreme_single", "bounds_nh1024_hd1_t1", "bounds_hd256_t1"};
     for (const char* name : numericCases) {
         std::string failure;
         double maxAbs = 0.0;
+        double smax = 0.0;
         ++cases;
-        if (!runNumericCase(directory, name, failure, maxAbs)) {
+        if (!runNumericCase(directory, name, failure, maxAbs, smax)) {
             ++failures;
             std::fprintf(stderr, "FAIL numeric %s: %s\n", name, failure.c_str());
         } else {
-            std::printf("numeric %s: max_abs=%g\n", name, maxAbs);
+            std::printf("numeric %s: max_abs=%g smax=%g\n", name, maxAbs, smax);
         }
     }
 
@@ -1351,6 +1632,34 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "FAIL determinism: %s\n", failure.c_str());
         } else {
             std::printf("determinism prefill_t16: bitwise repeated ok\n");
+        }
+    }
+
+    {
+        std::string failure;
+        double maxAbs = 0.0;
+        int bitwiseRows = 0;
+        ++cases;
+        if (!runPrefill1VsDecode(directory, "prefill_t8", failure, maxAbs, bitwiseRows)) {
+            ++failures;
+            std::fprintf(stderr, "FAIL prefill1-vs-decode: %s\n", failure.c_str());
+        } else {
+            std::printf("prefill1-vs-decode prefill_t8: max_abs=%g bitwise_rows=%d/8\n", maxAbs,
+                        bitwiseRows);
+        }
+    }
+
+    {
+        std::string failure;
+        double maxAbs = 0.0;
+        ++cases;
+        if (!runRopeNeoxCase(directory, failure, maxAbs)) {
+            ++failures;
+            std::fprintf(stderr, "FAIL rope-neox-imrope: %s\n", failure.c_str());
+        } else {
+            std::printf("rope-neox-imrope: max_abs=%g (sections [32,0,0,0] pos 0/1/7/100 + "
+                        "[11,11,10,0] pos 7, freq_base=1e6)\n",
+                        maxAbs);
         }
     }
 

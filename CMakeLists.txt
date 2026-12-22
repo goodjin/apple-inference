@@ -1381,13 +1381,16 @@ add_test(NAME f01_ir_selftest COMMAND f01_ir_selftest)
 #                causal attention; attention_decode is single-token and reads
 #                kv_state[0..pos] only. MSL sources embedded, compiled through
 #                rt::PipelineCache.
-# runtime_f04_attention_selftest : the F04 acceptance suite (35 cases: 7 numeric
-#                prefill fixtures incl. GQA 4/2 and scale=0.25, 3 decode cases,
-#                prefill-vs-stepwise-decode consistency, KV cross-chunk [0,4)+
-#                [4,8) vs [0,8), strict bitwise causality (future change and
-#                prefix-only), determinism, and 21 rejection cases). It uses only
-#                the public API. Exit codes are 0/2/4/5 via src/exit_codes.h
-#                unchanged. The expectation directory is passed as argv[1].
+# runtime_f04_attention_selftest : the F04 acceptance suite (45 cases: 15 numeric
+#                prefill fixtures incl. GQA 4/2, scale=0.25, T=128, 5 extreme-
+#                logits cases and 2 boundary-legal cases; 3 decode cases; prefill-
+#                vs-stepwise-decode; prefill(seq_len=1)-vs-decode; KV cross-chunk
+#                [0,4)+[4,8) vs [0,8); strict bitwise causality (future change
+#                and prefix-only); determinism; §14.2 rope_imrope degenerate
+#                sections vs NEOX; and 21 rejection cases). It links
+#                runtime_kernels for the §14.2 rope check. Exit codes are
+#                0/2/4/5 via src/exit_codes.h unchanged. The expectation
+#                directory is passed as argv[1].
 add_library(runtime_attention OBJECT runtime/attention.cpp)
 target_include_directories(runtime_attention PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
 target_link_libraries(runtime_attention PUBLIC "-framework Metal" "-framework Foundation")
@@ -1397,7 +1400,8 @@ target_compile_options(runtime_attention PRIVATE
 add_executable(runtime_f04_attention_selftest
   runtime/runtime_f04_attention_selftest.cpp
   $<TARGET_OBJECTS:runtime_core>
-  $<TARGET_OBJECTS:runtime_attention>)
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_kernels>)
 target_include_directories(runtime_f04_attention_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
