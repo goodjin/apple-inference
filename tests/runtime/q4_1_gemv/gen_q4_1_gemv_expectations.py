@@ -277,6 +277,9 @@ def real_check(model_path: str, out_dir: str, rows: int, tensor: str = "token_em
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    # 异常路径（评审 N2）：用 with 上下文管理器持有视图——进入失败时不会走到
+    # 后续清理，with 体内抛错时由 __exit__ 只关已打开的视图并原样传播原异常；
+    # 没有 finally 块，也没有在异常路径引用未赋值的局部变量。
     with gguf_view._parse(Path(model_path)) as view:  # 仓库没有公开的单文件视图入口
         entry = view.tensor(tensor)
         n = int(entry.dims[0])

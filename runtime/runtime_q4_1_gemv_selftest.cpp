@@ -35,6 +35,13 @@
 // GPU 用例必须跑在真实 Metal 后端上（打印 deviceName），不做 CPU 回退。
 #include "q4_1_gemv_test_support.hpp"
 
+// 产品头用途（评审 N1：只留实际用到的）：
+//   gemm.hpp     —— rt::gemm_q4_1（T=1 逐字节对照）
+//   gemv.hpp     —— rt::gemv_q4_1（被测入口）
+//   pipeline.hpp —— rt::PipelineCache（Fixture 持有）
+//   q4_1_cpu.hpp —— rt::q4_1_dequantize_row / rt::q4_1_row_bytes（真权重对拍）
+//   queue.hpp    —— rt::QueueSet（Fixture 持有）
+//   runtime.hpp  —— rt::Device / rt::BufferPool / rt::Status（Fixture 与分配）
 #include "gemm.hpp"
 #include "gemv.hpp"
 #include "pipeline.hpp"

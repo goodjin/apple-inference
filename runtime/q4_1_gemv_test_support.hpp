@@ -35,12 +35,11 @@
 #ifndef RT_Q4_1_GEMV_TEST_SUPPORT_HPP
 #define RT_Q4_1_GEMV_TEST_SUPPORT_HPP
 
-#include "buffer.hpp"
-#include "device.hpp"
-#include "gemv.hpp"
-#include "pipeline.hpp"
+// 产品头只留实际用到的两个（评审 N1：收窄 include 面）：
+//   runtime.hpp  —— rt::BufferPool / BufferDesc / BufferId / Access / Bytes / Status
+//                   （runtime.hpp 自身带出 device.hpp / buffer.hpp / submitter.hpp）
+//   q4_1_cpu.hpp —— rt::q4_1_row_bytes（行步长校验）
 #include "q4_1_cpu.hpp"
-#include "queue.hpp"
 #include "runtime.hpp"
 
 #include <cmath>
