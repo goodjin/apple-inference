@@ -1,0 +1,14 @@
+kernel gemm_q4_1
+mode numeric
+n 2560
+rows 14
+tokens 5
+weights_file q4_1_n2560_r14_t5.w.bin
+weight_bytes 22400
+x_file q4_1_n2560_r14_t5.x.bin
+x_bytes 51200
+y_file q4_1_n2560_r14_t5.y.bin
+y_bytes 560
+weight_bytes_read 22400
+atol 0x1.4cd4880000000p-3
+rtol 0x1.0000000000000p-23

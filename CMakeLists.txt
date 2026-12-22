@@ -1302,3 +1302,39 @@ target_compile_options(runtime_e07_selftest PRIVATE
 
 add_test(NAME runtime_e07_selftest
   COMMAND runtime_e07_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e07/expected)
+
+# --- F03-pre.Q4_1.gemm.01 : the Q4_1 gemm kernel + the CPU decode helper ---
+# Design of record: docs/engine/design/F-engine.md (v2.1) §5.1 (Q4_1 kernel
+# gap) and §1.4 (the CPU-side decode helper the engine side will use for the
+# embedding gather).
+#
+# runtime_q4_1_cpu : the CPU-side Q4_1 row dequantizer (pure C++20, no Metal,
+#                no runtime dependency). Public API:
+#                rt::q4_1_row_bytes / rt::q4_1_fp16_to_float /
+#                rt::q4_1_dequantize_row.
+# runtime_q4_1_selftest : the acceptance suite for rt::gemm_q4_1 (17 numeric
+#                cases + 1 CPU-decode case + 1 determinism case + 13 rejection
+#                cases, plus an optional real-weights check when argv[2]
+#                points at a prepared directory). It uses only the public API
+#                and does NOT link runtime_test_support. Exit codes are 0/2/4/5
+#                via src/exit_codes.h unchanged. The expectation directory is
+#                passed as argv[1].
+add_library(runtime_q4_1_cpu OBJECT runtime/q4_1_cpu.cpp)
+target_include_directories(runtime_q4_1_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_compile_options(runtime_q4_1_cpu PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(runtime_q4_1_selftest
+  runtime/runtime_q4_1_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_q4_1_cpu>)
+target_include_directories(runtime_q4_1_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_q4_1_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_q4_1_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_q4_1_selftest
+  COMMAND runtime_q4_1_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/q4_1/expected)
