@@ -1271,23 +1271,27 @@ target_compile_options(runtime_e06_selftest PRIVATE
 add_test(NAME runtime_e06_selftest
   COMMAND runtime_e06_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/e06/expected)
 
-# --- E07 stress (card E07, instance E07.01: repeat submission) -------------
-# Design of record: docs/engine/design/E-stress.md (v2.1).
+# --- E07 stress (cards E07, instances E07.01 / E07.02 / E07.03) -------------
+# Design of record: docs/engine/design/E-stress.md (v2.2).
 #
-# runtime_e07_selftest : the repeat-submission stress suite (14 cases: one
-#                stress_repeat_100_loops, one stress_repeat_distinct_payloads_
-#                <load> per load (11 loads: six E04 point kernels + five E05
-#                gemv entry points), stress_repeat_pipeline_cache and
-#                stress_repeat_release_all). It uses only the public API plus
-#                the E02 completion-observer test hook (a read-only direct
-#                call) to read the batch id sequence. It does NOT change any
-#                E01-E06 file. Exit codes are 0/2/4/5 via src/exit_codes.h
-#                unchanged. The expectation directory is passed as argv[1].
+# runtime_e07_selftest : the stress suite (30 cases: 14 repeat-submission cases
+#                from E07.01, 7 cancel/in-flight cases from E07.02, and 9 from
+#                E07.03 — 3 resource-exhaustion cases, 1 accounting-ledger
+#                case and 5 E06 gemm adapter cases). It uses only the public
+#                API plus the E02 completion-observer / completion-transform
+#                test hooks (read-only direct calls) and the E06 test support
+#                header. It does NOT change any E01-E06 file. Exit codes are
+#                0/2/4/5 via src/exit_codes.h unchanged. The expectation
+#                directory is passed as argv[1]; the E06 expectation directory
+#                is derived from it (tests/runtime/e07/expected →
+#                tests/runtime/e06/expected). runtime_gemm is linked in because
+#                the gemm adapter cases call the E06 entry points.
 add_executable(runtime_e07_selftest
   runtime/runtime_e07_selftest.cpp
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_kernels>
   $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
   $<TARGET_OBJECTS:runtime_test_support>)
 target_include_directories(runtime_e07_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime

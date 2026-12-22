@@ -1,17 +1,25 @@
 // runtime/runtime_e07_selftest.cpp —— E07 压力自测（卡 E07.01：重复提交压力）。
 //
-// 权威设计：docs/engine/design/E-stress.md（v2.1）§1.1–§1.3（负载、几何、循环
+// 权威设计：docs/engine/design/E-stress.md（v2.2）§1.1–§1.3（负载、几何、循环
 // 结构）、§2.1（压力一的造法与判据）、§3.1–§3.3（计数字段、采样点、编译缓存
 // 计数）、§6.1–§6.2（文件与用例表）、§8（三张顺序卡共用本文件）、§9（定案）。
 //
-// 用例清单（14 条，按名字显式登记，不扫目录）：
+// 用例清单（30 条，按名字显式登记，不扫目录）：
 //   1) stress_repeat_100_loops                     100 轮 × 4 批 gemv_f32
 //   2)–12) stress_repeat_distinct_payloads_<load>  11 条（E04 六入口 + E05 五入口）
 //   13) stress_repeat_pipeline_cache               编译缓存计数
 //   14) stress_repeat_release_all                  轮内全 release 与复用节奏
+//   15)–21) stress_cancel_* / stress_error_taxonomy（卡 E07.02，7 条）
+//   22) stress_oom_quota                           配额耗尽（卡 E07.03）
+//   23) stress_oom_maxlen                          超设备上限（卡 E07.03）
+//   24) stress_oom_quota_restore                   配额恢复（卡 E07.03）
+//   25) stress_ledger_accounting                   三条总账（卡 E07.03）
+//   26)–30) stress_gemm_adapter_<fmt>              E06 gemm 适配（卡 E07.03）
 //
 // 轮循环（设计 §1.3）：每轮固定 4 批；第 r 轮第 b 批的变体下标
-// vv =（r × 8 + b）mod 16（设计 §9 定案 3）；每批用变体 vv 的输入与参照。
+// vv =（r × 4 + b）mod 16（设计 §9 定案 3，v2.2：原式「轮 × 8」在每轮 4 批时
+// 只用到 8 个变体；16 个变体全部用到，参照文件不增不减）；每批用变体 vv 的
+// 输入与参照。
 // 采样点在「release 之后」（设计 §1.3：块在完成回调与 release 都到位后才入桶，
 // 采样必须看到块回桶）。
 //
@@ -35,6 +43,7 @@
 //
 // 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误（缺期望目录 / 未知用例名）、
 // 4=有失败、5=无用例。
+#include "e06_test_support.hpp"
 #include "gemv.hpp"
 #include "kernels.hpp"
 #include "pipeline.hpp"
@@ -43,6 +52,7 @@
 #include "test_support.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -677,7 +687,7 @@ bool runRepeatCase(const std::string& dir, const LoadSpec& spec, const CaseOptio
         batches.reserve(kBatchesPerRound);
         std::vector<BufferId> roundBlocks;
         for (int b = 0; b < kBatchesPerRound; ++b) {
-            const int variant = (round * 8 + b) % kVariants;
+            const int variant = (round * 4 + b) % kVariants;
             BatchBuffers buffers;
             if (!runBatch(spec, fixture, variants[static_cast<std::size_t>(variant)], buffers,
                           failure)) {
@@ -810,7 +820,7 @@ bool runRepeatCase(const std::string& dir, const LoadSpec& spec, const CaseOptio
 
 // ---------------------------------------------------------------- E07.02 取消族
 //
-// 设计：docs/engine/design/E-stress.md（v2.1）§2.2（压力二：取消含在途）、
+// 设计：docs/engine/design/E-stress.md（v2.2）§2.2（压力二：取消含在途）、
 // §3.2（错误分档表）、§4.1（事件×对象回收矩阵）、§4.2（三条总账）、§5（与
 // E-runtime-core v5.4 的取消语义逐条对照）、§6.2（用例表）。
 //
@@ -1877,12 +1887,805 @@ bool runErrorTaxonomy(std::string& failure) {
 
 }  // namespace cancel
 
+// ---------------------------------------------------------------- E07.03 资源不足与总账
+//
+// 设计：docs/engine/design/E-stress.md（v2.2）§2.3（压力三：强制资源不足）、
+// §3.1（计数字段与记账守恒）、§3.2（采样点与轮基线）、§4.1–§4.2（事件×对象
+// 回收矩阵、三条总账）、§1.4（E06 gemm 适配函数）、§6.2（用例表）、§8（拆卡）。
+//
+// 本节由卡 E07.03 追加：.01 的 14 条与 .02 的 7 条用例的判定逻辑一字不改
+// （.03 只按设计 §9 定案 3 把 .01 的变体下标公式从（轮 × 8 + 批序号）改成
+// （轮 × 4 + 批序号）mod 16；16 个变体全部用到，参照文件不增不减）。
+//
+// 本节复用 E07.02 的 fixture / helper（同一文件、同一个匿名命名空间内）：
+// cancel::CancelFixture（自带设备、池、队列、自旋核与快核）、cancel::allocBlock、
+// cancel::expectOk / expectStatus / expectTrue、cancel::statsEqualAll、
+// cancel::CompletionCounter、cancel::HookCleanup、cancel::fixtureReady。
+//
+// 判据只用计数与状态（设计 §3）：池的十个计数字段、批次状态、完成回调次数、
+// 批次记录数；不做计时、不做 GPU 性能测量。
+namespace ledger {
+
+// 正常路径小批的块尺寸（快核写块内第 1、2 个字，4 KiB 足够）。
+constexpr Bytes kLedgerBlockBytes = 4096;
+// 正常路径的轮次数（判据：批次记录数不随轮次增长）。
+constexpr int kLedgerRounds = 6;
+// 多批同时在途的自旋批数（设计 §4.2 第 3 条：2–3 个）。
+constexpr int kInFlightBatches = 2;
+
+// 记账守恒（设计 §3.1）：allocCount − reuseHits == liveCount + idleCount + freeCount；
+// inFlightCount ≤ liveCount。每个采样点都查。
+bool checkConservation(const rt::BufferStats& stats, const char* where, std::string& failure) {
+    if (stats.allocCount - stats.reuseHits !=
+        stats.liveCount + stats.idleCount + stats.freeCount) {
+        failure = std::string(where) + ": accounting does not balance (" +
+                  std::to_string(stats.allocCount) + " − " + std::to_string(stats.reuseHits) +
+                  " != " + std::to_string(stats.liveCount) + " + " +
+                  std::to_string(stats.idleCount) + " + " + std::to_string(stats.freeCount) + ")";
+        return false;
+    }
+    if (stats.inFlightCount > stats.liveCount) {
+        failure = std::string(where) + ": in-flight count exceeds live count (" +
+                  std::to_string(stats.inFlightCount) + " > " +
+                  std::to_string(stats.liveCount) + ")";
+        return false;
+    }
+    return true;
+}
+
+// 一页 = 池的对齐后块尺寸（E01 按 sysconf 取页大小；usableAlignment 是公开转发
+// 接口）。块尺寸取一页 → 对齐后不变，配额与上限好算。
+bool blockBytesFor(const rt::BufferPool& pool, Bytes& out, std::string& failure) {
+    const Bytes align = pool.usableAlignment();
+    if (align == 0) {
+        failure = "usable alignment is 0";
+        return false;
+    }
+    out = align;
+    return true;
+}
+
+// 失败的 allocate 的五要素（contracts §1）：code、stage、task 可读、retryable 为真、
+// 且不产生块 id。
+bool checkOomStatus(const Status& failed, BufferId produced, const char* what,
+                    std::string& failure) {
+    if (!cancel::expectStatus(failed, Status::Code::OutOfMemory, "buffer", what, failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(failed.retryable(), "the OutOfMemory status is not retryable",
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(failed.stage == "buffer", "the status stage field is not 'buffer'",
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(failed.task == std::string(kTask),
+                            "the status task field is not the caller's task", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(produced == 0, "the failed allocate produced a buffer id", failure)) {
+        return false;
+    }
+    return true;
+}
+
+// 1. stress_oom_quota（设计 §2.3 首选造法 + 判据①–④）：新建独立 BufferPool →
+//    setQuotaBytes(3 块容量) → 连续 allocate 3 块（先不 release）→ 第 4 块必返
+//    OutOfMemory（可重试、stage/task 可读）→ 失败那次 liveBytes/liveCount、
+//    allocCount、reuseHits、peakBytes 全部不涨 → 之后正常 release 并清理。
+bool runOomQuota(std::string& failure) {
+    // 独立 fixture（本用例自带池，与别的用例互不干扰）。
+    cancel::CancelFixture fixture;
+    if (!cancel::fixtureReady(fixture, failure)) return false;
+
+    Bytes blockBytes = 0;
+    if (!blockBytesFor(fixture.pool, blockBytes, failure)) return false;
+    if (!cancel::expectOk(fixture.pool.setQuotaBytes(3 * blockBytes), "setQuotaBytes", failure)) {
+        return false;
+    }
+
+    std::vector<BufferId> blocks;
+    for (int i = 0; i < 3; ++i) {
+        BufferId id = 0;
+        void* cpu = nullptr;
+        Bytes bytes = 0;
+        if (!cancel::allocBlock(fixture.pool, blockBytes, id, cpu, bytes, failure)) return false;
+        blocks.push_back(id);
+    }
+    const rt::BufferStats before = fixture.pool.stats();
+    if (!checkConservation(before, "after three allocations", failure)) return false;
+    if (!cancel::expectTrue(before.liveCount == 3,
+                            "the pool does not hold three live blocks", failure)) {
+        return false;
+    }
+
+    // 第 4 块：必失败。
+    BufferDesc desc;
+    desc.bytes = blockBytes;
+    desc.access = Access::ReadWrite;
+    BufferId fourth = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    const Status failed = fixture.pool.allocate(desc, fourth, cpu, bytes, kTask);
+    if (!checkOomStatus(failed, fourth, "the fourth allocate over the quota", failure)) return false;
+
+    // 失败那次：十个字段逐字段不涨。
+    const rt::BufferStats after = fixture.pool.stats();
+    if (!cancel::statsEqualAll(after, before, "the failed allocate changed the pool counters",
+                               failure)) {
+        return false;
+    }
+    if (!checkConservation(after, "after the failed allocate", failure)) return false;
+
+    // 收尾：正常 release → 三块回 idle 桶。
+    for (BufferId id : blocks) {
+        if (!cancel::expectOk(fixture.pool.release(id, kTask), "release a block", failure)) {
+            return false;
+        }
+    }
+    const rt::BufferStats cleaned = fixture.pool.stats();
+    if (!cancel::expectTrue(cleaned.liveCount == 0 && cleaned.idleCount == 3,
+                            "the released blocks did not go back to the idle bucket", failure)) {
+        return false;
+    }
+    return checkConservation(cleaned, "after releasing the three blocks", failure);
+}
+
+// 2. stress_oom_maxlen（设计 §2.3 次选造法，独立 fixture、互相隔离）：请求
+//    deviceMaxBufferLength()+1 字节 → 必返 OutOfMemory（可重试）；仅当设备上限
+//    大于本轮块尺寸时启用（上限未知或不大于块尺寸时按设计不适用，打印原因）。
+bool runOomMaxLen(std::string& failure) {
+    // 独立 fixture（与配额用例是两个池，互不影响）。
+    cancel::CancelFixture fixture;
+    if (!cancel::fixtureReady(fixture, failure)) return false;
+
+    Bytes blockBytes = 0;
+    if (!blockBytesFor(fixture.pool, blockBytes, failure)) return false;
+    const Bytes limit = rt::test_support_access::deviceMaxBufferLength(fixture.device);
+    if (limit == 0 || limit <= blockBytes) {
+        std::printf("note stress_oom_maxlen: device maxBufferLength=%llu is not above the "
+                    "block size=%llu, the case does not apply\n",
+                    static_cast<unsigned long long>(limit),
+                    static_cast<unsigned long long>(blockBytes));
+        return true;
+    }
+
+    BufferDesc desc;
+    desc.bytes = limit + 1;
+    desc.access = Access::ReadWrite;
+    BufferId id = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    const Status failed = fixture.pool.allocate(desc, id, cpu, bytes, kTask);
+    if (!checkOomStatus(failed, id, "an allocation above the device limit", failure)) return false;
+
+    const rt::BufferStats stats = fixture.pool.stats();
+    if (!cancel::expectTrue(stats.allocCount == 0 && stats.liveCount == 0 && stats.reuseHits == 0 &&
+                                stats.peakBytes == 0 && stats.idleCount == 0,
+                            "the rejected allocation changed the pool counters", failure)) {
+        return false;
+    }
+    return checkConservation(stats, "after the over-limit allocate", failure);
+}
+
+// 3. stress_oom_quota_restore（设计 §2.3 判据③④）：失败后把配额调大 →
+//    allocate 立即成功、liveCount 较失败那次 +1、reuseHits 不变；之后正常的
+//    allocate / submit / wait / release 计数照常（失败未污染池）。
+bool runOomQuotaRestore(std::string& failure) {
+    cancel::CancelFixture fixture;
+    if (!cancel::fixtureReady(fixture, failure)) return false;
+
+    Bytes blockBytes = 0;
+    if (!blockBytesFor(fixture.pool, blockBytes, failure)) return false;
+    if (!cancel::expectOk(fixture.pool.setQuotaBytes(3 * blockBytes), "setQuotaBytes", failure)) {
+        return false;
+    }
+
+    std::vector<BufferId> blocks;
+    for (int i = 0; i < 3; ++i) {
+        BufferId id = 0;
+        void* cpu = nullptr;
+        Bytes bytes = 0;
+        if (!cancel::allocBlock(fixture.pool, blockBytes, id, cpu, bytes, failure)) return false;
+        blocks.push_back(id);
+    }
+    const rt::BufferStats beforeFail = fixture.pool.stats();
+
+    // 触发失败。
+    BufferDesc desc;
+    desc.bytes = blockBytes;
+    desc.access = Access::ReadWrite;
+    BufferId fourth = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    const Status failed = fixture.pool.allocate(desc, fourth, cpu, bytes, kTask);
+    if (!checkOomStatus(failed, fourth, "the fourth allocate over the quota", failure)) return false;
+    const rt::BufferStats afterFail = fixture.pool.stats();
+    if (!cancel::statsEqualAll(afterFail, beforeFail,
+                               "the failed allocate changed the pool counters", failure)) {
+        return false;
+    }
+
+    // 恢复配额（设计 §2.3 判据③：调大或新建池）。
+    if (!cancel::expectOk(fixture.pool.setQuotaBytes(16 * blockBytes), "raise the quota",
+                          failure)) {
+        return false;
+    }
+
+    // allocate 立即成功、liveCount +1、reuseHits 不变。
+    BufferId restored = 0;
+    void* restoredCpu = nullptr;
+    Bytes restoredBytes = 0;
+    if (!cancel::allocBlock(fixture.pool, blockBytes, restored, restoredCpu, restoredBytes,
+                            failure)) {
+        return false;
+    }
+    blocks.push_back(restored);
+    const rt::BufferStats afterRestore = fixture.pool.stats();
+    if (!cancel::expectTrue(afterRestore.liveCount == afterFail.liveCount + 1,
+                            "liveCount did not grow by exactly one after the quota was raised",
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(afterRestore.reuseHits == afterFail.reuseHits,
+                            "reuseHits changed after the quota was raised", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(afterRestore.allocCount == afterFail.allocCount + 1,
+                            "allocCount did not grow by exactly one after the quota was raised",
+                            failure)) {
+        return false;
+    }
+    if (!checkConservation(afterRestore, "after the restored allocate", failure)) return false;
+
+    // 释放四块。
+    for (BufferId id : blocks) {
+        if (!cancel::expectOk(fixture.pool.release(id, kTask), "release a block", failure)) {
+            return false;
+        }
+    }
+
+    // 判据④：失败未污染池——正常一轮 allocate → submit → wait → forget → release。
+    const std::size_t recordsBefore = rt::test_support_access::queueBatchCount(fixture.queues);
+    BufferId normal = 0;
+    void* normalCpu = nullptr;
+    Bytes normalBytes = 0;
+    if (!cancel::allocBlock(fixture.pool, blockBytes, normal, normalCpu, normalBytes, failure)) {
+        return false;
+    }
+    std::vector<rt::KernelArgDesc> args{cancel::bufferArg(normal, Access::ReadWrite)};
+    rt::BatchId batch = 0;
+    const Status submitted = fixture.queues.submit(fixture.queue, args, fixture.quickKernel,
+                                                  cancel::unitDispatch(), batch, kTask);
+    if (!cancel::expectOk(submitted, "submit the batch after the failure", failure)) return false;
+    rt::BatchInfo info;
+    const Status waited =
+        fixture.queues.wait(batch, rt::test_support::kCompletionWaitMs, info);
+    if (!cancel::expectOk(waited, "wait the batch after the failure", failure)) return false;
+    if (!cancel::expectTrue(info.finished, "the batch after the failure is not finished",
+                            failure)) {
+        return false;
+    }
+    fixture.queues.forget(batch, kTask);
+    if (!cancel::expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) == recordsBefore,
+                            "the batch record count grew after the failure", failure)) {
+        return false;
+    }
+    const rt::BufferStats afterBatch = fixture.pool.stats();
+    if (!cancel::expectTrue(afterBatch.inFlightCount == 0 && afterBatch.inFlightBytes == 0,
+                            "the in-flight counters did not go back to zero after the failure",
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectOk(fixture.pool.release(normal, kTask), "release the block", failure)) {
+        return false;
+    }
+    const rt::BufferStats finalStats = fixture.pool.stats();
+    if (!cancel::expectTrue(finalStats.liveCount == 0, "the pool still holds a live block",
+                            failure)) {
+        return false;
+    }
+    return checkConservation(finalStats, "after the normal round", failure);
+}
+
+// 重复完成回调注入的记录（回调线程写、用例线程读 → 用原子量）。
+struct DupInjection {
+    rt::BufferPool* pool = nullptr;
+    BufferId block = 0;
+    std::atomic<rt::BatchId> batch{0};
+    std::atomic<int> calls{0};       // 变换钩子被调次数
+    std::atomic<int> notFound{0};    // 重复完成回调被判「无在途条目」
+    std::atomic<int> unexpected{0};  // 其它结果（应为 0）
+};
+
+// 4. stress_ledger_accounting（设计 §4.2 三条总账，一条用例覆盖）：
+//    a) 全字段 + 守恒式在每个采样点成立；
+//    b) 回调计数 == 批数（E02 完成观察器只读计数）；
+//    c) 重复完成回调注入：计数与状态不变（E02 failed_completion_reclaims 先例）；
+//    d) forget 时序：正常路径 wait 成功后 forget；在途 forget 返 InvalidArgument、
+//       记录留表；queueBatchCount 不随轮次增长；
+//    e) 多批同时在途时的分配：2 个自旋批同时在途（各自绑定自己的块）→
+//       allocate 同尺寸拿不到任何在途块（reuseHits 不增）→ 全部 release 并等真实
+//       完成 → 再 allocate 同尺寸命中复用（reuseHits + 1）→ 计数回基线；
+//    f) 析构总账：析构前断言全部已 release 且 inFlightCount == 0（此时
+//       allocCount − reuseHits == idleCount、liveCount == 0）。
+bool runLedgerAccounting(std::string& failure) {
+    // 声明顺序：counter 先于 fixture → 析构逆序下 counter 比队列活得久
+    // （完成回调在锁外调观察器，队列析构返回不蕴含钩子已调完）。
+    cancel::CompletionCounter counter;
+    cancel::CancelFixture fixture;
+    cancel::HookCleanup cleanup{fixture.queues};
+    if (!cancel::fixtureReady(fixture, failure)) return false;
+
+    rt::test_support_access::setQueueCompletionObserver(
+        fixture.queues, [&counter](rt::BatchId id, const rt::Completion& completion) {
+            counter.onDone(id, completion);
+        });
+
+    const std::size_t recordsBefore = rt::test_support_access::queueBatchCount(fixture.queues);
+    std::size_t expectedCallbacks = 0;
+
+    // ---- 段 a / b / d：正常路径的轮（wait 成功后 forget；记录数不随轮次增长） ----
+    for (int round = 0; round < kLedgerRounds; ++round) {
+        BufferId block = 0;
+        void* cpu = nullptr;
+        Bytes bytes = 0;
+        if (!cancel::allocBlock(fixture.pool, kLedgerBlockBytes, block, cpu, bytes, failure)) {
+            return false;
+        }
+        std::vector<rt::KernelArgDesc> args{cancel::bufferArg(block, Access::ReadWrite)};
+        rt::BatchId batch = 0;
+        const Status submitted = fixture.queues.submit(fixture.queue, args, fixture.quickKernel,
+                                                      cancel::unitDispatch(), batch, kTask);
+        if (!cancel::expectOk(submitted, "submit the round batch", failure)) return false;
+        ++expectedCallbacks;
+
+        rt::BatchInfo info;
+        const Status waited =
+            fixture.queues.wait(batch, rt::test_support::kCompletionWaitMs, info);
+        if (!cancel::expectOk(waited, "wait the round batch", failure)) return false;
+        if (!cancel::expectTrue(info.finished, "the round batch is not finished", failure)) {
+            return false;
+        }
+        const rt::BufferStats afterComplete = fixture.pool.stats();
+        if (!cancel::expectTrue(afterComplete.inFlightCount == 0,
+                                "the in-flight count is not zero after the round completed",
+                                failure)) {
+            return false;
+        }
+        if (!checkConservation(afterComplete, "after the round completion", failure)) return false;
+
+        // 正常路径：wait 成功后 forget → 批次记录数回到基线。
+        fixture.queues.forget(batch, kTask);
+        if (!cancel::expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) ==
+                                    recordsBefore,
+                                "the batch record count grew across rounds", failure)) {
+            return false;
+        }
+        if (!cancel::expectOk(fixture.pool.release(block, kTask), "release the round block",
+                              failure)) {
+            return false;
+        }
+        const rt::BufferStats afterRelease = fixture.pool.stats();
+        if (!cancel::expectTrue(afterRelease.liveCount == 0, "the round left a live block",
+                                failure)) {
+            return false;
+        }
+        if (!checkConservation(afterRelease, "after the round release", failure)) return false;
+    }
+
+    // ---- 段 e：多批同时在途（2 个自旋批，各自绑定自己的块，不 wait） ----
+    std::vector<BufferId> inflightBlocks;
+    std::vector<rt::BatchId> inflightBatches;
+    for (int i = 0; i < kInFlightBatches; ++i) {
+        BufferId block = 0;
+        void* cpu = nullptr;
+        Bytes bytes = 0;
+        if (!cancel::allocBlock(fixture.pool, cancel::kSpinBlockBytes, block, cpu, bytes,
+                                failure)) {
+            return false;
+        }
+        inflightBlocks.push_back(block);
+        std::vector<rt::KernelArgDesc> args{cancel::bufferArg(block, Access::ReadWrite)};
+        rt::BatchId batch = 0;
+        const Status submitted = fixture.queues.submit(fixture.queue, args, fixture.spinKernel,
+                                                      cancel::unitDispatch(), batch, kTask);
+        if (!cancel::expectOk(submitted, "submit an in-flight spin batch", failure)) return false;
+        ++expectedCallbacks;
+        inflightBatches.push_back(batch);
+    }
+    const rt::BufferStats inflight = fixture.pool.stats();
+    if (!cancel::expectTrue(inflight.inFlightCount == kInFlightBatches,
+                            "the in-flight count is not the number of submitted batches", failure)) {
+        return false;
+    }
+    if (!checkConservation(inflight, "with two batches in flight", failure)) return false;
+
+    // ---- 段 d：在途 forget 返 InvalidArgument、记录留表 ----
+    const Status forgotten = fixture.queues.forget(inflightBatches[0], kTask);
+    if (!cancel::expectStatus(forgotten, Status::Code::InvalidArgument, "queue",
+                              "forget an in-flight batch", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(forgotten.object == inflightBatches[0],
+                            "the forget status object is not the batch id", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) ==
+                                recordsBefore + kInFlightBatches,
+                            "the in-flight forget dropped the batch record", failure)) {
+        return false;
+    }
+    rt::BatchInfo stillThere;
+    if (!cancel::expectOk(fixture.queues.batchInfo(inflightBatches[0], stillThere),
+                          "batchInfo for the in-flight batch after forget", failure)) {
+        return false;
+    }
+
+    // ---- 段 e：无在途块外发（设计 §4.2 第 3 条）----
+    const std::uint64_t reuseBefore = inflight.reuseHits;
+    BufferId probe = 0;
+    void* probeCpu = nullptr;
+    Bytes probeBytes = 0;
+    if (!cancel::allocBlock(fixture.pool, cancel::kSpinBlockBytes, probe, probeCpu, probeBytes,
+                            failure)) {
+        return false;
+    }
+    for (BufferId id : inflightBlocks) {
+        if (!cancel::expectTrue(probe != id, "the same-size allocate returned an in-flight block",
+                                failure)) {
+            return false;
+        }
+    }
+    if (!cancel::expectTrue(fixture.pool.stats().reuseHits == reuseBefore,
+                            "reuseHits grew while blocks were in flight", failure)) {
+        return false;
+    }
+    if (!checkConservation(fixture.pool.stats(), "after the probe allocate", failure)) {
+        return false;
+    }
+
+    // 等真实完成（自旋批：等待上限取公开常量 kCompletionWaitMs，不写等待字面量）。
+    for (std::size_t i = 0; i < inflightBatches.size(); ++i) {
+        rt::BatchInfo info;
+        const Status waited =
+            fixture.queues.wait(inflightBatches[i], rt::test_support::kCompletionWaitMs, info);
+        if (!cancel::expectOk(waited, "wait the in-flight spin batch", failure)) return false;
+        if (!cancel::expectTrue(info.finished, "the in-flight spin batch is not finished",
+                                failure)) {
+            return false;
+        }
+        fixture.queues.forget(inflightBatches[i], kTask);
+        // 还没 forget 的在途批仍占着记录（记录数 = 基线 + 还在册的批数）。
+        if (!cancel::expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) ==
+                                    recordsBefore + (kInFlightBatches - i - 1),
+                                "the batch record count is not the number of batches still on record",
+                                failure)) {
+            return false;
+        }
+        const rt::BufferStats stats = fixture.pool.stats();
+        if (!cancel::expectTrue(stats.inFlightCount == kInFlightBatches - i - 1,
+                                "the in-flight count is not the number of batches still running",
+                                failure)) {
+            return false;
+        }
+        if (!checkConservation(stats, "after an in-flight batch completed", failure)) return false;
+    }
+    // 全部 forget 完 → 记录数回到基线（不随轮次增长）。
+    if (!cancel::expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) == recordsBefore,
+                            "the batch record count grew after the in-flight rounds", failure)) {
+        return false;
+    }
+
+    // 全部 release → 块回 idle 桶 → 再 allocate 同尺寸命中复用（reuseHits + 1）。
+    for (BufferId id : inflightBlocks) {
+        if (!cancel::expectOk(fixture.pool.release(id, kTask), "release an in-flight block",
+                              failure)) {
+            return false;
+        }
+    }
+    if (!cancel::expectOk(fixture.pool.release(probe, kTask), "release the probe block", failure)) {
+        return false;
+    }
+    const std::uint64_t reuseBeforeReuse = fixture.pool.stats().reuseHits;
+    BufferId again = 0;
+    void* againCpu = nullptr;
+    Bytes againBytes = 0;
+    if (!cancel::allocBlock(fixture.pool, cancel::kSpinBlockBytes, again, againCpu, againBytes,
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(fixture.pool.stats().reuseHits == reuseBeforeReuse + 1,
+                            "the same-size allocate did not hit the reuse bucket exactly once",
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectOk(fixture.pool.release(again, kTask), "release the reused block", failure)) {
+        return false;
+    }
+
+    // ---- 段 c：重复完成回调注入（设计 §4.2 第 1 条）----
+    // 完成变换钩子（E02 §3.5）：把真实完成换成合成的失败完成（E02
+    // failed_completion_reclaims 先例：completed=false、rawStatus=11、
+    // errorCode=11），并对同一批再合成一次完成回调的「块回收」步骤
+    // （test_support_access::bufferOnLastComplete：重复条目不存在 → NotFound、
+    // 计数不变）。用自旋批：回调在 submit 返回之后才到，钩子里读得到批号。
+    DupInjection injection;
+    injection.pool = &fixture.pool;
+    BufferId dupBlock = 0;
+    void* dupCpu = nullptr;
+    Bytes dupBytes = 0;
+    if (!cancel::allocBlock(fixture.pool, cancel::kSpinBlockBytes, dupBlock, dupCpu, dupBytes,
+                            failure)) {
+        return false;
+    }
+    injection.block = dupBlock;
+    rt::test_support_access::setQueueCompletionTransform(
+        fixture.queues, [&injection](const rt::Completion&) {
+            rt::Completion synthetic;
+            synthetic.completed = false;
+            synthetic.rawStatus = 11;  // MTLCommandBufferStatus Error
+            synthetic.errorCode = 11;  // DeviceRemoved
+            injection.calls.fetch_add(1);
+            const rt::BatchId id = injection.batch.load();
+            if (id == 0 || injection.pool == nullptr) {
+                injection.unexpected.fetch_add(1);
+                return synthetic;
+            }
+            // 重复完成回调：再走一次「块回收」（条目已不存在 → NotFound、计数不变）。
+            const Status again = rt::test_support_access::bufferOnLastComplete(
+                *injection.pool, injection.block, id, kTask);
+            if (again.code == rt::Status::Code::NotFound) {
+                injection.notFound.fetch_add(1);
+            } else {
+                injection.unexpected.fetch_add(1);
+            }
+            return synthetic;
+        });
+
+    std::vector<rt::KernelArgDesc> dupArgs{cancel::bufferArg(dupBlock, Access::ReadWrite)};
+    rt::BatchId dupBatch = 0;
+    const Status dupSubmitted = fixture.queues.submit(fixture.queue, dupArgs, fixture.spinKernel,
+                                                       cancel::unitDispatch(), dupBatch, kTask);
+    if (!cancel::expectOk(dupSubmitted, "submit the duplicated-completion batch", failure)) {
+        return false;
+    }
+    ++expectedCallbacks;
+    injection.batch.store(dupBatch);
+
+    rt::BatchInfo dupInfo;
+    const Status dupWaited =
+        fixture.queues.wait(dupBatch, rt::test_support::kCompletionWaitMs, dupInfo);
+    if (!cancel::expectStatus(dupWaited, Status::Code::DeviceLost, "queue",
+                              "wait the batch whose completion was synthesised", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(dupInfo.finished && dupInfo.state == rt::BatchState::Failed,
+                            "the synthesised failure did not finish the batch Failed", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(injection.calls.load() == 1,
+                            "the completion transform hook did not run exactly once", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(injection.notFound.load() == 1 && injection.unexpected.load() == 0,
+                            "the duplicated completion callback was not rejected as a duplicate",
+                            failure)) {
+        return false;
+    }
+
+    // 重复完成回调不改计数、不改状态：再注入一次（从用例线程），逐字段比对。
+    const rt::BufferStats afterComplete = fixture.pool.stats();
+    const Status dupAgain = rt::test_support_access::bufferOnLastComplete(fixture.pool, dupBlock,
+                                                                          dupBatch, kTask);
+    if (!cancel::expectStatus(dupAgain, Status::Code::NotFound, "buffer",
+                              "a duplicated completion callback for the same batch", failure)) {
+        return false;
+    }
+    const rt::BufferStats afterDuplicate = fixture.pool.stats();
+    if (!cancel::statsEqualAll(afterDuplicate, afterComplete,
+                               "the duplicated completion callback changed the pool counters",
+                               failure)) {
+        return false;
+    }
+    rt::BatchInfo afterDup;
+    if (!cancel::expectOk(fixture.queues.batchInfo(dupBatch, afterDup),
+                          "batchInfo after the duplicated callback", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(afterDup.state == rt::BatchState::Failed && afterDup.finished,
+                            "the duplicated completion callback changed the batch state", failure)) {
+        return false;
+    }
+    rt::BatchInfo dupInfo2;
+    const Status dupWaited2 =
+        fixture.queues.wait(dupBatch, rt::test_support::kCompletionWaitMs, dupInfo2);
+    if (!cancel::expectStatus(dupWaited2, Status::Code::DeviceLost, "queue",
+                              "wait the failed batch again after the duplicated callback",
+                              failure)) {
+        return false;
+    }
+    fixture.queues.forget(dupBatch, kTask);
+    if (!cancel::expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) == recordsBefore,
+                            "the batch record count grew after the duplicated callback", failure)) {
+        return false;
+    }
+    if (!cancel::expectOk(fixture.pool.release(dupBlock, kTask), "release the duplicated block",
+                          failure)) {
+        return false;
+    }
+
+    // ---- 段 b：回调计数 == 批数 ----
+    if (!cancel::expectTrue(
+            counter.waitForCalls(expectedCallbacks, rt::test_support::kCompletionWaitMs),
+            "the completion callbacks did not all arrive", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(counter.count() == expectedCallbacks,
+                            "the completion callback count does not match the batch count",
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(counter.distinctCount() == expectedCallbacks,
+                            "some batch got more than one completion callback", failure)) {
+        return false;
+    }
+
+    // ---- 段 f：析构总账 ----
+    // 析构前：全部块已 release、无在途引用 → allocCount − reuseHits == idleCount、
+    // liveCount == 0。「析构后 freeCount == allocCount − reuseHits」这条判据在公开
+    // API 下拿不到（池析构后没有 stats 入口），用上面的等价判据代替（见证据）。
+    const rt::BufferStats finalStats = fixture.pool.stats();
+    if (!cancel::expectTrue(finalStats.inFlightCount == 0 && finalStats.inFlightBytes == 0,
+                            "the pool still holds in-flight references before destruction",
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(finalStats.liveCount == 0 && finalStats.liveBytes == 0,
+                            "the pool still holds live blocks before destruction", failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(finalStats.allocCount - finalStats.reuseHits == finalStats.idleCount,
+                            "the idle bucket does not hold every block the pool ever created",
+                            failure)) {
+        return false;
+    }
+    if (!cancel::expectTrue(finalStats.freeCount == 0,
+                            "the pool reports freed blocks before destruction", failure)) {
+        return false;
+    }
+    return checkConservation(finalStats, "before destruction", failure);
+}
+
+// E06 gemm 适配用例（设计 §1.4 / 定案②：必跑）：读一个小的 fam1 参照 → 按 E06 的
+// 口径装 W / x / y → 调 rt::gemm_<fmt> → 输出对参照相等（E06 冻结容差）→ 每批后
+// inFlightCount == 0、守恒式成立 → 轮基线不回退。
+bool runGemmAdapter(const std::string& kernel, const std::string& expectationName,
+                    const std::string& e06Directory, std::string& failure) {
+    e06test::E06Expectation expected;
+    std::string error;
+    if (!e06test::loadE06Expectation(e06Directory, expectationName, expected, error)) {
+        failure = error;
+        return false;
+    }
+    if (expected.kernel != kernel) {
+        failure = "expectation file kernel '" + expected.kernel + "' != '" + kernel + "'";
+        return false;
+    }
+
+    Fixture fixture;
+    if (!fixture.device.available()) {
+        failure = "device unavailable";
+        return false;
+    }
+
+    rt::BufferStats roundBaseline;
+    bool haveBaseline = false;
+    for (int round = 0; round < 2; ++round) {
+        BufferId w = 0;
+        BufferId x = 0;
+        BufferId y = 0;
+        float* xHost = nullptr;
+        float* yHost = nullptr;
+        if (!e06test::fillE06Buffers(fixture.device, fixture.pool, expected, e06test::E06Tail::Both,
+                                     w, x, y, error, xHost, yHost)) {
+            failure = error;
+            return false;
+        }
+
+        const Status status = e06test::callGemm(expected.kernel, fixture.cache, fixture.queues, w,
+                                                x, y, expected.n, expected.rows, expected.tokens,
+                                                nullptr, kTask);
+        if (status.code != Status::Code::Ok) {
+            failure = "gemm entry returned non-Ok: " + statusText(status);
+            fixture.pool.release(y, kTask);
+            fixture.pool.release(x, kTask);
+            fixture.pool.release(w, kTask);
+            return false;
+        }
+        if (status.task != std::string(kTask)) {
+            failure = "expected task=" + std::string(kTask) + ", got " + status.task;
+            fixture.pool.release(y, kTask);
+            fixture.pool.release(x, kTask);
+            fixture.pool.release(w, kTask);
+            return false;
+        }
+
+        const std::size_t yCount = static_cast<std::size_t>(expected.tokens) *
+                                   static_cast<std::size_t>(expected.rows);
+        if (!e06test::compareE06Numeric(yHost, yCount, expected, error)) {
+            failure = error;
+            fixture.pool.release(y, kTask);
+            fixture.pool.release(x, kTask);
+            fixture.pool.release(w, kTask);
+            return false;
+        }
+        const std::size_t xCount = static_cast<std::size_t>(expected.tokens) *
+                                   static_cast<std::size_t>(expected.n);
+        if (!e06test::checkE06Sentinels(xHost, xCount + e06test::kE06SentinelFloats, yHost,
+                                        yCount + e06test::kE06SentinelFloats,
+                                        e06test::E06Tail::Both, error)) {
+            failure = error;
+            fixture.pool.release(y, kTask);
+            fixture.pool.release(x, kTask);
+            fixture.pool.release(w, kTask);
+            return false;
+        }
+
+        // 每批后在途归零、守恒式成立。
+        const rt::BufferStats stats = fixture.pool.stats();
+        if (!cancel::expectTrue(stats.inFlightCount == 0 && stats.inFlightBytes == 0,
+                                "the in-flight counters are not zero after a completed gemm batch",
+                                failure)) {
+            fixture.pool.release(y, kTask);
+            fixture.pool.release(x, kTask);
+            fixture.pool.release(w, kTask);
+            return false;
+        }
+        if (!checkConservation(stats, "after a completed gemm batch", failure)) {
+            fixture.pool.release(y, kTask);
+            fixture.pool.release(x, kTask);
+            fixture.pool.release(w, kTask);
+            return false;
+        }
+
+        fixture.pool.release(y, kTask);
+        fixture.pool.release(x, kTask);
+        fixture.pool.release(w, kTask);
+
+        // 轮基线不回退：第 2 轮末与第 1 轮末的非累计字段相等。
+        const rt::BufferStats afterRelease = fixture.pool.stats();
+        if (!cancel::expectTrue(afterRelease.liveCount == 0, "the round left a live block",
+                                failure)) {
+            return false;
+        }
+        if (!checkConservation(afterRelease, "after releasing the gemm buffers", failure)) {
+            return false;
+        }
+        if (!haveBaseline) {
+            roundBaseline = afterRelease;
+            haveBaseline = true;
+        } else {
+            if (!cancel::expectTrue(afterRelease.idleCount == roundBaseline.idleCount &&
+                                        afterRelease.idleBytes == roundBaseline.idleBytes &&
+                                        afterRelease.peakBytes == roundBaseline.peakBytes,
+                                    "the gemm round baseline regressed", failure)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace ledger
+
 struct Case {
     std::string name;
     std::function<bool(std::string&)> run;
 };
 
-std::vector<Case> buildCases(const std::string& directory) {
+std::vector<Case> buildCases(const std::string& directory, const std::string& e06Directory) {
     std::vector<Case> cases;
     // 用例 1：100 轮 × 4 批 gemv_f32。
     {
@@ -1946,6 +2749,40 @@ std::vector<Case> buildCases(const std::string& directory) {
     cases.push_back(Case{"stress_error_taxonomy", [](std::string& failure) {
                              return cancel::runErrorTaxonomy(failure);
                          }});
+    // 用例 22–30：资源不足与回收总账（卡 E07.03；设计 §2.3、§4.2、§1.4、§6.2）。
+    cases.push_back(Case{"stress_oom_quota", [](std::string& failure) {
+                             return ledger::runOomQuota(failure);
+                         }});
+    cases.push_back(Case{"stress_oom_maxlen", [](std::string& failure) {
+                             return ledger::runOomMaxLen(failure);
+                         }});
+    cases.push_back(Case{"stress_oom_quota_restore", [](std::string& failure) {
+                             return ledger::runOomQuotaRestore(failure);
+                         }});
+    cases.push_back(Case{"stress_ledger_accounting", [](std::string& failure) {
+                             return ledger::runLedgerAccounting(failure);
+                         }});
+    // 五条 gemm 适配用例（设计 §1.4 / 定案②：必跑）。参照取 E06 的小 fam1：
+    // f32 / bf16 / q8_0 / iq4_nl 用 n31，q4_k 用 n255（Q4_K 的块是 256 元素）。
+    const struct {
+        const char* kernel;
+        const char* name;
+        const char* expectation;
+    } kGemmAdapters[] = {
+        {"gemm_f32", "stress_gemm_adapter_f32", "fam1_f32_n31_r1_t1"},
+        {"gemm_bf16", "stress_gemm_adapter_bf16", "fam1_bf16_n31_r1_t1"},
+        {"gemm_q8_0", "stress_gemm_adapter_q8_0", "fam1_q8_0_n31_r1_t1"},
+        {"gemm_iq4_nl", "stress_gemm_adapter_iq4_nl", "fam1_iq4_nl_n31_r1_t1"},
+        {"gemm_q4_k", "stress_gemm_adapter_q4_k", "fam1_q4_k_n255_r1_t1"},
+    };
+    for (const auto& adapter : kGemmAdapters) {
+        const std::string kernel = adapter.kernel;
+        const std::string name = adapter.name;
+        const std::string expectation = adapter.expectation;
+        cases.push_back(Case{name, [e06Directory, kernel, expectation](std::string& failure) {
+                             return ledger::runGemmAdapter(kernel, expectation, e06Directory, failure);
+                         }});
+    }
     return cases;
 }
 
@@ -1967,8 +2804,11 @@ int main(int argc, char** argv) {
         return a04::kExitInvalidUsage;
     }
     const std::string directory = argv[1];
+    // E06 的期望目录从 argv[1] 推（tests/runtime/e07/expected → tests/runtime/e06/
+    // expected）：gemm 适配用例复用 E06 的小 fam1 参照与冻结容差（设计 §1.4）。
+    const std::string e06Directory = directory + "/../../e06/expected";
 
-    const std::vector<Case> cases = buildCases(directory);
+    const std::vector<Case> cases = buildCases(directory, e06Directory);
 
     std::vector<std::string> wanted;
     for (int i = 2; i < argc; ++i) wanted.emplace_back(argv[i]);
