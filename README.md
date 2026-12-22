@@ -70,8 +70,8 @@ Python 参照链，核心包 `gguf/`：
 - **F02.planner.01**：`compiler/planner.hpp` + `compiler/planner.cpp`（临时区生存期、对齐槽位分配与着色复用、重叠写入拒绝，O(4096) 对齐）+ `tests/compiler/f02_planner_test.cpp`（11 cases）。
 - **F04.attention.01**：`runtime/attention.hpp` + `runtime/attention.cpp`（MSL 在线 softmax 因果注意力，prefill 与单步 decode 分开，kv_state 为 Session 资源）+ `tests/runtime/f04_attention/`（45 cases + §14.2 rope 退化等价实测）。
 - **F03-pre.Q4_1.gemv.01**：`runtime/runtime_q4_1_gemv_selftest.cpp`（Q4_1 gemv 内核自测 27 cases + 真权重对拍，T=1 与 gemm 逐位交叉核对）+ `tests/runtime/q4_1_gemv/` 期望数据。
-- **F03.plan.01**：`compiler/{json,plan,fingerprint}.{hpp,cpp}`（最小 JSON 解析、版本化 Plan 序列化/校验 + SHA-256、指纹含 spec 与 GGUF 目录 + KV 段、原子发布 .tmp→fsync→rename、spec↔GGUF 一致性校验）+ `src/compile_cmd.{hpp,cpp}`（compile 子命令接入 a04，main.cpp 仅分派 `compile`）+ `tests/compiler/f03_plan_test.cpp`；真模型冒烟由 `F03_PLAN_RUN_REAL=1` 门控。
-- **F05.kv.01**：`engine/kv.{hpp,cpp}`（连续 KV 缓冲 `[2, n_kv_heads, max_ctx, head_dim]` f32、长度检查超限拒收且旧状态不变、会话清空、在途写入时 append/clear 均拒绝）+ `tests/engine/f05_kv_test.cpp`。
+- **F03.plan.01**：`compiler/{json,plan,fingerprint}.{hpp,cpp}`（最小 JSON 解析、版本化 Plan 序列化/校验 + SHA-256、指纹含 spec 与 GGUF 目录 + KV 段、原子发布 .tmp→fsync→rename、spec↔GGUF 一致性校验）+ `src/compile_cmd.{hpp,cpp}`（compile 子命令接入 a04，main.cpp 仅分派 `compile`）+ `tests/compiler/f03_plan_test.cpp`；真模型冒烟由 `F03_PLAN_RUN_REAL=1` 门控。自测 `cases=19 failures=0`（真模型冒烟未开时 SKIP 1 条）。
+- **F05.kv.01**：`engine/kv.{hpp,cpp}`（连续 KV 缓冲 `[2, n_kv_heads, max_ctx, head_dim]` f32、长度检查超限拒收且旧状态不变、会话清空、在途写入时 append/clear 均拒绝）+ `tests/engine/f05_kv_test.cpp`（12 cases，含在途后 clear 被拒）。自测 `cases=12 failures=0`。
 
 ## 构建与测试
 
