@@ -7,6 +7,7 @@
 #include "cli_options.h"
 #include "compile_cmd.hpp"
 #include "exit_codes.h"
+#include "generate_cmd.hpp"
 
 #include <cstdio>
 #include <string_view>
@@ -34,6 +35,10 @@ int main(int argc, char** argv) {
     // F03：compile 子命令先分派（其余命令/选项行为不变）。
     if (argc >= 2 && std::string_view(argv[1]) == "compile") {
         return a04::compile::compileMain(argc, argv);
+    }
+    // F07：generate 子命令（其余命令/选项行为不变）。
+    if (argc >= 2 && std::string_view(argv[1]) == "generate") {
+        return a04::generate::generateMain(argc, argv);
     }
     a04::cli::ParseResult parsed = a04::cli::parseArguments(argc, argv);
     if (parsed.exitCode != a04::kExitOk) {

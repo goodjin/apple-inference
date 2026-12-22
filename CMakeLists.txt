@@ -1732,3 +1732,85 @@ target_compile_definitions(f06_dense_final_selftest PRIVATE
   F06_FINAL_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_test(NAME f06_dense_final_selftest COMMAND f06_dense_final_selftest)
+
+# --- F07.greedy.01 : deterministic argmax + stop conditions + generate -------
+# Design of record: docs/engine/design/F-engine.md (v2.3) §1.4 (generate entry,
+# raw token IDs, --eos-id default from spec.json, JSONL output, exit codes),
+# §4.7 (single exit-code table 0/2/3/4), §8.1-§8.3 (greedy argmax with
+# smallest-id tie rule, stop conditions eos/length/cancel, consumed_ids vs
+# pending_token, 128-step comparison), §9.1 (tiered criteria), §14.6/§14.7
+# (small-model KV facts), §11.2 F07 row.
+#
+# engine_greedy : engine-layer greedy sampling + generate loop (pure C++20).
+#                 Pure logic (argmax/top-k/GreedyState/run_generate_loop) is
+#                 separated from GPU execution (GreedyGenerator: prefill via
+#                 run_layers + run_final; decode step T=1 over 28 layers with
+#                 KvSession::append_decode and rope position = session position).
+#                 The a04 target gains the `generate` subcommand
+#                 (src/generate_cmd.cpp) without changing existing targets.
+# f07_greedy_selftest : acceptance suite (tests/engine/f07_greedy_test.cpp):
+#                 argmax_ties (smallest id on ties, top-k stable order),
+#                 loop_logic (eos/length/cancel/ignore-eos, state separation),
+#                 greedy_128_v2 (real small model: 128 sampled tokens match
+#                 greedy_128.json exactly; hello->4229 / capital->264 single
+#                 step argmax; GPU backend proof), cli_jsonl (runGenerate:
+#                 JSONL parse, --out == stdout, length/eos/top-k), cli_errors
+#                 (exit 2/3), cancel (injected callback + real SIGINT child).
+#                 Real model path defaults to the small model; spec.json is
+#                 exported to a temp dir with python -m gguf.spec_export.
+#                 Exit codes 0/2/4/5 via src/exit_codes.h unchanged.
+add_library(engine_greedy OBJECT engine/greedy.cpp)
+target_include_directories(engine_greedy PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+target_compile_options(engine_greedy PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+# Wire the generate subcommand into a04 (minimal hookup: main.cpp only adds the
+# dispatch; all other commands/options unchanged).
+target_sources(a04 PRIVATE
+  src/generate_cmd.cpp
+  $<TARGET_OBJECTS:engine_greedy>
+  $<TARGET_OBJECTS:engine_dense>
+  $<TARGET_OBJECTS:engine_kv>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_q4_1_cpu>)
+target_include_directories(a04 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engine)
+
+add_executable(f07_greedy_selftest
+  tests/engine/f07_greedy_test.cpp
+  src/generate_cmd.cpp
+  src/compile_cmd.cpp
+  $<TARGET_OBJECTS:engine_greedy>
+  $<TARGET_OBJECTS:engine_dense>
+  $<TARGET_OBJECTS:engine_kv>
+  $<TARGET_OBJECTS:compiler_json>
+  $<TARGET_OBJECTS:compiler_plan>
+  $<TARGET_OBJECTS:compiler_fingerprint>
+  $<TARGET_OBJECTS:compiler_ir>
+  $<TARGET_OBJECTS:compiler_planner>
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_q4_1_cpu>)
+target_include_directories(f07_greedy_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(f07_greedy_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(f07_greedy_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_compile_definitions(f07_greedy_selftest PRIVATE
+  F07_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/fixtures/f06_expectations"
+  F07_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+  A04_BIN="$<TARGET_FILE:a04>")
+add_dependencies(f07_greedy_selftest a04)
+
+add_test(NAME f07_greedy_selftest COMMAND f07_greedy_selftest)
