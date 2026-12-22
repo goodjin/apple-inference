@@ -41,6 +41,7 @@
 #include "plan.hpp"
 #include "planner.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,7 @@
 #include <utility>
 #include <vector>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "exit_codes.h"
@@ -221,7 +223,6 @@ std::string spec_to_json_text(const Spec& spec) {
     root.set("shards", std::move(shards));
     root.set("tensor_count", Value::integer(spec.tensor_count));
     Value tensors = Value::array();
-    std::int64_t offset = 0;
     for (const auto& t : spec.tensors) {
         Value item = Value::object();
         item.set("name", Value::string(t.name));
@@ -229,11 +230,12 @@ std::string spec_to_json_text(const Spec& spec) {
         for (std::int64_t d : t.dims) dims.push(Value::integer(d));
         item.set("dims", std::move(dims));
         item.set("type", Value::string(t.type));
-        item.set("type_id", Value::integer(t.type == "Q4_1" ? 3 : 0));
-        item.set("offset", Value::integer(offset));
-        item.set("nbytes", Value::integer(1024));
+        std::uint32_t type_id = 0;
+        compiler::fingerprint::ggml_type_id_from_name(t.type, &type_id);
+        item.set("type_id", Value::integer(static_cast<std::int64_t>(type_id)));
+        item.set("offset", Value::integer(static_cast<std::int64_t>(t.offset)));
+        item.set("nbytes", Value::integer(static_cast<std::int64_t>(t.nbytes)));
         item.set("shard", Value::string(t.shard));
-        offset += 1024;
         tensors.push(std::move(item));
     }
     root.set("tensors", std::move(tensors));
@@ -256,6 +258,122 @@ std::string spec_to_json_text(const Spec& spec) {
     tokenizer.set("add_eos", Value::boolean(spec.tokenizer.add_eos));
     root.set("tokenizer", std::move(tokenizer));
     return compiler::json::serialize(root, true);
+}
+
+// 合成 GGUF v3 文件：无 KV（n_kv=0），目录与给定张量一致，文件补齐到 file_size。
+struct SynTensor {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    std::uint32_t type_id = 0;
+    std::uint64_t offset = 0;
+};
+
+void write_gguf(const fs::path& path, const std::vector<SynTensor>& tensors,
+                std::uint64_t file_size) {
+    std::string buf;
+    auto u32 = [&buf](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) buf.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    };
+    auto u64 = [&buf](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) buf.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    };
+    auto str = [&buf, &u64](const std::string& s) {
+        u64(s.size());
+        buf.append(s);
+    };
+    buf.append("GGUF", 4);
+    u32(3);
+    u64(tensors.size());
+    u64(0);  // n_kv
+    for (const SynTensor& t : tensors) {
+        str(t.name);
+        u32(static_cast<std::uint32_t>(t.dims.size()));
+        for (std::uint64_t d : t.dims) u64(d);
+        u32(t.type_id);
+        u64(t.offset);
+    }
+    write_file(path, buf);
+    if (file_size > buf.size()) {
+        std::error_code ec;
+        fs::resize_file(path, file_size, ec);
+    }
+}
+
+// 由 spec 生成匹配的合成 GGUF 文件与张量目录（offset/nbytes/shard/sha256 自洽）。
+struct SynModel {
+    Spec spec;
+    std::vector<SynTensor> tensors;
+    std::uint64_t file_size = 0;
+};
+
+SynModel make_syn_model(const fs::path& gguf_path) {
+    SynModel m;
+    m.spec = make_small_spec();
+    std::uint64_t cursor = 0;
+    for (auto& t : m.spec.tensors) {
+        std::uint32_t type_id = 0;
+        compiler::fingerprint::ggml_type_id_from_name(t.type, &type_id);
+        std::vector<std::uint64_t> dims;
+        for (std::int64_t d : t.dims) dims.push_back(static_cast<std::uint64_t>(d));
+        std::uint64_t nbytes = 0;
+        compiler::fingerprint::ggml_type_nbytes(dims, type_id, &nbytes);
+        t.offset = cursor;
+        t.nbytes = nbytes;
+        t.shard = gguf_path.filename().string();
+        SynTensor st;
+        st.name = t.name;
+        st.dims = dims;
+        st.type_id = type_id;
+        st.offset = cursor;
+        m.tensors.push_back(std::move(st));
+        cursor += nbytes;
+        cursor = (cursor + 31) / 32 * 32;  // 32 字节对齐
+    }
+    m.file_size = cursor + 64;
+    write_gguf(gguf_path, m.tensors, m.file_size);
+    std::string sha;
+    compiler::fingerprint::file_sha256(gguf_path.string(), &sha);
+    compiler::ir::ShardSpec shard;
+    shard.name = gguf_path.filename().string();
+    shard.bytes = m.file_size;
+    shard.sha256 = sha;
+    m.spec.shards.clear();
+    m.spec.shards.push_back(shard);
+    return m;
+}
+
+// 重新签名（替换 payload 并重算 payload_sha256 / plan_sha256），供篡改测试用。
+std::string resign(const std::string& bytes, const std::string& new_payload) {
+    std::string out = bytes.substr(0, 256) + new_payload;
+    const std::string psha = compiler::plan::sha256_hex(new_payload);
+    std::memcpy(&out[16], psha.data(), 64);
+    std::string zeroed = out.substr(0, 256);
+    std::memset(&zeroed[144], 0, 64);
+    const std::string lsha = compiler::plan::sha256_hex(zeroed + new_payload);
+    std::memcpy(&out[144], lsha.data(), 64);
+    return out;
+}
+
+compiler::json::Value* find_mut(compiler::json::Value* obj, const std::string& key) {
+    for (auto& kv : obj->objectValue) {
+        if (kv.first == key) return &kv.second;
+    }
+    return nullptr;
+}
+
+std::uint64_t file_inode(const fs::path& p) {
+    struct stat st {};
+    if (::stat(p.c_str(), &st) != 0) return 0;
+    return static_cast<std::uint64_t>(st.st_ino);
+}
+
+bool no_plan_dir(const fs::path& plan_dir) {
+    std::error_code ec;
+    if (!fs::is_directory(plan_dir, ec)) return true;
+    for (const auto& e : fs::directory_iterator(plan_dir)) {
+        if (e.path().extension() == ".plan") return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -318,6 +436,47 @@ void test_json_parser_roundtrip() {
         }
     }
     report("json_parser_roundtrip", failure.empty(), failure);
+}
+
+void test_json_integer_boundaries() {
+    using compiler::json::Value;
+    std::string failure;
+    auto parse_int = [](const std::string& text, Value* out) {
+        return compiler::json::parse(text, out).ok;
+    };
+    Value v;
+    if (!parse_int("{\"a\":9223372036854775807}", &v) || v.find("a") == nullptr ||
+        v.find("a")->intValue != INT64_MAX) {
+        failure = "INT64_MAX 应解析成功";
+    }
+    if (failure.empty()) {
+        if (!parse_int("{\"a\":-9223372036854775808}", &v) || v.find("a") == nullptr ||
+            v.find("a")->intValue != INT64_MIN) {
+            failure = "INT64_MIN 应解析成功";
+        }
+    }
+    if (failure.empty()) {
+        // 超界整数 → 拒绝。
+        if (parse_int("{\"a\":9223372036854775808}", &v)) failure = "INT64_MAX+1 应被拒绝";
+    }
+    if (failure.empty()) {
+        if (parse_int("{\"a\":-9223372036854775809}", &v)) failure = "INT64_MIN-1 应被拒绝";
+    }
+    if (failure.empty()) {
+        // -0 是合法 JSON 整数，值为 0。
+        if (!parse_int("{\"a\":-0}", &v) || v.find("a") == nullptr ||
+            !v.find("a")->isInteger || v.find("a")->intValue != 0) {
+            failure = "-0 应解析为整数 0";
+        }
+    }
+    if (failure.empty()) {
+        // 1e999 溢出 → 拒绝；前导 '+' 非法 → 拒绝。
+        if (parse_int("{\"a\":1e999}", &v)) failure = "1e999 应被拒绝";
+    }
+    if (failure.empty()) {
+        if (parse_int("{\"a\":+1}", &v)) failure = "前导 '+' 应被拒绝";
+    }
+    report("json_integer_boundaries", failure.empty(), failure);
 }
 
 void test_header_layout() {
@@ -773,18 +932,32 @@ void test_temp_file_and_atomic_failure() {
     } else if (const Status s = compiler::plan::serialize(doc, &bytes); !s.ok()) {
         failure = "serialize 失败";
     } else {
-        // 遗留 .tmp.<pid> 不可加载，且被 cleanup_stale_temps 清理。
-        const fs::path tmp = dir / "deadbeef.plan.tmp.99999";
-        write_file(tmp, bytes.substr(0, 64));
+        // 遗留 .tmp.<pid> 不可加载；cleanup_stale_temps 只删本进程 pid 或超龄的
+        // 其它进程 tmp（N-2）。
+        const std::string self_pid = std::to_string(static_cast<long>(::getpid()));
+        const fs::path tmp_own = dir / ("own.plan.tmp." + self_pid);
+        const fs::path tmp_other_fresh = dir / "other.plan.tmp.99999";
+        const fs::path tmp_other_old = dir / "old.plan.tmp.88888";
+        write_file(tmp_own, bytes.substr(0, 64));
+        write_file(tmp_other_fresh, bytes.substr(0, 64));
+        write_file(tmp_other_old, bytes.substr(0, 64));
+        fs::last_write_time(tmp_other_old,
+                            fs::file_time_type::clock::now() - std::chrono::hours(2));
         PlanDocument back;
-        if (compiler::plan::load_file(tmp.string(), &back).ok()) {
+        if (compiler::plan::load_file(tmp_own.string(), &back).ok()) {
             failure = "遗留 .tmp 文件不应被当作合法 Plan 加载";
         }
         if (failure.empty()) {
             const std::size_t removed = compiler::plan::cleanup_stale_temps(dir.string());
-            if (removed != 1 || fs::exists(tmp)) {
-                failure = "cleanup_stale_temps 应删除 1 个遗留临时文件";
+            if (removed != 2 || fs::exists(tmp_own) || fs::exists(tmp_other_old)) {
+                failure = "cleanup_stale_temps 应删除本进程与超龄 tmp（2 个）";
+            } else if (!fs::exists(tmp_other_fresh)) {
+                failure = "其它进程新写的 tmp 不应被 cleanup 误删";
             }
+        }
+        if (failure.empty()) {
+            std::error_code rm_ec;
+            fs::remove(tmp_other_fresh, rm_ec);
         }
         // 发布失败（目录不存在）→ IoError，且不留下正式文件。
         if (failure.empty()) {
@@ -829,6 +1002,354 @@ void test_temp_file_and_atomic_failure() {
     std::error_code ec;
     fs::remove_all(root, ec);
     report("temp_file_and_atomic_failure", failure.empty(), failure);
+}
+
+void test_spec_gguf_consistency() {
+    std::string failure;
+    const fs::path root = make_temp_dir();
+    const fs::path gguf = root / "model.gguf";
+    const fs::path spec_path = root / "spec.json";
+    const fs::path plan_dir = root / "plans";
+    SynModel m = make_syn_model(gguf);
+    write_file(spec_path, spec_to_json_text(m.spec));
+
+    // 正例：合成模型一致 → 退出 0，产出两份 Plan。
+    {
+        const auto out = a04::compile::compile(spec_path.string(), gguf.string(),
+                                               plan_dir.string());
+        if (out.exitCode != 0) {
+            failure = "一致的合成模型应 compile 成功，实为 " + std::to_string(out.exitCode) +
+                      "（" + out.error + "）";
+        } else if (out.summary.opCount != kExpectedOps ||
+                   out.summary.bufferCount != kExpectedBuffers) {
+            failure = "合成模型摘要计数不对";
+        } else if (!fs::exists(out.summary.prefillPlan) ||
+                   !fs::exists(out.summary.decodePlan)) {
+            failure = "合成模型未产出两份 Plan";
+        }
+    }
+
+    // 负例 1：改 spec dims（blk.0.attn_q.weight [896,896] → [896,64]）→ 3，不出 Plan。
+    if (failure.empty()) {
+        const fs::path bad_dir = root / "plans-bad-dims";
+        SynModel bad = m;
+        for (auto& t : bad.spec.tensors) {
+            if (t.name == "blk.0.attn_q.weight") t.dims = {kN_embd, 64};
+        }
+        const fs::path bad_spec = root / "bad-dims.json";
+        write_file(bad_spec, spec_to_json_text(bad.spec));
+        const auto out = a04::compile::compile(bad_spec.string(), gguf.string(),
+                                               bad_dir.string());
+        if (out.exitCode != a04::kExitRuntimeError) {
+            failure = "改 spec dims 应退出 3，实为 " + std::to_string(out.exitCode) + "（" +
+                      out.error + "）";
+        } else if (!no_plan_dir(bad_dir)) {
+            failure = "改 spec dims 失败后不应产出 Plan";
+        }
+    }
+
+    // 负例 2：改 shard sha256 → 3（与文件实际 SHA-256 不一致）。
+    if (failure.empty()) {
+        const fs::path bad_dir = root / "plans-bad-sha";
+        SynModel bad = m;
+        bad.spec.shards[0].sha256.assign(64, 'b');
+        const fs::path bad_spec = root / "bad-sha.json";
+        write_file(bad_spec, spec_to_json_text(bad.spec));
+        const auto out = a04::compile::compile(bad_spec.string(), gguf.string(),
+                                               bad_dir.string());
+        if (out.exitCode != a04::kExitRuntimeError) {
+            failure = "改 shard sha256 应退出 3，实为 " + std::to_string(out.exitCode) + "（" +
+                      out.error + "）";
+        } else if (!no_plan_dir(bad_dir)) {
+            failure = "改 shard sha256 失败后不应产出 Plan";
+        }
+    }
+
+    // 负例 3：tensor_count 不符（GGUF 多一条张量，spec 不变）→ 3。
+    if (failure.empty()) {
+        const fs::path bad_dir = root / "plans-bad-count";
+        const fs::path bad_gguf = root / "extra.gguf";
+        std::vector<SynTensor> extra = m.tensors;
+        SynTensor dummy;
+        dummy.name = "extra.weight";
+        dummy.dims = {4};
+        dummy.type_id = 0;  // F32
+        dummy.offset = 0;
+        extra.push_back(dummy);
+        write_gguf(bad_gguf, extra, m.file_size);
+        // 让 spec 的 shard 名与坏 GGUF 对应，但 sha/size 与坏文件一致，专门触发计数不一致。
+        SynModel bad = m;
+        std::string sha;
+        compiler::fingerprint::file_sha256(bad_gguf.string(), &sha);
+        bad.spec.shards[0].name = bad_gguf.filename().string();
+        bad.spec.shards[0].bytes = m.file_size;
+        bad.spec.shards[0].sha256 = sha;
+        for (auto& t : bad.spec.tensors) t.shard = bad_gguf.filename().string();
+        const fs::path bad_spec = root / "bad-count.json";
+        write_file(bad_spec, spec_to_json_text(bad.spec));
+        const auto out = a04::compile::compile(bad_spec.string(), bad_gguf.string(),
+                                               bad_dir.string());
+        if (out.exitCode != a04::kExitRuntimeError) {
+            failure = "tensor_count 不符应退出 3，实为 " + std::to_string(out.exitCode) +
+                      "（" + out.error + "）";
+        } else if (out.error.find("n_tensors") == std::string::npos) {
+            failure = "tensor_count 不符的错误信息应点名 n_tensors: " + out.error;
+        } else if (!no_plan_dir(bad_dir)) {
+            failure = "tensor_count 不符失败后不应产出 Plan";
+        }
+    }
+
+    // 负例 4：offset 越界（offset+nbytes > 文件大小）→ 3。
+    if (failure.empty()) {
+        const fs::path bad_dir = root / "plans-bad-offset";
+        SynModel bad = make_syn_model(root / "bad-offset.gguf");
+        // 把 token_embd.weight 的 offset 挪到文件末尾前 16 字节（dims/nbytes 不变）。
+        const std::uint64_t bad_offset = bad.file_size - 16;
+        for (auto& t : bad.spec.tensors) {
+            if (t.name == "token_embd.weight") t.offset = bad_offset;
+        }
+        for (auto& t : bad.tensors) {
+            if (t.name == "token_embd.weight") t.offset = bad_offset;
+        }
+        write_gguf(root / "bad-offset.gguf", bad.tensors, bad.file_size);
+        std::string sha;
+        compiler::fingerprint::file_sha256((root / "bad-offset.gguf").string(), &sha);
+        bad.spec.shards[0].sha256 = sha;
+        const fs::path bad_spec = root / "bad-offset.json";
+        write_file(bad_spec, spec_to_json_text(bad.spec));
+        const auto out = a04::compile::compile(bad_spec.string(),
+                                               (root / "bad-offset.gguf").string(),
+                                               bad_dir.string());
+        if (out.exitCode != a04::kExitRuntimeError) {
+            failure = "offset 越界应退出 3，实为 " + std::to_string(out.exitCode) + "（" +
+                      out.error + "）";
+        } else if (out.error.find("越过") == std::string::npos &&
+                   out.error.find("offset") == std::string::npos) {
+            failure = "offset 越界错误信息应点名 offset: " + out.error;
+        } else if (!no_plan_dir(bad_dir)) {
+            failure = "offset 越界失败后不应产出 Plan";
+        }
+    }
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    report("spec_gguf_consistency", failure.empty(), failure);
+}
+
+void test_kv_in_fingerprint() {
+    std::string failure;
+    std::error_code ec;
+    const fs::path root = make_temp_dir();
+    const fs::path gguf = root / "kv.gguf";
+    SynModel m = make_syn_model(gguf);
+    compiler::fingerprint::GgufInfo info;
+    const auto st = compiler::fingerprint::read_gguf_info(gguf.string(), &info);
+    if (!st.ok()) {
+        failure = "read_gguf_info 失败";
+    } else {
+        auto base = [&m]() {
+            compiler::fingerprint::SpecFingerprint f;
+            for (const auto& sh : m.spec.shards) {
+                f.shards.push_back({sh.name, sh.bytes, sh.sha256});
+            }
+            f.architecture = m.spec.architecture;
+            f.blockCount = m.spec.kv.block_count;
+            f.embeddingLength = m.spec.kv.embedding_length;
+            f.feedForwardLength = m.spec.kv.feed_forward_length;
+            f.headCount = m.spec.kv.head_count;
+            f.headCountKv = m.spec.kv.head_count_kv;
+            f.headDim = m.spec.kv.head_dim;
+            f.valueLength = m.spec.kv.value_length;
+            f.contextLength = m.spec.kv.context_length;
+            f.rmsEps = m.spec.kv.rms_eps;
+            f.ropeFreqBase = m.spec.kv.rope_freq_base;
+            f.ropeSections = m.spec.kv.rope_sections;
+            f.hasEosId = true;
+            f.eosId = 65512;
+            return f;
+        };
+        std::string sha_base;
+        if (!compiler::fingerprint::compute_model_sha256(info, base(), &sha_base).ok()) {
+            failure = "compute_model_sha256 失败";
+        } else {
+            auto variant = base();
+            variant.contextLength = 99999;
+            std::string sha_ctx;
+            compiler::fingerprint::compute_model_sha256(info, variant, &sha_ctx);
+            if (sha_ctx == sha_base) failure = "改 context_length 未改变 model_sha256";
+            if (failure.empty()) {
+                variant = base();
+                variant.rmsEps = 1e-5;
+                std::string sha_eps;
+                compiler::fingerprint::compute_model_sha256(info, variant, &sha_eps);
+                if (sha_eps == sha_base) failure = "改 rms_eps 未改变 model_sha256";
+            }
+            if (failure.empty()) {
+                variant = base();
+                variant.eosId = 65513;
+                std::string sha_eos;
+                compiler::fingerprint::compute_model_sha256(info, variant, &sha_eos);
+                if (sha_eos == sha_base) failure = "改 eos_id 未改变 model_sha256";
+            }
+            if (failure.empty()) {
+                // 键随 model_sha256 变：KV 变 → model_sha256 变 → plan_key 变。
+                const std::string dev = "dev";
+                const std::string k1 = compiler::plan::plan_key(sha_base, dev, "prefill");
+                const std::string k2 = compiler::plan::plan_key(sha_ctx, dev, "prefill");
+                if (k1 == k2 || k1.empty() || k2.empty()) {
+                    failure = "context_length 变化未改变 plan_key";
+                }
+            }
+            if (failure.empty()) {
+                std::string sha_same;
+                compiler::fingerprint::compute_model_sha256(info, base(), &sha_same);
+                if (sha_same != sha_base) failure = "同一输入两次 model_sha256 不稳定";
+            }
+        }
+    }
+    fs::remove_all(root, ec);
+    report("kv_in_fingerprint", failure.empty(), failure);
+}
+
+void test_deserialize_semantic_checks() {
+    std::string failure;
+    PlanDocument doc;
+    std::string err;
+    std::string bytes;
+    if (!build_doc(Phase::Prefill, kModelShaA, &doc, &err)) {
+        failure = err;
+    } else if (const Status s = compiler::plan::serialize(doc, &bytes); !s.ok()) {
+        failure = "serialize 失败";
+    } else {
+        auto tamper = [&bytes](const std::function<void(compiler::json::Value*)>& fn,
+                               const std::string& label) -> std::string {
+            compiler::json::Value root;
+            const auto ps = compiler::json::parse(std::string_view(bytes).substr(256), &root);
+            if (!ps.ok) return "payload 解析失败";
+            fn(&root);
+            const std::string new_payload = compiler::json::serialize(root, true);
+            const std::string bad = resign(bytes, new_payload);
+            PlanDocument back;
+            const Status d = compiler::plan::deserialize(bad, &back);
+            if (d.code != Code::Corrupted) {
+                return label + " 应报 PLAN_CORRUPTED，实为 " + compiler::plan::to_string(d.code);
+            }
+            return {};
+        };
+        auto first_op_of_kind = [](compiler::json::Value* root, const std::string& kind) {
+            compiler::json::Value* ops = find_mut(root, "ops");
+            if (ops == nullptr) return static_cast<compiler::json::Value*>(nullptr);
+            for (auto& op : ops->arrayValue) {
+                auto* k = find_mut(&op, "kind");
+                if (k != nullptr && k->stringValue == kind) return &op;
+            }
+            return static_cast<compiler::json::Value*>(nullptr);
+        };
+
+        // 未篡改的 payload 应通过（resign 自身正确性）。
+        {
+            compiler::json::Value root;
+            compiler::json::parse(std::string_view(bytes).substr(256), &root);
+            const std::string ok_bytes = resign(bytes, compiler::json::serialize(root, true));
+            PlanDocument back;
+            if (!compiler::plan::deserialize(ok_bytes, &back, kModelShaA).ok()) {
+                failure = "resign 后的合法 payload 应通过校验";
+            }
+        }
+        // 未知 op kind。
+        if (failure.empty()) {
+            failure = tamper(
+                [&](compiler::json::Value* root) {
+                    auto* ops = find_mut(root, "ops");
+                    find_mut(&ops->arrayValue[0], "kind")->stringValue = "Bogus";
+                },
+                "未知 op kind");
+        }
+        // 重复 op id。
+        if (failure.empty()) {
+            failure = tamper(
+                [&](compiler::json::Value* root) {
+                    auto* ops = find_mut(root, "ops");
+                    find_mut(&ops->arrayValue[1], "id")->stringValue =
+                        find_mut(&ops->arrayValue[0], "id")->stringValue;
+                },
+                "重复 op id");
+        }
+        // Gemm n_in=0。
+        if (failure.empty()) {
+            failure = tamper(
+                [&](compiler::json::Value* root) {
+                    auto* op = first_op_of_kind(root, "Gemm");
+                    auto* params = find_mut(op, "params");
+                    find_mut(params, "n_in")->intValue = 0;
+                },
+                "Gemm n_in=0");
+        }
+        // 未知 weight_type。
+        if (failure.empty()) {
+            failure = tamper(
+                [&](compiler::json::Value* root) {
+                    auto* op = first_op_of_kind(root, "Gemm");
+                    auto* params = find_mut(op, "params");
+                    find_mut(params, "weight_type")->stringValue = "ZZZ";
+                },
+                "未知 weight_type");
+        }
+        // 缺 Scratch member（members 并集少一个张量）。
+        if (failure.empty()) {
+            failure = tamper(
+                [&](compiler::json::Value* root) {
+                    auto* buffers = find_mut(root, "buffers");
+                    for (auto& b : buffers->arrayValue) {
+                        auto* role = find_mut(&b, "role");
+                        if (role != nullptr && role->stringValue == "Scratch") {
+                            auto* members = find_mut(&b, "members");
+                            members->arrayValue.pop_back();
+                            break;
+                        }
+                    }
+                },
+                "Scratch members 缺成员");
+        }
+        // eos_id 负值。
+        if (failure.empty()) {
+            failure = tamper(
+                [&](compiler::json::Value* root) {
+                    auto* tok = find_mut(root, "tokenizer");
+                    auto* eos = find_mut(tok, "eos_id");
+                    *eos = compiler::json::Value::integer(-1);
+                },
+                "eos_id 负值");
+        }
+        // slot_count 上界（N1）。
+        if (failure.empty()) {
+            failure = tamper(
+                [&](compiler::json::Value* root) {
+                    auto* layout = find_mut(root, "layout");
+                    find_mut(layout, "slot_count")->intValue = 300000000;
+                },
+                "slot_count 超大");
+        }
+        // 负维度（N2）。
+        if (failure.empty()) {
+            failure = tamper(
+                [&](compiler::json::Value* root) {
+                    auto* ops = find_mut(root, "ops");
+                    for (auto& op : ops->arrayValue) {
+                        auto* outputs = find_mut(&op, "outputs");
+                        if (outputs != nullptr && !outputs->arrayValue.empty()) {
+                            auto* shape = find_mut(&outputs->arrayValue[0], "shape");
+                            if (shape != nullptr && !shape->arrayValue.empty()) {
+                                shape->arrayValue[0].intValue = -1;
+                                return;
+                            }
+                        }
+                    }
+                },
+                "负维度");
+        }
+    }
+    report("deserialize_semantic_checks", failure.empty(), failure);
 }
 
 void test_compile_exit_codes() {
@@ -893,6 +1414,17 @@ void test_compile_exit_codes() {
                 a04::compile::compile(good_spec_path.string(), model_bad.string(),
                                       plan_dir.string()),
                 a04::kExitRuntimeError);
+    // 7) eos_id 负值 → 3（N-6）。
+    if (failure.empty()) {
+        Spec neg = spec;
+        neg.tokenizer.eos_id = -1;
+        const fs::path neg_spec = root / "neg-eos.json";
+        write_file(neg_spec, spec_to_json_text(neg));
+        expect_code("eos_id 负值",
+                    a04::compile::compile(neg_spec.string(), model_dummy.string(),
+                                          plan_dir.string()),
+                    a04::kExitRuntimeError);
+    }
 
     std::error_code ec;
     fs::remove_all(root, ec);
@@ -915,6 +1447,12 @@ void test_compile_main_usage() {
         const char* a3[] = {"a04", "compile", "--spec", "x"};
         if (a04::compile::compileMain(4, const_cast<char**>(a3)) != a04::kExitInvalidUsage) {
             failure = "缺必需选项应返回 2";
+        }
+    }
+    if (failure.empty()) {
+        const char* a4[] = {"a04", "compile", "--help"};
+        if (a04::compile::compileMain(3, const_cast<char**>(a4)) != a04::kExitOk) {
+            failure = "compile --help 应返回 0（N-9）";
         }
     }
     report("compile_main_usage", failure.empty(), failure);
@@ -970,11 +1508,13 @@ void test_real_model_smoke() {
         } else if (!pre.hasEosId || pre.eosId != 65512) {
             failure = "真模型 tokenizer.eos_id 应为 65512";
         } else {
-            // 第二次 compile：文件不重写（内容与 mtime 不变）。
+            // 第二次 compile：文件不重写（inode/mtime/内容不变，摘要逐字节相同）。
             const std::string pre_bytes = read_file(out1.summary.prefillPlan);
             const std::string dec_bytes = read_file(out1.summary.decodePlan);
             const auto pre_time = fs::last_write_time(out1.summary.prefillPlan);
             const auto dec_time = fs::last_write_time(out1.summary.decodePlan);
+            const std::uint64_t pre_inode = file_inode(out1.summary.prefillPlan);
+            const std::uint64_t dec_inode = file_inode(out1.summary.decodePlan);
             const auto out2 = a04::compile::compile(spec_env, model_env, plan_dir.string());
             if (out2.exitCode != 0) {
                 failure = "第二次 compile 退出码 " + std::to_string(out2.exitCode) + ": " +
@@ -982,11 +1522,15 @@ void test_real_model_smoke() {
             } else if (out2.summary.prefillPlan != out1.summary.prefillPlan ||
                        out2.summary.decodePlan != out1.summary.decodePlan) {
                 failure = "同输入两次 compile 的 Plan 路径/键不稳定";
+            } else if (out2.summary.summaryJson != out1.summary.summaryJson) {
+                failure = "同输入两次 compile 的摘要 JSON 不逐字节相同";
             } else if (read_file(out2.summary.prefillPlan) != pre_bytes ||
                        read_file(out2.summary.decodePlan) != dec_bytes ||
                        fs::last_write_time(out2.summary.prefillPlan) != pre_time ||
-                       fs::last_write_time(out2.summary.decodePlan) != dec_time) {
-                failure = "第二次 compile 不应重写已有 Plan 文件";
+                       fs::last_write_time(out2.summary.decodePlan) != dec_time ||
+                       file_inode(out2.summary.prefillPlan) != pre_inode ||
+                       file_inode(out2.summary.decodePlan) != dec_inode) {
+                failure = "第二次 compile 不应重写已有 Plan 文件（inode/mtime/内容应不变）";
             } else {
                 std::printf("real_model_smoke: prefill=%s\ndecode=%s\nsummary=%s\n",
                             out1.summary.prefillPlan.c_str(), out1.summary.decodePlan.c_str(),
@@ -1004,6 +1548,7 @@ void test_real_model_smoke() {
 int main() {
     const std::vector<std::pair<std::string, std::function<void()>>> cases = {
         {"json_parser_roundtrip", test_json_parser_roundtrip},
+        {"json_integer_boundaries", test_json_integer_boundaries},
         {"header_layout", test_header_layout},
         {"roundtrip_and_self_consistency", test_roundtrip_and_self_consistency},
         {"op_and_kernel_split", test_op_and_kernel_split},
@@ -1016,6 +1561,9 @@ int main() {
         {"model_sha_mismatch", test_model_sha_mismatch},
         {"half_write_truncated", test_half_write_truncated},
         {"temp_file_and_atomic_failure", test_temp_file_and_atomic_failure},
+        {"spec_gguf_consistency", test_spec_gguf_consistency},
+        {"kv_in_fingerprint", test_kv_in_fingerprint},
+        {"deserialize_semantic_checks", test_deserialize_semantic_checks},
         {"compile_exit_codes", test_compile_exit_codes},
         {"compile_main_usage", test_compile_main_usage},
         {"real_model_smoke", test_real_model_smoke},

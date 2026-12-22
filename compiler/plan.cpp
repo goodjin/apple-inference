@@ -7,6 +7,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -156,6 +157,114 @@ bool phase_from_name(const std::string& name, ir::Phase* out) {
     if (name == "prefill") { *out = ir::Phase::Prefill; return true; }
     if (name == "decode") { *out = ir::Phase::Decode; return true; }
     return false;
+}
+
+// slot_count 上界（N1）：正常模型远小于此值，超过视为损坏 Plan。
+constexpr std::uint64_t kMaxSlots = 1000000;
+
+bool known_weight_type(const std::string& t) {
+    return t == "F32" || t == "F16" || t == "BF16" || t == "Q4_1" || t == "Q8_0" ||
+           t == "IQ4_NL" || t == "Q4_K";
+}
+
+// ops 的基本语义校验（找茬 N-4）：JSON 层只保证类型，这里兜底 Plan 绕过
+// build_ir 直接加载时的明显不自洽。返回 false 时 *err 写原因。
+bool validate_op_semantics(const ir::Op& op, std::string* err) {
+    auto fail = [err](const std::string& msg) {
+        if (err != nullptr) *err = msg;
+        return false;
+    };
+    const ir::Params& p = op.params;
+    switch (op.kind) {
+        case ir::OpKind::EmbeddingLookup:
+            if (p.n_in == 0) return fail("EmbeddingLookup 的 n_in 必须 > 0");
+            if (p.weight_name.empty()) return fail("EmbeddingLookup 缺 weight_name");
+            if (!known_weight_type(p.weight_type)) {
+                return fail("EmbeddingLookup 的 weight_type 未知: " + p.weight_type);
+            }
+            if (op.outputs.size() != 1) return fail("EmbeddingLookup 必须 1 个输出");
+            break;
+        case ir::OpKind::RmsNorm:
+            if (!(p.eps > 0.0f)) return fail("RmsNorm 的 eps 必须 > 0");
+            if (p.weight_name.empty()) return fail("RmsNorm 缺 weight_name");
+            if (!known_weight_type(p.weight_type)) {
+                return fail("RmsNorm 的 weight_type 未知: " + p.weight_type);
+            }
+            if (op.inputs.size() < 2 || op.outputs.size() != 1) {
+                return fail("RmsNorm 输入/输出数量非法");
+            }
+            if (p.per_head && (p.head_dim == 0 || p.n_heads == 0)) {
+                return fail("RmsNorm per_head 缺 head_dim/n_heads");
+            }
+            break;
+        case ir::OpKind::Gemm:
+        case ir::OpKind::Gemv:
+            if (p.n_in == 0 || p.n_out == 0) return fail("Gemm/Gemv 的 n_in/n_out 必须 > 0");
+            if (p.weight_name.empty()) return fail("Gemm/Gemv 缺 weight_name");
+            if (!known_weight_type(p.weight_type)) {
+                return fail("Gemm/Gemv 的 weight_type 未知: " + p.weight_type);
+            }
+            if (op.inputs.size() < 2 || op.outputs.size() != 1) {
+                return fail("Gemm/Gemv 输入/输出数量非法");
+            }
+            break;
+        case ir::OpKind::RoPE:
+            if (p.n_heads == 0 || p.head_dim == 0 || p.n_dims_rot == 0) {
+                return fail("RoPE 缺 n_heads/head_dim/n_dims_rot");
+            }
+            if (!(p.freq_base > 0.0)) return fail("RoPE 的 freq_base 必须 > 0");
+            if (!p.rope_sections.empty()) {
+                std::int64_t rot = 0;
+                for (std::int32_t s : p.rope_sections) {
+                    if (s < 0) return fail("RoPE 的 rope_sections 含负值");
+                    rot += 2 * static_cast<std::int64_t>(s);
+                }
+                if (rot != static_cast<std::int64_t>(p.n_dims_rot)) {
+                    return fail("RoPE 的 rope_sections 与 n_dims_rot 不自洽");
+                }
+            } else if (p.n_dims_rot != p.head_dim) {
+                return fail("RoPE 无 sections 时 n_dims_rot 应等于 head_dim");
+            }
+            if (op.inputs.size() != 1 || op.outputs.size() != 1) {
+                return fail("RoPE 输入/输出数量非法");
+            }
+            break;
+        case ir::OpKind::Attention:
+            if (p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
+                return fail("Attention 缺 n_heads/n_kv_heads/head_dim");
+            }
+            if (p.n_heads % p.n_kv_heads != 0) {
+                return fail("Attention 的 n_heads 不能被 n_kv_heads 整除");
+            }
+            if (!(p.scale > 0.0f)) return fail("Attention 的 scale 必须 > 0");
+            if (op.inputs.size() != 3 || op.outputs.size() != 1 || op.states.size() != 1) {
+                return fail("Attention 输入/输出/状态数量非法");
+            }
+            break;
+        case ir::OpKind::Residual:
+            if (op.inputs.size() != 2 || op.outputs.size() != 1) {
+                return fail("Residual 必须 2 入 1 出");
+            }
+            break;
+        case ir::OpKind::SwiGLU:
+            if (p.n_ff == 0 || p.chunk_size == 0 || p.chunk_count == 0) {
+                return fail("SwiGLU 缺 n_ff/chunk_size/chunk_count");
+            }
+            if (p.chunk_count != (p.n_ff + p.chunk_size - 1) / p.chunk_size) {
+                return fail("SwiGLU 的 chunk_count 与 n_ff/chunk_size 不自洽");
+            }
+            if (op.inputs.size() != 2 || op.outputs.size() != 1) {
+                return fail("SwiGLU 必须 2 入 1 出");
+            }
+            break;
+        case ir::OpKind::QkvProjection:
+        case ir::OpKind::QkScaledDotProduct:
+        case ir::OpKind::Softmax:
+        case ir::OpKind::WeightedSum:
+        case ir::OpKind::OutputHead:
+            return fail(std::string("Plan 不应含 op kind ") + ir::to_string(op.kind));
+    }
+    return true;
 }
 
 std::string lower_ascii(const std::string& s) {
@@ -319,6 +428,9 @@ bool read_shape(const json::Value& obj, const char* key, std::vector<std::int64_
     for (const json::Value& e : v->arrayValue) {
         if (!e.isNumber() || !e.isInteger) {
             return ctx->fail(std::string("字段 ") + key + " 的元素应为整数");
+        }
+        if (e.intValue < 0) {
+            return ctx->fail(std::string("字段 ") + key + " 的元素不能为负");
         }
         out->push_back(e.intValue);
     }
@@ -582,6 +694,9 @@ Status serialize(const PlanDocument& doc, std::string* outBytes) {
     if (doc.slotCount < 0) {
         return make_status(Code::InvalidArgument, "slot_count", "slot_count 不能为负");
     }
+    if (doc.hasEosId && doc.eosId < 0) {
+        return make_status(Code::InvalidArgument, "tokenizer.eos_id", "eos_id 不能为负");
+    }
 
     json::Value root = json::Value::object();
     root.set("plan_version", json::Value::integer(doc.planVersion));
@@ -760,6 +875,7 @@ Status deserialize(std::string_view bytes, PlanDocument* out,
             doc.hasEosId = false;
             doc.eosId = -1;
         } else if (eos->isNumber() && eos->isInteger) {
+            if (eos->intValue < 0) return corrupt("tokenizer.eos_id 不能为负");
             doc.hasEosId = true;
             doc.eosId = eos->intValue;
         } else {
@@ -775,7 +891,8 @@ Status deserialize(std::string_view bytes, PlanDocument* out,
         if (!read_bool(*layout, "reuse", &doc.reuse, &ctx)) return corrupt("");
         std::uint64_t slot_count = 0;
         if (!read_uint64(*layout, "slot_count", &slot_count, &ctx)) return corrupt("");
-        if (slot_count > 0x7FFFFFFF) return corrupt("layout.slot_count 越界");
+        // N1：分配 slot_seen 前先做上界检查，防恶意/损坏 Plan 触发大分配。
+        if (slot_count > kMaxSlots) return corrupt("layout.slot_count 超出上界");
         doc.slotCount = static_cast<std::int32_t>(slot_count);
         if (!read_uint64(*layout, "scratch_bytes", &doc.scratchBytes, &ctx)) return corrupt("");
         if (!read_uint64(*layout, "state_bytes", &doc.stateBytes, &ctx)) return corrupt("");
@@ -873,6 +990,39 @@ Status deserialize(std::string_view bytes, PlanDocument* out,
         };
         if (!check_refs(op.inputs) || !check_refs(op.outputs) || !check_refs(op.states)) {
             return corrupt("");
+        }
+    }
+
+    for (const ir::Op& op : doc.ops) {
+        std::string op_err;
+        if (!validate_op_semantics(op, &op_err)) {
+            return corrupt("op " + op.id + " 语义非法: " + op_err);
+        }
+    }
+
+    // N-1：Scratch 槽 members 的并集必须恰好等于各 op 的 Scratch 输出张量集合。
+    {
+        std::unordered_set<std::string> scratch_outputs;
+        for (const ir::Op& op : doc.ops) {
+            for (const ir::TensorRef& ref : op.outputs) {
+                if (ref.role == ir::Role::Scratch) scratch_outputs.insert(ref.name);
+            }
+        }
+        std::unordered_set<std::string> seen_members;
+        for (const BufferEntry& b : doc.buffers) {
+            if (b.role != "Scratch") continue;
+            if (b.members.empty()) return corrupt("Scratch buffer " + b.name + " 的 members 为空");
+            for (const std::string& m : b.members) {
+                if (scratch_outputs.count(m) == 0) {
+                    return corrupt("Scratch buffer " + b.name + " 的成员不是 Scratch 输出: " + m);
+                }
+                if (!seen_members.insert(m).second) {
+                    return corrupt("Scratch 张量在 members 中重复: " + m);
+                }
+            }
+        }
+        if (seen_members.size() != scratch_outputs.size()) {
+            return corrupt("Scratch members 未覆盖全部 Scratch 输出张量");
         }
     }
 
@@ -991,6 +1141,12 @@ PublishResult publish_atomic(const std::string& dir, const std::string& fileName
         res.message = "rename 发布 Plan 失败: " + err;
         return res;
     }
+    // N-3：rename 后 fsync 父目录，让目录项落盘（平台不支持目录 fsync 时忽略）。
+    const int dir_fd = ::open(dir.c_str(), O_RDONLY);
+    if (dir_fd >= 0) {
+        (void)::fsync(dir_fd);
+        ::close(dir_fd);
+    }
     res.code = Code::Ok;
     res.wrote = true;
     return res;
@@ -1001,6 +1157,8 @@ std::size_t cleanup_stale_temps(const std::string& dir) {
     const fs::path dir_path(dir);
     if (!fs::is_directory(dir_path, ec)) return 0;
 
+    const long self_pid = static_cast<long>(::getpid());
+    const auto now = fs::file_time_type::clock::now();
     std::vector<fs::path> victims;
     fs::directory_iterator it(dir_path, ec);
     const fs::directory_iterator end;
@@ -1021,6 +1179,21 @@ std::size_t cleanup_stale_temps(const std::string& dir) {
         if (!digits) continue;
         std::error_code file_ec;
         if (!it->is_regular_file(file_ec) || file_ec) continue;
+        // N-2：其它进程的 tmp 只在超过年龄阈值时才删，避免误删并发写者的临时文件。
+        long pid = -1;
+        try {
+            pid = std::stol(suffix);
+        } catch (...) {
+            pid = -1;
+        }
+        if (pid != self_pid) {
+            std::error_code t_ec;
+            const auto mtime = fs::last_write_time(it->path(), t_ec);
+            if (t_ec) continue;
+            const auto age =
+                std::chrono::duration_cast<std::chrono::seconds>(now - mtime).count();
+            if (age < kStaleTempAgeSeconds) continue;
+        }
         victims.push_back(it->path());
     }
     std::size_t removed = 0;

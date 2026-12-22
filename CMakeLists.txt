@@ -1491,12 +1491,17 @@ add_test(NAME runtime_f04_attention_selftest
 #                        dispatches argv[1] == "compile"; other CLI behavior
 #                        unchanged). a04 now links runtime_core for
 #                        rt::Device::deviceKey().
-# f03_plan_selftest    : 16 cases (JSON, header layout, roundtrip/self-checks,
-#                        op/kernel split, key changes, idempotent publish,
-#                        unknown version, bad magic, payload/plan sha tamper,
-#                        model mismatch, truncated half-write, temp cleanup +
-#                        atomic failure, compile exit codes 0/2/3/4, CLI usage,
-#                        real-model smoke gated by F03_PLAN_RUN_REAL=1).
+# f03_plan_selftest    : case list lives in tests/compiler/f03_plan_test.cpp
+#                        (JSON parser + integer boundaries, header layout,
+#                        roundtrip/self-checks, op/kernel split, key changes,
+#                        idempotent publish, unknown version, bad magic,
+#                        payload/plan sha tamper, model mismatch, truncated
+#                        half-write, temp cleanup/age + atomic failure, spec vs
+#                        GGUF consistency B-1, KV in fingerprint B-2, Plan
+#                        deserialize semantic checks, compile exit codes 0/2/3/4,
+#                        CLI usage/--help; real-model smoke gated by
+#                        F03_PLAN_RUN_REAL=1). The case count depends on the
+#                        gated case; see the selftest output for the number.
 #                        Exit codes are 0/2/4/5 via src/exit_codes.h unchanged.
 add_library(compiler_json OBJECT compiler/json.cpp)
 target_include_directories(compiler_json PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
