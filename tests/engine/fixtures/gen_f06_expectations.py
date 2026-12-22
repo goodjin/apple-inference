@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """F06-pre：qwen3 小模型逐层参照期望生成器（卡 F06-pre.expectations.01）。
 
-依据设计 ``docs/engine/design/F-engine.md``（v2.1，§7.2 / §7.3 / §8.1 / §8.3 /
-§11.1 / §14）：F06.01/02/03 需要「逐层中间张量」与「最终 logits」两样期望，
+依据设计 ``docs/engine/design/F-engine.md``（v2.3，md5 ``73edccaf4a5a01973a295e08990e5492``，
+§7.2 / §7.3 / §8.1 / §8.3 / §11.1 / §14）：F06.01/02/03 需要「逐层中间张量」与「最终 logits」两样期望，
 本卡用 Python CPU 参照自产逐层期望，并用 llama-debug 1.1.1（已实测支持 qwen3）
 产最终 logits 作为端到端 oracle。
 
@@ -20,8 +20,13 @@
 
 1. ``embd`` = ``GET_ROWS(token_embd.weight, ids)``（Q4_1 解量化）。
 2. 每层：``attn_norm`` = ``MUL(rms_norm(h, eps), blk.N.attn_norm.weight)``
-   （**权重直接相乘，不做 1+delta 折叠**——llama-debug 打印的图节点就是
-   ``MUL(norm-N, blk.N.attn_norm.weight)``，见 §14.6 与本卡的实测证据）。
+   （**权重直接乘存储值，不折叠 1+delta**）。依据三条：
+   ① llama-debug 打印的图节点就是 ``MUL(norm-N, blk.N.attn_norm.weight)``，没有加 1 这一步；
+   ② 实测存储值本身像绝对 gamma——``output_norm.weight`` 均值 5.9（范围 1.94~10.9）、
+      ``attn_q_norm`` / ``attn_k_norm`` 均值 1.7 且含负值，只有 ``attn_norm`` / ``ffn_norm``
+      的量级偏小（约 0.02 / 0.30），是各层自己的缩放，不是统一的 delta 约定；
+   ③ 本参照的 ``attn_norm-0`` 与 llama-debug 打印的同名张量 **sum 完全一致**
+      （0.434780 对 0.434780）。若折叠 1+delta，这一项会差约 50 倍。
 3. ``q/k/v`` = ``MUL_MAT(blk.N.attn_{q,k,v}.weight, attn_norm)``（Q4_1 解量化后
    f64 点积；GGUF 维度 ne0 是收缩维，故权重按行取、行内元素连续）。
 4. ``q_norm`` / ``k_norm`` = 逐头 RMSNorm（每头 64 维，权重 ``attn_{q,k}_norm``
@@ -193,7 +198,6 @@ class ModelReader:
         self.n_head = kv_int("qwen3.attention.head_count")
         self.n_head_kv = kv_int("qwen3.attention.head_count_kv")
         self.head_dim = kv_int("qwen3.attention.key_length")
-        self.head_dim_v = kv_int("qwen3.attention.value_length")
         self.eps = kv_float("qwen3.attention.layer_norm_rms_epsilon")
         self.freq_base = kv_float("qwen3.rope.freq_base")
         self.eos_id = kv_int("tokenizer.ggml.eos_token_id")
@@ -635,7 +639,7 @@ def run_llama_completion(llama_completion: str, model: str, text: str, steps: in
     cmd = [
         llama_completion, "-m", model, "-p", text, "-n", str(steps), "-ngl", "0",
         "-t", "4", "--no-warmup", "-s", "1234", "--temp", "0", "-no-cnv",
-        "--no-display-prompt",
+        "--ignore-eos", "--no-display-prompt",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
@@ -701,7 +705,40 @@ def generate(args: argparse.Namespace) -> int:
     manifest: dict = {
         "schema": "f06_expectations/1",
         "generator": "tests/engine/fixtures/gen_f06_expectations.py",
-        "design": "docs/engine/design/F-engine.md v2.1（§7.2 / §7.3 / §8.3 / §14）",
+        "design": ("docs/engine/design/F-engine.md v2.3"
+                   "（md5 73edccaf4a5a01973a295e08990e5492；§7.2 / §7.3 / §8.3 / §14）"),
+        "norm_weight_convention": {
+            "rule": "归一化权重直接乘存储值，不折叠 1+delta",
+            "evidence": [
+                "llama-debug 的图节点是 MUL(norm-N, blk.N.attn_norm.weight)，没有加 1 这一步",
+                ("实测存储值像绝对 gamma：output_norm.weight 均值 5.9（1.94~10.9）、"
+                 "attn_q_norm / attn_k_norm 均值 1.7 且含负值"),
+                "本参照 attn_norm-0 的 sum 与 llama-debug 打印值一致（0.434780 对 0.434780）",
+            ],
+        },
+        "generator_dependencies": {
+            "generator_script": {
+                "numpy": ("必需：小模型权重 3.03 亿元素 + 128 步贪心，纯 Python 解量化与点积"
+                          "不可承受；numpy 只用于生成器内部的 f32/f64 向量化计算"),
+                "repo_packages": ["gguf.view", "gguf.lookup.embd", "tokenizer.vocab"],
+                "stdlib_only_otherwise": True,
+            },
+            "reading_fixtures": {
+                "numpy": "不需要",
+                "needs": "标准库 + pytest（tests/engine/test_f06_expectations.py 只读产物）",
+            },
+            "note": "不重新生成期望数据时（例如只跑 --verify 或只跑 pytest）无需 numpy",
+        },
+        "verify_scope": {
+            "covers": [
+                "重算 CPU 参照并与已落盘 .bin 逐字节比对（哈希/长度/结构）",
+                "CPU 参照 logits 与 llama-debug oracle 的数值交叉核对（argmax 相等 + 冻结容差）",
+                "greedy_128.json 的 128 步 token 序列重算比对",
+            ],
+            "not_covered": [
+                "f32 累加 vs f64 累加的交叉核对（生成时做一次，结果记在 f32_vs_f64 段）",
+            ],
+        },
         "model_path": str(args.model),
         "model": _model_manifest(reader),
         "tolerances": {
@@ -791,7 +828,8 @@ def generate(args: argparse.Namespace) -> int:
             "token_ids_from_text": llama_ids,
             "token_equal": list(llama_ids) == list(greedy["sampled_ids"]),
             "command": (f"llama-completion -m {args.model} -p '{GREEDY_TEXT}' -n {args.steps} "
-                        f"-ngl 0 -t 4 --no-warmup -s 1234 --temp 0 -no-cnv --no-display-prompt"),
+                        f"-ngl 0 -t 4 --no-warmup -s 1234 --temp 0 -no-cnv --ignore-eos "
+                        f"--no-display-prompt"),
         }
         if not llama_info["text_equal"]:
             problems.append("128 步贪心：CPU 参照解码文本与 llama-completion 输出不一致")
@@ -805,8 +843,12 @@ def generate(args: argparse.Namespace) -> int:
         "argmax_values": greedy["argmax_values"],
         "cpu_decoded_text": cpu_text,
         "llama_cpp": llama_info,
-        "note": ("逐 token 精确比较（贪心确定性，无容差）；llama_cpp.text 是 llama.cpp 1.1.1 "
-                 "贪心生成的原文，用于人工核对 token 序列"),
+        "eos_policy": ("本参照遇 EOS（65512）不停，固定生成 128 步；llama.cpp 侧默认遇 EOS 会停，"
+                       "所以对拍用的 llama-completion 调用需要 --ignore-eos 才同样跑满 128 步"),
+        "note": ("逐 token 精确比较（贪心确定性，无容差）。llama_cpp.token_ids_from_text 是把 "
+                 "llama.cpp 1.1.1 贪心生成的原文（llama_cpp.text）用仓库 tokenizer 反分词得到的 "
+                 "token id——不是读 llama 的 id 文件；英文文本的反分词在本例上是幂等的，"
+                 "因此等价于逐 token 对拍"),
     }
     greedy_path = out_dir / "greedy_128.json"
     greedy_path.write_text(json.dumps(greedy_doc, indent=2, ensure_ascii=False) + "\n",
@@ -817,6 +859,11 @@ def generate(args: argparse.Namespace) -> int:
         "md5": _md5(greedy_path),
         "steps": args.steps,
         "llama_cpp_text_equal": llama_info.get("text_equal"),
+        "llama_cpp_token_equal": llama_info.get("token_equal"),
+        "eos_policy": ("本参照遇 EOS（65512）不停，固定生成 128 步；llama.cpp 侧默认遇 EOS 会停，"
+                       "对拍时需加 --ignore-eos 才同样跑满 128 步"),
+        "token_comparison_method": ("把 llama.cpp 生成的原文用仓库 tokenizer 反分词得到 token id 再逐"
+                                    "token 比较（不是读 llama 的 id 文件；英文文本反分词幂等）"),
     }
 
     # f32 累加 vs f64 累加：GPU 内核是 f32 累加，冻结「GPU vs CPU 参照」容差时

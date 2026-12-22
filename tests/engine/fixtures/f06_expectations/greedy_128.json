@@ -403,7 +403,8 @@
       15
     ],
     "token_equal": true,
-    "command": "llama-completion -m /Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf -p 'Once upon a time' -n 128 -ngl 0 -t 4 --no-warmup -s 1234 --temp 0 -no-cnv --no-display-prompt"
+    "command": "llama-completion -m /Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf -p 'Once upon a time' -n 128 -ngl 0 -t 4 --no-warmup -s 1234 --temp 0 -no-cnv --ignore-eos --no-display-prompt"
   },
-  "note": "逐 token 精确比较（贪心确定性，无容差）；llama_cpp.text 是 llama.cpp 1.1.1 贪心生成的原文，用于人工核对 token 序列"
+  "eos_policy": "本参照遇 EOS（65512）不停，固定生成 128 步；llama.cpp 侧默认遇 EOS 会停，所以对拍用的 llama-completion 调用需要 --ignore-eos 才同样跑满 128 步",
+  "note": "逐 token 精确比较（贪心确定性，无容差）。llama_cpp.token_ids_from_text 是把 llama.cpp 1.1.1 贪心生成的原文（llama_cpp.text）用仓库 tokenizer 反分词得到的 token id——不是读 llama 的 id 文件；英文文本的反分词在本例上是幂等的，因此等价于逐 token 对拍"
 }

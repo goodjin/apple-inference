@@ -1,7 +1,41 @@
 {
   "schema": "f06_expectations/1",
   "generator": "tests/engine/fixtures/gen_f06_expectations.py",
-  "design": "docs/engine/design/F-engine.md v2.1（§7.2 / §7.3 / §8.3 / §14）",
+  "design": "docs/engine/design/F-engine.md v2.3（md5 73edccaf4a5a01973a295e08990e5492；§7.2 / §7.3 / §8.3 / §14）",
+  "norm_weight_convention": {
+    "rule": "归一化权重直接乘存储值，不折叠 1+delta",
+    "evidence": [
+      "llama-debug 的图节点是 MUL(norm-N, blk.N.attn_norm.weight)，没有加 1 这一步",
+      "实测存储值像绝对 gamma：output_norm.weight 均值 5.9（1.94~10.9）、attn_q_norm / attn_k_norm 均值 1.7 且含负值",
+      "本参照 attn_norm-0 的 sum 与 llama-debug 打印值一致（0.434780 对 0.434780）"
+    ]
+  },
+  "generator_dependencies": {
+    "generator_script": {
+      "numpy": "必需：小模型权重 3.03 亿元素 + 128 步贪心，纯 Python 解量化与点积不可承受；numpy 只用于生成器内部的 f32/f64 向量化计算",
+      "repo_packages": [
+        "gguf.view",
+        "gguf.lookup.embd",
+        "tokenizer.vocab"
+      ],
+      "stdlib_only_otherwise": true
+    },
+    "reading_fixtures": {
+      "numpy": "不需要",
+      "needs": "标准库 + pytest（tests/engine/test_f06_expectations.py 只读产物）"
+    },
+    "note": "不重新生成期望数据时（例如只跑 --verify 或只跑 pytest）无需 numpy"
+  },
+  "verify_scope": {
+    "covers": [
+      "重算 CPU 参照并与已落盘 .bin 逐字节比对（哈希/长度/结构）",
+      "CPU 参照 logits 与 llama-debug oracle 的数值交叉核对（argmax 相等 + 冻结容差）",
+      "greedy_128.json 的 128 步 token 序列重算比对"
+    ],
+    "not_covered": [
+      "f32 累加 vs f64 累加的交叉核对（生成时做一次，结果记在 f32_vs_f64 段）"
+    ]
+  },
   "model_path": "/Users/good/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf",
   "model": {
     "architecture": "qwen3",
@@ -85,10 +119,13 @@
   ],
   "greedy": {
     "file": "greedy_128.json",
-    "bytes": 6577,
-    "md5": "615c87f671f56dd869046514b2e8b068",
+    "bytes": 6961,
+    "md5": "eddd05aeaa81bc04edd272bf80852a45",
     "steps": 128,
-    "llama_cpp_text_equal": true
+    "llama_cpp_text_equal": true,
+    "llama_cpp_token_equal": true,
+    "eos_policy": "本参照遇 EOS（65512）不停，固定生成 128 步；llama.cpp 侧默认遇 EOS 会停，对拍时需加 --ignore-eos 才同样跑满 128 步",
+    "token_comparison_method": "把 llama.cpp 生成的原文用仓库 tokenizer 反分词得到 token id 再逐token 比较（不是读 llama 的 id 文件；英文文本反分词幂等）"
   },
   "f32_vs_f64": {
     "case": "hello",
