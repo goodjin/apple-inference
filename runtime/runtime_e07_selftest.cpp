@@ -43,7 +43,9 @@
 #include "test_support.hpp"
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -806,6 +808,1075 @@ bool runRepeatCase(const std::string& dir, const LoadSpec& spec, const CaseOptio
     return true;
 }
 
+// ---------------------------------------------------------------- E07.02 取消族
+//
+// 设计：docs/engine/design/E-stress.md（v2.1）§2.2（压力二：取消含在途）、
+// §3.2（错误分档表）、§4.1（事件×对象回收矩阵）、§4.2（三条总账）、§5（与
+// E-runtime-core v5.4 的取消语义逐条对照）、§6.2（用例表）。
+//
+// 本节由卡 E07.02 追加：.01 的 14 条用例与其判定逻辑未改（本节只新增独立的
+// fixture / helper / 用例注册）。
+//
+// 造法（设计 §2.2）：提交 1 个自旋批（rt::test_support::compileSpinKernel，有界
+// 自旋；上界 kSpinCap，本机约 14 s、机器忙时约 20 s），自旋窗口 ≤ 等待上限的
+// 1/3：等待上限取公开常量 rt::test_support::kCompletionWaitMs（60 s），短超时
+// 取 rt::test_support::kShortWaitTimeoutMs（100 ms），不写等待字面量；自旋窗口
+// 的墙钟上界由 test_support.hpp 记录的实测速率（3.0e7–5.0e7 次/秒）保证
+// ≤ 60 s / 3。
+//
+// 判据只用计数与状态（设计 §3）：池的十个计数字段、批次状态、完成回调次数、
+// 批次记录数；不做计时、不做 GPU 性能测量。
+namespace cancel {
+
+using rt::Dispatch;
+using rt::KernelArgDesc;
+
+// 自旋批的块尺寸（自旋核读 words[0]、写 words[1..2]；页对齐后 16 KiB）。
+constexpr Bytes kSpinBlockBytes = 8192;
+// 探针块尺寸：与自旋块的对齐后尺寸不同，免得进同一个复用桶、干扰「同尺寸
+// 重新 allocate 命中复用」的判定。
+constexpr Bytes kProbeBlockBytes = 32768;
+// 正常路径的轮次数：验证批次记录数不随轮次增长（设计 §4.2 第 2 条）。
+constexpr int kForgetRounds = 4;
+
+// 取消族的 fixture：自己的 Device / BufferPool / QueueSet 与两个测试内核。
+// 声明顺序不得调整：device → pool → 内核 → queues，析构按逆序进行
+//（queues 先 drain 在途批次，内核句柄比队列活得久，pool/device 后析构）。
+struct CancelFixture {
+    Device device;
+    rt::BufferPool pool;
+    rt::Kernel spinKernel;   // 有界自旋核（制造在途窗口）
+    rt::Kernel quickKernel;  // 立即完成核（已完成批的取消路径）
+    rt::QueueSet queues;
+    rt::QueueId queue = 0;
+    Status setup = rt::ok();  // 内核编译结果（失败时用例直接报这个原因）
+
+    CancelFixture() : pool(device), queues(device, pool) {
+        const Status spin = rt::test_support::compileSpinKernel(device, spinKernel, kTask);
+        const Status quick = rt::test_support::compileQuickKernel(device, quickKernel, kTask);
+        setup = spin.code == Status::Code::Ok ? quick : spin;
+        queue = queues.createQueue(kTask);
+    }
+};
+
+// 钩子清理守卫（E02 同形）：析构时清空装过的钩子。钩子在 finished 置位之后、
+// 锁外调用，队列析构返回并不蕴含钩子已调完（E02 §10.2 注），所以离开用例前
+// 先摘钩子。守卫声明在 fixture 与计数器之后 → 析构逆序让它先跑。
+struct HookCleanup {
+    rt::QueueSet& queues;
+    ~HookCleanup() {
+        rt::test_support_access::setQueueCompletionObserver(queues, {});
+        rt::test_support_access::setQueueCompletionTransform(queues, {});
+    }
+};
+
+// 完成回调计数器（E02 §10.2 的观察钩子）：wait 返回不蕴含钩子已调，所以用有界
+// 等待把回调次数读准；同时记下观察到的完成事实（rawStatus / completed），
+// 用来区分「真实完成」与「合成失败」。
+class CompletionCounter {
+  public:
+    struct Observed {
+        std::int64_t rawStatus = 0;
+        bool completed = false;
+    };
+
+    void onDone(rt::BatchId id, const rt::Completion& completion) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ids_.push_back(id);
+            observed_.push_back(Observed{completion.rawStatus, completion.completed});
+        }
+        cv_.notify_all();
+    }
+    bool waitForCalls(std::size_t n, std::uint64_t timeoutMs) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                             [this, n] { return ids_.size() >= n; });
+    }
+    std::size_t count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ids_.size();
+    }
+    // 不同批号的数量：等于回调总数即「每批恰好一次回调」。
+    std::size_t distinctCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::size_t distinct = 0;
+        for (std::size_t i = 0; i < ids_.size(); ++i) {
+            bool seen = false;
+            for (std::size_t j = 0; j < i; ++j) {
+                if (ids_[j] == ids_[i]) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) ++distinct;
+        }
+        return distinct;
+    }
+    // 最后一次回调看到的完成事实（调用前先用 waitForCalls 等到回调到达）。
+    Observed last() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return observed_.empty() ? Observed{} : observed_.back();
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<rt::BatchId> ids_;
+    std::vector<Observed> observed_;
+};
+
+// 单缓冲单线程的 dispatch 几何（自旋核只有 tid 0 写结果字）。
+Dispatch unitDispatch() {
+    Dispatch dispatch;
+    dispatch.groupsPerGrid[0] = 1;
+    dispatch.groupsPerGrid[1] = 1;
+    dispatch.groupsPerGrid[2] = 1;
+    dispatch.threadsPerGroup[0] = 1;
+    dispatch.threadsPerGroup[1] = 1;
+    dispatch.threadsPerGroup[2] = 1;
+    return dispatch;
+}
+
+// 缓冲实参（自旋核要读写这块）。
+KernelArgDesc bufferArg(BufferId id, Access access) {
+    KernelArgDesc arg;
+    arg.kind = KernelArgDesc::Kind::BufferRef;
+    arg.buffer = id;
+    arg.access = access;
+    return arg;
+}
+
+bool expectOk(const Status& status, const char* what, std::string& failure) {
+    if (status.code != Status::Code::Ok) {
+        failure = std::string(what) + ": " + statusText(status);
+        return false;
+    }
+    return true;
+}
+
+// 断言状态码；stage 传 nullptr 表示不校验 stage（E02 checkStatus 同口径）。
+bool expectStatus(const Status& status, Status::Code code, const char* stage, const char* what,
+                  std::string& failure) {
+    if (status.code != code) {
+        failure = std::string(what) + ": expected code=" + std::to_string(static_cast<int>(code)) +
+                  ", got " + statusText(status);
+        return false;
+    }
+    if (stage != nullptr && status.stage != stage) {
+        failure = std::string(what) + ": expected stage=" + stage + ", got " + statusText(status);
+        return false;
+    }
+    return true;
+}
+
+bool expectTrue(bool condition, const char* what, std::string& failure) {
+    if (!condition) {
+        failure = what;
+        return false;
+    }
+    return true;
+}
+
+// 池的十个计数字段逐字段比对（设计 §3.1：cancel 不得碰池、失败不得涨计数）。
+bool statsEqualAll(const rt::BufferStats& a, const rt::BufferStats& b, const char* what,
+                    std::string& failure) {
+    if (a.liveBytes != b.liveBytes || a.liveCount != b.liveCount || a.idleBytes != b.idleBytes ||
+        a.idleCount != b.idleCount || a.inFlightBytes != b.inFlightBytes ||
+        a.inFlightCount != b.inFlightCount || a.allocCount != b.allocCount ||
+        a.freeCount != b.freeCount || a.reuseHits != b.reuseHits || a.peakBytes != b.peakBytes) {
+        failure = what;
+        return false;
+    }
+    return true;
+}
+
+// 分配一块（返回对齐后的实际字节数；自测用它在途字节做判据）。
+bool allocBlock(rt::BufferPool& pool, Bytes bytes, BufferId& id, void*& cpu, Bytes& outBytes,
+                std::string& failure) {
+    BufferDesc desc;
+    desc.bytes = bytes;
+    desc.access = Access::ReadWrite;
+    outBytes = 0;
+    const Status status = pool.allocate(desc, id, cpu, outBytes, kTask);
+    if (!expectOk(status, "allocate", failure)) return false;
+    return true;
+}
+
+// fixture 前提：设备可用、内核编译成功、队列建起来（不成立就别往下跑）。
+bool fixtureReady(const CancelFixture& fixture, std::string& failure) {
+    if (!expectTrue(fixture.device.available(), "device unavailable", failure)) return false;
+    if (!expectOk(fixture.setup, "compile the test kernels", failure)) return false;
+    if (!expectTrue(fixture.queue == 1, "createQueue did not return 1", failure)) return false;
+    return true;
+}
+
+// 1. stress_cancel_inflight_no_early_reclaim（设计 §2.2 判据①–⑦）：
+//    提交自旋批 → 不 wait 先 cancel → 短超时 wait 返 Timeout、批仍在途、块未
+//    入桶（在途计数/字节不变、idle 桶不含它、同尺寸 allocate 拿不到在途块、
+//    reuseHits 不涨）→ 长超时 wait 返 Cancelled、finished → 在途归零 →
+//    release 后块回 idle 桶 → 同尺寸重新 allocate 命中复用（reuseHits+1）→
+//    全程完成回调只触发一次。
+bool runCancelInflightNoEarlyReclaim(std::string& failure) {
+    // 声明顺序：counter 先于 fixture → 析构逆序下 counter 比队列活得久
+    // （完成回调在锁外调观察器，队列析构返回不蕴含钩子已调完）。
+    CompletionCounter counter;
+    CancelFixture fixture;
+    HookCleanup cleanup{fixture.queues};
+    if (!fixtureReady(fixture, failure)) return false;
+
+    rt::test_support_access::setQueueCompletionObserver(
+        fixture.queues, [&counter](rt::BatchId id, const rt::Completion& completion) {
+            counter.onDone(id, completion);
+        });
+
+    BufferId block = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, block, cpu, bytes, failure)) return false;
+
+    std::vector<KernelArgDesc> args{bufferArg(block, Access::ReadWrite)};
+    rt::BatchId batch = 0;
+    const Status submitted =
+        fixture.queues.submit(fixture.queue, args, fixture.spinKernel, unitDispatch(), batch, kTask);
+    if (!expectOk(submitted, "submit spin batch", failure)) return false;
+    if (!expectTrue(batch != 0, "submit returned batch id 0", failure)) return false;
+
+    // 提交后：在途 1、字节为块字节；idle 不含它（块还在调用方手里）。
+    const rt::BufferStats afterSubmit = fixture.pool.stats();
+    if (!expectTrue(afterSubmit.inFlightCount == 1, "in-flight count is not 1 after submit",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(afterSubmit.inFlightBytes == bytes, "in-flight bytes are not the block bytes",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(afterSubmit.idleCount == 0, "the submitted block is already in the idle bucket",
+                    failure)) {
+        return false;
+    }
+
+    // cancel（在途、Committed → Cancelled）：只改批次状态，不碰池（设计 §5.1）。
+    const rt::BufferStats beforeCancel = fixture.pool.stats();
+    const Status cancelled = fixture.queues.cancel(batch, kTask);
+    if (!expectOk(cancelled, "cancel in-flight batch", failure)) return false;
+    if (!statsEqualAll(fixture.pool.stats(), beforeCancel, "cancel changed the pool counters",
+                       failure)) {
+        return false;
+    }
+    rt::BatchInfo afterCancel;
+    const Status infoStatus = fixture.queues.batchInfo(batch, afterCancel);
+    if (!expectOk(infoStatus, "batchInfo after cancel", failure)) return false;
+    if (!expectTrue(afterCancel.state == rt::BatchState::Cancelled,
+                    "batch state is not Cancelled right after cancel", failure)) {
+        return false;
+    }
+    if (!expectTrue(!afterCancel.finished, "cancelled in-flight batch reported finished",
+                    failure)) {
+        return false;
+    }
+
+    // 短超时 wait：返 Timeout（Cancelled 批不提前返），批仍在途、块未入桶。
+    rt::BatchInfo shortInfo;
+    const Status timedOut =
+        fixture.queues.wait(batch, rt::test_support::kShortWaitTimeoutMs, shortInfo);
+    if (!expectStatus(timedOut, Status::Code::Timeout, "queue", "short wait after cancel",
+                      failure)) {
+        return false;
+    }
+    if (!expectTrue(!shortInfo.finished, "short wait reported the batch finished", failure)) {
+        return false;
+    }
+    if (!expectTrue(shortInfo.state == rt::BatchState::Cancelled,
+                    "timeout snapshot state is not Cancelled", failure)) {
+        return false;
+    }
+    const rt::BufferStats inFlight = fixture.pool.stats();
+    if (!expectTrue(inFlight.inFlightCount == 1, "in-flight count is not 1 while the batch runs",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(inFlight.inFlightBytes == bytes, "in-flight bytes changed while in flight",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(inFlight.idleCount == 0, "the in-flight block entered the idle bucket",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(inFlight.idleBytes == 0, "the idle bucket is not empty while the batch runs",
+                    failure)) {
+        return false;
+    }
+
+    // 无在途块外发（设计 §4.2 第 3 条）：在途窗口内同尺寸 allocate 拿不到在途
+    // 那块、reuseHits 也不涨。
+    BufferId other = 0;
+    void* otherCpu = nullptr;
+    Bytes otherBytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, other, otherCpu, otherBytes, failure)) {
+        return false;
+    }
+    if (!expectTrue(other != block, "allocate returned the in-flight block", failure)) return false;
+    if (!expectTrue(fixture.pool.stats().reuseHits == inFlight.reuseHits,
+                    "reuseHits changed while the block was in flight", failure)) {
+        return false;
+    }
+
+    // 真实完成：wait 返 Cancelled、finished 置位；之后在途归零。
+    rt::BatchInfo finalInfo;
+    const Status finished =
+        fixture.queues.wait(batch, rt::test_support::kCompletionWaitMs, finalInfo);
+    if (!expectStatus(finished, Status::Code::Cancelled, "queue",
+                      "final wait after the real completion", failure)) {
+        return false;
+    }
+    if (!expectTrue(finalInfo.finished, "cancelled batch is not finished after real completion",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(finalInfo.state == rt::BatchState::Cancelled,
+                    "the real completion overrode the Cancelled state", failure)) {
+        return false;
+    }
+    const rt::BufferStats afterComplete = fixture.pool.stats();
+    if (!expectTrue(afterComplete.inFlightCount == 0, "in-flight count is not 0 after completion",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(afterComplete.inFlightBytes == 0, "in-flight bytes are not 0 after completion",
+                    failure)) {
+        return false;
+    }
+
+    // release 后块回 idle 桶 → 同尺寸重新 allocate 命中复用（reuseHits + 1）。
+    const std::uint64_t reuseBefore = afterComplete.reuseHits;
+    const Status released = fixture.pool.release(block, kTask);
+    if (!expectOk(released, "release the block", failure)) return false;
+    const rt::BufferStats afterRelease = fixture.pool.stats();
+    if (!expectTrue(afterRelease.idleCount == 1, "the released block did not enter the idle bucket",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(afterRelease.idleBytes == bytes, "idle bytes are not the block bytes",
+                    failure)) {
+        return false;
+    }
+    BufferId again = 0;
+    void* againCpu = nullptr;
+    Bytes againBytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, again, againCpu, againBytes, failure)) {
+        return false;
+    }
+    if (!expectTrue(again == block, "the same-size allocate did not reuse the released block",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(fixture.pool.stats().reuseHits == reuseBefore + 1,
+                    "reuseHits did not advance by exactly 1", failure)) {
+        return false;
+    }
+
+    // 全程完成回调只触发一次（设计 §2.2 判据⑥）。
+    if (!expectTrue(counter.waitForCalls(1, rt::test_support::kCompletionWaitMs),
+                    "the completion callback never fired", failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.count() == 1, "the completion callback fired more than once",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.distinctCount() == 1, "the batch got more than one completion callback",
+                    failure)) {
+        return false;
+    }
+    const CompletionCounter::Observed observed = counter.last();
+    if (!expectTrue(observed.rawStatus == 4 && observed.completed,
+                    "the completion callback did not report a real Completed status", failure)) {
+        return false;
+    }
+
+    // 收尾：不留活块。
+    if (!expectOk(fixture.pool.release(again, kTask), "release the reused block", failure)) {
+        return false;
+    }
+    if (!expectOk(fixture.pool.release(other, kTask), "release the second block", failure)) {
+        return false;
+    }
+    return true;
+}
+
+// 2. stress_cancel_sticky（设计 §6.2 用例表 / §5.1 第 3 行）：cancel 返 Ok 后
+//    快照状态即 Cancelled；再 cancel 幂等返 Ok、状态不变；wait 不提前返——
+//    短超时先返 Timeout，真实完成后才返 Cancelled。
+bool runCancelSticky(std::string& failure) {
+    // 声明顺序：counter 先于 fixture → 析构逆序下 counter 比队列活得久
+    // （完成回调在锁外调观察器，队列析构返回不蕴含钩子已调完）。
+    CompletionCounter counter;
+    CancelFixture fixture;
+    HookCleanup cleanup{fixture.queues};
+    if (!fixtureReady(fixture, failure)) return false;
+
+    rt::test_support_access::setQueueCompletionObserver(
+        fixture.queues, [&counter](rt::BatchId id, const rt::Completion& completion) {
+            counter.onDone(id, completion);
+        });
+
+    BufferId block = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, block, cpu, bytes, failure)) return false;
+
+    std::vector<KernelArgDesc> args{bufferArg(block, Access::ReadWrite)};
+    rt::BatchId batch = 0;
+    const Status submitted =
+        fixture.queues.submit(fixture.queue, args, fixture.spinKernel, unitDispatch(), batch, kTask);
+    if (!expectOk(submitted, "submit spin batch", failure)) return false;
+
+    const Status cancelled = fixture.queues.cancel(batch, kTask);
+    if (!expectOk(cancelled, "cancel", failure)) return false;
+
+    rt::BatchInfo afterCancel;
+    if (!expectOk(fixture.queues.batchInfo(batch, afterCancel), "batchInfo after cancel",
+                  failure)) {
+        return false;
+    }
+    if (!expectTrue(afterCancel.state == rt::BatchState::Cancelled,
+                    "the snapshot right after cancel is not Cancelled", failure)) {
+        return false;
+    }
+    if (!expectTrue(!afterCancel.finished, "cancelled in-flight batch reported finished",
+                    failure)) {
+        return false;
+    }
+
+    // 幂等：再 cancel 仍返 Ok，状态与 finished 标志都不变。
+    const Status again = fixture.queues.cancel(batch, kTask);
+    if (!expectOk(again, "second cancel", failure)) return false;
+    rt::BatchInfo afterSecond;
+    if (!expectOk(fixture.queues.batchInfo(batch, afterSecond), "batchInfo after second cancel",
+                  failure)) {
+        return false;
+    }
+    if (!expectTrue(afterSecond.state == rt::BatchState::Cancelled,
+                    "the second cancel changed the state", failure)) {
+        return false;
+    }
+    if (!expectTrue(!afterSecond.finished, "the second cancel set finished", failure)) return false;
+
+    // wait 不提前返：短超时返 Timeout（Cancelled 批也等真实完成）。
+    rt::BatchInfo shortInfo;
+    const Status timedOut =
+        fixture.queues.wait(batch, rt::test_support::kShortWaitTimeoutMs, shortInfo);
+    if (!expectStatus(timedOut, Status::Code::Timeout, "queue", "short wait after cancel",
+                      failure)) {
+        return false;
+    }
+    if (!expectTrue(!shortInfo.finished, "the short wait reported the batch finished", failure)) {
+        return false;
+    }
+    if (!expectTrue(shortInfo.state == rt::BatchState::Cancelled,
+                    "the timeout snapshot state is not Cancelled", failure)) {
+        return false;
+    }
+
+    // 真实完成后才返 Cancelled，且状态粘住不被覆盖。
+    rt::BatchInfo finalInfo;
+    const Status finished =
+        fixture.queues.wait(batch, rt::test_support::kCompletionWaitMs, finalInfo);
+    if (!expectStatus(finished, Status::Code::Cancelled, "queue", "final wait", failure)) {
+        return false;
+    }
+    if (!expectTrue(finalInfo.finished, "the batch is not finished after the real completion",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(finalInfo.state == rt::BatchState::Cancelled,
+                    "the real completion overrode the Cancelled state", failure)) {
+        return false;
+    }
+    if (!expectTrue(fixture.pool.stats().inFlightCount == 0,
+                    "in-flight count is not 0 after the real completion", failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.waitForCalls(1, rt::test_support::kCompletionWaitMs),
+                    "the completion callback never fired", failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.count() == 1, "the completion callback fired more than once",
+                    failure)) {
+        return false;
+    }
+
+    // 收尾：不留活块。
+    if (!expectOk(fixture.pool.release(block, kTask), "release the block", failure)) return false;
+    return true;
+}
+
+// 3. stress_cancel_then_rebind（设计 §2.2 组合场景 1 / §5.2）：取消后立刻复用同块
+//    —— 在途窗口内对该块再 bind 必被拒（bindOneLocked 的判定顺序：未知 id →
+//    NotFound、callerReleased → InvalidArgument、写冲突 → InvalidArgument）；公开
+//    提交路径同样被拒且不产生批号、不留批次记录；已 release 的块再 release 返
+//    NotFound；真实完成并 release 后再 allocate 同尺寸命中复用、reuseHits + 1。
+bool runCancelThenRebind(std::string& failure) {
+    // 声明顺序：counter 先于 fixture → 析构逆序下 counter 比队列活得久
+    // （完成回调在锁外调观察器，队列析构返回不蕴含钩子已调完）。
+    CompletionCounter counter;
+    CancelFixture fixture;
+    HookCleanup cleanup{fixture.queues};
+    if (!fixtureReady(fixture, failure)) return false;
+
+    rt::test_support_access::setQueueCompletionObserver(
+        fixture.queues, [&counter](rt::BatchId id, const rt::Completion& completion) {
+            counter.onDone(id, completion);
+        });
+
+    BufferId block = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, block, cpu, bytes, failure)) return false;
+
+    std::vector<KernelArgDesc> args{bufferArg(block, Access::ReadWrite)};
+    rt::BatchId batch = 0;
+    const Status submitted =
+        fixture.queues.submit(fixture.queue, args, fixture.spinKernel, unitDispatch(), batch, kTask);
+    if (!expectOk(submitted, "submit spin batch", failure)) return false;
+
+    // 取消（设计 §5.2：取消后立刻复用同块）。
+    const Status cancelled = fixture.queues.cancel(batch, kTask);
+    if (!expectOk(cancelled, "cancel", failure)) return false;
+
+    // 探针块：与自旋块的对齐后尺寸不同，免得进同一个复用桶。用来验「调用方已
+    // release 的块」的判定分支，并顺带验「已 release 再 release → NotFound」。
+    BufferId probe = 0;
+    void* probeCpu = nullptr;
+    Bytes probeBytes = 0;
+    if (!allocBlock(fixture.pool, kProbeBlockBytes, probe, probeCpu, probeBytes, failure)) {
+        return false;
+    }
+    if (!expectOk(fixture.pool.release(probe, kTask), "release the probe block", failure)) {
+        return false;
+    }
+    const Status releasedAgain = fixture.pool.release(probe, kTask);
+    if (!expectStatus(releasedAgain, Status::Code::NotFound, "buffer",
+                      "release an already-released block", failure)) {
+        return false;
+    }
+
+    // 计数基线取在探针块处理完之后：下面几步都是「必被拒」的尝试，前后池计数
+    // 必须逐字段相同。
+    const rt::BufferStats before = fixture.pool.stats();
+
+    // (1) 未知 id → NotFound。
+    const Status unknown =
+        rt::test_support_access::bufferBindForSubmit(fixture.pool, 987654321ull, 999001ull,
+                                                     Access::Write, kTask);
+    if (!expectStatus(unknown, Status::Code::NotFound, "buffer", "bind an unknown buffer id",
+                      failure)) {
+        return false;
+    }
+    if (!expectTrue(unknown.object == 987654321ull, "the unknown-id rejection object is not the id",
+                    failure)) {
+        return false;
+    }
+
+    // (2) 调用方已 release 的块 → InvalidArgument（callerReleased 分支）。
+    const Status released =
+        rt::test_support_access::bufferBindForSubmit(fixture.pool, probe, 999002ull, Access::Write,
+                                                     kTask);
+    if (!expectStatus(released, Status::Code::InvalidArgument, "buffer",
+                      "bind a caller-released block", failure)) {
+        return false;
+    }
+
+    // (3) 在途块的写冲突 → InvalidArgument（写冲突分支）。
+    const Status conflict =
+        rt::test_support_access::bufferBindForSubmit(fixture.pool, block, 999003ull, Access::Write,
+                                                     kTask);
+    if (!expectStatus(conflict, Status::Code::InvalidArgument, "buffer",
+                      "bind the in-flight block again", failure)) {
+        return false;
+    }
+
+    // 公开提交路径：同一块在途时再提交一批 → 被拒、不产生批号、不留批次记录、
+    // 计数不变。
+    const std::size_t recordsBefore = rt::test_support_access::queueBatchCount(fixture.queues);
+    rt::BatchId second = 0;
+    const Status resubmitted = fixture.queues.submit(fixture.queue, args, fixture.quickKernel,
+                                                      unitDispatch(), second, kTask);
+    if (!expectStatus(resubmitted, Status::Code::InvalidArgument, "buffer",
+                      "submit another batch on the in-flight block", failure)) {
+        return false;
+    }
+    if (!expectTrue(second == 0, "the rejected submit produced a batch id", failure)) return false;
+    if (!expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) == recordsBefore,
+                    "the rejected submit left a batch record", failure)) {
+        return false;
+    }
+    if (!statsEqualAll(fixture.pool.stats(), before,
+                       "the rejected binds changed the pool counters", failure)) {
+        return false;
+    }
+
+    // 真实完成 → 块回收 → release → 同尺寸重新 allocate 命中复用。
+    rt::BatchInfo finalInfo;
+    const Status finished =
+        fixture.queues.wait(batch, rt::test_support::kCompletionWaitMs, finalInfo);
+    if (!expectStatus(finished, Status::Code::Cancelled, "queue", "final wait", failure)) {
+        return false;
+    }
+    if (!expectTrue(finalInfo.finished, "the batch is not finished after the real completion",
+                    failure)) {
+        return false;
+    }
+    const rt::BufferStats afterComplete = fixture.pool.stats();
+    if (!expectTrue(afterComplete.inFlightCount == 0, "in-flight count is not 0 after completion",
+                    failure)) {
+        return false;
+    }
+    const std::uint64_t reuseBefore = afterComplete.reuseHits;
+    if (!expectOk(fixture.pool.release(block, kTask), "release the block", failure)) return false;
+    BufferId again = 0;
+    void* againCpu = nullptr;
+    Bytes againBytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, again, againCpu, againBytes, failure)) {
+        return false;
+    }
+    if (!expectTrue(again == block, "the same-size allocate did not reuse the released block",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(fixture.pool.stats().reuseHits == reuseBefore + 1,
+                    "reuseHits did not advance by exactly 1", failure)) {
+        return false;
+    }
+
+    // 回调只触发一次（这一批只有一次真实完成）。
+    if (!expectTrue(counter.waitForCalls(1, rt::test_support::kCompletionWaitMs),
+                    "the completion callback never fired", failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.count() == 1, "the completion callback fired more than once",
+                    failure)) {
+        return false;
+    }
+
+    // 收尾：不留活块。
+    if (!expectOk(fixture.pool.release(again, kTask), "release the reused block", failure)) {
+        return false;
+    }
+    return true;
+}
+
+// 4. stress_cancel_with_failure（设计 §2.2 组合场景 2 / §5.2）：用完成变换钩子把
+//    回调合成失败（E02 先例：completed=false、rawStatus=11、errorCode=11）并同时
+//    对该批 cancel → 最终状态必须是 Cancelled（粘住压过失败）、finished 只由回调
+//    写一次、块只回收一次。
+bool runCancelWithFailure(std::string& failure) {
+    // 声明顺序：counter 先于 fixture → 析构逆序下 counter 比队列活得久
+    // （完成回调在锁外调观察器，队列析构返回不蕴含钩子已调完）。
+    CompletionCounter counter;
+    CancelFixture fixture;
+    HookCleanup cleanup{fixture.queues};
+    if (!fixtureReady(fixture, failure)) return false;
+
+    rt::test_support_access::setQueueCompletionObserver(
+        fixture.queues, [&counter](rt::BatchId id, const rt::Completion& completion) {
+            counter.onDone(id, completion);
+        });
+    // 变换钩子是队列级的：这一批只提交一批，合成事实不会波及其它批。
+    rt::test_support_access::setQueueCompletionTransform(
+        fixture.queues, [](const rt::Completion&) {
+            rt::Completion synthetic;
+            synthetic.completed = false;
+            synthetic.rawStatus = 11;  // MTLCommandBufferStatus Error
+            synthetic.errorCode = 11;  // DeviceRemoved
+            return synthetic;
+        });
+
+    BufferId block = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, block, cpu, bytes, failure)) return false;
+
+    std::vector<KernelArgDesc> args{bufferArg(block, Access::ReadWrite)};
+    rt::BatchId batch = 0;
+    const Status submitted =
+        fixture.queues.submit(fixture.queue, args, fixture.spinKernel, unitDispatch(), batch, kTask);
+    if (!expectOk(submitted, "submit spin batch", failure)) return false;
+
+    // 与失败同时发生：cancel 先落状态，真实完成（被变换成失败）后到。
+    const Status cancelled = fixture.queues.cancel(batch, kTask);
+    if (!expectOk(cancelled, "cancel", failure)) return false;
+
+    rt::BatchInfo finalInfo;
+    const Status finished =
+        fixture.queues.wait(batch, rt::test_support::kCompletionWaitMs, finalInfo);
+    // Cancelled 粘住压过失败：wait 返 Cancelled（不是失败分档）。
+    if (!expectStatus(finished, Status::Code::Cancelled, "queue", "final wait", failure)) {
+        return false;
+    }
+    if (!expectTrue(finalInfo.finished, "the batch is not finished after the real completion",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(finalInfo.state == rt::BatchState::Cancelled,
+                    "the failure overrode the Cancelled state", failure)) {
+        return false;
+    }
+    // 失败事实仍记进 error 供诊断（classify(11, 11) → DeviceLost）。
+    if (!expectTrue(finalInfo.error.code == Status::Code::DeviceLost,
+                    "the synthesised failure was not recorded as a diagnostic error", failure)) {
+        return false;
+    }
+
+    // 块只回收一次：在途归零；release 后 idle 桶里只有这一块。
+    const rt::BufferStats afterComplete = fixture.pool.stats();
+    if (!expectTrue(afterComplete.inFlightCount == 0, "in-flight count is not 0 after completion",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(afterComplete.inFlightBytes == 0, "in-flight bytes are not 0 after completion",
+                    failure)) {
+        return false;
+    }
+    if (!expectOk(fixture.pool.release(block, kTask), "release the block", failure)) return false;
+    const rt::BufferStats afterRelease = fixture.pool.stats();
+    if (!expectTrue(afterRelease.idleCount == 1, "the block was not reclaimed exactly once",
+                    failure)) {
+        return false;
+    }
+    const std::uint64_t reuseBefore = afterRelease.reuseHits;
+    BufferId again = 0;
+    void* againCpu = nullptr;
+    Bytes againBytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, again, againCpu, againBytes, failure)) {
+        return false;
+    }
+    if (!expectTrue(again == block, "the same-size allocate did not reuse the released block",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(fixture.pool.stats().reuseHits == reuseBefore + 1,
+                    "reuseHits did not advance by exactly 1", failure)) {
+        return false;
+    }
+
+    // finished 只由回调写一次；观察到的完成事实就是合成的那一份。
+    if (!expectTrue(counter.waitForCalls(1, rt::test_support::kCompletionWaitMs),
+                    "the completion callback never fired", failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.count() == 1, "the completion callback fired more than once",
+                    failure)) {
+        return false;
+    }
+    const CompletionCounter::Observed observed = counter.last();
+    if (!expectTrue(observed.rawStatus == 11 && !observed.completed,
+                    "the completion callback did not report the synthesised failure", failure)) {
+        return false;
+    }
+
+    // 收尾：不留活块。
+    if (!expectOk(fixture.pool.release(again, kTask), "release the reused block", failure)) {
+        return false;
+    }
+    return true;
+}
+
+// 5. stress_wait_timeout_then_cancel（设计 §2.2 组合场景 3 / §5.2）：短超时 wait
+//    返 Timeout（批仍在途；该分支不调用 forget，在途记录留在表里）→ cancel 返 Ok
+//    改 Cancelled → 真实完成后 finished、块回收；正常路径 wait 成功后 forget，
+//    批次记录数不随轮次增长（设计 §4.2 第 2 条；forget 的返回值不纳入判据，只看
+//    记录数与记录是否还在）。
+bool runWaitTimeoutThenCancel(std::string& failure) {
+    // 声明顺序：counter 先于 fixture → 析构逆序下 counter 比队列活得久
+    // （完成回调在锁外调观察器，队列析构返回不蕴含钩子已调完）。
+    CompletionCounter counter;
+    CancelFixture fixture;
+    HookCleanup cleanup{fixture.queues};
+    if (!fixtureReady(fixture, failure)) return false;
+
+    rt::test_support_access::setQueueCompletionObserver(
+        fixture.queues, [&counter](rt::BatchId id, const rt::Completion& completion) {
+            counter.onDone(id, completion);
+        });
+
+    const std::size_t recordsBefore = rt::test_support_access::queueBatchCount(fixture.queues);
+
+    BufferId block = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, block, cpu, bytes, failure)) return false;
+
+    std::vector<KernelArgDesc> args{bufferArg(block, Access::ReadWrite)};
+    rt::BatchId batch = 0;
+    const Status submitted =
+        fixture.queues.submit(fixture.queue, args, fixture.spinKernel, unitDispatch(), batch, kTask);
+    if (!expectOk(submitted, "submit spin batch", failure)) return false;
+
+    // 短超时 wait → Timeout，批仍在途。
+    rt::BatchInfo shortInfo;
+    const Status timedOut =
+        fixture.queues.wait(batch, rt::test_support::kShortWaitTimeoutMs, shortInfo);
+    if (!expectStatus(timedOut, Status::Code::Timeout, "queue", "short wait", failure)) return false;
+    if (!expectTrue(!shortInfo.finished, "the timed-out batch reported finished", failure)) {
+        return false;
+    }
+    if (!expectTrue(shortInfo.state == rt::BatchState::Committed,
+                    "the timed-out batch state is not Committed", failure)) {
+        return false;
+    }
+    if (!expectTrue(fixture.pool.stats().inFlightCount == 1,
+                    "in-flight count is not 1 after the timeout", failure)) {
+        return false;
+    }
+
+    // 超时分支不调用 forget：在途记录留在表里。
+    if (!expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) == recordsBefore + 1,
+                    "the in-flight batch record is not in the table", failure)) {
+        return false;
+    }
+    // 在途时 forget 不生效：记录留表（forget 的返回值不纳入判据）。
+    fixture.queues.forget(batch, kTask);
+    if (!expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) == recordsBefore + 1,
+                    "forget dropped the in-flight batch record", failure)) {
+        return false;
+    }
+    rt::BatchInfo stillThere;
+    if (!expectOk(fixture.queues.batchInfo(batch, stillThere),
+                  "batchInfo for the in-flight batch after forget", failure)) {
+        return false;
+    }
+
+    // cancel 返 Ok → 状态改 Cancelled。
+    const Status cancelled = fixture.queues.cancel(batch, kTask);
+    if (!expectOk(cancelled, "cancel after the timeout", failure)) return false;
+    rt::BatchInfo afterCancel;
+    if (!expectOk(fixture.queues.batchInfo(batch, afterCancel), "batchInfo after cancel",
+                  failure)) {
+        return false;
+    }
+    if (!expectTrue(afterCancel.state == rt::BatchState::Cancelled,
+                    "the timeout was not overridden by the cancel", failure)) {
+        return false;
+    }
+
+    // 真实完成后：finished、块回收。
+    rt::BatchInfo finalInfo;
+    const Status finished =
+        fixture.queues.wait(batch, rt::test_support::kCompletionWaitMs, finalInfo);
+    if (!expectStatus(finished, Status::Code::Cancelled, "queue", "final wait", failure)) {
+        return false;
+    }
+    if (!expectTrue(finalInfo.finished, "the batch is not finished after the real completion",
+                    failure)) {
+        return false;
+    }
+    const rt::BufferStats afterComplete = fixture.pool.stats();
+    if (!expectTrue(afterComplete.inFlightCount == 0, "in-flight count is not 0 after completion",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(afterComplete.inFlightBytes == 0, "in-flight bytes are not 0 after completion",
+                    failure)) {
+        return false;
+    }
+
+    // 正常路径：wait 成功后 forget → 记录数回到基线。
+    fixture.queues.forget(batch, kTask);
+    if (!expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) == recordsBefore,
+                    "the finished batch record was not forgotten", failure)) {
+        return false;
+    }
+
+    // 轮次判据：正常路径（等真实完成 → forget）下记录数不随轮次增长。
+    for (int round = 0; round < kForgetRounds; ++round) {
+        BufferId roundBlock = 0;
+        void* roundCpu = nullptr;
+        Bytes roundBytes = 0;
+        if (!allocBlock(fixture.pool, kSpinBlockBytes, roundBlock, roundCpu, roundBytes,
+                        failure)) {
+            return false;
+        }
+        std::vector<KernelArgDesc> roundArgs{bufferArg(roundBlock, Access::ReadWrite)};
+        rt::BatchId roundBatch = 0;
+        const Status roundSubmit = fixture.queues.submit(fixture.queue, roundArgs,
+                                                          fixture.quickKernel, unitDispatch(),
+                                                          roundBatch, kTask);
+        if (!expectOk(roundSubmit, "submit the round batch", failure)) return false;
+        rt::BatchInfo roundInfo;
+        const Status roundWait =
+            fixture.queues.wait(roundBatch, rt::test_support::kCompletionWaitMs, roundInfo);
+        if (!expectOk(roundWait, "wait the round batch", failure)) return false;
+        if (!expectTrue(roundInfo.finished, "the round batch is not finished", failure)) {
+            return false;
+        }
+        fixture.queues.forget(roundBatch, kTask);
+        if (!expectTrue(rt::test_support_access::queueBatchCount(fixture.queues) == recordsBefore,
+                        "the batch record count grew across rounds", failure)) {
+            return false;
+        }
+        if (!expectOk(fixture.pool.release(roundBlock, kTask), "release the round block",
+                      failure)) {
+            return false;
+        }
+    }
+
+    // 回调每批恰好一次：本批 + 4 轮 = 5 次、5 个不同批号。
+    if (!expectTrue(counter.waitForCalls(5, rt::test_support::kCompletionWaitMs),
+                    "the completion callbacks did not all arrive", failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.count() == 5, "the completion callback fired more than once",
+                    failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.distinctCount() == 5,
+                    "some batch got more than one completion callback", failure)) {
+        return false;
+    }
+
+    // 收尾：不留活块。
+    if (!expectOk(fixture.pool.release(block, kTask), "release the block", failure)) return false;
+    return true;
+}
+
+// 6. stress_cancel_completed_is_noop（设计 §6.2 用例表 / §2.2 组合场景）：对已完成
+//    的批再 cancel → 返 Status{Cancelled}，批次状态与池计数都不变。
+bool runCancelCompletedIsNoop(std::string& failure) {
+    // 声明顺序：counter 先于 fixture → 析构逆序下 counter 比队列活得久
+    // （完成回调在锁外调观察器，队列析构返回不蕴含钩子已调完）。
+    CompletionCounter counter;
+    CancelFixture fixture;
+    HookCleanup cleanup{fixture.queues};
+    if (!fixtureReady(fixture, failure)) return false;
+
+    rt::test_support_access::setQueueCompletionObserver(
+        fixture.queues, [&counter](rt::BatchId id, const rt::Completion& completion) {
+            counter.onDone(id, completion);
+        });
+
+    BufferId block = 0;
+    void* cpu = nullptr;
+    Bytes bytes = 0;
+    if (!allocBlock(fixture.pool, kSpinBlockBytes, block, cpu, bytes, failure)) return false;
+
+    std::vector<KernelArgDesc> args{bufferArg(block, Access::ReadWrite)};
+    rt::BatchId batch = 0;
+    const Status submitted =
+        fixture.queues.submit(fixture.queue, args, fixture.quickKernel, unitDispatch(), batch, kTask);
+    if (!expectOk(submitted, "submit quick batch", failure)) return false;
+
+    rt::BatchInfo done;
+    const Status waited = fixture.queues.wait(batch, rt::test_support::kCompletionWaitMs, done);
+    if (!expectOk(waited, "wait the quick batch", failure)) return false;
+    if (!expectTrue(done.finished && done.state == rt::BatchState::Completed,
+                    "the quick batch is not finished Completed", failure)) {
+        return false;
+    }
+
+    const rt::BufferStats before = fixture.pool.stats();
+    const Status cancelled = fixture.queues.cancel(batch, kTask);
+    // 已完成批的 cancel 是 no-op：返 Status{Cancelled}（stage=queue、object=批号）。
+    if (!expectStatus(cancelled, Status::Code::Cancelled, "queue", "cancel the completed batch",
+                      failure)) {
+        return false;
+    }
+    if (!expectTrue(cancelled.object == batch, "the cancel status object is not the batch id",
+                    failure)) {
+        return false;
+    }
+
+    // 状态与计数都不变。
+    rt::BatchInfo afterCancel;
+    if (!expectOk(fixture.queues.batchInfo(batch, afterCancel), "batchInfo after cancel",
+                  failure)) {
+        return false;
+    }
+    if (!expectTrue(afterCancel.state == rt::BatchState::Completed && afterCancel.finished,
+                    "cancel changed the completed batch state", failure)) {
+        return false;
+    }
+    if (!statsEqualAll(fixture.pool.stats(), before, "cancel changed the pool counters",
+                       failure)) {
+        return false;
+    }
+
+    // 回调只触发一次。
+    if (!expectTrue(counter.waitForCalls(1, rt::test_support::kCompletionWaitMs),
+                    "the completion callback never fired", failure)) {
+        return false;
+    }
+    if (!expectTrue(counter.count() == 1, "the completion callback fired more than once",
+                    failure)) {
+        return false;
+    }
+
+    // 收尾：不留活块。
+    if (!expectOk(fixture.pool.release(block, kTask), "release the block", failure)) return false;
+    return true;
+}
+
+// 7. stress_error_taxonomy（设计 §3.2 的分档表 / §6.2 用例表）：classify 是纯函数，
+//    分类表逐条对拍——status == Completed → Ok（压过任何 errorCode）；status ≠
+//    Completed 时 errorCode 2 → Timeout（可重试）、8 → OutOfMemory（可重试）、
+//    11 → DeviceLost、0 与其余 → Internal（不可重试）。
+bool runErrorTaxonomy(std::string& failure) {
+    // MTLCommandBufferStatus：Completed=4、Error=5（与 E02 自测同口径）。
+    constexpr std::int64_t kCompleted = 4;
+    constexpr std::int64_t kNotCompleted = 5;
+
+    // status ≠ Completed：逐个 errorCode 对拍。
+    for (std::uint64_t errorCode = 0; errorCode <= 12; ++errorCode) {
+        Status::Code expected = Status::Code::Internal;
+        bool retryableExpected = false;
+        if (errorCode == 2) {
+            expected = Status::Code::Timeout;  // MTLCommandBufferErrorTimeout
+            retryableExpected = true;
+        } else if (errorCode == 8) {
+            expected = Status::Code::OutOfMemory;  // MTLCommandBufferErrorOutOfMemory
+            retryableExpected = true;
+        } else if (errorCode == 11) {
+            expected = Status::Code::DeviceLost;  // MTLCommandBufferErrorDeviceRemoved
+        }
+        const Status classified = rt::classify(kNotCompleted, errorCode);
+        if (!expectStatus(classified, expected, "queue", "classify(status≠Completed)", failure)) {
+            return false;
+        }
+        if (!expectTrue(classified.retryable() == retryableExpected,
+                        "classify retryable flag disagrees with the table", failure)) {
+            return false;
+        }
+    }
+    // 未知码 → Internal、不可重试。
+    const Status unknown = rt::classify(kNotCompleted, 999);
+    if (!expectStatus(unknown, Status::Code::Internal, "queue",
+                      "classify with an unknown error code", failure)) {
+        return false;
+    }
+    if (!expectTrue(!unknown.retryable(), "an unknown error code was marked retryable", failure)) {
+        return false;
+    }
+
+    // status == Completed：压过任何 errorCode → Ok、不可重试。
+    const std::uint64_t okCodes[] = {2, 8, 11, 999};
+    for (std::uint64_t errorCode : okCodes) {
+        const Status classified = rt::classify(kCompleted, errorCode);
+        if (!expectStatus(classified, Status::Code::Ok, "queue", "classify(status=Completed)",
+                          failure)) {
+            return false;
+        }
+        if (!expectTrue(!classified.retryable(), "the Ok row was marked retryable", failure)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace cancel
+
 struct Case {
     std::string name;
     std::function<bool(std::string&)> run;
@@ -852,6 +1923,29 @@ std::vector<Case> buildCases(const std::string& directory) {
                                  return runRepeatCase(directory, *spec, options, failure);
                              }});
     }
+    // 用例 15–21：取消含在途（卡 E07.02；设计 §2.2、§4.1–§4.2、§5、§6.2）。
+    cases.push_back(Case{"stress_cancel_inflight_no_early_reclaim",
+                         [](std::string& failure) {
+                             return cancel::runCancelInflightNoEarlyReclaim(failure);
+                         }});
+    cases.push_back(Case{"stress_cancel_sticky", [](std::string& failure) {
+                             return cancel::runCancelSticky(failure);
+                         }});
+    cases.push_back(Case{"stress_cancel_then_rebind", [](std::string& failure) {
+                             return cancel::runCancelThenRebind(failure);
+                         }});
+    cases.push_back(Case{"stress_cancel_with_failure", [](std::string& failure) {
+                             return cancel::runCancelWithFailure(failure);
+                         }});
+    cases.push_back(Case{"stress_wait_timeout_then_cancel", [](std::string& failure) {
+                             return cancel::runWaitTimeoutThenCancel(failure);
+                         }});
+    cases.push_back(Case{"stress_cancel_completed_is_noop", [](std::string& failure) {
+                             return cancel::runCancelCompletedIsNoop(failure);
+                         }});
+    cases.push_back(Case{"stress_error_taxonomy", [](std::string& failure) {
+                             return cancel::runErrorTaxonomy(failure);
+                         }});
     return cases;
 }
 
