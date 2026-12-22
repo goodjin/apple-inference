@@ -4,7 +4,7 @@
 
 当前状态：
 
-- `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`）、F 阶段前 4 张前置/实现卡（`merge-F-20261222`）、F 阶段第二批 3 张卡（`merge-F-20261222b`：F02.planner.01、F04.attention.01、F03-pre.Q4_1.gemv.01）第三批 2 张卡（`merge-F-20261222c`：F03.plan.01、F05.kv.01）与第四批 5 张卡（`merge-F-20261222d`：F06.dense.single.01、F06.dense.stack.01、F06.dense.final.01、F07.greedy.01、F08.split.01）；F 阶段正式卡 F01–F08 全部合入 main。
+- `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`）、F 阶段前 4 张前置/实现卡（`merge-F-20261222`）、F 阶段第二批 3 张卡（`merge-F-20261222b`：F02.planner.01、F04.attention.01、F03-pre.Q4_1.gemv.01）与第三批 2 张卡（`merge-F-20261222c`：F03.plan.01、F05.kv.01）与第四批 5 张卡（`merge-F-20261222d`：F06.dense.single.01、F06.dense.stack.01、F06.dense.final.01、F07.greedy.01、F08.split.01）；F 阶段正式卡 F01–F08 全部合入 main。
 - `integration` 分支停在 `4eeda27`（A–D 合入后的状态），只用来放非版本化的运行产物与证据（`.runs/`）。D 阶段 2026-12-18 独立验收通过（报告在 `.runs/D-accept/report.md`），门禁已在 main 上重跑全绿。
 - E 阶段 2026-12-18 开始：E01–E07 已合入 main（E07 为 `1d3d6b8`）；没有任何性能结论（E07 是正确性压力，不做计时）。
 - F 阶段（编译器与小模型端到端）2026-12-22 开始：设计稿 `docs/engine/design/F-engine.md`（v2.3，不入 git）已定稿；前 4 张卡（spec.json 导出器、Q4_1 gemm 内核 + CPU 解码辅助、小模型逐层参照期望、IR 图与校验器）、第二批 3 张卡（F02 planner、F04 attention、Q4_1 gemv 内核）、第三批 2 张卡（F03 plan + compile 子命令、F05 KV 会话）与第四批 5 张卡（F06.01/02/03 逐层接通、F07 greedy + generate 入口、F08 切分一致性测试）已合入 main；F 阶段正式卡 F01–F08 全部合入，待 F 阶段收口（真模型端到端验证与优化效果估算）。
