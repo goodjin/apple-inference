@@ -887,9 +887,10 @@ compiler::json::Value* findTensorEntry(compiler::json::Value& root, const std::s
 //
 // 真小模型 191MB 不便复制/截断，这里在临时目录写一份极小的合成 spec.json +
 // GGUF v3 文件（n_embd=64、n_ff=64、2 Q 头 / 1 KV 头、head_dim=32、
-// context_length=16、12 个张量、数据区全 0），只用于验证 load_dense_model 的
-// GGUF 头扫描 / 张量数一致性校验（不跑前向）。
-// mode: 0=合法；1=GGUF 头 n_tensors=11（少一条目录）→ 与 spec 不符；
+// context_length=16、13 个张量（11 层内 + token_embd + output_norm，F06.03
+// 起模型契约含 output_norm.weight）、数据区全 0），只用于验证
+// load_dense_model 的 GGUF 头扫描 / 张量数一致性校验（不跑前向）。
+// mode: 0=合法；1=GGUF 头 n_tensors 少一条（目录少一条）→ 与 spec 不符；
 //       2=GGUF 头 n_kv=1000000、其余全 0 → KV 截断；3=全 0 文件（magic 错）。
 
 struct SynthTensorDesc {
@@ -914,6 +915,7 @@ std::vector<SynthTensorDesc> syntheticTensors() {
         {"blk.0.ffn_up.weight", 3, "Q4_1", {64, 64}, 2560},
         {"blk.0.ffn_down.weight", 3, "Q4_1", {64, 64}, 2560},
         {"token_embd.weight", 3, "Q4_1", {64, 64}, 2560},
+        {"output_norm.weight", 0, "F32", {64}, 256},
     };
 }
 
@@ -963,7 +965,7 @@ bool writeSyntheticModel(int mode, const std::string& tag, std::string* specPath
     } else {
         gguf = "GGUF";
         appendU32(gguf, 3);
-        appendU64(gguf, mode == 1 ? 11 : tensors.size());
+        appendU64(gguf, mode == 1 ? tensors.size() - 1 : tensors.size());
         appendU64(gguf, mode == 2 ? 1000000ull : 0ull);
         if (mode != 2) {
             for (std::size_t i = 0; i < nDir; ++i) {
