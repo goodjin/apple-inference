@@ -2278,6 +2278,7 @@ bool runLedgerAccounting(std::string& failure) {
     // ---- 段 e：多批同时在途（2 个自旋批，各自绑定自己的块，不 wait） ----
     std::vector<BufferId> inflightBlocks;
     std::vector<rt::BatchId> inflightBatches;
+    std::vector<Bytes> inflightBlockBytes;
     for (int i = 0; i < kInFlightBatches; ++i) {
         BufferId block = 0;
         void* cpu = nullptr;
@@ -2287,6 +2288,7 @@ bool runLedgerAccounting(std::string& failure) {
             return false;
         }
         inflightBlocks.push_back(block);
+        inflightBlockBytes.push_back(bytes);
         std::vector<rt::KernelArgDesc> args{cancel::bufferArg(block, Access::ReadWrite)};
         rt::BatchId batch = 0;
         const Status submitted = fixture.queues.submit(fixture.queue, args, fixture.spinKernel,
@@ -2298,6 +2300,14 @@ bool runLedgerAccounting(std::string& failure) {
     const rt::BufferStats inflight = fixture.pool.stats();
     if (!cancel::expectTrue(inflight.inFlightCount == kInFlightBatches,
                             "the in-flight count is not the number of submitted batches", failure)) {
+        return false;
+    }
+    Bytes inflightBytesTotal = 0;
+    for (Bytes b : inflightBlockBytes) inflightBytesTotal += b;
+    if (!cancel::expectTrue(inflight.inFlightBytes == inflightBytesTotal,
+                            "the in-flight byte total is not the sum of the in-flight blocks' "
+                            "aligned bytes",
+                            failure)) {
         return false;
     }
     if (!checkConservation(inflight, "with two batches in flight", failure)) return false;
@@ -2594,9 +2604,10 @@ bool runGemmAdapter(const std::string& kernel, const std::string& expectationNam
             return false;
         }
 
+        std::uint64_t weightBytesRead = 0xDEADBEEFDEADBEEFull;
         const Status status = e06test::callGemm(expected.kernel, fixture.cache, fixture.queues, w,
                                                 x, y, expected.n, expected.rows, expected.tokens,
-                                                nullptr, kTask);
+                                                &weightBytesRead, kTask);
         if (status.code != Status::Code::Ok) {
             failure = "gemm entry returned non-Ok: " + statusText(status);
             fixture.pool.release(y, kTask);
@@ -2606,6 +2617,17 @@ bool runGemmAdapter(const std::string& kernel, const std::string& expectationNam
         }
         if (status.task != std::string(kTask)) {
             failure = "expected task=" + std::string(kTask) + ", got " + status.task;
+            fixture.pool.release(y, kTask);
+            fixture.pool.release(x, kTask);
+            fixture.pool.release(w, kTask);
+            return false;
+        }
+        const std::uint64_t wantRead =
+            e06test::e06ExpectedRead(expected.weightBytesRead, expected.kernel, expected.n,
+                                     expected.rows);
+        if (weightBytesRead != wantRead) {
+            failure = "weightBytesRead=" + std::to_string(weightBytesRead) + ", expected " +
+                      std::to_string(wantRead);
             fixture.pool.release(y, kTask);
             fixture.pool.release(x, kTask);
             fixture.pool.release(w, kTask);
