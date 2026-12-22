@@ -1551,3 +1551,44 @@ target_compile_options(f03_plan_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 
 add_test(NAME f03_plan_selftest COMMAND f03_plan_selftest)
+
+# --- F05.kv.01 : continuous KV buffer + length check + session clear ---------
+# Design of record: docs/engine/design/F-engine.md (v2.3) §6.3 (KV layout
+# [2, n_kv_heads, max_ctx, head_dim] f32, CAPACITY_EXCEEDED with old state
+# unchanged, clear, cancel), §6.4 (prefill / single-step dispatch), §9.1
+# (tiered criteria), §11.2 F05 row.
+#
+# engine_kv : the engine-layer KV session module (pure C++20, no Metal types).
+#             Wraps rt::attention_prefill / attention_decode; the decode append
+#             writes the single token with a small MSL copy kernel
+#             (kv_append_main) compiled through rt::PipelineCache; clear()
+#             fills kv_state with 0.
+# f05_kv_selftest : the F05 acceptance suite (11 cases: real-shape 40 MB
+#             allocation, prefill layout write, prefill T=8 vs 4+4 vs 8 decode
+#             steps (kv_state bitwise; tiered §9.1 output criteria), causality,
+#             capacity boundary/rejection, clear, in-flight cancel via E02,
+#             determinism, illegal arguments + quota OutOfMemory). It links
+#             runtime_test_support for the in-flight cancel hooks. Exit codes
+#             are 0/2/4/5 via src/exit_codes.h unchanged.
+add_library(engine_kv OBJECT engine/kv.cpp)
+target_include_directories(engine_kv PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_compile_options(engine_kv PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(f05_kv_selftest
+  tests/engine/f05_kv_test.cpp
+  $<TARGET_OBJECTS:engine_kv>
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(f05_kv_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(f05_kv_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(f05_kv_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME f05_kv_selftest COMMAND f05_kv_selftest)
