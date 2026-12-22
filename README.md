@@ -4,10 +4,10 @@
 
 当前状态：
 
-- `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`）、F 阶段前 4 张前置/实现卡（`merge-F-20261222`）与 F 阶段第二批 3 张卡（`merge-F-20261222b`）：F02.planner.01、F04.attention.01、F03-pre.Q4_1.gemv.01。
+- `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`）、F 阶段前 4 张前置/实现卡（`merge-F-20261222`）、F 阶段第二批 3 张卡（`merge-F-20261222b`：F02.planner.01、F04.attention.01、F03-pre.Q4_1.gemv.01）与第三批 2 张卡（`merge-F-20261222c`：F03.plan.01、F05.kv.01）。
 - `integration` 分支停在 `4eeda27`（A–D 合入后的状态），只用来放非版本化的运行产物与证据（`.runs/`）。D 阶段 2026-12-18 独立验收通过（报告在 `.runs/D-accept/report.md`），门禁已在 main 上重跑全绿。
 - E 阶段 2026-12-18 开始：E01–E07 已合入 main（E07 为 `1d3d6b8`）；没有任何性能结论（E07 是正确性压力，不做计时）。
-- F 阶段（编译器与小模型端到端）2026-12-22 开始：设计稿 `docs/engine/design/F-engine.md`（v2.3，不入 git）已定稿；前 4 张卡（spec.json 导出器、Q4_1 gemm 内核 + CPU 解码辅助、小模型逐层参照期望、IR 图与校验器）与第二批 3 张卡（F02 planner、F04 attention、Q4_1 gemv 内核）已合入 main；F03.plan、F05、F06 及之后的正式卡待开工。
+- F 阶段（编译器与小模型端到端）2026-12-22 开始：设计稿 `docs/engine/design/F-engine.md`（v2.3，不入 git）已定稿；前 4 张卡（spec.json 导出器、Q4_1 gemm 内核 + CPU 解码辅助、小模型逐层参照期望、IR 图与校验器）、第二批 3 张卡（F02 planner、F04 attention、Q4_1 gemv 内核）与第三批 2 张卡（F03 plan + compile 子命令、F05 KV 会话）已合入 main；F06 及之后的正式卡待开工。
 
 ## 仓库里有什么
 
@@ -59,7 +59,7 @@ Python 参照链，核心包 `gguf/`：
 
 测试在 `runtime/runtime_e0{1,2,3,4,5,6,7}_selftest.cpp`，E04 / E05 / E06 / E07 的期望文件与生成脚本在 `tests/runtime/e04/`、`tests/runtime/e05/`、`tests/runtime/e06/` 与 `tests/runtime/e07/`。
 
-### F 阶段（编译器与小模型端到端，前 7 张卡已合入 main）
+### F 阶段（编译器与小模型端到端，前 9 张卡已合入 main）
 
 设计稿：`docs/engine/design/F-engine.md`（v2.3，不入 git）。
 
@@ -70,6 +70,8 @@ Python 参照链，核心包 `gguf/`：
 - **F02.planner.01**：`compiler/planner.hpp` + `compiler/planner.cpp`（临时区生存期、对齐槽位分配与着色复用、重叠写入拒绝，O(4096) 对齐）+ `tests/compiler/f02_planner_test.cpp`（11 cases）。
 - **F04.attention.01**：`runtime/attention.hpp` + `runtime/attention.cpp`（MSL 在线 softmax 因果注意力，prefill 与单步 decode 分开，kv_state 为 Session 资源）+ `tests/runtime/f04_attention/`（45 cases + §14.2 rope 退化等价实测）。
 - **F03-pre.Q4_1.gemv.01**：`runtime/runtime_q4_1_gemv_selftest.cpp`（Q4_1 gemv 内核自测 27 cases + 真权重对拍，T=1 与 gemm 逐位交叉核对）+ `tests/runtime/q4_1_gemv/` 期望数据。
+- **F03.plan.01**：`compiler/{json,plan,fingerprint}.{hpp,cpp}`（最小 JSON 解析、版本化 Plan 序列化/校验 + SHA-256、指纹含 spec 与 GGUF 目录 + KV 段、原子发布 .tmp→fsync→rename、spec↔GGUF 一致性校验）+ `src/compile_cmd.{hpp,cpp}`（compile 子命令接入 a04，main.cpp 仅分派 `compile`）+ `tests/compiler/f03_plan_test.cpp`；真模型冒烟由 `F03_PLAN_RUN_REAL=1` 门控。
+- **F05.kv.01**：`engine/kv.{hpp,cpp}`（连续 KV 缓冲 `[2, n_kv_heads, max_ctx, head_dim]` f32、长度检查超限拒收且旧状态不变、会话清空、在途写入时 append/clear 均拒绝）+ `tests/engine/f05_kv_test.cpp`。
 
 ## 构建与测试
 
@@ -123,7 +125,7 @@ cmake --build .runs/full-build --parallel 2
 ctest --test-dir .runs/full-build -E matbench --output-on-failure
 ```
 
-`-E matbench` 排除 B06 的 GPU 基准自测；其余 42 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E07 七个运行时自测、F01 IR 自测、Q4_1 gemm 自测、F02 planner 自测、F04 attention 自测）应全部通过。
+`-E matbench` 排除 B06 的 GPU 基准自测；其余 44 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E07 七个运行时自测、F01 IR 自测、Q4_1 gemm 自测、Q4_1 gemv 自测、F02 planner 自测、F04 attention 自测、F03 plan 自测、F05 KV 自测）应全部通过。
 
 `runtime_e06_selftest` / `runtime_e07_selftest` 的部分用例走系统临时目录；若 `TMPDIR` 指向不存在的目录，先建目录再跑（`mkdir -p "$TMPDIR"`）。
 
@@ -169,7 +171,7 @@ D04_RUN_REAL=1 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test
 
 ## 还没有什么
 
-- 生成与服务入口——spec.json 导出器、Q4_1 gemm/gemv 内核、逐层参照期望、IR 图与校验器、planner、attention（F 前 7 卡）已合入；运行时核心、六个逐点内核、五格式量化矩阵向量乘与五格式多位置矩阵乘（E01–E06）与压力回收自测（E07）已合入；generate/compile/serve 命令仍未开工。
+- 生成与服务入口——spec.json 导出器、Q4_1 gemm/gemv 内核、逐层参照期望、IR 图与校验器、planner、attention、Plan 与 compile 子命令、KV 会话（F 前 9 卡）已合入；generate/serve 命令、F06 逐层接通与 F07/F08 正式卡待开工。
 - 性能结论——B 阶段的复测与正式测量欠账等机器空闲，仓库里只有基准工具，没有测量结论。
 
 ## 已知局限
