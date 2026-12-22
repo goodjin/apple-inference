@@ -1369,3 +1369,41 @@ target_compile_options(f01_ir_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 
 add_test(NAME f01_ir_selftest COMMAND f01_ir_selftest)
+
+# --- F04.attention.01 : causal attention MSL kernels (prefill + decode) ---
+# Design of record: docs/engine/design/F-engine.md (v2.3) §6.1 (semantics: GQA,
+# head_dim=64, scale=1/sqrt(64), MAX+exp/sum, causal mask j<=i), §6.2 (new MSL
+# kernels, online softmax, kv_state is a Session resource passed by the caller),
+# §6.3 (KV layout [2, n_kv_heads, max_ctx, head_dim]), §9.1 (tiered criteria).
+#
+# runtime_attention : the product module (pure C++20). attention_prefill writes
+#                k/v into kv_state[pos_start, pos_start+seq_len) and computes
+#                causal attention; attention_decode is single-token and reads
+#                kv_state[0..pos] only. MSL sources embedded, compiled through
+#                rt::PipelineCache.
+# runtime_f04_attention_selftest : the F04 acceptance suite (35 cases: 7 numeric
+#                prefill fixtures incl. GQA 4/2 and scale=0.25, 3 decode cases,
+#                prefill-vs-stepwise-decode consistency, KV cross-chunk [0,4)+
+#                [4,8) vs [0,8), strict bitwise causality (future change and
+#                prefix-only), determinism, and 21 rejection cases). It uses only
+#                the public API. Exit codes are 0/2/4/5 via src/exit_codes.h
+#                unchanged. The expectation directory is passed as argv[1].
+add_library(runtime_attention OBJECT runtime/attention.cpp)
+target_include_directories(runtime_attention PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_attention PUBLIC "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_attention PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(runtime_f04_attention_selftest
+  runtime/runtime_f04_attention_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_attention>)
+target_include_directories(runtime_f04_attention_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_f04_attention_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_f04_attention_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_f04_attention_selftest
+  COMMAND runtime_f04_attention_selftest ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime/f04_attention/expected)
