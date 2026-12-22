@@ -1814,3 +1814,36 @@ target_compile_definitions(f07_greedy_selftest PRIVATE
 add_dependencies(f07_greedy_selftest a04)
 
 add_test(NAME f07_greedy_selftest COMMAND f07_greedy_selftest)
+
+# f08_split_selftest : acceptance suite (tests/engine/f08_split_test.cpp).
+#                    切分一致性测试（F08，设计 §9.1/§9.2/§9.3）：整段 vs 切块 vs
+#                    逐步 vs 新会话重算的 logits（跨 dispatch 冻结容差 rtol≤4u +
+#                    atol≤1e-6×max|logits| 且 argmax 不变；同一 decode 路径逐位）、
+#                    因果性（未来 token 不影响过去，逐位/严格）、逐位置中间状态
+#                    （attn_ctx 有限性 + 量级）、取消后新会话重跑（前 8 步逐位）、
+#                    重复运行确定性、测试判别力自检。不改产品代码。
+#                    模型路径同 f07；F08_MODEL / F08_SPEC / F08_PYTHON 可覆盖。
+add_executable(f08_split_selftest tests/engine/f08_split_test.cpp
+  $<TARGET_OBJECTS:engine_greedy>
+  $<TARGET_OBJECTS:engine_dense>
+  $<TARGET_OBJECTS:engine_kv>
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_q4_1_cpu>
+  $<TARGET_OBJECTS:compiler_json>
+  $<TARGET_OBJECTS:compiler_plan>
+  $<TARGET_OBJECTS:compiler_ir>)
+target_include_directories(f08_split_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(f08_split_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(f08_split_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_compile_definitions(f08_split_selftest PRIVATE
+  F08_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME f08_split_selftest COMMAND f08_split_selftest)
