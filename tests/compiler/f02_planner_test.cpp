@@ -25,6 +25,8 @@
 //  10. state_not_reused               KV State 不复用：28 份各自独立偏移，不计入 Scratch
 //  11. invalid_inputs                 非法输入：空指针/非法对齐/无产出 Scratch/形状或
 //                                     dtype 非法/State 双写/同 op 重复输出
+//  12. multi_member_slot_reuse        同一槽位 4 个互不重叠成员共槽：复用版 vs
+//                                     禁止复用版输出逐位相同、同槽同位置 ≤1 Writer
 //
 // 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误、4=有失败、5=无用例。
 #include "planner.hpp"
@@ -1121,6 +1123,82 @@ void test_invalid_inputs() {
     report("invalid_inputs", failure.empty(), failure);
 }
 
+// ---------------------------------------------------------------------------
+// 12. multi_member_slot_reuse
+// ---------------------------------------------------------------------------
+
+void test_multi_member_slot_reuse() {
+    // 同一槽位 3 个以上互不重叠成员共槽：
+    //   op.m0: x + y → t0 [0,0]
+    //   op.m1: x + z → t1 [1,1]
+    //   op.m2: y + z → t2 [2,2]
+    //   op.m3: x + y → t3 [3,4]（被 op.m4 读）
+    //   op.m4: t3 + z → t4 [4,4]（与 t3 在 op4 重叠 → 另起槽位）
+    // 复用版：slot0 = {t0,t1,t2,t3}（4 个成员共槽），slot1 = {t4}；
+    // 禁止复用版：5 个槽位。两版对同一输入逐位相同。
+    Ir ir;
+    declare_external(&ir, "x", Dtype::F32, 4);
+    declare_external(&ir, "y", Dtype::F32, 4);
+    declare_external(&ir, "z", Dtype::F32, 4);
+    ir.ops.push_back(
+        make_residual("op.m0", "x", "y", "t0", Dtype::F32, 4, Role::Input, Role::Input));
+    ir.ops.push_back(
+        make_residual("op.m1", "x", "z", "t1", Dtype::F32, 4, Role::Input, Role::Input));
+    ir.ops.push_back(
+        make_residual("op.m2", "y", "z", "t2", Dtype::F32, 4, Role::Input, Role::Input));
+    ir.ops.push_back(
+        make_residual("op.m3", "x", "y", "t3", Dtype::F32, 4, Role::Input, Role::Input));
+    ir.ops.push_back(
+        make_residual("op.m4", "t3", "z", "t4", Dtype::F32, 4, Role::Scratch, Role::Input));
+
+    Plan reuse;
+    PStatus st = compiler::planner::plan(ir, &reuse, Options{true, 4096});
+    if (!st.ok()) {
+        report("multi_member_slot_reuse", false, "plan(reuse) 失败：" + st.message);
+        return;
+    }
+    Plan no_reuse;
+    st = compiler::planner::plan(ir, &no_reuse, Options{false, 4096});
+    if (!st.ok()) {
+        report("multi_member_slot_reuse", false, "plan(no_reuse) 失败：" + st.message);
+        return;
+    }
+
+    std::string failure;
+    if (reuse.slot_count != 2 || no_reuse.slot_count != 5) {
+        failure = "期望复用版 2 槽 / 禁止复用版 5 槽，实为 " + std::to_string(reuse.slot_count) +
+                  " / " + std::to_string(no_reuse.slot_count);
+    } else if (reuse.scratch_bytes != 8192 || no_reuse.scratch_bytes != 20480) {
+        failure = "期望复用版 8192 B / 禁止复用版 20480 B，实为 " +
+                  std::to_string(reuse.scratch_bytes) + " / " +
+                  std::to_string(no_reuse.scratch_bytes);
+    } else if (reuse.slots[0].tensors !=
+               std::vector<std::string>({"t0", "t1", "t2", "t3"})) {
+        failure = "slot0 应含 4 个互不重叠成员 {t0,t1,t2,t3}";
+    } else if (reuse.slots[1].tensors != std::vector<std::string>({"t4"})) {
+        failure = "slot1 应只含 t4";
+    }
+
+    if (failure.empty()) {
+        const bool ok_reuse = check_invariant(ir, reuse, &failure);
+        if (ok_reuse) check_invariant(ir, no_reuse, &failure);
+    }
+
+    if (failure.empty()) {
+        const std::map<std::string, std::vector<float>> inputs = {
+            {"x", {1.0f, 2.0f, -3.0f, 0.5f}},
+            {"y", {0.25f, -1.5f, 4.0f, 2.0f}},
+            {"z", {-0.5f, 0.75f, 1.25f, -2.0f}},
+        };
+        const auto out_reuse = run_residual_graph(ir, reuse, inputs);
+        const auto out_no_reuse = run_residual_graph(ir, no_reuse, inputs);
+        if (!snapshots_equal(out_reuse, out_no_reuse)) {
+            failure = "4 成员共槽的复用版与禁止复用版对同一输入的输出不逐位相同";
+        }
+    }
+    report("multi_member_slot_reuse", failure.empty(), failure);
+}
+
 }  // namespace
 
 int main() {
@@ -1136,6 +1214,7 @@ int main() {
         {"slot_invariant_one_writer_per_position", test_slot_invariant_one_writer_per_position},
         {"state_not_reused", test_state_not_reused},
         {"invalid_inputs", test_invalid_inputs},
+        {"multi_member_slot_reuse", test_multi_member_slot_reuse},
     };
 
     for (const auto& entry : cases) {

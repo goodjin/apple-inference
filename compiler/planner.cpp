@@ -265,6 +265,9 @@ Status plan(const ir::Ir& ir, Plan* out, const Options& options) {
     // 区间图着色（首次适配）：按 birth 升序遍历，找编号最小且已释放的槽位
     // （槽内最大 death < 本次 birth，闭区间不重叠才可共用）。reuse=false 时
     // 每个张量独占一个新槽位（禁止复用版本，设计 §3.4）。
+    // 复杂度（N2）：选槽线性扫描已有槽位，单张量 O(S)、全图 O(n·S)，最坏
+    // （禁止复用）O(n²)。当前规模 n=479、S=5，开销可忽略；这是刻意保留的
+    // 简单实现，不是缺陷，本卡不做优先队列等优化。
     struct OpenSlot {
         int max_death = -1;
         std::uint64_t bytes = 0;  // 槽位容量 = max(成员 slot_bytes)
@@ -358,6 +361,10 @@ Status plan(const ir::Ir& ir, Plan* out, const Options& options) {
     result.states = std::move(states);
 
     // 自检：同一槽位任意 op 位置最多一个 Writer（设计 §3.3）。
+    // N1：这里 validate_plan 会重新 compute_liveness，而非复用上面的 live 表。
+    // 刻意如此：validate_plan 是公开的独立校验入口（也会被用来校验外部构造或
+    // 被篡改的 Plan，必须从 IR 重算生存期作权威依据）；plan() 末尾调它等于用
+    // 独立路径复核本次分配，479 op 的重复计算开销可忽略，不做快速路径。
     s = validate_plan(ir, result);
     if (!s.ok()) return s;
 
