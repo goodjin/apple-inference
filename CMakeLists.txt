@@ -1685,3 +1685,50 @@ target_compile_definitions(f06_dense_stack_selftest PRIVATE
   F06_STACK_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_test(NAME f06_dense_stack_selftest COMMAND f06_dense_stack_selftest)
+
+# --- F06.dense.final.01 : qwen3 small-model final norm + output head (F06.03) --
+# Design of record: docs/engine/design/F-engine.md (v2.3) §7.1 (F06.03:
+# engine::run_final = final RMSNorm + tied-embedding output head via
+# gemv_q4_1 (T=1) / gemm_q4_1 (T>1), logits [T, 65536]), §7.2 (F06-pre CPU
+# reference + llama-debug 1.1.1 logits oracle), §7.3 (first-deviation report),
+# §14.7 item 7 (norm weights multiplied directly, no 1+delta fold), §9.1
+# (tiered criteria), §4.7.
+#
+# engine_dense (F06.01 block) is extended: load_dense_model also validates
+# output_norm.weight (F32 [n_embd]); load_dense_weights also uploads
+# output_norm + token_embd (tied output head); run_final added.
+# f06_dense_final_selftest : acceptance suite (tests/engine/f06_dense_final_test.cpp):
+#                final_hello / final_capital (28 layers -> run_final ->
+#                final_norm + logits [T,65536] vs F06-pre reference and
+#                llama-debug oracle), output_contract (KV-independent run_final
+#                on a fresh fixture with no KvSession: full dims, finite,
+#                determinism, T=1 gemv vs T>1 gemm), illegal_arguments (null
+#                pointers, seq_len, empty/partial weights, spec missing
+#                output_norm/token_embd). Real model path defaults to the small
+#                model; spec.json is exported to a temp dir with python -m
+#                gguf.spec_export. Exit codes 0/2/4/5 via src/exit_codes.h
+#                unchanged.
+add_executable(f06_dense_final_selftest
+  tests/engine/f06_dense_final_test.cpp
+  $<TARGET_OBJECTS:engine_dense>
+  $<TARGET_OBJECTS:engine_kv>
+  $<TARGET_OBJECTS:compiler_json>
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_q4_1_cpu>)
+target_include_directories(f06_dense_final_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(f06_dense_final_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(f06_dense_final_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_compile_definitions(f06_dense_final_selftest PRIVATE
+  F06_FINAL_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/fixtures/f06_expectations"
+  F06_FINAL_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_test(NAME f06_dense_final_selftest COMMAND f06_dense_final_selftest)
