@@ -1909,3 +1909,60 @@ target_compile_options(qwen4exp_plan_selftest PRIVATE
 target_compile_definitions(qwen4exp_plan_selftest PRIVATE
   G01_DEFAULT_SPEC="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json")
 add_test(NAME qwen4exp_plan_selftest COMMAND qwen4exp_plan_selftest)
+
+# --- G02.residual : qwen4exp HC mix/combine + PLE 注入（engine + 内核，纯 C++20）--
+# Design of record: docs/engine/design/G-engine.md v2 §2.1/§2.3/§2.4（HC 与 PLE
+# 在层内的位置、1/hc 缩放、PLE 8 步）、§5.2（HC mix / HC combine / PLE 哈希 /
+# PLE 注入新算子）、§7.2 G02 行、§9 验收映射「G02：每处单独比中间结果，不用
+# 普通相加替代」、§10.1-⑤⑥、§10.2-⑪⑳、§3.2 容差档 A/B/E。
+# 参照（冻结）：gguf/scalar/hc.py（D06）、gguf/scalar/qwen4exp_ple.py（G00-pre）。
+#
+# runtime/qwen4exp_kernels_hc.{hpp,cpp} : rmsnorm_long（n<=8192）、grouped_rmsnorm、
+#   hc_gate_mean、hc_combine、silu_scale、ple_gate、ple_gated、ple_conv、
+#   ple_conv_history、ple_add3（本卡写锁内的新内核文件；矩阵乘复用 E05/E06 gemm）。
+# engine/qwen4exp_hc.{hpp,cpp} : engine::hc_mix / hc_combine（组合内核 + gemm）。
+# engine/qwen4exp_ple.{hpp,cpp} : CPU ple_context / ple_hash_rows + GPU ple_inject。
+# qwen4exp_hc_selftest  : 验收套件（tests/engine/qwen4exp_hc_test.cpp）：HC mix 两侧
+#   （attn/ffn）的 norm/gate/mixed/inject 分别对拍、两侧 inject 独立并各自
+#   combine、最终 mix（无 inject）、hc_combine、手算锚点、rmsnorm_long n=8192
+#   与 E04 n<=2049 逐位等价、grouped_rmsnorm、gamma=0/极值、非法参数、确定性。
+# qwen4exp_ple_selftest : 验收套件（tests/engine/qwen4exp_ple_test.cpp）：ple_context /
+#   ple_hash_rows 锚点（含真实 KV 行号）、PLE 注入手算锚点、合成用例逐中间量
+#   对拍（业务历史 9 步）、卷积切块 prefill 逐位一致 + 清零重放、卷积/gate 内核
+#   锚点（含 BF16 核权重）、非法参数。期望值内嵌（.runs/G02/gen_g02_expectations.py
+#   由冻结参照生成，随报告存档），测试不依赖 Python/llama-debug 运行。
+# 只追加本卡块；既有 target 不动。
+add_executable(qwen4exp_hc_selftest
+  tests/engine/qwen4exp_hc_test.cpp
+  engine/qwen4exp_hc.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
+target_include_directories(qwen4exp_hc_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_hc_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_hc_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_hc_selftest COMMAND qwen4exp_hc_selftest)
+
+add_executable(qwen4exp_ple_selftest
+  tests/engine/qwen4exp_ple_test.cpp
+  engine/qwen4exp_ple.cpp
+  engine/qwen4exp_hc.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
+target_include_directories(qwen4exp_ple_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_ple_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_ple_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_ple_selftest COMMAND qwen4exp_ple_selftest)
