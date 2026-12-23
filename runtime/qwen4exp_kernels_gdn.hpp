@@ -9,18 +9,31 @@
 //   conv_out[t][c] = silu(raw[t][c]) = raw / (1 + exp(-raw))
 //   new_conv_state[r][c] = padded[T + r][c]（r = 0..K-2，即最后 K-1 行）
 //
+// 无 dilation：dilation=1，逐行滑窗、历史 K-1=3 步（qwen4exp.cpp:232 的
+// ssm_conv1d 无膨胀）。同模型 PLE conv 是核 4、膨胀 3、历史 9 步
+// （qwen4exp.cpp:1259-1267），是两个不同的卷积，勿混（findings N2）。
+// silu 在本内核 MSL 里内联（raw/(1+exp(-raw))），与 E04 的 silu_main 是两条
+// 实现、同式同 f32 口径（fastMathEnabled=false），改一处需同步另一处
+// （findings N7）。
+//
 // 数据布局（行主序，与冻结参照一致）：
 //   qkv            [tokens, channels] f32（当前块，T >= 1）
 //   conv_state     [kernel_size - 1, channels] f32（历史，最旧在前；清零可重放）
 //   kernel         [channels, kernel_size] f32（GGUF ssm_conv1d.weight dims
 //                  {K, 8192}：ne0=K 最快 → 内存即 [channel][tap] 行主序；
-//                  tap k=0 作用在最旧历史，tap k=K-1 作用在当前 token）
+//                  tap k=0 作用在最旧历史，tap k=K-1 作用在当前 token）。
+//                  契约（评审 N1）：调用方/G09 负责分配 channels*kernel_size
+//                  个 f32（字节数 == channels*kernel_size*4）；本入口不校验
+//                  kernel 缓冲实际大小，分配不足会越界读
 //   conv_out       [tokens, channels] f32（已过 silu）
 //   new_conv_state [kernel_size - 1, channels] f32（滚动后的新历史；与输入
 //                  conv_state 不是同一块，调用方随后自行换用）
 //
 // 调度几何：每个 (通道, 行) 一个线程。grid = {ceil(channels/256),
-// tokens + kernel_size - 1, 1} × {256, 1, 1}。行号 row < tokens 的线程算
+// tokens + kernel_size - 1, 1} × {256, 1, 1}。**tokens 上界**（评审 N2）：
+// Metal grid y 维上限 65535 ⇒ tokens + kernel_size - 1 <= 65535，主模型 K=4
+// 时 tokens <= 65532；当前 max_ctx=4096 不触发，G09 若放宽 max_ctx 需按
+// <=4096/块 分块 prefill。行号 row < tokens 的线程算
 // conv_out[row]；row >= tokens 的线程写 new_conv_state[row - tokens]（滚动
 // 在同一趟里顺手做完）。每通道内 K 项按 k=0..K-1 串行 f32 累加（与
 // ggml_ssm_conv 的 sumf 累加顺序一致，参照 f64 同序）。

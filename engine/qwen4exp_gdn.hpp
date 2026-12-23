@@ -14,9 +14,18 @@
 //      后 32 列 = alpha logits（两者各是一个连续 VIEW，G00-pre 30 层 dump
 //      钉死），beta = sigmoid(beta logits)、
 //      gate = softplus(alpha logits + ssm_dt.bias) * ssm_a。
+//      **gate 符号约定（findings N1，G04 消费方必读）**：主模型
+//      blk.N.ssm_a 存的是 -A_log.exp()（恒负；dump 实测 blk.0.ssm_a 首值
+//      -58.119、gate-0 首值 -2.3514，gen-clean.out:523），故 gate 恒负 ⇒
+//      exp(gate) < 1 是衰减因子，不是正门控。G04 递推里 exp(gate) 乘状态
+//      （口径同 gguf/scalar/qwen4exp_gdn.py:382 的 docstring「gate 是
+//      exp(gate) 乘状态」），不要按「正门控量」理解或取反。
 //   2) gdn_conv_step：depthwise 因果短卷积（核宽 K，主模型 4；通道 8192；
 //      历史 K-1=3 步）+ 历史滚动，转调 rt::gdn_conv_step
-//      （runtime/qwen4exp_kernels_gdn.{hpp,cpp}，MSL 内核）。
+//      （runtime/qwen4exp_kernels_gdn.{hpp,cpp}，MSL 内核）。**无 dilation**
+//      （dilation=1，逐行滑窗；qwen4exp.cpp:232 的 ssm_conv1d 无膨胀）。
+//      同模型 PLE conv 是核 4、膨胀 3、历史 9 步（qwen4exp.cpp:1259-1267），
+//      两者是两个不同的卷积，勿混（findings N2）。
 //   3) 两个纯 CPU 小函数 gdn_split_qkvz / gdn_beta_gate 暴露为可单测的实现
 //      细节：gemm 返回后（Shared 缓冲 CPU 可见、gemm 已 wait 真实完成）由
 //      gdn_input_project 在主机侧执行。qkvz 切分是整行拷贝；beta/gate 只有
@@ -39,6 +48,9 @@
 //
 // 容差：gemm 走档 B（E06 §4.3：atol = 4u·(nnz+1)·S_A、rtol = 2u）；
 // beta/gate 是 f64 算完落 f32，走档 A（rtol = 2e-6、atol = 1e-12）。
+// 测试里 gate 的传递容差取 1.5 × ba_atol：1.5 恰为该用例 |ssm_a|max 的上界
+// （|a|·sigmoid·ba_err ≤ |a|max·ba_atol），改用例的 ssm_a 量程时同步调系数
+// （评审 N3）。
 #ifndef ENGINE_QWEN4EXP_GDN_HPP
 #define ENGINE_QWEN4EXP_GDN_HPP
 
@@ -105,6 +117,10 @@ struct GdnInputProjectOutputs {
 //     ssm_dt/ssm_a 非空、权重格式合法；
 //   - 顺序：gemm(attn_qkv_gate, rows=12288) → gemm(ssm_beta_alpha, rows=64)
 //     → 主机侧切分 qkv/z + 生成 beta/gate → 释放两个临时缓冲；
+//   - 依赖（findings N5，运行期无法校验）：rt::gemm_* 同步返回（内部 wait
+//     真实完成）且输出缓冲是 Shared、主机指针可直读；若底层 gemm 改成异步
+//     返回或缓冲非 Shared，主机侧切分与 beta/gate 会读到未写完的数据且不
+//     报错，二者任一变化必须重审本路径；
 //   - 失败：释放本次已分配的全部缓冲，out 清零，返回 RtError（透传底层
 //     stage / object）。
 //   - 副作用：out 的四个 BufferId 由本函数分配（调用方 release）。
@@ -123,6 +139,14 @@ GdnStatus gdn_input_project(rt::PipelineCache& cache, rt::QueueSet& queues,
 //   - 缓冲语义与布局见 runtime/qwen4exp_kernels_gdn.hpp（conv_state 输入
 //     [K-1, channels]，new_conv_state 输出滚动后的历史 [K-1, channels]；
 //     调用方换用两块缓冲即完成状态滚动）。
+//   - 前置契约（评审 N1）：调用方/G09 按 channels × kernel_size 个 f32
+//     （字节数 == channels*kernel_size*4）分配 kernel 缓冲，本入口不校验其
+//     实际大小（不足时 MSL 越界读）；其余四个缓冲大小同 hpp 布局。
+//   - tokens 上界（评审 N2）：Metal grid y = tokens + kernel_size - 1 <= 65535
+//     ⇒ 主模型 K=4 时 tokens <= 65532；当前 max_ctx=4096 不触发，G09 若放宽
+//     max_ctx 需按 <=4096/块 分块 prefill。
+//   - 历史滚动由调用方换用两块缓冲完成（findings N6）；G09 落 SsmState 时把
+//     交换封装进结构体或加断言，防止漏换用造成静默偏移。
 //   - 底层拒收（如缓冲重复）映射为 RtError，stage/object 透传。
 GdnStatus gdn_conv_step(rt::PipelineCache& cache, rt::QueueSet& queues,
                         rt::BufferId qkv, rt::BufferId conv_state,
@@ -134,7 +158,8 @@ GdnStatus gdn_conv_step(rt::PipelineCache& cache, rt::QueueSet& queues,
 // 纯 CPU 小函数（gdn_input_project 的实现细节，也是公开可单测的入口）：
 //   gdn_split_qkvz：qkvz[t] 的前 qkv_dim 个拷给 qkv[t]、后 z_dim 个拷给 z[t]。
 //   gdn_beta_gate：ba[t] 前 n_v_heads 个 → beta=sigmoid；后 n_v_heads 个 + dt
-//     → softplus → × ssm_a → gate。全部在 double 下算、结果落 float（与
+//     → softplus → × ssm_a → gate（ssm_a 存负值 ⇒ gate 恒负，见文件头
+//     「gate 符号约定」）。全部在 double 下算、结果落 float（与
 //     gguf/scalar/qwen4exp_gdn.py 同式；softplus 按源码 x > 20 ? x : log1p(exp(x))）。
 void gdn_split_qkvz(const float* qkvz, std::uint32_t tokens, std::uint32_t qkv_dim,
                     std::uint32_t z_dim, float* qkv, float* z);

@@ -249,6 +249,11 @@ const std::vector<float> kSynKern = {
     -0.5f, -0.125f, 0.25f, -0.5f, 0.125f, 0.5f, -0.25f, 0.125f,
     -0.375f, 0.0f, 0.375f, -0.375f, 0.25f, -0.5f, -0.125f, 0.25f};
 // 期望值抄自 gguf/scalar/qwen4exp_gdn.py:gdn_conv_step（f64 累加）。
+// 重新生成（findings N8）：在仓库根执行
+//   python3 -c "from gguf.scalar.qwen4exp_gdn import gdn_conv_step; \
+//     import pprint; pprint.pprint(gdn_conv_step(kSynQkv, kSynHist, kSynKern))"
+// 其中 kSynQkv=[T=7][C=4]、kSynHist=[K-1=3][C=4]、kSynKern=[C=4][K=4] 逐一
+// 抄自下方 kSynQkv/kSynHist/kSynKern，返回 (conv_out, new_conv_hist)。
 const std::vector<double> kSynOut = {
     0.742677982137284,    0.12510312537253948,  -0.12097894178976831, -0.1935687466826352,
     -0.1935687466826352,  -0.15860836349974183, 0.01910152130706228,  0.3487745750559404,
@@ -593,6 +598,52 @@ void testCpuHelpers() {
         report("beta_gate_dump_truth_anchor", ok, w);
     }
 
+    // 第二真值锚点（找茬 N3）：非层 0 的 SSM 层 2（gen-clean.out，4 位小数）。
+    // 首 3：beta-2 首 3 = 0.0591/0.9560/3.4634（:3513），alpha-2 首 3 =
+    // 2.6311/4.4778/-0.5405（:3472），node_377（alpha+dt）首 3 = -1.5251/
+    // 2.2903/0.7095（:3479）→ dt = node_377 - alpha；对照 beta_sigmoid-2 首 3
+    // = 0.5148/0.7223/0.9696（:3526）、a_softplus-2 首 3 = 0.1969/2.3867/1.1096
+    // （:3486）。末 3：beta-2 末 3 = 1.4271/5.1837/1.5387（:3513），alpha-2 末 3
+    // = 3.6349/0.1123/2.7787（:3472），node_377 末 3 = 1.1662/-0.5869/-3.4713
+    // （:3479）；对照 beta_sigmoid-2 末 3 = 0.8064/0.9944/0.8233（:3526）、
+    // a_softplus-2 末 3 = 1.4374/0.4422/0.0306（:3486）。a 取 1 以只验
+    // sigmoid/softplus 段（与层 0 锚点同口径）；容差 5e-4（输入 4 位打印）。
+    {
+        const std::uint32_t H = 3;
+        {
+            const float ba[2 * 3] = {0.0591f, 0.9560f, 3.4634f, 2.6311f, 4.4778f, -0.5405f};
+            const float dt[3] = {-4.1562f, -2.1875f, 1.2500f};  // node_377 - alpha
+            const float a[3] = {1.0f, 1.0f, 1.0f};
+            float beta[3] = {0, 0, 0};
+            float gate[3] = {0, 0, 0};
+            engine::gdn_beta_gate(ba, dt, a, 1, H, beta, gate);
+            std::vector<float> beta_v(beta, beta + 3);
+            std::vector<float> gate_v(gate, gate + 3);
+            std::vector<double> exp_beta = {0.5148, 0.7223, 0.9696};
+            std::vector<double> exp_gate = {0.1969, 2.3867, 1.1096};
+            std::string w;
+            bool ok = expectClose("l2_beta_sigmoid_head", exp_beta, beta_v, 5e-4, 0.0, w);
+            if (ok) ok = expectClose("l2_a_softplus_head", exp_gate, gate_v, 5e-4, 0.0, w);
+            report("beta_gate_dump_truth_anchor_layer2_head", ok, w);
+        }
+        {
+            const float ba[2 * 3] = {1.4271f, 5.1837f, 1.5387f, 3.6349f, 0.1123f, 2.7787f};
+            const float dt[3] = {-2.4687f, -0.6992f, -6.2500f};  // node_377 - alpha
+            const float a[3] = {1.0f, 1.0f, 1.0f};
+            float beta[3] = {0, 0, 0};
+            float gate[3] = {0, 0, 0};
+            engine::gdn_beta_gate(ba, dt, a, 1, H, beta, gate);
+            std::vector<float> beta_v(beta, beta + 3);
+            std::vector<float> gate_v(gate, gate + 3);
+            std::vector<double> exp_beta = {0.8064, 0.9944, 0.8233};
+            std::vector<double> exp_gate = {1.4374, 0.4422, 0.0306};
+            std::string w;
+            bool ok = expectClose("l2_beta_sigmoid_tail", exp_beta, beta_v, 5e-4, 0.0, w);
+            if (ok) ok = expectClose("l2_a_softplus_tail", exp_gate, gate_v, 5e-4, 0.0, w);
+            report("beta_gate_dump_truth_anchor_layer2_tail", ok, w);
+        }
+    }
+
     // sigmoid / softplus 边界（f64 下不溢出；softplus 的 x>20 分支）。
     {
         const float ba[4] = {1000.0f, -1000.0f, 25.0f, -1000.0f};
@@ -681,6 +732,9 @@ void testInputProjectFrozenReference() {
     float* wbap = nullptr;
     // 期望值抄自 gguf/scalar/qwen4exp_gdn.py:gdn_input_project
     // （n_embd=3, n_k_heads=1, n_v_heads=2, head_dim=2, T=2）。
+    // 重新生成（findings N8）：用同一参照函数喂入下方 xv/wqv/wbav 与
+    // dt={-0.5,0.25}、a={-1.5,-0.75}，显式传 n_embd=3, n_k_heads=1,
+    // n_v_heads=2, head_dim=2，返回 (qkv, z, beta, gate)。
     const std::vector<float> xv = {-0.75f, -0.25f, 0.25f, 0.5f, -0.75f, -0.25f};
     const std::vector<float> wqv = {
         -0.625f, 0.0f,    0.625f,  -0.25f,  0.375f,  -0.375f, 0.125f,  -0.625f, 0.0f,
@@ -745,6 +799,9 @@ void testInputProjectFrozenReference() {
             // （softplus' ≤ 1、sigmoid' ≤ 1/4）。
             ok = expectClose("beta", exp_beta, beta, kTierAAtol + ba_atol, kTierARtol, why);
             if (ok) {
+                // 系数 1.5 恰等于本用例 |ssm_a|max = 1.5（gate 误差上界
+                // |a|·sigmoid·ba_err <= |a|max·ba_atol）；改用例 ssm_a 量程
+                // 时同步调这个系数（评审 N3）。
                 ok = expectClose("gate", exp_gate, gate, kTierAAtol + ba_atol * 1.5,
                                  kTierARtol + ba_rtol, why);
             }
