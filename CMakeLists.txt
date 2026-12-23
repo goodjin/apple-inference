@@ -1847,3 +1847,29 @@ target_compile_options(f08_split_selftest PRIVATE
 target_compile_definitions(f08_split_selftest PRIVATE
   F08_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME f08_split_selftest COMMAND f08_split_selftest)
+
+# --- G01.layerplan : qwen4exp 层描述表（spec.json 驱动，纯 C++20）------------
+# Design of record: docs/engine/design/G-engine.md v2 (md5
+# c5d7d6a621a4f073e13039af6f9575fa) §1.2 (spec-driven, no IR/Plan change),
+# §2 (layer semantics table), §7.2 G01 row, §9 acceptance mapping.
+#
+# qwen4exp_plan_selftest : acceptance suite (tests/engine/qwen4exp_plan_test.cpp).
+#   - offline: synthetic specs (small 4-layer + main-shaped 40-layer/882-tensor)
+#     cover layer-kind derivation from recurrent_layers / compress_ratios /
+#     ple_layers, per-layer tensor counts, dims/dtype/offset samples, query
+#     API, and negative cases (missing / extra / shape / nbytes / layer config
+#     / architecture / JSON errors — all with layer number + tensor name).
+#   - real spec (gated): reads <source>/.runs/G01/qwen4-main.spec.json produced
+#     by `python -m gguf.spec_export <main model dir> --out ...`; runs when
+#     the file exists, or with G01_SPEC=<path>; G01_RUN_REAL=1 forces it
+#     (missing file = FAIL), G01_RUN_REAL=0 forces skip.
+add_executable(qwen4exp_plan_selftest
+  tests/engine/qwen4exp_plan_test.cpp
+  engine/qwen4exp_plan.cpp)
+target_include_directories(qwen4exp_plan_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine)
+target_compile_options(qwen4exp_plan_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_compile_definitions(qwen4exp_plan_selftest PRIVATE
+  G01_DEFAULT_SPEC="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json")
+add_test(NAME qwen4exp_plan_selftest COMMAND qwen4exp_plan_selftest)

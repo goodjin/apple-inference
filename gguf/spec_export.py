@@ -233,6 +233,25 @@ def _kv_int_list(kv: Dict[str, object], key: str) -> Optional[List[int]]:
     return out
 
 
+def _kv_bool_list(kv: Dict[str, object], key: str) -> Optional[List[bool]]:
+    """读布尔数组 KV（qwen4exp.attention.recurrent_layers）；键不存在返回 None。"""
+    if key not in kv:
+        return None
+    value = kv[key]
+    if not isinstance(value, (list, tuple)):
+        raise SpecExportError(
+            "spec", "INVALID_KV_VALUE", key,
+            f"KV {key} 应为布尔数组，实际是 {type(value).__name__}")
+    out: List[bool] = []
+    for item in value:
+        if not isinstance(item, bool):
+            raise SpecExportError(
+                "spec", "INVALID_KV_VALUE", key,
+                f"KV {key} 的元素应为布尔，实际出现 {type(item).__name__}")
+        out.append(bool(item))
+    return out
+
+
 def _check_positive_int(key: str, value: int) -> int:
     """整数 KV 的值域：必须 > 0（0 或负数都是坏头部，拒收）。"""
     if value <= 0:
@@ -287,6 +306,60 @@ def _tokenizer_section(kv: Dict[str, object]) -> Dict[str, object]:
         "add_bos": _kv_bool(kv, "tokenizer.ggml.add_bos_token", False),
         "add_eos": _kv_bool(kv, "tokenizer.ggml.add_eos_token", False),
     }
+
+
+# qwen4exp 专属 KV（G01 层描述表用；qwen3 不导出该段，输出与旧版逐字节相同）。
+# 字段缺失时导出 null（不拒收）：是否必需由消费方（G01 的 plan 加载器）判定，
+# 与 qwen3 对 feed_forward_length 的「按架构可选」口径一致。
+# 这些键都在模型头 KV 里实测存在（主模型三分片，见 G-engine.md §1 实测节）。
+_QWEN4EXP_INT_FIELDS: Tuple[Tuple[str, str], ...] = (
+    ("hyper_connection_count", "hyper_connection.count"),
+    ("hyper_connection_low_rank", "hyper_connection.low_rank"),
+    ("expert_count", "expert_count"),
+    ("expert_used_count", "expert_used_count"),
+    ("expert_feed_forward_length", "expert_feed_forward_length"),
+    ("expert_shared_feed_forward_length",
+     "expert_shared_feed_forward_length"),
+    ("embedding_length_per_layer_input",
+     "embedding_length_per_layer_input"),
+    ("full_attention_interval", "full_attention_interval"),
+    ("ssm_conv_kernel", "ssm.conv_kernel"),
+    ("ssm_inner_size", "ssm.inner_size"),
+    ("ssm_state_size", "ssm.state_size"),
+    ("ssm_time_step_rank", "ssm.time_step_rank"),
+    ("ssm_group_count", "ssm.group_count"),
+    ("indexer_head_count", "attention.indexer.head_count"),
+    ("indexer_key_length", "attention.indexer.key_length"),
+    ("indexer_top_k", "attention.indexer.top_k"),
+    ("ple_ngram_size", "ple.ngram_size"),
+    ("ple_heads_per_ngram", "ple.heads_per_ngram"),
+    ("ple_conv_kernel", "ple.conv_kernel"),
+    ("ple_eos_token_id", "ple.eos_token_id"),
+    ("ple_image_token_id", "ple.image_token_id"),
+)
+
+_QWEN4EXP_LIST_FIELDS: Tuple[Tuple[str, str, bool], ...] = (
+    ("recurrent_layers", "attention.recurrent_layers", True),
+    ("compress_ratios", "attention.compress_ratios", False),
+    ("ple_layers", "ple.layers", False),
+    ("ple_layer_multipliers", "ple.layer_multipliers", False),
+    ("ple_head_offsets", "ple.head_offsets", False),
+    ("ple_head_vocab_sizes", "ple.head_vocab_sizes", False),
+)
+
+
+def _qwen4exp_section(kv: Dict[str, object]) -> Dict[str, object]:
+    """qwen4exp 专属 KV 段（架构专属扩展；字段缺失导出 None，不拒收）。"""
+    section: Dict[str, object] = {}
+    for field_name, suffix in _QWEN4EXP_INT_FIELDS:
+        section[field_name] = _kv_int(kv, f"qwen4exp.{suffix}")
+    for field_name, suffix, is_bool in _QWEN4EXP_LIST_FIELDS:
+        key = f"qwen4exp.{suffix}"
+        if is_bool:
+            section[field_name] = _kv_bool_list(kv, key)
+        else:
+            section[field_name] = _kv_int_list(kv, key)
+    return section
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +462,11 @@ def _spec_from_view(view: ShardedGgufView, label: str) -> dict:
         "kv": _kv_section(kv, arch),
         "tokenizer": _tokenizer_section(kv),
     }
+    # 架构专属段：只在 qwen4exp 导出（qwen3 的 spec 字节与旧版完全相同）。
+    # spec_version 保持 1：F 的 compiler/ir.cpp:635 与 engine/dense.cpp:1002
+    # 都要求 spec_version == 1，加顶层可选段不改变既有字段语义。
+    if arch == "qwen4exp":
+        spec["qwen4exp"] = _qwen4exp_section(kv)
     return spec
 
 
