@@ -228,8 +228,9 @@ struct Qwen4expSession {
     // ATTN 层（非 ATTN 层为 0）：kv_state [2, n_kv_heads, max_ctx, head_dim] f32
     std::vector<rt::BufferId> kv_state;
     // indexer_cache：f32，写 GPU 算出的 raw k（llama.cpp 的 cache 是 f16）。已知基线差：
-    // n_kv > 2051 触发 top_k 淘汰后，f32/f16 舍入差可能使选中集合翻牌（G10 长生成对拍
-    // 按 logits 容差 + 生成 token 序列一致判定，见 REPORT「G10 硬门」）。
+    // n_kv > 2051 触发 top_k 淘汰后，f32/f16 舍入差可能使选中集合翻牌（G10 长生成对拍：
+    // 128 步硬门 = 生成 token 序列逐 id 一致 + 步点 argmax 一致；n_kv>2051 用例硬门 =
+    // argmax 一致、max_abs 记观测量，见 .runs/G10/REPORT.md §3.3/§3.5/§4）。
     std::vector<rt::BufferId> indexer_cache;          // [max_ctx, idx_dim] f32
     std::vector<void*> indexer_cache_cpu;             // CPU 直写 raw k 用
     // SSM 层（非 SSM 层为 0）：conv 历史 [K-1, conv_dim]、state [n_vh, hd, hd]
@@ -265,6 +266,36 @@ void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session);
 // 清空：状态全填 0、position 归 0、tokens_seen 清空（新会话语义）。
 HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& session,
                                     std::string_view task = "g09.hybrid");
+
+// ---------------------------------------------------------------------------
+// G10 replay 辅助：会话 fork / 检查点 / 提交回滚（设计 §4.3、§10.2-⑫）
+// ---------------------------------------------------------------------------
+
+// 会话深拷贝（fork）：把 src 的完整状态复制进 dst（dst 须已 open 且与 src
+// 同 plan/max_ctx，缓冲布局一致）。复制 KV/indexer cache/SSM conv 与 state
+// （含双缓冲当前指针）/PLE 历史/position/tokens_seen；权重不随会话复制（多会话
+// 共享同一 Qwen4expWeights，G10 新会话并发验收）。src 不被修改。
+HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                   const Qwen4expSession& src, Qwen4expSession& dst,
+                                   std::string_view task = "g10.replay");
+
+// commit / 回滚到 target（§4.3 commit + §10.2-⑫ v1 决策：滚动重算，不存每步快照）：
+// 把 session 回滚到「恰好消费了 target 个 token」的状态。要求
+// checkpoint.position <= target <= session.position。做法：先按 checkpoint 恢复
+// 全量状态，再把 tokens_seen[checkpoint.position, target) 逐 token 重放（T=1
+// append 重建 KV/indexer/SSM state/conv/PLE 历史），丢弃 target 之后的 token，
+// tokens_seen 截断到 target、position = target。重放步数写 out_replayed_steps
+// （供 G10 实测重算耗时）。next_logits 非 0 时（须为 [1, n_vocab] f32）接收最后一次
+// 重放 append 产出的 logits（即预测 T[target]，供无缝续生成）；target 等于
+// checkpoint.position（重放 0 步）时不写 next_logits。失败时 session 状态不保证
+// （调用方需从 checkpoint 重来）。
+HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                     rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     const Qwen4expWeights& weights, Qwen4expSession& session,
+                                     const Qwen4expSession& checkpoint, std::uint32_t target,
+                                     std::uint32_t* out_replayed_steps = nullptr,
+                                     rt::BufferId next_logits = 0,
+                                     std::string_view task = "g10.replay");
 
 // ---------------------------------------------------------------------------
 // 逐层 / 逐栈 / 输出头

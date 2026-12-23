@@ -2187,3 +2187,54 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_test.cpp")
     G09_MODEL_DIR_DEFAULT="${G09_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_selftest COMMAND qwen4exp_selftest)
 endif()
+
+# --- G10.replay : 新会话 / 切块 / 长生成 ≥128 步 / 取消后状态对拍（C++ 测试卡）--
+# Design of record: docs/engine/design/G-engine.md v2 §1.1 / §4.3 / §7.2 G10 row /
+# §10.2-12 (SSM state 回滚：v1 决策滚动重算，G10 实测耗时) / §8 风险表。
+# engine/qwen4exp.{hpp,cpp} : 追加 replay 辅助（fork_qwen4exp_session 深拷贝，
+#   commit_qwen4exp_session 以 checkpoint + 滚动重算回滚到 target）。
+# qwen4exp_replay_selftest : acceptance suite in
+#   tests/engine/qwen4exp_replay_test.cpp (离线 fork/commit 契约 + 真模型
+#   新会话交替/切块/128 步硬门/取消回滚/2051 QSA 路径；模型/oracle 缺失即 SKIP)。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_g10_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_g10_home "$ENV{USERPROFILE}")
+endif()
+set(G10_MODEL_DIR_DEFAULT
+  "${_qwen4exp_g10_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env G10_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_replay_test.cpp")
+  add_executable(qwen4exp_replay_selftest
+    tests/engine/qwen4exp_replay_test.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_replay_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_replay_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_replay_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_replay_selftest PRIVATE
+    G10_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    G10_MODEL_DIR_DEFAULT="${G10_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_replay_selftest COMMAND qwen4exp_replay_selftest)
+endif()
