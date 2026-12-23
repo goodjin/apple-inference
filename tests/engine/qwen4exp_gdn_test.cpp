@@ -1061,8 +1061,12 @@ void testInputProjectRejects() {
 // 状态布局 state[heads, dim, dim]（行主序 f32；head_dim=128）。
 //
 // 容差（设计 §3.2 档 C，先实测后冻结）：单步/长序列统一用
-//   atol = kTierCAtol（= 128 步实测 max_abs，见下方常量）、rtol = 2u。
-// 长序列误差-步数曲线（1/2/7/128/512 步）在 testRecurrentLongCurve 里打印。
+//   atol = kTierCAtol（= 2× 对抗式最坏 regime 512 步实测 max_abs，
+//   见下方常量与注释）、rtol = 2u。
+// 长序列误差-步数曲线（1/2/7/128/512 步）在 testRecurrentLongCurve 打印；
+// 对抗式最坏 regime 曲线（gate=0、beta=1、v∈[-4,4)）在
+// testRecurrentAdversarialCurve 打印。两条曲线都是同一序列连续推进、
+// state 经 swapState 跨步保留（findings N3）。
 // ===========================================================================
 
 // 测试用 f64 独立参照（与 gguf/scalar/qwen4exp_gdn.py:gdn_recurrent_step
@@ -1259,19 +1263,42 @@ void genRecurrentInputs(Lcg& rng, std::uint32_t heads, std::uint32_t dim,
     }
 }
 
-// 档 C 冻结容差（先实测后冻结，设计 §3.2）：取 128 步实测 max_abs 作 atol、
-// rtol = 2u（u = 2⁻²⁴）。实测（主模型形状 32 头 × 128×128，本文件
-// testRecurrentLongCurve 打印，见 .runs/G04/REPORT.md 误差-步数曲线表）：
-//   128 步 state_max_abs = 1.419513e-08、out_max_abs = 1.672698e-08
-//   → atol = 3.4e-8（2× 128 步实测较大者 1.6727e-8 向上取 2 位有效数字）。
-// 取 2× 的理由（如实记录）：实测误差是 524288 个元素的 f32 舍入采样，不同
-// 步数/输入下 max_abs 有 ~2× 的采样波动（同一测试里 7 步 out 2.31e-8、
-// 512 步 out 2.71e-8 均略高于 128 步的 1.67e-8）；若把 atol 压在 128 步实测
-// 单点上，逐元素判据（atol + 2u·|e|）对 |e|~0.04 的元素会出现 2.28e-8 >
-// 2.14e-8 的边际误报。误差量级仍是 u（1e-8），远低于任务书 1e-3 的停手阈值
-// （约 5 个数量级），未放宽到掩盖任何数值问题。
+// 对抗式最坏 regime 输入（找茬 N1）：gate = 0（exp(0) = 1，状态完全不衰减）、
+// beta = 1（全量 delta 更新）、q/k 单位 L2 归一、v 取较大幅度（均匀
+// [-4, 4)，约真实 dump v 量级（~0.1-0.2）的 20 倍）。真实 dump 里 beta
+// 常贴近 1（0.97/0.95/0.93/0.99，gen-clean.out:559）、部分头 gate ≈ 0
+// （-0.0009，g ≈ 0.999，:526），此处取其极限，作为误差累积的上界情形。
+void genAdversarialInputs(Lcg& rng, std::uint32_t heads, std::uint32_t dim,
+                          std::vector<float>& q, std::vector<float>& k,
+                          std::vector<float>& v, std::vector<float>& gate,
+                          std::vector<float>& beta) {
+    genRecurrentInputs(rng, heads, dim, q, k, v, gate, beta);
+    for (std::uint32_t h = 0; h < heads; ++h) {
+        gate[h] = 0.0f;
+        beta[h] = 1.0f;
+    }
+    for (float& x : v) x = 4.0f * x;  // 放大 4 倍（原 [-1,1) → [-4,4)）
+}
+
+// 档 C 冻结容差（先实测后冻结，设计 §3.2）：rtol = 2u（u = 2⁻²⁴），
+// atol 取实测 max_abs 的 2×（向上取 2 位有效数字）。
+// v1 曾按温和分布（gate∈[-1,0)、beta∈[0,1)、v∈[-1,1)）128 步实测冻结
+// atol = 3.4e-8；找茬 N1 指出该输入分布未覆盖真实模型的最坏 regime
+// （gate≈0 不衰减 + beta≈1 全量 delta + 较大幅度 v），故补
+// testRecurrentAdversarialCurve（gate=0、beta=1、v∈[-4,4)，512 步连续
+// 递推，见 .runs/G04/REPORT.md「评审后修复」节曲线表）：
+//   1 步   state 2.979343e-08 / out 1.892989e-07
+//   2 步   state 2.419656e-07 / out 2.164684e-07
+//   7 步   state 3.934377e-07 / out 1.769549e-07
+//   128 步 state 1.797217e-06 / out 2.777154e-07
+//   512 步 state 3.896457e-06 / out 2.175903e-07
+// 对抗 regime 的 state 误差随步数单调增长、512 步最大 3.8965e-6，故 atol
+// 按 512 步最坏实测 3.8965e-6 的 2× 向上取 2 位有效数字 = 7.8e-6（v1 的
+// 3.4e-8 只覆盖温和分布，对抗曲线下 1 步 out 即 1.9e-7，已弃用）。
+// 误差量级仍是 u 量级（乘以状态/输入幅度），7.8e-6 距任务书 1e-3 停手阈值
+// 仍有两个多数量级，未放大到掩盖数值问题；未触发 1e-3 上报线。
 constexpr double kTierCRtol = 2.0 / 16777216.0;
-constexpr double kTierCAtol = 3.4e-8;
+constexpr double kTierCAtol = 7.8e-6;
 
 void testRecurrentHandAnchors() {
     std::string why;
@@ -1386,11 +1413,14 @@ void testRecurrentHandAnchors() {
     }
 }
 
-// 冻结参照向量：抄自 gguf/scalar/qwen4exp_gdn.py:gdn_recurrent_step（G00-pre）。
+// 冻结参照向量：由 gguf/scalar/qwen4exp_gdn.py:gdn_recurrent_step（G00-pre
+// 冻结参照）**现算**得到，不是手算（findings N4）。
 // 生成方式（仓库根执行）：random.Random(7)，heads=2, s_k=s_v=3，
 // q/k/v/gate/beta/state 按 tests/test_gguf/test_qwen4exp_gdn.py:
 // test_recurrent_step_matches_independent_ref_multistep 抽 6 组随机数，再把
 // 同一组输入连续跑 5 步；下值即第 5 步的 out 与 state。
+// 独立判别力由同文件的 recurrent_anchor_* 手算锚点提供（5 组写死的手算
+// 结果，不依赖 Python 参照），本向量与它们互补。
 void testRecurrentFrozenReference() {
     const std::vector<float> q = {-0.35233447f, -0.69830165f, 0.30186895f,
                                   -0.85512743f, 0.07176401f,  -0.26862217f};
@@ -1405,8 +1435,10 @@ void testRecurrentFrozenReference() {
         0.6322527f,  -0.63854724f, 0.16320033f,  0.27782694f,  -0.25520492f,
         0.09548893f, -0.87442205f, -0.8807977f,  -0.58808255f, 0.36079994f,
         -0.14481539f, -0.37170565f, 0.17112373f};
-    // 期望值由 Python float 截到 f32 打印（上列输入同口径截断；下值为 f64
-    // 参照用原始 f64 输入算出的结果，二者差异 < 1e-7，在档 C 容差内）。
+    // 期望值（expOut/expState）是**完整 f64 精度**：用未截断的原始 f64 输入
+    // 经冻结参照 gdn_recurrent_step 现算的结果，并非截断到 f32 的打印值；
+    // 上列输入仍是同一组数落 f32 后的值（供 GPU 读入），二者输入差 < 1e-7，
+    // 在档 C 容差内（评审③：更正 v1 注释「截到 f32 打印」的错误描述）。
     const std::vector<double> expOut = {
         0.0048690852581220485, 0.038023373327095614, -0.014552268056122739,
         -0.0039188105254168585, 0.0017447792795966264, 0.03399845756498651};
@@ -1693,6 +1725,9 @@ void testRecurrentClearReplay() {
 // 长序列误差-步数曲线：主模型形状（32 头 × 128×128），检查点 1/2/7/128/512
 // 步，state 与 out 分别记 max_abs（GPU f32 vs 参照 f64）。打印曲线行供
 // REPORT.md 抄录；判据为档 C 冻结容差（atol=kTierCAtol、rtol=2u）。
+// 口径（findings N3）：512 步是**同一序列连续推进**——每步结束 swapState()
+// 把 new_state 换作下一步 state，state 跨步保留，一条递推链跑到底，不是
+// 每步重置。
 void testRecurrentLongCurve() {
     const std::uint32_t heads = 32;
     const std::uint32_t dim = 128;
@@ -1784,6 +1819,92 @@ void testRecurrentLongCurve() {
     (void)worstState;
     (void)worstOut;
     report("recurrent_long_curve_1_2_7_128_512", ok, why);
+}
+
+// 对抗式最坏 regime 误差-步数曲线（找茬 N1）：同一条连续推进链（state 经
+// swapState 跨步保留），gate=0（g=1 不衰减）+ beta=1（全量 delta）+ 较大
+// 幅度 v（[-4,4)），512 步。判据与长期曲线同一档 C 冻结容差；若实测超限
+// 则按设计 §3.2「先实测后冻结」以新实测重冻（见 REPORT.md 评审后修复节）。
+void testRecurrentAdversarialCurve() {
+    const std::uint32_t heads = 32;
+    const std::uint32_t dim = 128;
+    const int checkpoints[] = {1, 2, 7, 128, 512};
+    const int totalSteps = 512;
+    Lcg rng(0xBAD0C0DE12345678ull);
+
+    RecCtx c;
+    std::string why;
+    bool ok = c.init(heads, dim, why);
+    const std::size_t hd = static_cast<std::size_t>(heads) * dim;
+    const std::size_t stateN = hd * dim;
+    std::vector<double> refState(stateN, 0.0);
+    std::vector<double> refOut;
+    std::vector<float> zeros(stateN, 0.0f);
+    bool pass = ok;
+    double worstState = 0.0;
+    double worstOut = 0.0;
+    if (ok) {
+        std::memcpy(c.sp, zeros.data(), zeros.size() * sizeof(float));
+        std::memcpy(c.nsp, zeros.data(), zeros.size() * sizeof(float));
+        for (int step = 1; step <= totalSteps && ok; ++step) {
+            std::vector<float> q, k, v, gate, beta;
+            genAdversarialInputs(rng, heads, dim, q, k, v, gate, beta);
+            std::memcpy(c.qp, q.data(), q.size() * sizeof(float));
+            std::memcpy(c.kp, k.data(), k.size() * sizeof(float));
+            std::memcpy(c.vp, v.data(), v.size() * sizeof(float));
+            std::memcpy(c.gp, gate.data(), gate.size() * sizeof(float));
+            std::memcpy(c.bp, beta.data(), beta.size() * sizeof(float));
+            const GdnStatus st = c.step("g04.selftest.adv");
+            if (!st.ok()) {
+                why = std::string("adv curve step ") + std::to_string(step) +
+                      " failed: " + st.message;
+                ok = false;
+                break;
+            }
+            c.swapState();
+            refRecurrentStep(heads, dim, q, k, v, gate, beta, refState, refOut);
+
+            bool isCheckpoint = false;
+            for (int cp : checkpoints) {
+                if (cp == step) isCheckpoint = true;
+            }
+            if (!isCheckpoint) continue;
+
+            const std::vector<float> stv = c.stateValues();
+            const std::vector<float> outv = c.outValues();
+            double maxAbsState = 0.0;
+            double maxAbsOut = 0.0;
+            for (std::size_t i = 0; i < stateN; ++i) {
+                const double diff = std::fabs(static_cast<double>(stv[i]) - refState[i]);
+                if (diff > maxAbsState) maxAbsState = diff;
+            }
+            for (std::size_t i = 0; i < hd; ++i) {
+                const double diff = std::fabs(static_cast<double>(outv[i]) - refOut[i]);
+                if (diff > maxAbsOut) maxAbsOut = diff;
+            }
+            if (maxAbsState > worstState) worstState = maxAbsState;
+            if (maxAbsOut > worstOut) worstOut = maxAbsOut;
+            char buf[220];
+            std::snprintf(buf, sizeof(buf),
+                          "adv_curve step=%d state_max_abs=%.6e out_max_abs=%.6e", step,
+                          maxAbsState, maxAbsOut);
+            std::printf("[qwen4exp_gdn_selftest] ADV_CURVE %s\n", buf);
+            std::string w;
+            if (!expectClose("adv_state@" + std::to_string(step), refState, stv, kTierCAtol,
+                             kTierCRtol, w)) {
+                if (pass) why = w;
+                pass = false;
+            } else if (!expectClose("adv_out@" + std::to_string(step), refOut, outv,
+                                    kTierCAtol, kTierCRtol, w)) {
+                if (pass) why = w;
+                pass = false;
+            }
+        }
+    }
+    c.release();
+    (void)worstState;
+    (void)worstOut;
+    report("recurrent_adversarial_curve_512", pass, why);
 }
 
 // 输入变换 / 门控归一的数学锚点（抄自 tests/test_gguf/test_qwen4exp_gdn.py）。
@@ -2063,6 +2184,7 @@ int main() {
     testRecurrentGateOverflowAndNan();
     testRecurrentClearReplay();
     testRecurrentLongCurve();
+    testRecurrentAdversarialCurve();
     testPrepareQkvAndNormGatedAnchors();
     testRecurrentRejects();
 

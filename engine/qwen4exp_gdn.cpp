@@ -362,6 +362,12 @@ GdnStatus gdn_prepare_qkv(const float* conv_out, const GdnDims& dims, double eps
     const std::uint64_t k_heads = dims.n_k_heads;
 
     // l2_norm：sum(Σx²) 与开方在 double 下按参照同序，结果落 float。
+    // 闭式 x/sqrt(Σx²+eps) 与源码两步式 build_gdn_l2_norm =
+    // scale(rms_norm(x, eps/n), 1/√n)（models.h:14-19）数学恒等且更稳
+    // （findings N8）：源码两步式把 eps/n ≈ 7.8e-9 加到 mean≈1.0 上，低于
+    // f32 在 1.0 处的 ulp（~1.2e-7）会被舍入吃掉（ops.cpp:3963-3964）；
+    // 本闭式把 eps 加在 Σx²≈128 上。q/k 恒 L2 归一，eps 只在 Σx²→0 时起
+    // 作用，真实路径不触发。
     auto l2NormHead = [eps](const float* src, float* dst, std::uint64_t n) {
         double sum = 0.0;
         for (std::uint64_t i = 0; i < n; ++i) {

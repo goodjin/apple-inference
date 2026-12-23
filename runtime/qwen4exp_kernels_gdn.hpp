@@ -108,7 +108,11 @@ Status gdn_conv_step(PipelineCache& cache, QueueSet& queues,
 //   out         [heads, s_v]        f32（输出）
 //   new_state   [heads, s_k, s_v]   f32（更新后的状态，与 state 不是同一块）
 // 契约：八个缓冲由调用方分配（BufferPool）；本入口只校验两两不同，不校验
-// 实际字节数（分配不足会越界读写）。
+// 实际字节数（分配不足会越界读写）——**缓冲字节数契约由 G09 集成断言**
+// （按 params 算期望字节数：q/k=heads*s_k*4、v=heads*s_v*4、
+// gate/beta=heads*4、state/new_state=heads*s_k*s_v*4、out=heads*s_v*4）。
+// 多 token AR：调用方逐 token 调用本入口，每步把 new_state 换作下一步的
+// state（缓冲交换约定由 G09 编排并断言，findings N9）。
 //
 // 调度几何：每个 (v 头, 状态列 j) 一个线程——threadgroup x = s_v（≤1024），
 // 线程组 = v 头。每个线程独占 state 的第 j 列，因此 sk / 列更新 / out 都是

@@ -197,6 +197,10 @@ void gdn_beta_gate(const float* ba, const float* ssm_dt, const float* ssm_a,
 // 状态布局 state[n_v_heads, S_k, S_v]（每 v 头一份 S_k×S_v 矩阵，行主序
 // f32；对应设计 §4.1 SSM state 30 层 × 32 v 头 × 128×128 f32 = 62.9 MB /
 // 序列，1 份槽位口径见 §4.1/§4.3）。头间无共享数据（无串扰）。
+// 多 token AR（findings N9）：G04 只实现单 token 入口；T>1 由 G09 逐 token
+// 循环，每步把 new_state 换作下一步 state，缓冲交换由 G09 编排并断言。
+// 误差曲线口径（findings N3）：测试里的 512 步曲线都是同一序列连续推进
+// （state 经 swapState 跨步保留），不是每步重置。
 // ===========================================================================
 
 // GDN 递推准备：单 token 内把卷积输出切 q/k/v、q/k 做 L2 归一并按周期重复到
@@ -208,6 +212,10 @@ void gdn_beta_gate(const float* ba, const float* ssm_dt, const float* ssm_a,
 //               周期重复，qwen4exp.cpp:960-968）；v 不归一、不重复；
 //   - 归一：x / sqrt(Σx² + eps)（build_gdn_l2_norm，eps = 1e-6 默认，取模型
 //     层 RMS eps）；q 的 1/√S_k 缩放**不在此处**，在递推内核内做；
+//     该闭式与源码两步式 scale(rms_norm(x, eps/n), 1/√n)（models.h:14-19）
+//     数学恒等且更稳（findings N8）：源码两步式里 eps/n = 1e-6/128 ≈ 7.8e-9
+//     加到 mean≈1.0 上会被 f32 舍入吃掉（ops.cpp:3963-3964），闭式把 eps
+//     加在 sum≈128 上，阈值不同但路径不触发 eps（q/k 恒 L2 归一）；
 //   - 校验（InvalidArgument，不碰 GPU）：dims 各分量 >= 1、n_v_heads %
 //     n_k_heads == 0、eps > 0 且有限、指针非空；
 //   - 计算口径：sum(Σx²) 与除法均在 double 下按公式顺序算，结果落 float
@@ -232,7 +240,7 @@ GdnStatus gdn_prepare_qkv(const float* conv_out, const GdnDims& dims, double eps
 //     1024（s_v 线程组上限）、tokens == 1；底层再校验缓冲两两不同（RtError
 //     透传 stage/object）；
 //   - 缓冲字节契约：调用方按上面形状分配；本入口不校验实际大小（不足会
-//     越界读写）；
+//     越界读写），**字节数契约由 G09 集成断言**（评审④）；
 //   - gate 溢出语义：gate 过大时 exp 溢出为 +inf（不报错，随后 0×inf=NaN，
 //     与源码 f32 一致）；NaN 输入按 IEEE-754 传播，不拒绝。主模型 gate
 //     恒负不触发（见文件头「gate 符号约定」）。
