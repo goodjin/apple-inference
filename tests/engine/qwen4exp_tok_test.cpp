@@ -2,7 +2,7 @@
 //
 // 权威设计：docs/engine/design/G-engine.md v2 §7.2 G00-tok 行、§11 调用链。
 //
-// 用例清单（共 10 条）：
+// 用例清单（共 14 条）：
 //   1. metadata_kv                 词表 248320 / merges 247587 / eos=248046 /
 //                                  pad=248044 / add_bos=False / add_eos=False /
 //                                  model=gpt2 / pre=qwen4；token_type 计数
@@ -18,6 +18,14 @@
 //   8. decode_roundtrip            decode(encode(s)) == s（中文/emoji/空白/特殊 token）
 //   9. decode_special_token_text   decode([248046]) == "<|im_end|>"；多 token 拼接
 //  10. errors                      越界 id、缺文件、坏 GGUF magic 拒绝且输出不变
+//  11. malformed_utf8_boundaries   畸形 UTF-8（孤立代理项 ED A0 80 / ED B2 80、
+//                                  裸 0x80 起始字节、截断 2/3/4 字节、超长编码、
+//                                  单字节 0xFF）；断言当前 U+FFFD 口径（除孤立
+//                                  代理项外与 llama-tokenize 实测逐 id 一致）
+//  12. unused_token_decode         UNUSED(5) 248077 decode → 空串（对齐 llama）
+//  13. single_byte_and_emoji       单字节 "a"→[64]、完整 4 字节 😀→[169706]
+//  14. encode_add_special          add_special 默认 false；本模型 add_bos/add_eos
+//                                  恒 False，两档输出相同
 //
 // 模型路径：默认主模型 00001 分片，可用环境变量 QWEN4EXP_TOK_MODEL 覆盖。
 // 退出码（src/exit_codes.h）：0=全过、2=用法错误、4=有失败、5=无用例。
@@ -249,6 +257,77 @@ void test_errors() {
     report("errors", failure.empty(), failure);
 }
 
+// 畸形 UTF-8：逐 id 期望来自本实现实跑（2026-12-23）与 llama-tokenize 1.1.1
+// 对拍。除孤立代理项外，其余畸形输入与 llama-tokenize 逐 id 一致：
+//   \x80abc → [5513,13290]；a\xE4\xB8 → [64,9678]；\xF0\x9F\x98 → [55413]；
+//   \xC3 → [5513]；\xFF → [5513]；\xC0\xAF → [9678]（llama-tokenize 实测同值）。
+// 孤立代理项是已知分歧：llama 把 ED A0 80 当 U+D800 参与 BPE（a<ED A0 80>b →
+// [64,169,61084,65]；a<ED B2 80>b → [64,169,110,222,65]），本实现 utf8Decode 拒绝
+// 代理码点、按最小非法子序列回 U+FFFD，故得 [64,55413,65]。
+// 口径：与 llama 逐 id 一致仅对合法 UTF-8 文本保证。
+void test_malformed_utf8_boundaries() {
+    bool ok = true;
+    ok = encodeEquals(std::string("a\xED\xA0\x80""b"), {64, 55413, 65},
+                      "malformed_utf8_boundaries") && ok;
+    ok = encodeEquals(std::string("a\xED\xB2\x80""b"), {64, 55413, 65},
+                      "malformed_utf8_boundaries") && ok;
+    ok = encodeEquals(std::string("\x80""abc"), {5513, 13290},
+                      "malformed_utf8_boundaries") && ok;
+    ok = encodeEquals(std::string("a\xE4\xB8"), {64, 9678},
+                      "malformed_utf8_boundaries") && ok;
+    ok = encodeEquals(std::string("\xF0\x9F\x98"), {55413},
+                      "malformed_utf8_boundaries") && ok;
+    ok = encodeEquals(std::string("\xC3"), {5513}, "malformed_utf8_boundaries") && ok;
+    ok = encodeEquals(std::string("\xFF"), {5513}, "malformed_utf8_boundaries") && ok;
+    ok = encodeEquals(std::string("\xC0\xAF"), {9678}, "malformed_utf8_boundaries") && ok;
+    report("malformed_utf8_boundaries", ok, "");
+}
+
+// UNUSED token（token_type=5）：decode 返回空串（对齐 llama.cpp token_to_piece
+// 对 UNUSED 的 break→空串，src/llama-vocab.cpp:3713-3733）。CONTROL 仍回字面。
+void test_unused_token_decode() {
+    std::string failure;
+    std::string err;
+    std::string piece = "stale";
+    if (tokenizer().tokenType(248077) != 5)
+        failure = "248077 应为 UNUSED(5)，实为 " + std::to_string(tokenizer().tokenType(248077));
+    else if (!tokenizer().decodeToken(248077, piece, &err))
+        failure = "decodeToken(248077) 失败: " + err;
+    else if (!piece.empty()) failure = "UNUSED token decode 应为空串，实为 '" + piece + "'";
+    else {
+        std::string text = "stale";
+        if (!tokenizer().decode({248077, 248046}, text, &err))
+            failure = "decode({248077,248046}) 失败: " + err;
+        else if (text != "<|im_end|>") failure = "UNUSED+CONTROL decode='" + text + "'";
+    }
+    report("unused_token_decode", failure.empty(), failure);
+}
+
+void test_single_byte_and_emoji() {
+    bool ok = encodeEquals("a", {64}, "single_byte_and_emoji");
+    ok = encodeEquals("\xF0\x9F\x98\x80", {169706}, "single_byte_and_emoji") && ok;
+    report("single_byte_and_emoji", ok, "");
+}
+
+void test_encode_add_special() {
+    std::string failure;
+    std::vector<std::int32_t> ids;
+    std::string err;
+    if (tokenizer().addBos() || tokenizer().addEos())
+        failure = "本模型 add_bos/add_eos 应恒为 False";
+    else if (!tokenizer().encode("hello", ids, &err, /*parse_special=*/true,
+                                 /*add_special=*/true))
+        failure = "encode(add_special=true) 失败: " + err;
+    else if (ids != std::vector<std::int32_t>{14556})
+        failure = "add_special=true 应得 [14556]（本模型无 bos/eos），实为 " + idsToString(ids);
+    else if (!tokenizer().encode("hello", ids, &err, /*parse_special=*/false,
+                                 /*add_special=*/true))
+        failure = "encode(add_special=true, parse_special=false) 失败: " + err;
+    else if (ids != std::vector<std::int32_t>{14556})
+        failure = "add_special=true/parse_special=false 应得 [14556]，实为 " + idsToString(ids);
+    report("encode_add_special", failure.empty(), failure);
+}
+
 }  // namespace
 
 int main() {
@@ -263,6 +342,10 @@ int main() {
         {"decode_roundtrip", test_decode_roundtrip},
         {"decode_special_token_text", test_decode_special_token_text},
         {"errors", test_errors},
+        {"malformed_utf8_boundaries", test_malformed_utf8_boundaries},
+        {"unused_token_decode", test_unused_token_decode},
+        {"single_byte_and_emoji", test_single_byte_and_emoji},
+        {"encode_add_special", test_encode_add_special},
     };
 
     for (const auto& entry : cases) {

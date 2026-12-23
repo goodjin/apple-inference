@@ -58,6 +58,10 @@ void setErr(std::string* error, const std::string& msg) {
 // ---------------------------------------------------------------------------
 constexpr std::uint32_t kReplacement = 0xFFFDu;
 
+// UTF-8 解码：合法 UTF-8 逐码点直出；非法字节按最小非法子序列回 U+FFFD
+// （孤立代理项 ED A0 80 / 截断多字节 / 裸 0x80 起始字节 / 超长编码 都走这里）。
+// 口径：与 llama-tokenize 逐 id 一致只对合法 UTF-8 保证；孤立代理项是已知
+// 分歧（llama.cpp unicode_cpts_from_utf8 不拒绝代理码点，见 tokenizer.hpp 头注）。
 void utf8Decode(std::string_view s, std::vector<std::uint32_t>& out) {
     out.clear();
     out.reserve(s.size());
@@ -1366,14 +1370,16 @@ bool Tokenizer::tokenizePlain(std::string_view text, std::vector<std::int32_t>& 
 }
 
 bool Tokenizer::encode(std::string_view text, std::vector<std::int32_t>& out,
-                       std::string* error, bool parse_special) const {
+                       std::string* error, bool parse_special, bool add_special) const {
     if (tokens_.empty()) {
         setErr(error, "tokenizer: 尚未加载分词器");
         return false;
     }
     std::vector<std::int32_t> ids;
     ids.reserve(text.size() / 2 + 4);
-    if (addBos_) {
+    // add_special=false（默认）不自动加 bos/eos；本模型 add_bos/add_eos 均 False，
+    // 两档输出相同。add_special=true 时按模型 KV 的 add_bos/add_eos 处理。
+    if (add_special && addBos_) {
         if (bosId_ < 0) {
             setErr(error, "tokenizer: add_bos_token=true 但无 bos_token_id");
             return false;
@@ -1383,6 +1389,13 @@ bool Tokenizer::encode(std::string_view text, std::vector<std::int32_t>& out,
 
     if (!parse_special || specialTokens_.empty()) {
         if (!tokenizePlain(text, ids, error)) return false;
+        if (add_special && addEos_) {
+            if (eosId_ < 0) {
+                setErr(error, "tokenizer: add_eos_token=true 但无 eos_token_id");
+                return false;
+            }
+            ids.push_back(eosId_);
+        }
         out.swap(ids);
         return true;
     }
@@ -1411,6 +1424,13 @@ bool Tokenizer::encode(std::string_view text, std::vector<std::int32_t>& out,
     if (segStart < text.size()) {
         if (!tokenizePlain(text.substr(segStart), ids, error)) return false;
     }
+    if (add_special && addEos_) {
+        if (eosId_ < 0) {
+            setErr(error, "tokenizer: add_eos_token=true 但无 eos_token_id");
+            return false;
+        }
+        ids.push_back(eosId_);
+    }
     out.swap(ids);
     return true;
 }
@@ -1426,8 +1446,14 @@ bool Tokenizer::decodeToken(std::int32_t id, std::string& out, std::string* erro
     }
     const std::string& text = tokens_[static_cast<std::size_t>(id)];
     const std::int32_t ty = tokenType_[static_cast<std::size_t>(id)];
+    if (ty == 5) {
+        // UNUSED：返回空串，对齐 llama.cpp token_to_piece 对 UNUSED（attr 非
+        // special/normal/byte）走 break→空串（src/llama-vocab.cpp:3713-3733）。
+        out.clear();
+        return true;
+    }
     if (ty != 1) {
-        // CONTROL / UNUSED 等：直接回字面文本（特殊 token 往返无损）。
+        // CONTROL 等：直接回字面文本（特殊 token 往返无损）。
         out = text;
         return true;
     }

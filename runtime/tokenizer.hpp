@@ -18,6 +18,16 @@
 //   - encode：文本（UTF-8）→ token ids；decode：ids → 原始字节串（字节级可逆，
 //     合法 UTF-8 文本 encode 后再 decode 无损往返；CONTROL 等非 NORMAL token
 //     的 decode 直接回其字面文本，供 G09 输出 special token 时保留原名）。
+//   - 口径边界（评审①/②）：「与 llama-tokenize 逐 id 一致」只对**合法 UTF-8**
+//     文本保证。畸形输入（孤立代理项 ED A0 80 / 截断多字节 / 裸 0x80 起始字节
+//     等）本实现 utf8Decode 按 Unicode 规则逐字节回 U+FFFD（最小非法子序列），
+//     其中孤立代理项与 llama.cpp 有已知分歧：llama.cpp 不拒绝代理码点，把
+//     ED A0 80 当 U+D800 参与 BPE（`a<ED A0 80>b` llama=[64,169,61084,65]，
+//     本实现=[64,55413,65]）；其余畸形（裸 0x80、截断 2/3/4 字节、超长编码）
+//     实测与 llama-tokenize 逐 id 一致（见 selftest malformed_utf8_boundaries）。
+//   - UNUSED token（token_type=5）decode：返回空串（对齐 llama.cpp
+//     token_to_piece 对 UNUSED 的 `break`→空串，src/llama-vocab.cpp:3713-3733）；
+//     CONTROL token 仍返回字面文本。
 //   - 加载入口：直接读 GGUF 的 tokenizer KV 段（tokens / merges / token_type /
 //     model / pre / eos / padding / add_bos / add_eos）。多分片模型请传含
 //     tokenizer KV 的分片（主模型为 00001-of-00003 分片，其余分片没有这些 KV）。
@@ -46,17 +56,21 @@ class Tokenizer {
     static bool loadFromGguf(const std::string& ggufPath, Tokenizer& out,
                              std::string* error = nullptr);
 
-    // 文本 → token ids。若模型 add_bos=True 会在最前加 bos（本模型 False）。
-    // parse_special=true 时识别 CONTROL 类特殊 token 字面串。
+    // 文本 → token ids。parse_special=true 时识别 CONTROL 类特殊 token 字面串。
+    // add_special=false（默认，本模型 add_bos/add_eos 均 False）：不自动加
+    // bos/eos；add_special=true 时按模型 add_bos 在最前加 bos（无 bos_token_id
+    // 则失败）、add_eos 在末尾加 eos。本模型两者均 False，两档输出恒相同。
     bool encode(std::string_view text, std::vector<std::int32_t>& out,
-                std::string* error = nullptr, bool parse_special = true) const;
+                std::string* error = nullptr, bool parse_special = true,
+                bool add_special = false) const;
 
     // token ids → 字节串。越界 id → 失败；id 可以是特殊 token。
     bool decode(const std::vector<std::int32_t>& ids, std::string& out,
                 std::string* error = nullptr) const;
 
-    // 单个 token 的展示文本：NORMAL token 经字节级反编码（UTF-8），
-    // CONTROL/UNUSED 等非 NORMAL token 返回字面文本。
+    // 单个 token 的展示文本：NORMAL token 经字节级反编码（UTF-8）；
+    // CONTROL 等非 NORMAL token 返回字面文本；UNUSED(5) 返回空串（对齐
+    // llama.cpp，见文件头口径边界）。
     bool decodeToken(std::int32_t id, std::string& out,
                      std::string* error = nullptr) const;
 

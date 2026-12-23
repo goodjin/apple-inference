@@ -1857,10 +1857,21 @@ add_test(NAME f08_split_selftest COMMAND f08_split_selftest)
 # merges, encode/decode (lossless UTF-8 round-trip), and CONTROL special-token
 # parsing (eos=248046, pad=248044, add_bos=False measured from the GGUF KV).
 #
-# qwen4exp_tok_selftest : acceptance suite (10 cases) in
-# tests/engine/qwen4exp_tok_test.cpp. Model path defaults to the main model
-# shard 00001; override with env QWEN4EXP_TOK_MODEL. Exit codes 0/4/5 via
-# src/exit_codes.h unchanged. Only new block; existing targets untouched.
+# qwen4exp_tok_selftest : acceptance suite (14 cases) in
+# tests/engine/qwen4exp_tok_test.cpp. Model path: runtime env
+# QWEN4EXP_TOK_MODEL overrides everything (read by the test binary); the
+# compile-time default is the main model shard 00001 under
+# $ENV{HOME}/local-ai/models (no hardcoded user name) and can also be pinned
+# at configure time with -DQWEN4EXP_TOK_MODEL_DEFAULT=<path>. Exit codes 0/4/5
+# via src/exit_codes.h unchanged. Only new block; existing targets untouched.
+if (NOT DEFINED ENV{HOME} OR "$ENV{HOME}" STREQUAL "")
+  set(_qwen4exp_tok_home "$ENV{USERPROFILE}")
+else()
+  set(_qwen4exp_tok_home "$ENV{HOME}")
+endif()
+set(QWEN4EXP_TOK_MODEL_DEFAULT
+  "${_qwen4exp_tok_home}/local-ai/models/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+  CACHE FILEPATH "Compile-time default path of the qwen4exp tokenizer GGUF shard (runtime env QWEN4EXP_TOK_MODEL overrides)")
 add_executable(qwen4exp_tok_selftest
   tests/engine/qwen4exp_tok_test.cpp
   runtime/tokenizer.cpp)
@@ -1870,5 +1881,5 @@ target_include_directories(qwen4exp_tok_selftest PRIVATE
 target_compile_options(qwen4exp_tok_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 target_compile_definitions(qwen4exp_tok_selftest PRIVATE
-  QWEN4EXP_TOK_MODEL="/Users/good/local-ai/models/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+  QWEN4EXP_TOK_MODEL="${QWEN4EXP_TOK_MODEL_DEFAULT}")
 add_test(NAME qwen4exp_tok_selftest COMMAND qwen4exp_tok_selftest)
