@@ -1451,7 +1451,11 @@ HybridStatus runSsmBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
         std::swap(stateIn, stateNext);
         std::memcpy(outAll.data() + static_cast<std::size_t>(t * v_hd), op, v_hd * sizeof(float));
     }
-    session.ssm_state_cur[li] = stateCur ? 0 : 1;
+    // G09 移入缺陷（G10 修）：循环内每 token 交换 stateIn/stateNext，最终状态总是落在
+    // stateIn；仅 T 为奇数时 stateIn 恰为「写后翻转」的缓冲。原实现无条件翻转
+    // （stateCur ? 0 : 1）在 T 偶数后把 cur 指向旧缓冲（停在 T-2 步状态），后续 append
+    // 读到过期 SSM state。改为按 stateIn 实际所在缓冲登记（等价于 T 奇数翻转、偶数不变）。
+    session.ssm_state_cur[li] = (stateIn == session.ssm_state_b[li]) ? 1 : 0;
     tokSc.releaseAll();
 
     // 5) 门控归一（CPU：rms_norm(output, ssm_norm) × sigmoid(z)）
@@ -2253,6 +2257,121 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
         st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, &one, 1,
                                      logitsBuf, task);
         if (!st.ok()) return st;
+    }
+    return okStatus(task);
+}
+
+
+// ---------------------------------------------------------------------------
+// G10 replay 辅助：会话 fork / 检查点 / 提交回滚（设计 §4.3、§10.2-⑫）
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 两个会话的缓冲布局是否一致（同 plan/max_ctx 下 open 的分配顺序与字节数相同；
+// clear_ranges 逐项对应同一组状态缓冲：KV/indexer/SSM conv+state/PLE 历史）。
+bool sessionLayoutMatches(const Qwen4expSession& a, const Qwen4expSession& b) {
+    if (a.max_ctx != b.max_ctx || a.n_layer != b.n_layer) return false;
+    if (a.clear_ranges.size() != b.clear_ranges.size()) return false;
+    for (std::size_t i = 0; i < a.clear_ranges.size(); ++i) {
+        if (a.clear_ranges[i].bytes != b.clear_ranges[i].bytes) return false;
+        if (a.clear_ranges[i].ptr == nullptr || b.clear_ranges[i].ptr == nullptr) return false;
+    }
+    return true;
+}
+
+// 全量状态缓冲逐字节拷贝（Shared 存储 CPU 可见；各函数返回前已等待在途命令）。
+void copySessionBuffers(const Qwen4expSession& src, Qwen4expSession& dst) {
+    for (std::size_t i = 0; i < src.clear_ranges.size(); ++i) {
+        std::memcpy(dst.clear_ranges[i].ptr, src.clear_ranges[i].ptr,
+                    static_cast<std::size_t>(src.clear_ranges[i].bytes));
+    }
+}
+
+}  // namespace
+
+HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                   const Qwen4expSession& src, Qwen4expSession& dst,
+                                   std::string_view task) {
+    (void)pool;
+    if (src.max_ctx == 0 || src.n_layer != plan.layer_count()) {
+        return invalidArg("src", "源会话未 open 或与 plan 不匹配", task);
+    }
+    if (dst.max_ctx == 0 || dst.n_layer != src.n_layer) {
+        return invalidArg("dst", "目标会话未 open 或与源会话不匹配", task);
+    }
+    if (!sessionLayoutMatches(src, dst)) {
+        return invalidArg("dst", "目标会话缓冲布局与源会话不一致（max_ctx/plan 不同）", task);
+    }
+    copySessionBuffers(src, dst);
+    dst.position = src.position;
+    dst.tokens_seen = src.tokens_seen;
+    dst.ssm_conv_cur = src.ssm_conv_cur;
+    dst.ssm_state_cur = src.ssm_state_cur;
+    dst.ple_hist_cur = src.ple_hist_cur;
+    return okStatus(task);
+}
+
+HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                     rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     const Qwen4expWeights& weights, Qwen4expSession& session,
+                                     const Qwen4expSession& checkpoint, std::uint32_t target,
+                                     std::uint32_t* out_replayed_steps, rt::BufferId next_logits,
+                                     std::string_view task) {
+    const Qwen4expHparams& hp = plan.hparams();
+    const Geom g = geomFromHparams(hp);
+    if (out_replayed_steps != nullptr) *out_replayed_steps = 0;
+    if (session.max_ctx == 0 || session.n_layer != plan.layer_count()) {
+        return invalidArg("session", "会话未 open 或与 plan 不匹配", task);
+    }
+    if (checkpoint.max_ctx == 0 || checkpoint.n_layer != session.n_layer) {
+        return invalidArg("checkpoint", "检查点未 open 或与 session 不匹配", task);
+    }
+    if (!sessionLayoutMatches(checkpoint, session)) {
+        return invalidArg("checkpoint", "检查点缓冲布局与 session 不一致", task);
+    }
+    if (target < checkpoint.position) {
+        return invalidArg("target", "target 不能早于 checkpoint.position", task);
+    }
+    if (target > session.position) {
+        return invalidArg("target", "target 超过 session.position", task);
+    }
+    if (session.tokens_seen.size() != session.position) {
+        return invalidArg("session", "tokens_seen 与 position 不一致", task);
+    }
+    // 重放来源：session 尚未被 checkpoint 覆盖前的 tokens_seen 前缀。
+    const std::vector<std::int32_t> replayTokens(
+        session.tokens_seen.begin() + static_cast<std::ptrdiff_t>(checkpoint.position),
+        session.tokens_seen.begin() + static_cast<std::ptrdiff_t>(target));
+
+    // 1) 按 checkpoint 恢复全量状态（position/tokens_seen/cur 指针）。
+    HybridStatus st = fork_qwen4exp_session(pool, plan, checkpoint, session, task);
+    if (!st.ok()) return st;
+
+    // 2) 滚动重算：逐 token 重放（T=1 append 重建 KV/indexer/SSM state/conv/PLE 历史）。
+    Scratch sc(pool);
+    rt::BufferId scratchLogits = 0;
+    void* scratchP = nullptr;
+    st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(g.vocab)), "commit.logits", task,
+                  &scratchLogits, &scratchP);
+    if (!st.ok()) return st;
+    for (std::size_t i = 0; i < replayTokens.size(); ++i) {
+        const bool last = (i + 1 == replayTokens.size());
+        const rt::BufferId dst = (last && next_logits != 0) ? next_logits : scratchLogits;
+        const std::int32_t one = replayTokens[i];
+        st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, &one, 1, dst,
+                                     task);
+        if (!st.ok()) return st;
+    }
+
+    // 3) 丢弃 target 之后的 token：append 已把 position 推进到 target，
+    //    tokens_seen 也恰好是 checkpoint 前缀 + 重放段 = [0, target)。
+    if (session.position != target) {
+        return invalidArg("session", "重放后 position 与 target 不一致", task);
+    }
+    session.tokens_seen.resize(target);
+    if (out_replayed_steps != nullptr) {
+        *out_replayed_steps = static_cast<std::uint32_t>(replayTokens.size());
     }
     return okStatus(task);
 }

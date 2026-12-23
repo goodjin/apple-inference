@@ -267,6 +267,36 @@ HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& sessi
                                     std::string_view task = "g09.hybrid");
 
 // ---------------------------------------------------------------------------
+// G10 replay 辅助：会话 fork / 检查点 / 提交回滚（设计 §4.3、§10.2-⑫）
+// ---------------------------------------------------------------------------
+
+// 会话深拷贝（fork）：把 src 的完整状态复制进 dst（dst 须已 open 且与 src
+// 同 plan/max_ctx，缓冲布局一致）。复制 KV/indexer cache/SSM conv 与 state
+// （含双缓冲当前指针）/PLE 历史/position/tokens_seen；权重不随会话复制（多会话
+// 共享同一 Qwen4expWeights，G10 新会话并发验收）。src 不被修改。
+HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                   const Qwen4expSession& src, Qwen4expSession& dst,
+                                   std::string_view task = "g10.replay");
+
+// commit / 回滚到 target（§4.3 commit + §10.2-⑫ v1 决策：滚动重算，不存每步快照）：
+// 把 session 回滚到「恰好消费了 target 个 token」的状态。要求
+// checkpoint.position <= target <= session.position。做法：先按 checkpoint 恢复
+// 全量状态，再把 tokens_seen[checkpoint.position, target) 逐 token 重放（T=1
+// append 重建 KV/indexer/SSM state/conv/PLE 历史），丢弃 target 之后的 token，
+// tokens_seen 截断到 target、position = target。重放步数写 out_replayed_steps
+// （供 G10 实测重算耗时）。next_logits 非 0 时（须为 [1, n_vocab] f32）接收最后一次
+// 重放 append 产出的 logits（即预测 T[target]，供无缝续生成）；target 等于
+// checkpoint.position（重放 0 步）时不写 next_logits。失败时 session 状态不保证
+// （调用方需从 checkpoint 重来）。
+HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                     rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     const Qwen4expWeights& weights, Qwen4expSession& session,
+                                     const Qwen4expSession& checkpoint, std::uint32_t target,
+                                     std::uint32_t* out_replayed_steps = nullptr,
+                                     rt::BufferId next_logits = 0,
+                                     std::string_view task = "g10.replay");
+
+// ---------------------------------------------------------------------------
 // 逐层 / 逐栈 / 输出头
 // ---------------------------------------------------------------------------
 
