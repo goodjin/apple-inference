@@ -1966,3 +1966,41 @@ target_link_libraries(qwen4exp_ple_selftest PRIVATE "-framework Metal" "-framewo
 target_compile_options(qwen4exp_ple_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 add_test(NAME qwen4exp_ple_selftest COMMAND qwen4exp_ple_selftest)
+# --- G03.01 conv : GDN 输入变换 + 短卷积历史（qwen4exp，G03 卡）---------------
+# Design of record: docs/engine/design/G-engine.md v2 §2.2 / §5.2 / §5.3
+# (G03.01 row) / §7.2 (G03 row). Frozen reference: gguf/scalar/qwen4exp_gdn.py
+# (G00-pre) gdn_input_project / gdn_conv_step.
+#
+# engine/qwen4exp_gdn.{hpp,cpp} : GDN input transform (gemm on
+#   blk.N.attn_qkv_gate [2048,12288] then split at 8192/4096 into qkv/z;
+#   beta=sigmoid, alpha+ssm_dt -> softplus -> *ssm_a -> gate) and the
+#   gdn_conv_step dispatcher (conv history rolling).
+# runtime/qwen4exp_kernels_gdn.{hpp,cpp} : depthwise causal short-conv MSL kernel
+#   (kernel width K>=2, history K-1 rows, silu, same pass writes the rolled
+#   history; matches gguf_ssm_conv accumulation order).
+#
+# qwen4exp_gdn_selftest : acceptance suite in tests/engine/qwen4exp_gdn_test.cpp
+#   — hand-computed anchors (conv zero/nonzero history, kernel-all-zero,
+#   K=2, T=1, history longer than T, split+gates), embedded frozen-reference
+#   vectors, chunk-boundary / clear-replay bit identity (T=7 -> [3,4]; main
+#   shape 8192 channels), toggle-open 12288-column split at the real 8192/4096
+#   cut, weight-format dispatch (F32/BF16/Q8_0), beta/alpha/gate truth anchor
+#   from gen-clean.out (beta_sigmoid-0 / a_softplus-0), and pre-submit
+#   rejection cases. Offline (no model files). Tolerances: conv 4-tap serial
+#   f32 -> tier A (rtol=2e-6, atol=1e-12); gemm -> tier B (E06 §4.3:
+#   atol = 4u*(nnz+1)*S_A, rtol=2u); beta/gate f64->f32 -> tier A.
+add_executable(qwen4exp_gdn_selftest
+  tests/engine/qwen4exp_gdn_test.cpp
+  engine/qwen4exp_gdn.cpp
+  runtime/qwen4exp_kernels_gdn.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
+target_include_directories(qwen4exp_gdn_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_gdn_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_gdn_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_gdn_selftest COMMAND qwen4exp_gdn_selftest)
