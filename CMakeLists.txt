@@ -1909,3 +1909,31 @@ target_compile_options(qwen4exp_plan_selftest PRIVATE
 target_compile_definitions(qwen4exp_plan_selftest PRIVATE
   G01_DEFAULT_SPEC="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json")
 add_test(NAME qwen4exp_plan_selftest COMMAND qwen4exp_plan_selftest)
+
+# --- G07 : qwen4exp MoE 路由（分数 + 选取 + 权重归一） -----------------------
+# Design of record: docs/engine/design/G-engine.md v2 §5.2 (MoE route row),
+# §5.3 G07 row, §7.2 G07 row, §10.1-⑦ (tie rule), §10.2-⑬ (softmax on CPU),
+# §10.2-⑳ (hand anchors), §3.2 tier E (exact comparison).
+#
+# engine/qwen4exp_moe.{hpp,cpp} : moe_route scheduling — gemv_f32 (T=1) /
+#   gemm_f32 (T>1) over ffn_gate_inp [n_expert, n_embd] f32, then CPU softmax
+#   (256-way) + top-8 + renormalize (clamp 2^-14) following the frozen
+#   reference gguf/scalar/moe_route.py (f64 ops, f32 weights bit-exact).
+# runtime/qwen4exp_kernels_moe.{hpp,cpp} : CPU helper for the route math; no
+#   new GPU kernel on this card (v1 decision: softmax stays on CPU).
+# qwen4exp_moe_selftest : acceptance suite (14 cases, CPU + Metal GPU).
+add_executable(qwen4exp_moe_selftest
+  tests/engine/qwen4exp_moe_test.cpp
+  engine/qwen4exp_moe.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
+target_compile_options(qwen4exp_moe_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_include_directories(qwen4exp_moe_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_moe_selftest PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME qwen4exp_moe_selftest COMMAND qwen4exp_moe_selftest)
