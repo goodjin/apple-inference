@@ -327,4 +327,139 @@ GdnStatus gdn_conv_step(rt::PipelineCache& cache, rt::QueueSet& queues,
     return GdnStatus{};
 }
 
+// ===========================================================================
+// G04：GDN 递推（q/k 准备 + 状态更新 + 输出门控归一）
+// ===========================================================================
+
+namespace {
+
+bool positiveFinite(double x) { return std::isfinite(x) && x > 0.0; }
+
+}  // namespace
+
+GdnStatus gdn_prepare_qkv(const float* conv_out, const GdnDims& dims, double eps,
+                          float* q, float* k, float* v, std::string_view task) {
+    if (dims.tokens == 0 || dims.n_k_heads == 0 || dims.n_v_heads == 0 || dims.head_dim == 0) {
+        return invalidArgument(task,
+                               "gdn_prepare_qkv: dims tokens/n_k_heads/n_v_heads/head_dim "
+                               "must all be >= 1");
+    }
+    if (dims.n_v_heads % dims.n_k_heads != 0) {
+        return invalidArgument(task,
+                               "gdn_prepare_qkv: n_v_heads must be a multiple of n_k_heads");
+    }
+    if (!positiveFinite(eps)) {
+        return invalidArgument(task, "gdn_prepare_qkv: eps must be finite and > 0");
+    }
+    if (conv_out == nullptr || q == nullptr || k == nullptr || v == nullptr) {
+        return invalidArgument(task, "gdn_prepare_qkv: output pointers must not be null");
+    }
+
+    const std::uint64_t hd = dims.head_dim;
+    const std::uint64_t key_dim = static_cast<std::uint64_t>(dims.n_k_heads) * hd;
+    const std::uint64_t conv_dim = 2u * key_dim + static_cast<std::uint64_t>(dims.n_v_heads) * hd;
+    const std::uint64_t heads = dims.n_v_heads;
+    const std::uint64_t k_heads = dims.n_k_heads;
+
+    // l2_norm：sum(Σx²) 与开方在 double 下按参照同序，结果落 float。
+    // 闭式 x/sqrt(Σx²+eps) 与源码两步式 build_gdn_l2_norm =
+    // scale(rms_norm(x, eps/n), 1/√n)（models.h:14-19）数学恒等且更稳
+    // （findings N8）：源码两步式把 eps/n ≈ 7.8e-9 加到 mean≈1.0 上，低于
+    // f32 在 1.0 处的 ulp（~1.2e-7）会被舍入吃掉（ops.cpp:3963-3964）；
+    // 本闭式把 eps 加在 Σx²≈128 上。q/k 恒 L2 归一，eps 只在 Σx²→0 时起
+    // 作用，真实路径不触发。
+    auto l2NormHead = [eps](const float* src, float* dst, std::uint64_t n) {
+        double sum = 0.0;
+        for (std::uint64_t i = 0; i < n; ++i) {
+            const double x = static_cast<double>(src[i]);
+            sum += x * x;
+        }
+        const double inv = 1.0 / std::sqrt(sum + eps);
+        for (std::uint64_t i = 0; i < n; ++i) {
+            dst[i] = static_cast<float>(static_cast<double>(src[i]) * inv);
+        }
+    };
+
+    for (std::uint32_t t = 0; t < dims.tokens; ++t) {
+        const float* row = conv_out + static_cast<std::uint64_t>(t) * conv_dim;
+        for (std::uint64_t h = 0; h < heads; ++h) {
+            const std::uint64_t kh = h % k_heads;  // 周期重复：v 头 h 用 k 头 h % n_k_heads
+            const std::uint64_t dst = (static_cast<std::uint64_t>(t) * heads + h) * hd;
+            l2NormHead(row + kh * hd, q + dst, hd);
+            l2NormHead(row + key_dim + kh * hd, k + dst, hd);
+            std::copy_n(row + 2u * key_dim + h * hd, hd, v + dst);
+        }
+    }
+    return GdnStatus{};
+}
+
+GdnStatus gdn_recurrent_step(rt::PipelineCache& cache, rt::QueueSet& queues,
+                             rt::BufferId q, rt::BufferId k, rt::BufferId v,
+                             rt::BufferId gate, rt::BufferId beta,
+                             rt::BufferId state, rt::BufferId out,
+                             rt::BufferId new_state,
+                             const GdnDims& dims, std::string_view task) {
+    if (dims.n_v_heads == 0 || dims.head_dim == 0) {
+        return invalidArgument(task,
+                               "gdn_recurrent_step: n_v_heads and head_dim must be >= 1");
+    }
+    if (dims.tokens != 1) {
+        return invalidArgument(task,
+                               "gdn_recurrent_step: dims.tokens must be 1 (single-token AR; "
+                               "T>1 loops per token)");
+    }
+    if (dims.head_dim > rt::kGdnRecurrentMaxHeadDim) {
+        return invalidArgument(task,
+                               "gdn_recurrent_step: head_dim must be <= 1024 (threadgroup limit)");
+    }
+    rt::GdnRecurrentParams params;
+    params.heads = dims.n_v_heads;
+    params.s_k = dims.head_dim;
+    params.s_v = dims.head_dim;  // 源码 GGML_ASSERT(S_k == S_v)
+    const rt::Status rs = rt::gdn_recurrent(cache, queues, q, k, v, gate, beta, state, out,
+                                            new_state, params, task);
+    if (rs.code != rt::Status::Code::Ok) {
+        return fromRt(rs, task, "gdn_recurrent_step");
+    }
+    return GdnStatus{};
+}
+
+GdnStatus gdn_norm_gated(const float* output, const float* ssm_norm, const float* z,
+                         const GdnDims& dims, double eps, float* out,
+                         std::string_view task) {
+    if (dims.tokens == 0 || dims.n_v_heads == 0 || dims.head_dim == 0) {
+        return invalidArgument(task,
+                               "gdn_norm_gated: dims tokens/n_v_heads/head_dim must all be >= 1");
+    }
+    if (!positiveFinite(eps)) {
+        return invalidArgument(task, "gdn_norm_gated: eps must be finite and > 0");
+    }
+    if (output == nullptr || ssm_norm == nullptr || z == nullptr || out == nullptr) {
+        return invalidArgument(task, "gdn_norm_gated: pointers must not be null");
+    }
+
+    const std::uint64_t hd = dims.head_dim;
+    const std::uint64_t heads = dims.n_v_heads;
+    for (std::uint32_t t = 0; t < dims.tokens; ++t) {
+        for (std::uint64_t h = 0; h < heads; ++h) {
+            const std::uint64_t base = (static_cast<std::uint64_t>(t) * heads + h) * hd;
+            const float* x = output + base;
+            double sum = 0.0;
+            for (std::uint64_t d = 0; d < hd; ++d) {
+                const double xv = static_cast<double>(x[d]);
+                sum += xv * xv;
+            }
+            const double scale = 1.0 / std::sqrt(sum / static_cast<double>(hd) + eps);
+            const float* zr = z + base;  // z[t, h*head_dim + d] 与 [t, h, d] 同一线性排布
+            float* dst = out + base;
+            for (std::uint64_t d = 0; d < hd; ++d) {
+                const double normed = static_cast<double>(x[d]) * scale *
+                                      static_cast<double>(ssm_norm[d]);
+                dst[d] = static_cast<float>(normed * sigmoid64(static_cast<double>(zr[d])));
+            }
+        }
+    }
+    return GdnStatus{};
+}
+
 }  // namespace engine

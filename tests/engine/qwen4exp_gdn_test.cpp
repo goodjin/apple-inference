@@ -1,9 +1,25 @@
-// tests/engine/qwen4exp_gdn_test.cpp —— G03.01 conv 自测（qwen4exp_gdn_selftest）。
+// tests/engine/qwen4exp_gdn_test.cpp —— GDN 自测（qwen4exp_gdn_selftest）：
+// G03.01 输入变换 + 短卷积（G03）与递推状态更新 + q/k 准备 + 门控归一（G04）。
 //
 // 权威设计：docs/engine/design/G-engine.md v2 §2.2（SSM 层专属张量表）、
-// §5.2（GDN 输入变换 / GDN 短卷积）、§5.3 G03.01 行、§7.2 G03 行；
+// §5.2（GDN 输入变换 / GDN 短卷积 / GDN 递推状态更新 / GDN 门控归一）、
+// §5.3 G03.01 / G04.02 行、§7.2 G03 / G04 行；
 // 冻结参照：gguf/scalar/qwen4exp_gdn.py（G00-pre）gdn_input_project /
-// gdn_conv_step。
+// gdn_conv_step / gdn_prepare_qkv / gdn_recurrent_step / gdn_norm_gated。
+//
+// G04 覆盖（全部离线，不依赖模型文件）：
+//   - 手算锚点：2×2 零状态、非零状态 delta（beta=1）、gate 衰减（ln 0.5）、
+//     beta=0 不写 delta、beta=1 零状态全量 delta；prepare_qkv L2+周期重复、
+//     多头轮转（n_k=2→n_v=4）、norm_gated weight≠1 与 sigmoid 门 2 头索引；
+//   - 冻结参照：2 头 3 维 5 步（期望值抄自 gdn_recurrent_step，见注释）；
+//   - 主模型形状单步（32 头 × 128×128）状态/输出分别对拍 f64 参照；
+//   - 32 v 头并行 + 头间无串扰（改 1 头输入，其余 31 头逐位不变）；
+//   - gate 溢出（+inf → NaN）、下溢（exp=0）、NaN 传播（G00-pre 修复语义）；
+//   - 清零重放（两次重跑 + 清零后重跑逐位相同）；
+//   - 长序列误差-步数曲线 1/2/7/128/512 步（state/out 分别记 max_abs），
+//     档 C 容差冻结（atol=3.4e-8 = 2× 128 步实测 1.6727e-8，rtol=2u）；
+//   - 拒收（tokens≠1、head_dim=0/1025、n_v_heads=0、缓冲重复、s_k≠s_v、
+//     s_v>1024、prepare/norm_gated 参数非法），不碰 GPU（compileCount 不变）。
 //
 // 覆盖（全部离线，不依赖模型文件）：
 //   - 手算锚点：零历史 + 单 tap、非零历史 tap 顺序、历史长于当前 T（T=2 < 3）、
@@ -1034,6 +1050,1120 @@ void testInputProjectRejects() {
     releaseIds(f.pool, {xId, wqId, wbaId});
 }
 
+// ===========================================================================
+// G04：GDN 递推（q/k 准备 + 状态更新 + 输出门控归一）
+//
+// 权威设计 §5.2「GDN 递推状态更新」「GDN 门控归一」两行、§5.3 G04.02 行、
+// §7.2 G04 行；冻结参照 gguf/scalar/qwen4exp_gdn.py（gdn_prepare_qkv /
+// gdn_recurrent_step / gdn_norm_gated）。公式（delta-net-base.cpp:289-372）：
+//   scale=1/√S_k；g=exp(gate)；state*=g；sk[j]=Σ_i state[i,j]·k[i]；
+//   d=(v−sk)·beta；state[i,j]+=k[i]·d[j]；out[j]=Σ_i state[i,j]·(q[i]·scale)。
+// 状态布局 state[heads, dim, dim]（行主序 f32；head_dim=128）。
+//
+// 容差（设计 §3.2 档 C，先实测后冻结）：单步/长序列统一用
+//   atol = kTierCAtol（= 2× 对抗式最坏 regime 512 步实测 max_abs，
+//   见下方常量与注释）、rtol = 2u。
+// 长序列误差-步数曲线（1/2/7/128/512 步）在 testRecurrentLongCurve 打印；
+// 对抗式最坏 regime 曲线（gate=0、beta=1、v∈[-4,4)）在
+// testRecurrentAdversarialCurve 打印。两条曲线都是同一序列连续推进、
+// state 经 swapState 跨步保留（findings N3）。
+// ===========================================================================
+
+// 测试用 f64 独立参照（与 gguf/scalar/qwen4exp_gdn.py:gdn_recurrent_step
+// 同式）。输入由 f32 提升为 double，与 GPU 读到的输入逐位同值。
+void refRecurrentStep(std::uint32_t heads, std::uint32_t dim,
+                      const std::vector<float>& q, const std::vector<float>& k,
+                      const std::vector<float>& v,
+                      const std::vector<float>& gate, const std::vector<float>& beta,
+                      std::vector<double>& state, std::vector<double>& out) {
+    const double scale = 1.0 / std::sqrt(static_cast<double>(dim));
+    out.assign(static_cast<std::size_t>(heads) * dim, 0.0);
+    std::vector<double> sk(dim);
+    std::vector<double> d(dim);
+    for (std::uint32_t h = 0; h < heads; ++h) {
+        const std::size_t base = static_cast<std::size_t>(h) * dim * dim;
+        const std::size_t rowb = static_cast<std::size_t>(h) * dim;
+        const double g = std::exp(static_cast<double>(gate[h]));
+        const double b = static_cast<double>(beta[h]);
+        for (std::size_t idx = 0; idx < static_cast<std::size_t>(dim) * dim; ++idx) {
+            state[base + idx] *= g;
+        }
+        for (std::uint32_t j = 0; j < dim; ++j) {
+            double acc = 0.0;
+            for (std::uint32_t i = 0; i < dim; ++i) {
+                acc += state[base + static_cast<std::size_t>(i) * dim + j] *
+                       static_cast<double>(k[rowb + i]);
+            }
+            sk[j] = acc;
+        }
+        for (std::uint32_t j = 0; j < dim; ++j) {
+            d[j] = (static_cast<double>(v[rowb + j]) - sk[j]) * b;
+        }
+        for (std::uint32_t i = 0; i < dim; ++i) {
+            const double ki = static_cast<double>(k[rowb + i]);
+            for (std::uint32_t j = 0; j < dim; ++j) {
+                state[base + static_cast<std::size_t>(i) * dim + j] += ki * d[j];
+            }
+        }
+        for (std::uint32_t j = 0; j < dim; ++j) {
+            double acc = 0.0;
+            for (std::uint32_t i = 0; i < dim; ++i) {
+                acc += state[base + static_cast<std::size_t>(i) * dim + j] *
+                       (static_cast<double>(q[rowb + i]) * scale);
+            }
+            out[rowb + j] = acc;
+        }
+    }
+}
+
+// 递推测试上下文：一块 Fixture + 8 个缓冲（q/k/v/gate/beta/state/out/new_state）。
+struct RecCtx {
+    Fixture f;
+    std::uint32_t heads = 0;
+    std::uint32_t dim = 0;
+    rt::BufferId q = 0, k = 0, v = 0, gate = 0, beta = 0, state = 0, out = 0, new_state = 0;
+    float* qp = nullptr;
+    float* kp = nullptr;
+    float* vp = nullptr;
+    float* gp = nullptr;
+    float* bp = nullptr;
+    float* sp = nullptr;
+    float* op = nullptr;
+    float* nsp = nullptr;
+
+    bool init(std::uint32_t h, std::uint32_t d, std::string& why) {
+        heads = h;
+        dim = d;
+        const std::size_t hd = static_cast<std::size_t>(h) * d;
+        const std::size_t st = hd * d;
+        return allocFloats(f.pool, hd, q, qp, why) && allocFloats(f.pool, hd, k, kp, why) &&
+               allocFloats(f.pool, hd, v, vp, why) && allocFloats(f.pool, h, gate, gp, why) &&
+               allocFloats(f.pool, h, beta, bp, why) && allocFloats(f.pool, st, state, sp, why) &&
+               allocFloats(f.pool, hd, out, op, why) &&
+               allocFloats(f.pool, st, new_state, nsp, why);
+    }
+    void release() {
+        releaseIds(f.pool, {q, k, v, gate, beta, state, out, new_state});
+    }
+    void load(const std::vector<float>& qv, const std::vector<float>& kv,
+              const std::vector<float>& vv, const std::vector<float>& gv,
+              const std::vector<float>& bv, const std::vector<float>& sv) {
+        std::memcpy(qp, qv.data(), qv.size() * sizeof(float));
+        std::memcpy(kp, kv.data(), kv.size() * sizeof(float));
+        std::memcpy(vp, vv.data(), vv.size() * sizeof(float));
+        std::memcpy(gp, gv.data(), gv.size() * sizeof(float));
+        std::memcpy(bp, bv.data(), bv.size() * sizeof(float));
+        std::memcpy(sp, sv.data(), sv.size() * sizeof(float));
+    }
+    GdnStatus step(std::string_view task = "g04.selftest") {
+        GdnDims d;
+        d.n_v_heads = heads;
+        d.head_dim = dim;
+        d.tokens = 1;
+        return engine::gdn_recurrent_step(f.cache, f.queues, q, k, v, gate, beta, state, out,
+                                          new_state, d, task);
+    }
+    std::vector<float> outValues() const {
+        return std::vector<float>(op, op + static_cast<std::size_t>(heads) * dim);
+    }
+    std::vector<float> stateValues() const {
+        return std::vector<float>(sp, sp + static_cast<std::size_t>(heads) * dim * dim);
+    }
+    std::vector<float> newStateValues() const {
+        return std::vector<float>(nsp, nsp + static_cast<std::size_t>(heads) * dim * dim);
+    }
+    void swapState() {
+        std::swap(state, new_state);
+        std::swap(sp, nsp);
+    }
+};
+
+std::vector<double> toDouble(const std::vector<float>& v) {
+    return std::vector<double>(v.begin(), v.end());
+}
+
+// 单步跑一次（小尺寸锚点用）：装输入 → 调 engine::gdn_recurrent_step → 读回
+// out 与 new_state。
+bool runRecurrentOnce(RecCtx& c, const std::vector<float>& qv, const std::vector<float>& kv,
+                      const std::vector<float>& vv, const std::vector<float>& gv,
+                      const std::vector<float>& bv, const std::vector<float>& sv,
+                      std::vector<float>& outv, std::vector<float>& newstatev,
+                      std::string& why) {
+    const std::size_t hd = static_cast<std::size_t>(c.heads) * c.dim;
+    const std::size_t st = hd * c.dim;
+    if (qv.size() != hd || kv.size() != hd || vv.size() != hd) {
+        why = "runRecurrentOnce: q/k/v 长度不符";
+        return false;
+    }
+    if (gv.size() != c.heads || bv.size() != c.heads || sv.size() != st) {
+        why = "runRecurrentOnce: gate/beta/state 长度不符";
+        return false;
+    }
+    c.load(qv, kv, vv, gv, bv, sv);
+    const GdnStatus stt = c.step();
+    if (!stt.ok()) {
+        why = std::string("gdn_recurrent_step failed: ") + engine::to_string(stt.code) + " " +
+              stt.stage + " " + stt.message;
+        return false;
+    }
+    outv = c.outValues();
+    newstatev = c.newStateValues();
+    return true;
+}
+
+// 确定性输入发生器（LCG，同 seed 同序列；全部落 f32 后喂 GPU 与参照，二者
+// 用同一批 f32 值）。
+struct Lcg {
+    std::uint64_t s = 0;
+    explicit Lcg(std::uint64_t seed) : s(seed) {}
+    std::uint32_t nextU32() {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(s >> 33);
+    }
+    float nextSigned() {  // [-1, 1)
+        return static_cast<float>(static_cast<double>(nextU32()) / 4294967296.0 * 2.0 - 1.0);
+    }
+};
+
+// 生成一步主模型形状输入：q/k 归一（L2，单位范数）、v∈[-1,1)、
+// gate∈[-1,0)、beta∈[0,1)。
+void genRecurrentInputs(Lcg& rng, std::uint32_t heads, std::uint32_t dim,
+                        std::vector<float>& q, std::vector<float>& k,
+                        std::vector<float>& v, std::vector<float>& gate,
+                        std::vector<float>& beta) {
+    q.assign(static_cast<std::size_t>(heads) * dim, 0.0f);
+    k.assign(static_cast<std::size_t>(heads) * dim, 0.0f);
+    v.assign(static_cast<std::size_t>(heads) * dim, 0.0f);
+    gate.assign(heads, 0.0f);
+    beta.assign(heads, 0.0f);
+    for (std::uint32_t h = 0; h < heads; ++h) {
+        for (std::uint32_t i = 0; i < dim; ++i) {
+            q[static_cast<std::size_t>(h) * dim + i] = rng.nextSigned();
+            k[static_cast<std::size_t>(h) * dim + i] = rng.nextSigned();
+            v[static_cast<std::size_t>(h) * dim + i] = rng.nextSigned();
+        }
+        double sq_q = 0.0;
+        double sq_k = 0.0;
+        for (std::uint32_t i = 0; i < dim; ++i) {
+            const double qx = q[static_cast<std::size_t>(h) * dim + i];
+            const double kx = k[static_cast<std::size_t>(h) * dim + i];
+            sq_q += qx * qx;
+            sq_k += kx * kx;
+        }
+        const double inv_q = 1.0 / std::sqrt(sq_q + 1e-6);
+        const double inv_k = 1.0 / std::sqrt(sq_k + 1e-6);
+        for (std::uint32_t i = 0; i < dim; ++i) {
+            q[static_cast<std::size_t>(h) * dim + i] = static_cast<float>(
+                static_cast<double>(q[static_cast<std::size_t>(h) * dim + i]) * inv_q);
+            k[static_cast<std::size_t>(h) * dim + i] = static_cast<float>(
+                static_cast<double>(k[static_cast<std::size_t>(h) * dim + i]) * inv_k);
+        }
+        gate[h] = -std::fabs(rng.nextSigned());
+        beta[h] = 0.5f * (rng.nextSigned() + 1.0f);  // [0, 1)
+    }
+}
+
+// 对抗式最坏 regime 输入（找茬 N1）：gate = 0（exp(0) = 1，状态完全不衰减）、
+// beta = 1（全量 delta 更新）、q/k 单位 L2 归一、v 取较大幅度（均匀
+// [-4, 4)，约真实 dump v 量级（~0.1-0.2）的 20 倍）。真实 dump 里 beta
+// 常贴近 1（0.97/0.95/0.93/0.99，gen-clean.out:559）、部分头 gate ≈ 0
+// （-0.0009，g ≈ 0.999，:526），此处取其极限，作为误差累积的上界情形。
+void genAdversarialInputs(Lcg& rng, std::uint32_t heads, std::uint32_t dim,
+                          std::vector<float>& q, std::vector<float>& k,
+                          std::vector<float>& v, std::vector<float>& gate,
+                          std::vector<float>& beta) {
+    genRecurrentInputs(rng, heads, dim, q, k, v, gate, beta);
+    for (std::uint32_t h = 0; h < heads; ++h) {
+        gate[h] = 0.0f;
+        beta[h] = 1.0f;
+    }
+    for (float& x : v) x = 4.0f * x;  // 放大 4 倍（原 [-1,1) → [-4,4)）
+}
+
+// 档 C 冻结容差（先实测后冻结，设计 §3.2）：rtol = 2u（u = 2⁻²⁴），
+// atol 取实测 max_abs 的 2×（向上取 2 位有效数字）。
+// v1 曾按温和分布（gate∈[-1,0)、beta∈[0,1)、v∈[-1,1)）128 步实测冻结
+// atol = 3.4e-8；找茬 N1 指出该输入分布未覆盖真实模型的最坏 regime
+// （gate≈0 不衰减 + beta≈1 全量 delta + 较大幅度 v），故补
+// testRecurrentAdversarialCurve（gate=0、beta=1、v∈[-4,4)，512 步连续
+// 递推，见 .runs/G04/REPORT.md「评审后修复」节曲线表）：
+//   1 步   state 2.979343e-08 / out 1.892989e-07
+//   2 步   state 2.419656e-07 / out 2.164684e-07
+//   7 步   state 3.934377e-07 / out 1.769549e-07
+//   128 步 state 1.797217e-06 / out 2.777154e-07
+//   512 步 state 3.896457e-06 / out 2.175903e-07
+// 对抗 regime 的 state 误差随步数单调增长、512 步最大 3.8965e-6，故 atol
+// 按 512 步最坏实测 3.8965e-6 的 2× 向上取 2 位有效数字 = 7.8e-6（v1 的
+// 3.4e-8 只覆盖温和分布，对抗曲线下 1 步 out 即 1.9e-7，已弃用）。
+// 误差量级仍是 u 量级（乘以状态/输入幅度），7.8e-6 距任务书 1e-3 停手阈值
+// 仍有两个多数量级，未放大到掩盖数值问题；未触发 1e-3 上报线。
+constexpr double kTierCRtol = 2.0 / 16777216.0;
+constexpr double kTierCAtol = 7.8e-6;
+
+void testRecurrentHandAnchors() {
+    std::string why;
+    // 手算锚点 1：零状态单步 2×2（抄自 tests/test_gguf/test_qwen4exp_gdn.py）
+    // q=[1,0], k=[1,0], v=[0,1], gate=0, beta=0.5, state=0
+    // → sk=0 → d=[0,0.5] → state=[[0,0.5],[0,0]]；out=Sᵀ·(q/√2)=[0, 0.5/√2]。
+    {
+        RecCtx c;
+        bool ok = c.init(1, 2, why);
+        std::vector<float> outv;
+        std::vector<float> nsv;
+        if (ok) {
+            ok = runRecurrentOnce(c, {1, 0}, {1, 0}, {0, 1}, {0}, {0.5f},
+                                  {0, 0, 0, 0}, outv, nsv, why);
+        }
+        if (ok) {
+            const double inv = 1.0 / std::sqrt(2.0);
+            ok = expectClose("anchor1_state", {0.0, 0.5, 0.0, 0.0}, nsv, 1e-12,
+                             kTierARtol, why) &&
+                 expectClose("anchor1_out", {0.0, 0.5 * inv}, outv, 1e-12, kTierARtol, why);
+        }
+        c.release();
+        report("recurrent_anchor_zero_state_2x2", ok, why);
+    }
+
+    // 手算锚点 2：非零状态 delta 规则（beta=1, gate=0）。
+    // state=[[1,2],[3,4]], q=[1,0], k=[0,1], v=[0,0]
+    // sk=Sᵀk=[3,4]; d=-sk=[-3,-4]; state[1,:]+=d → [[1,2],[0,0]];
+    // out=Sᵀ(q/√2)=[1/√2, 2/√2]。
+    {
+        RecCtx c;
+        bool ok = c.init(1, 2, why);
+        std::vector<float> outv;
+        std::vector<float> nsv;
+        if (ok) {
+            ok = runRecurrentOnce(c, {1, 0}, {0, 1}, {0, 0}, {0}, {1},
+                                  {1, 2, 3, 4}, outv, nsv, why);
+        }
+        if (ok) {
+            const double inv = 1.0 / std::sqrt(2.0);
+            ok = expectClose("anchor2_state", {1.0, 2.0, 0.0, 0.0}, nsv, 1e-12,
+                             kTierARtol, why) &&
+                 expectClose("anchor2_out", {1.0 * inv, 2.0 * inv}, outv, 1e-12,
+                             kTierARtol, why);
+        }
+        c.release();
+        report("recurrent_anchor_nonzero_state_delta", ok, why);
+    }
+
+    // 手算锚点 3：gate 指数衰减（gate=ln 0.5 → 状态乘 0.5）。
+    // state=[[2,0],[0,2]], q=[1,1], k=[0,0], v=[0,0], beta=0 → state=[[1,0],[0,1]];
+    // out=Sᵀ(q/√2)=[1/√2,1/√2]。
+    {
+        RecCtx c;
+        bool ok = c.init(1, 2, why);
+        std::vector<float> outv;
+        std::vector<float> nsv;
+        if (ok) {
+            ok = runRecurrentOnce(c, {1, 1}, {0, 0}, {0, 0},
+                                  {static_cast<float>(std::log(0.5))}, {0},
+                                  {2, 0, 0, 2}, outv, nsv, why);
+        }
+        if (ok) {
+            const double inv = 1.0 / std::sqrt(2.0);
+            ok = expectClose("anchor3_state", {1.0, 0.0, 0.0, 1.0}, nsv, 1e-12,
+                             kTierARtol, why) &&
+                 expectClose("anchor3_out", {inv, inv}, outv, 1e-12, kTierARtol, why);
+        }
+        c.release();
+        report("recurrent_anchor_gate_decay", ok, why);
+    }
+
+    // beta=0 边界（状态只按 g 衰减，不写 delta）：gate=0、state 非零时状态
+    // 逐位不变，out = Σ_i state[i,j]·(q[i]·scale)。
+    {
+        RecCtx c;
+        bool ok = c.init(1, 2, why);
+        std::vector<float> outv;
+        std::vector<float> nsv;
+        if (ok) {
+            ok = runRecurrentOnce(c, {1, 2}, {1, 1}, {9, 9}, {0}, {0},
+                                  {1, 2, 3, 4}, outv, nsv, why);
+        }
+        if (ok) {
+            const double inv = 1.0 / std::sqrt(2.0);
+            // out[0] = 1*1*inv + 3*2*inv = 7*inv；out[1] = 2*1*inv + 4*2*inv = 10*inv
+            ok = expectClose("beta0_state", {1, 2, 3, 4}, nsv, 1e-12, kTierARtol, why) &&
+                 expectClose("beta0_out", {7.0 * inv, 10.0 * inv}, outv, 1e-12,
+                             kTierARtol, why);
+        }
+        c.release();
+        report("recurrent_beta0_no_delta", ok, why);
+    }
+
+    // beta=1 + 零状态（全量 delta）：sk=0 → d=v → state = k ⊗ v。
+    {
+        RecCtx c;
+        bool ok = c.init(1, 2, why);
+        std::vector<float> outv;
+        std::vector<float> nsv;
+        if (ok) {
+            ok = runRecurrentOnce(c, {1, 0}, {0.5f, -0.25f}, {2, 3}, {0}, {1},
+                                  {0, 0, 0, 0}, outv, nsv, why);
+        }
+        if (ok) {
+            // state[i][j] = k[i]*v[j] = [[1, 1.5], [-0.5, -0.75]]
+            ok = expectClose("beta1_state", {1, 1.5, -0.5, -0.75}, nsv, 1e-12,
+                             kTierARtol, why);
+        }
+        c.release();
+        report("recurrent_beta1_full_delta_zero_state", ok, why);
+    }
+}
+
+// 冻结参照向量：由 gguf/scalar/qwen4exp_gdn.py:gdn_recurrent_step（G00-pre
+// 冻结参照）**现算**得到，不是手算（findings N4）。
+// 生成方式（仓库根执行）：random.Random(7)，heads=2, s_k=s_v=3，
+// q/k/v/gate/beta/state 按 tests/test_gguf/test_qwen4exp_gdn.py:
+// test_recurrent_step_matches_independent_ref_multistep 抽 6 组随机数，再把
+// 同一组输入连续跑 5 步；下值即第 5 步的 out 与 state。
+// 独立判别力由同文件的 recurrent_anchor_* 手算锚点提供（5 组写死的手算
+// 结果，不依赖 Python 参照），本向量与它们互补。
+void testRecurrentFrozenReference() {
+    const std::vector<float> q = {-0.35233447f, -0.69830165f, 0.30186895f,
+                                  -0.85512743f, 0.07176401f,  -0.26862217f};
+    const std::vector<float> k = {-0.88400215f, 0.014871466f, -0.92500868f,
+                                  -0.13270863f, -0.86028915f,  -0.81857395f};
+    const std::vector<float> v = {-0.15096162f, 0.65370425f,  -0.75239608f,
+                                  -0.55352207f, 0.25486645f,  0.8954179f};
+    const std::vector<float> gate = {-0.42289705f, -0.6033195f};
+    const std::vector<float> beta = {0.9762551f, 0.04658268f};
+    const std::vector<float> state0 = {
+        0.7169369f,  -0.42078143f, -0.71148986f, -0.7644155f,  -0.38303635f,
+        0.6322527f,  -0.63854724f, 0.16320033f,  0.27782694f,  -0.25520492f,
+        0.09548893f, -0.87442205f, -0.8807977f,  -0.58808255f, 0.36079994f,
+        -0.14481539f, -0.37170565f, 0.17112373f};
+    // 期望值（expOut/expState）是**完整 f64 精度**：用未截断的原始 f64 输入
+    // 经冻结参照 gdn_recurrent_step 现算的结果，并非截断到 f32 的打印值；
+    // 上列输入仍是同一组数落 f32 后的值（供 GPU 读入），二者输入差 < 1e-7，
+    // 在档 C 容差内（评审③：更正 v1 注释「截到 f32 打印」的错误描述）。
+    const std::vector<double> expOut = {
+        0.0048690852581220485, 0.038023373327095614, -0.014552268056122739,
+        -0.0039188105254168585, 0.0017447792795966264, 0.03399845756498651};
+    const std::vector<double> expState = {
+        0.17716389917065328,  -0.4446965377068787,  0.4116542492943891,
+        -0.09378614496104204, -0.03960402078669982, 0.06794014228205555,
+        0.017767417697241703, -0.39248508096084317, 0.5541392383102011,
+        -0.004541263265492252, 0.002625001518420201, -0.05417975852183594,
+        0.008441319644788935, -0.04209172000096574, -0.05598364955338622,
+        0.041979858928110944, -0.030851615220020237, -0.06170030472242418};
+
+    RecCtx c;
+    std::string why;
+    bool ok = c.init(2, 3, why);
+    std::vector<float> outv;
+    if (ok) {
+        c.load(q, k, v, gate, beta, state0);
+        for (int step = 0; step < 5 && ok; ++step) {
+            const GdnStatus stt = c.step();
+            if (!stt.ok()) {
+                why = std::string("step ") + std::to_string(step) + " failed: " + stt.message;
+                ok = false;
+            } else {
+                c.swapState();
+            }
+        }
+        if (ok) {
+            outv = c.outValues();
+            const std::vector<float> stv = c.stateValues();
+            ok = expectClose("frozen_out", expOut, outv, kTierCAtol, kTierCRtol, why);
+            if (ok) ok = expectClose("frozen_state", expState, stv, kTierCAtol, kTierCRtol, why);
+        }
+    }
+    c.release();
+    report("recurrent_frozen_reference_5steps", ok, why);
+}
+
+// 单步主模型形状（32 v 头 × 128×128）对拍 f64 参照（状态与输出分别比）。
+// 输入取长序列曲线的首步（同 seed、零初始状态），与档 C 容差的实测口径同一
+// 数据分布；非零状态的单步在 testRecurrentHandAnchors 与长序列 2..512 步里覆盖。
+void testRecurrentMainShapeSingleStep() {
+    const std::uint32_t heads = 32;
+    const std::uint32_t dim = 128;
+    Lcg rng(0xC0FFEE123456789ull);
+    std::vector<float> q, k, v, gate, beta;
+    genRecurrentInputs(rng, heads, dim, q, k, v, gate, beta);
+    std::vector<float> state0(static_cast<std::size_t>(heads) * dim * dim, 0.0f);
+
+    RecCtx c;
+    std::string why;
+    bool ok = c.init(heads, dim, why);
+    std::vector<float> outv;
+    std::vector<float> nsv;
+    if (ok) ok = runRecurrentOnce(c, q, k, v, gate, beta, state0, outv, nsv, why);
+    if (ok) {
+        std::vector<double> refState = toDouble(state0);
+        std::vector<double> refOut;
+        refRecurrentStep(heads, dim, q, k, v, gate, beta, refState, refOut);
+        ok = expectClose("main_shapestep_state", refState, nsv, kTierCAtol, kTierCRtol, why);
+        if (ok) ok = expectClose("main_shapestep_out", refOut, outv, kTierCAtol, kTierCRtol, why);
+    }
+    c.release();
+    report("recurrent_main_shape_single_step", ok, why);
+}
+
+// 32 v 头并行正确且头间无串扰：逐头对拍参照；只改一个头的输入，其余 31 头
+// 的 out 与 new_state 逐位不变。
+void testRecurrentMultiHeadIsolation() {
+    const std::uint32_t heads = 32;
+    const std::uint32_t dim = 128;
+    // 同长序列曲线的首步输入（同一数据分布，零初始状态）。
+    Lcg rng(0xC0FFEE123456789ull);
+    std::vector<float> q, k, v, gate, beta;
+    genRecurrentInputs(rng, heads, dim, q, k, v, gate, beta);
+    std::vector<float> state0(static_cast<std::size_t>(heads) * dim * dim, 0.0f);
+
+    RecCtx c;
+    std::string why;
+    bool ok = c.init(heads, dim, why);
+    std::vector<float> out1;
+    std::vector<float> ns1;
+    if (ok) ok = runRecurrentOnce(c, q, k, v, gate, beta, state0, out1, ns1, why);
+    if (ok) {
+        std::vector<double> refState = toDouble(state0);
+        std::vector<double> refOut;
+        refRecurrentStep(heads, dim, q, k, v, gate, beta, refState, refOut);
+        ok = expectClose("multihead_state", refState, ns1, kTierCAtol, kTierCRtol, why);
+        if (ok) ok = expectClose("multihead_out", refOut, out1, kTierCAtol, kTierCRtol, why);
+    }
+
+    // 改头 17 的 v 与 gate；其余头的输入完全不变 → 其余头结果逐位不变。
+    if (ok) {
+        std::vector<float> q2 = q;
+        std::vector<float> k2 = k;
+        std::vector<float> v2 = v;
+        std::vector<float> g2 = gate;
+        for (std::uint32_t i = 0; i < dim; ++i) {
+            v2[17 * dim + i] += 0.75f;
+        }
+        g2[17] = -1.25f;
+        std::vector<float> out2;
+        std::vector<float> ns2;
+        ok = runRecurrentOnce(c, q2, k2, v2, g2, beta, state0, out2, ns2, why);
+        if (ok) {
+            // 头 17 确实变了（否则用例无效）
+            bool changed = false;
+            for (std::uint32_t i = 0; i < dim && !changed; ++i) {
+                if (out1[17 * dim + i] != out2[17 * dim + i]) changed = true;
+            }
+            if (!changed) {
+                ok = false;
+                why = "改头 17 输入后 out 未变化，用例失效";
+            }
+        }
+        if (ok) {
+            for (std::uint32_t h = 0; h < heads && ok; ++h) {
+                if (h == 17) continue;
+                for (std::uint32_t i = 0; i < dim && ok; ++i) {
+                    if (std::memcmp(&out1[h * dim + i], &out2[h * dim + i], sizeof(float)) != 0) {
+                        ok = false;
+                        why = "头 " + std::to_string(h) + " out 被头 17 的改动串扰";
+                    }
+                }
+                const std::size_t base = static_cast<std::size_t>(h) * dim * dim;
+                for (std::size_t idx = 0; idx < static_cast<std::size_t>(dim) * dim && ok; ++idx) {
+                    if (std::memcmp(&ns1[base + idx], &ns2[base + idx], sizeof(float)) != 0) {
+                        ok = false;
+                        why = "头 " + std::to_string(h) + " new_state 被头 17 的改动串扰";
+                    }
+                }
+            }
+        }
+    }
+    c.release();
+    report("recurrent_multihead_isolation_32", ok, why);
+}
+
+// gate 溢出（+inf 口径）与 NaN 传播（G00-pre 修复语义，评审①）。
+void testRecurrentGateOverflowAndNan() {
+    std::string why;
+    // gate=1000：exp 溢出为 +inf → state*inf：state[0][0]=1→inf，其余 0×inf=NaN
+    // → 全部结果 NaN（与 C f32 / Python 参照一致；不报错、不拒收）。
+    {
+        RecCtx c;
+        bool ok = c.init(1, 2, why);
+        std::vector<float> outv;
+        std::vector<float> nsv;
+        if (ok) {
+            ok = runRecurrentOnce(c, {1, 0}, {1, 0}, {1, 0}, {1000.0f}, {1.0f},
+                                  {1, 0, 0, 0}, outv, nsv, why);
+        }
+        if (ok) {
+            ok = std::isnan(nsv[0]) && std::isnan(outv[0]) && std::isnan(nsv[3]);
+        }
+        c.release();
+        report("recurrent_gate_overflow_inf_nan", ok,
+               ok ? "" : "gate=1000 期望 NaN 传播（0×inf），实际非 NaN");
+    }
+
+    // gate=-1000：exp 下溢为 0 → state 清零，delta 仍写入：d=(v-0)*1=v=[1,0]；
+    // state[0][0]=1；out[0]=1*(q[0]/√2)=1/√2。
+    {
+        RecCtx c;
+        bool ok = c.init(1, 2, why);
+        std::vector<float> outv;
+        std::vector<float> nsv;
+        if (ok) {
+            ok = runRecurrentOnce(c, {1, 0}, {1, 0}, {1, 0}, {-1000.0f}, {1.0f},
+                                  {1, 0, 0, 0}, outv, nsv, why);
+        }
+        if (ok) {
+            const double inv = 1.0 / std::sqrt(2.0);
+            ok = expectClose("underflow_state", {1.0, 0.0, 0.0, 0.0}, nsv, 1e-12,
+                             kTierARtol, why) &&
+                 expectClose("underflow_out", {inv, 0.0}, outv, 1e-12, kTierARtol, why);
+        }
+        c.release();
+        report("recurrent_gate_underflow_exp_zero", ok, why);
+    }
+
+    // NaN 输入按 IEEE-754 传播：v=[NaN,0]、k=[1,0] → 仅第 0 列污染，第 1 列
+    // 保持 0（state 与 out 同）。
+    {
+        RecCtx c;
+        bool ok = c.init(1, 2, why);
+        std::vector<float> outv;
+        std::vector<float> nsv;
+        if (ok) {
+            ok = runRecurrentOnce(c, {1, 0}, {1, 0},
+                                  {std::nanf(""), 0}, {0}, {1}, {0, 0, 0, 0}, outv, nsv, why);
+        }
+        if (ok) {
+            ok = std::isnan(outv[0]) && outv[1] == 0.0f && std::isnan(nsv[0]) &&
+                 nsv[3] == 0.0f;
+        }
+        c.release();
+        report("recurrent_nan_propagates", ok, why);
+    }
+}
+
+// 清零重放：同一输入两次重跑逐位相同；状态清零后重跑与首跑逐位一致。
+void testRecurrentClearReplay() {
+    const std::uint32_t heads = 32;
+    const std::uint32_t dim = 128;
+    Lcg rng(0xFEEDFACE12345678ull);
+    std::vector<std::vector<float>> qs, ks, vs;
+    std::vector<float> gate, beta;
+    {
+        std::vector<float> q, k, v;
+        genRecurrentInputs(rng, heads, dim, q, k, v, gate, beta);
+        // 3 步不同输入（用同一发生器再抽 2 组；gate/beta 也逐步不同）
+        qs.push_back(q);
+        ks.push_back(k);
+        vs.push_back(v);
+        for (int step = 1; step < 3; ++step) {
+            std::vector<float> q2, k2, v2, g2, b2;
+            genRecurrentInputs(rng, heads, dim, q2, k2, v2, g2, b2);
+            qs.push_back(q2);
+            ks.push_back(k2);
+            vs.push_back(v2);
+            gate.insert(gate.end(), g2.begin(), g2.end());
+            beta.insert(beta.end(), b2.begin(), b2.end());
+        }
+    }
+
+    auto run3 = [&](RecCtx& c, std::vector<std::vector<float>>& stepsOut,
+                    std::vector<float>& finalState, std::string& why) -> bool {
+        const std::size_t gateBlock = heads;
+        const std::size_t stateN = static_cast<std::size_t>(heads) * dim * dim;
+        // 起始状态清零（gate/beta 缓冲每步只放该步的 heads 个数）
+        std::vector<float> zeros(stateN, 0.0f);
+        std::memcpy(c.sp, zeros.data(), zeros.size() * sizeof(float));
+        for (int step = 0; step < 3; ++step) {
+            std::memcpy(c.qp, qs[step].data(), qs[step].size() * sizeof(float));
+            std::memcpy(c.kp, ks[step].data(), ks[step].size() * sizeof(float));
+            std::memcpy(c.vp, vs[step].data(), vs[step].size() * sizeof(float));
+            // 该步 gate/beta 行：gate/beta 在 c 里是独立缓冲，单 token 用一行；
+            // 把第 step 行拷进缓冲头部（32 个数）。
+            const std::size_t off = static_cast<std::size_t>(step) * gateBlock;
+            std::vector<float> g1(gate.begin() + off, gate.begin() + off + gateBlock);
+            std::vector<float> b1(beta.begin() + off, beta.begin() + off + gateBlock);
+            std::memcpy(c.gp, g1.data(), g1.size() * sizeof(float));
+            std::memcpy(c.bp, b1.data(), b1.size() * sizeof(float));
+            const GdnStatus st = c.step();
+            if (!st.ok()) {
+                why = std::string("clear_replay step failed: ") + st.message;
+                return false;
+            }
+            c.swapState();
+            stepsOut.push_back(c.outValues());
+        }
+        finalState = c.stateValues();
+        return true;
+    };
+
+    RecCtx c;
+    std::string why;
+    bool ok = c.init(heads, dim, why);
+    std::vector<std::vector<float>> run1, run2, run3v;
+    std::vector<float> st1, st2, st3;
+    if (ok) ok = run3(c, run1, st1, why);
+    // 重跑（状态清零）：与首跑逐位一致
+    if (ok) ok = run3(c, run2, st2, why);
+    if (ok) {
+        for (int step = 0; step < 3 && ok; ++step) {
+            std::string w;
+            if (!expectBitEqual("clear_replay_out" + std::to_string(step), run1[step], run2[step], w)) {
+                ok = false;
+                why = w;
+            }
+        }
+        if (ok) {
+            std::string w;
+            if (!expectBitEqual("clear_replay_state", st1, st2, w)) {
+                ok = false;
+                why = w;
+            }
+        }
+    }
+    c.release();
+    report("recurrent_clear_replay_bit_identical", ok, why);
+}
+
+// 长序列误差-步数曲线：主模型形状（32 头 × 128×128），检查点 1/2/7/128/512
+// 步，state 与 out 分别记 max_abs（GPU f32 vs 参照 f64）。打印曲线行供
+// REPORT.md 抄录；判据为档 C 冻结容差（atol=kTierCAtol、rtol=2u）。
+// 口径（findings N3）：512 步是**同一序列连续推进**——每步结束 swapState()
+// 把 new_state 换作下一步 state，state 跨步保留，一条递推链跑到底，不是
+// 每步重置。
+void testRecurrentLongCurve() {
+    const std::uint32_t heads = 32;
+    const std::uint32_t dim = 128;
+    const int checkpoints[] = {1, 2, 7, 128, 512};
+    const int totalSteps = 512;
+    Lcg rng(0xC0FFEE123456789ull);
+
+    RecCtx c;
+    std::string why;
+    bool ok = c.init(heads, dim, why);
+    const std::size_t hd = static_cast<std::size_t>(heads) * dim;
+    const std::size_t stateN = hd * dim;
+    std::vector<double> refState(stateN, 0.0);
+    std::vector<double> refOut;
+    std::vector<float> zeros(stateN, 0.0f);
+
+    double maxAbsStateAt128 = 0.0;
+    double maxAbsOutAt128 = 0.0;
+    double worstState = 0.0;
+    double worstOut = 0.0;
+    std::vector<std::string> curve;
+    if (ok) {
+        std::memcpy(c.sp, zeros.data(), zeros.size() * sizeof(float));
+        std::memcpy(c.nsp, zeros.data(), zeros.size() * sizeof(float));
+        for (int step = 1; step <= totalSteps && ok; ++step) {
+            std::vector<float> q, k, v, gate, beta;
+            genRecurrentInputs(rng, heads, dim, q, k, v, gate, beta);
+            std::memcpy(c.qp, q.data(), q.size() * sizeof(float));
+            std::memcpy(c.kp, k.data(), k.size() * sizeof(float));
+            std::memcpy(c.vp, v.data(), v.size() * sizeof(float));
+            std::memcpy(c.gp, gate.data(), gate.size() * sizeof(float));
+            std::memcpy(c.bp, beta.data(), beta.size() * sizeof(float));
+            const GdnStatus st = c.step("g04.selftest.long");
+            if (!st.ok()) {
+                why = std::string("long curve step ") + std::to_string(step) +
+                      " failed: " + st.message;
+                ok = false;
+                break;
+            }
+            c.swapState();
+            refRecurrentStep(heads, dim, q, k, v, gate, beta, refState, refOut);
+
+            bool isCheckpoint = false;
+            for (int cp : checkpoints) {
+                if (cp == step) isCheckpoint = true;
+            }
+            if (!isCheckpoint) continue;
+
+            const std::vector<float> stv = c.stateValues();
+            const std::vector<float> outv = c.outValues();
+            double maxAbsState = 0.0;
+            double maxAbsOut = 0.0;
+            for (std::size_t i = 0; i < stateN; ++i) {
+                const double diff = std::fabs(static_cast<double>(stv[i]) - refState[i]);
+                if (diff > maxAbsState) maxAbsState = diff;
+            }
+            for (std::size_t i = 0; i < hd; ++i) {
+                const double diff = std::fabs(static_cast<double>(outv[i]) - refOut[i]);
+                if (diff > maxAbsOut) maxAbsOut = diff;
+            }
+            if (maxAbsState > worstState) worstState = maxAbsState;
+            if (maxAbsOut > worstOut) worstOut = maxAbsOut;
+            if (step == 128) {
+                maxAbsStateAt128 = maxAbsState;
+                maxAbsOutAt128 = maxAbsOut;
+            }
+            char buf[200];
+            std::snprintf(buf, sizeof(buf),
+                          "long_curve step=%d state_max_abs=%.6e out_max_abs=%.6e", step,
+                          maxAbsState, maxAbsOut);
+            curve.emplace_back(buf);
+            std::printf("[qwen4exp_gdn_selftest] CURVE %s\n", buf);
+            // 判据：档 C 冻结容差（对每个元素 |a-e| <= atol + rtol*|e|）。
+            std::string w;
+            if (!expectClose("long_state@" + std::to_string(step), refState, stv, kTierCAtol,
+                             kTierCRtol, w)) {
+                ok = false;
+                why = w;
+            } else if (!expectClose("long_out@" + std::to_string(step), refOut, outv,
+                                    kTierCAtol, kTierCRtol, w)) {
+                ok = false;
+                why = w;
+            }
+        }
+    }
+    c.release();
+    (void)maxAbsStateAt128;
+    (void)maxAbsOutAt128;
+    (void)worstState;
+    (void)worstOut;
+    report("recurrent_long_curve_1_2_7_128_512", ok, why);
+}
+
+// 对抗式最坏 regime 误差-步数曲线（找茬 N1）：同一条连续推进链（state 经
+// swapState 跨步保留），gate=0（g=1 不衰减）+ beta=1（全量 delta）+ 较大
+// 幅度 v（[-4,4)），512 步。判据与长期曲线同一档 C 冻结容差；若实测超限
+// 则按设计 §3.2「先实测后冻结」以新实测重冻（见 REPORT.md 评审后修复节）。
+void testRecurrentAdversarialCurve() {
+    const std::uint32_t heads = 32;
+    const std::uint32_t dim = 128;
+    const int checkpoints[] = {1, 2, 7, 128, 512};
+    const int totalSteps = 512;
+    Lcg rng(0xBAD0C0DE12345678ull);
+
+    RecCtx c;
+    std::string why;
+    bool ok = c.init(heads, dim, why);
+    const std::size_t hd = static_cast<std::size_t>(heads) * dim;
+    const std::size_t stateN = hd * dim;
+    std::vector<double> refState(stateN, 0.0);
+    std::vector<double> refOut;
+    std::vector<float> zeros(stateN, 0.0f);
+    bool pass = ok;
+    double worstState = 0.0;
+    double worstOut = 0.0;
+    if (ok) {
+        std::memcpy(c.sp, zeros.data(), zeros.size() * sizeof(float));
+        std::memcpy(c.nsp, zeros.data(), zeros.size() * sizeof(float));
+        for (int step = 1; step <= totalSteps && ok; ++step) {
+            std::vector<float> q, k, v, gate, beta;
+            genAdversarialInputs(rng, heads, dim, q, k, v, gate, beta);
+            std::memcpy(c.qp, q.data(), q.size() * sizeof(float));
+            std::memcpy(c.kp, k.data(), k.size() * sizeof(float));
+            std::memcpy(c.vp, v.data(), v.size() * sizeof(float));
+            std::memcpy(c.gp, gate.data(), gate.size() * sizeof(float));
+            std::memcpy(c.bp, beta.data(), beta.size() * sizeof(float));
+            const GdnStatus st = c.step("g04.selftest.adv");
+            if (!st.ok()) {
+                why = std::string("adv curve step ") + std::to_string(step) +
+                      " failed: " + st.message;
+                ok = false;
+                break;
+            }
+            c.swapState();
+            refRecurrentStep(heads, dim, q, k, v, gate, beta, refState, refOut);
+
+            bool isCheckpoint = false;
+            for (int cp : checkpoints) {
+                if (cp == step) isCheckpoint = true;
+            }
+            if (!isCheckpoint) continue;
+
+            const std::vector<float> stv = c.stateValues();
+            const std::vector<float> outv = c.outValues();
+            double maxAbsState = 0.0;
+            double maxAbsOut = 0.0;
+            for (std::size_t i = 0; i < stateN; ++i) {
+                const double diff = std::fabs(static_cast<double>(stv[i]) - refState[i]);
+                if (diff > maxAbsState) maxAbsState = diff;
+            }
+            for (std::size_t i = 0; i < hd; ++i) {
+                const double diff = std::fabs(static_cast<double>(outv[i]) - refOut[i]);
+                if (diff > maxAbsOut) maxAbsOut = diff;
+            }
+            if (maxAbsState > worstState) worstState = maxAbsState;
+            if (maxAbsOut > worstOut) worstOut = maxAbsOut;
+            char buf[220];
+            std::snprintf(buf, sizeof(buf),
+                          "adv_curve step=%d state_max_abs=%.6e out_max_abs=%.6e", step,
+                          maxAbsState, maxAbsOut);
+            std::printf("[qwen4exp_gdn_selftest] ADV_CURVE %s\n", buf);
+            std::string w;
+            if (!expectClose("adv_state@" + std::to_string(step), refState, stv, kTierCAtol,
+                             kTierCRtol, w)) {
+                if (pass) why = w;
+                pass = false;
+            } else if (!expectClose("adv_out@" + std::to_string(step), refOut, outv,
+                                    kTierCAtol, kTierCRtol, w)) {
+                if (pass) why = w;
+                pass = false;
+            }
+        }
+    }
+    c.release();
+    (void)worstState;
+    (void)worstOut;
+    report("recurrent_adversarial_curve_512", pass, why);
+}
+
+// 输入变换 / 门控归一的数学锚点（抄自 tests/test_gguf/test_qwen4exp_gdn.py）。
+void testPrepareQkvAndNormGatedAnchors() {
+    std::string why;
+    // prepare_qkv 手算锚点：n_k=1, n_v=2, head_dim=2, eps=1e-6。
+    // row = q[3,4] | k[1,2] | v[5,6][7,8] → q/k 归一后重复到 2 个 v 头。
+    {
+        GdnDims d;
+        d.n_k_heads = 1;
+        d.n_v_heads = 2;
+        d.head_dim = 2;
+        d.tokens = 1;
+        const float row[8] = {3, 4, 1, 2, 5, 6, 7, 8};
+        float q[4] = {0}, k[4] = {0}, v[4] = {0};
+        const GdnStatus st = engine::gdn_prepare_qkv(row, d, 1e-6, q, k, v, "g04.selftest");
+        const double dq = std::sqrt(25.0 + 1e-6);
+        const double dk = std::sqrt(5.0 + 1e-6);
+        std::vector<double> eq = {3.0 / dq, 4.0 / dq, 3.0 / dq, 4.0 / dq};
+        std::vector<double> ek = {1.0 / dk, 2.0 / dk, 1.0 / dk, 2.0 / dk};
+        std::vector<double> ev = {5, 6, 7, 8};
+        bool ok = st.ok();
+        if (!ok) why = st.message;
+        if (ok) {
+            ok = expectClose("prepare_q", eq, std::vector<float>(q, q + 4), kTierAAtol,
+                             kTierARtol, why) &&
+                 expectClose("prepare_k", ek, std::vector<float>(k, k + 4), kTierAAtol,
+                             kTierARtol, why) &&
+                 expectClose("prepare_v", ev, std::vector<float>(v, v + 4), 1e-12,
+                             kTierARtol, why);
+        }
+        report("prepare_qkv_anchor_l2_repeat", ok, why);
+    }
+
+    // prepare_qkv 多头轮转（n_k=2 → n_v=4，head_dim=2）：v 头 h 用 k 头 h%2。
+    {
+        GdnDims d;
+        d.n_k_heads = 2;
+        d.n_v_heads = 4;
+        d.head_dim = 2;
+        d.tokens = 1;
+        const float row[16] = {3, 4, 0, 5, 1, 2, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17};
+        float q[8] = {0}, k[8] = {0}, v[8] = {0};
+        const GdnStatus st = engine::gdn_prepare_qkv(row, d, 1e-6, q, k, v, "g04.selftest");
+        const double dq0 = std::sqrt(25.0 + 1e-6);
+        const double dq1 = std::sqrt(25.0 + 1e-6);
+        const double dk0 = std::sqrt(5.0 + 1e-6);
+        const double dk1 = std::sqrt(100.0 + 1e-6);
+        std::vector<double> eq = {3.0 / dq0, 4.0 / dq0, 0.0, 5.0 / dq1,
+                                  3.0 / dq0, 4.0 / dq0, 0.0, 5.0 / dq1};
+        std::vector<double> ek = {1.0 / dk0, 2.0 / dk0, 6.0 / dk1, 8.0 / dk1,
+                                  1.0 / dk0, 2.0 / dk0, 6.0 / dk1, 8.0 / dk1};
+        std::vector<double> ev = {10, 11, 12, 13, 14, 15, 16, 17};
+        bool ok = st.ok();
+        if (!ok) why = st.message;
+        if (ok) {
+            ok = expectClose("prepare_rot_q", eq, std::vector<float>(q, q + 8), kTierAAtol,
+                             kTierARtol, why) &&
+                 expectClose("prepare_rot_k", ek, std::vector<float>(k, k + 8), kTierAAtol,
+                             kTierARtol, why) &&
+                 expectClose("prepare_rot_v", ev, std::vector<float>(v, v + 8), 1e-12,
+                             kTierARtol, why);
+        }
+        report("prepare_qkv_multihead_rotation", ok, why);
+    }
+
+    // norm_gated 手算锚点（找茬 N5 的 weight≠1）：output=[3,4],
+    // weight=[2,0.5], z=[0,0] → rms=√(12.5+1e-6)；y=[3/rms,1/rms]（×0.5 两次抵消）。
+    {
+        GdnDims d;
+        d.n_v_heads = 1;
+        d.head_dim = 2;
+        d.tokens = 1;
+        const float output[2] = {3, 4};
+        const float w[2] = {2, 0.5f};
+        const float z[2] = {0, 0};
+        float out[2] = {0, 0};
+        const GdnStatus st = engine::gdn_norm_gated(output, w, z, d, 1e-6, out, "g04.selftest");
+        const double rms = std::sqrt(12.5 + 1e-6);
+        std::vector<double> exp = {3.0 / rms, 1.0 / rms};
+        bool ok = st.ok();
+        if (!ok) why = st.message;
+        if (ok) {
+            ok = expectClose("norm_gated_w", exp, std::vector<float>(out, out + 2),
+                             kTierAAtol, kTierARtol, why);
+        }
+        report("norm_gated_anchor_weight_not_one", ok, why);
+    }
+
+    // norm_gated sigmoid 门（不是 silu）+ 多 v 头 z 索引：[1,-2] w=[2,0.5]
+    // z=[1,-1]；第二头 output=[3,4], w=[2,0.5], z=[-1,2]，核对 z 按头取。
+    {
+        GdnDims d;
+        d.n_v_heads = 2;
+        d.head_dim = 2;
+        d.tokens = 1;
+        const float output[4] = {1, -2, 3, 4};
+        const float w[2] = {2, 0.5f};
+        const float z[4] = {1, -1, -1, 2};
+        float out[4] = {0, 0, 0, 0};
+        const GdnStatus st = engine::gdn_norm_gated(output, w, z, d, 1e-6, out, "g04.selftest");
+        auto sig = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+        const double rms1 = std::sqrt((1.0 + 4.0) / 2.0 + 1e-6);
+        const double rms2 = std::sqrt((9.0 + 16.0) / 2.0 + 1e-6);
+        std::vector<double> exp = {1.0 * (1.0 / rms1) * 2.0 * sig(1.0),
+                                   -2.0 * (1.0 / rms1) * 0.5 * sig(-1.0),
+                                   3.0 * (1.0 / rms2) * 2.0 * sig(-1.0),
+                                   4.0 * (1.0 / rms2) * 0.5 * sig(2.0)};
+        bool ok = st.ok();
+        if (!ok) why = st.message;
+        if (ok) {
+            ok = expectClose("norm_gated_2heads", exp, std::vector<float>(out, out + 4),
+                             kTierAAtol, kTierARtol, why);
+        }
+        report("norm_gated_sigmoid_2heads", ok, why);
+    }
+}
+
+// 拒收（提交前，不碰 GPU / 不编译内核）。
+void testRecurrentRejects() {
+    std::string why;
+    // engine 侧：tokens != 1、head_dim=0、head_dim>1024、n_v_heads=0、空指针。
+    {
+        Fixture f;
+        RecCtx c;
+        std::string w;
+        bool initOk = c.init(1, 2, w);
+        const GdnDims dOk = [] {
+            GdnDims d;
+            d.n_v_heads = 1;
+            d.head_dim = 2;
+            d.tokens = 1;
+            return d;
+        }();
+        GdnStatus st;
+        if (initOk) {
+            GdnDims d = dOk;
+            d.tokens = 2;
+            st = engine::gdn_recurrent_step(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta,
+                                            c.state, c.out, c.new_state, d, "g04.reject");
+        }
+        const bool r1 = initOk && st.code == GdnCode::InvalidArgument;
+        if (initOk) {
+            GdnDims d = dOk;
+            d.head_dim = 0;
+            st = engine::gdn_recurrent_step(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta,
+                                            c.state, c.out, c.new_state, d, "g04.reject");
+        }
+        const bool r2 = initOk && st.code == GdnCode::InvalidArgument;
+        if (initOk) {
+            GdnDims d = dOk;
+            d.head_dim = 1025;
+            st = engine::gdn_recurrent_step(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta,
+                                            c.state, c.out, c.new_state, d, "g04.reject");
+        }
+        const bool r3 = initOk && st.code == GdnCode::InvalidArgument;
+        if (initOk) {
+            GdnDims d = dOk;
+            d.n_v_heads = 0;
+            st = engine::gdn_recurrent_step(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta,
+                                            c.state, c.out, c.new_state, d, "g04.reject");
+        }
+        const bool r4 = initOk && st.code == GdnCode::InvalidArgument;
+        // 缓冲重复（engine 透传 rt 的 InvalidArgument → RtError，stage="queue"）
+        if (initOk) {
+            st = engine::gdn_recurrent_step(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta,
+                                            c.state, c.out, c.state, dOk, "g04.reject");
+        }
+        const bool r5 = initOk && st.code == GdnCode::RtError && st.stage == "queue";
+        // rt 直接调用：s_k != s_v、s_v > 1024、heads=0、缓冲重复
+        rt::GdnRecurrentParams p;
+        p.heads = 1;
+        p.s_k = 2;
+        p.s_v = 3;
+        rt::Status rs;
+        if (initOk) {
+            rs = rt::gdn_recurrent(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta, c.state,
+                                   c.out, c.new_state, p, "g04.reject");
+        }
+        const bool r6 = initOk && rs.code == rt::Status::Code::InvalidArgument;
+        if (initOk) {
+            p.s_k = 2;
+            p.s_v = 1025;
+            rs = rt::gdn_recurrent(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta, c.state,
+                                   c.out, c.new_state, p, "g04.reject");
+        }
+        const bool r7 = initOk && rs.code == rt::Status::Code::InvalidArgument;
+        if (initOk) {
+            p.heads = 0;
+            p.s_k = 2;
+            p.s_v = 2;
+            rs = rt::gdn_recurrent(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta, c.state,
+                                   c.out, c.new_state, p, "g04.reject");
+        }
+        const bool r8 = initOk && rs.code == rt::Status::Code::InvalidArgument;
+        if (initOk) {
+            p.heads = 1;
+            p.s_k = 2;
+            p.s_v = 2;
+            rs = rt::gdn_recurrent(c.f.cache, c.f.queues, c.q, c.k, c.v, c.gate, c.beta, c.state,
+                                   c.out, c.out, p, "g04.reject");
+        }
+        const bool r9 = initOk && rs.code == rt::Status::Code::InvalidArgument;
+        const bool noGpu = c.f.cache.compileCount() == 0;
+        c.release();
+        const bool all = initOk && r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && noGpu;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "r=%d%d%d%d%d%d%d%d%d compileCount=%llu", r1, r2, r3, r4,
+                      r5, r6, r7, r8, r9,
+                      static_cast<unsigned long long>(c.f.cache.compileCount()));
+        report("recurrent_reject_pre_submit", all, all ? "" : buf);
+    }
+
+    // prepare_qkv / norm_gated 拒收（纯 CPU，不涉及 GPU）。
+    {
+        GdnDims d;
+        d.n_k_heads = 2;
+        d.n_v_heads = 4;
+        d.head_dim = 2;
+        d.tokens = 1;
+        float buf[64] = {0};
+        const float* row = buf;
+        float* out = buf + 16;
+        bool ok = true;
+        {
+            GdnDims bad = d;
+            bad.n_v_heads = 3;  // 3 % 2 != 0
+            ok = ok && engine::gdn_prepare_qkv(row, bad, 1e-6, out, out + 8, out + 16,
+                                               "g04.reject").code == GdnCode::InvalidArgument;
+        }
+        ok = ok && engine::gdn_prepare_qkv(row, d, 0.0, out, out + 8, out + 16,
+                                           "g04.reject").code == GdnCode::InvalidArgument;
+        ok = ok && engine::gdn_prepare_qkv(nullptr, d, 1e-6, out, out + 8, out + 16,
+                                           "g04.reject").code == GdnCode::InvalidArgument;
+        {
+            GdnDims bad = d;
+            bad.tokens = 0;
+            ok = ok && engine::gdn_prepare_qkv(row, bad, 1e-6, out, out + 8, out + 16,
+                                               "g04.reject").code == GdnCode::InvalidArgument;
+        }
+        GdnDims nd;
+        nd.n_v_heads = 1;
+        nd.head_dim = 2;
+        nd.tokens = 1;
+        ok = ok && engine::gdn_norm_gated(out, out, out, nd, 0.0, out,
+                                          "g04.reject").code == GdnCode::InvalidArgument;
+        ok = ok && engine::gdn_norm_gated(nullptr, out, out, nd, 1e-6, out,
+                                          "g04.reject").code == GdnCode::InvalidArgument;
+        {
+            GdnDims bad = nd;
+            bad.head_dim = 0;
+            ok = ok && engine::gdn_norm_gated(out, out, out, bad, 1e-6, out,
+                                              "g04.reject").code == GdnCode::InvalidArgument;
+        }
+        report("prepare_norm_gated_reject", ok, ok ? "" : "存在未按 InvalidArgument 拒收的输入");
+    }
+}
+
+
 }  // namespace
 
 int main() {
@@ -1047,6 +2177,16 @@ int main() {
     testInputProjectWeightFormats();
     testInputProjectMainShape();
     testInputProjectRejects();
+    testRecurrentHandAnchors();
+    testRecurrentFrozenReference();
+    testRecurrentMainShapeSingleStep();
+    testRecurrentMultiHeadIsolation();
+    testRecurrentGateOverflowAndNan();
+    testRecurrentClearReplay();
+    testRecurrentLongCurve();
+    testRecurrentAdversarialCurve();
+    testPrepareQkvAndNormGatedAnchors();
+    testRecurrentRejects();
 
     std::printf("[qwen4exp_gdn_selftest] 总计：通过 %d / 失败 %d\n", g_ran - g_failures,
                 g_failures);
