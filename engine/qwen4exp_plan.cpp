@@ -932,6 +932,10 @@ struct Qwen4expPlanBuilder {
                 return set_fail(Qwen4expPlanCode::ParseError, t.name,
                                 "张量 " + t.name + " 的 type 缺失或不是字符串");
             }
+            // type_id 上界 30：BF16=30 是当前 GGML 类型表的最大已知类型；
+            // 主模型实际只用 12 种（F32/F16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/
+            // Q4_K/Q5_K/Q6_K/IQ4_NL/BF16），全部 ≤30。未来 GGML 新增类型
+            // （类型号 >30）时需同步更新此上界，否则合法 spec 会被误拒。
             const JsonValue* type_id = item.find("type_id");
             if (type_id == nullptr || !type_id->is_number() ||
                 !type_id->is_int || type_id->i < 0 || type_id->i > 30) {

@@ -229,6 +229,35 @@ def test_export_synthetic_qwen3_fields(tmp_path):
         assert entry["type_id"] == GGML_TYPES_BY_NAME[entry["type"]], entry
 
 
+def test_export_synthetic_qwen3_bool_array_kv(tmp_path):
+    """qwen3 + 布尔数组 KV：构造器 `_kv_bytes` 的布尔数组编码与解析端一致。
+
+    构造端把布尔数组写成 GGUF 数组（type 9、元素类型 bool=7，每个元素 1
+    字节），解析端（``gguf.view._parse``）读回应为等值 ``bool`` 列表。
+    同时导出 qwen3 spec 成功，且 qwen3 输出不受该 KV 影响（无 qwen4exp 段）。
+    """
+    bool_key = "qwen3.attention.layer_flags"
+    kv = qwen3_kv(**{bool_key: [True, False, True]})
+    model = build_model(tmp_path / "m.gguf", kv, SYNTH_TENSORS)
+
+    # 解析端读回：逐元素相等且元素类型是 bool（不是 int 0/1）
+    from gguf.view import _parse
+
+    view = _parse(model)
+    try:
+        flags = view.kv_get(bool_key)
+        assert flags == [True, False, True]
+        assert [type(v) for v in flags] == [bool, bool, bool]
+    finally:
+        view.close()
+
+    # 导出端：qwen3 照常导出，布尔数组 KV 不进入 spec
+    spec = export_spec(model)
+    assert spec["architecture"] == "qwen3"
+    assert spec["kv"]["head_count"] == 14
+    assert "qwen4exp" not in spec
+
+
 def test_export_type_id_matches_ggml_type_table(tmp_path):
     """type_id 取自文件里的 GGML 类型码，与 gguf.spec.GGML_TYPES 同表。"""
     model = build_model(tmp_path / "m.gguf", qwen3_kv(), SYNTH_TENSORS)
