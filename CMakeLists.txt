@@ -1909,3 +1909,52 @@ target_compile_options(qwen4exp_plan_selftest PRIVATE
 target_compile_definitions(qwen4exp_plan_selftest PRIVATE
   G01_DEFAULT_SPEC="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json")
 add_test(NAME qwen4exp_plan_selftest COMMAND qwen4exp_plan_selftest)
+
+# --- G05.index : QSA pool (block mean) + lightning indexer score + top_k -----
+# Design of record: docs/engine/design/G-engine.md v2
+# (md5 c5d7d6a621a4f073e13039af6f9575fa) §2.1 (ATTN layer steps 2/4), §2.2
+# (indexer q/k projections + norms), §5.2 (qsa_pool / qsa_score / qsa_top_k),
+# §7.2 G05 row, §10.1-③⑧, §10.2-⑱⑳, §3.2 (tolerance tier D + exact integers).
+# Reference (frozen G00-pre, read-only): gguf/scalar/qwen4exp_qsa.py.
+#
+# runtime_qwen4exp_kernels_qsa : MSL kernels compiled at runtime via
+#   rt::PipelineCache (qwen4exp_qsa_pool_main: one threadgroup per block,
+#   r-term sum * 1/r; qwen4exp_qsa_score_main: one threadgroup per (block,token),
+#   per-head dot -> relu -> head sum, non-softmax, no head weights) plus the CPU
+#   integer selection qsa_top_k_select (tie -> lower index, width =
+#   min(n_kv, top_k + ratio - 1)).
+# engine_qwen4exp_qsa : scheduling layer (engine::qsa_pool / qsa_score /
+#   qsa_expand_scores / qsa_top_k / qsa_select) with geometry validation and
+#   QsaStatus; expand fills +1e9 tail bias for unfilled tail cells.
+# qwen4exp_qsa_selftest : acceptance suite (17 reports) in
+#   tests/engine/qwen4exp_qsa_test.cpp (hand anchors, frozen-reference exact
+#   and tier-D tolerance checks, unfilled tail / full blocks / tie / fewer
+#   candidates than budget / width=2051 boundaries, determinism, illegal
+#   parameters). Only new block; existing targets untouched.
+add_library(runtime_qwen4exp_kernels_qsa OBJECT runtime/qwen4exp_kernels_qsa.cpp)
+target_include_directories(runtime_qwen4exp_kernels_qsa PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_compile_options(runtime_qwen4exp_kernels_qsa PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_library(engine_qwen4exp_qsa OBJECT engine/qwen4exp_qsa.cpp)
+target_include_directories(engine_qwen4exp_qsa PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_compile_options(engine_qwen4exp_qsa PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(qwen4exp_qsa_selftest
+  tests/engine/qwen4exp_qsa_test.cpp
+  $<TARGET_OBJECTS:engine_qwen4exp_qsa>
+  $<TARGET_OBJECTS:runtime_qwen4exp_kernels_qsa>
+  $<TARGET_OBJECTS:runtime_core>)
+target_include_directories(qwen4exp_qsa_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_qsa_selftest PRIVATE
+  "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_qsa_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_qsa_selftest COMMAND qwen4exp_qsa_selftest)
