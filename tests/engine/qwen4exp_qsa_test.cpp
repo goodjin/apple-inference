@@ -1303,10 +1303,12 @@ bool dumpParseNode(const std::vector<std::string>& lines, std::size_t at,
 
 void caseDumpTruthAnchor() {
     const char* env = std::getenv("G05_QSA_DUMP");
-    const std::string path =
-        (env != nullptr && env[0] != '\0')
-            ? env
-            : "/Users/good/local-ai/apps/apple-inference/.worktrees/G05/.runs/G05/qsa-multitok.out";
+#ifdef G05_REPO_ROOT
+    const std::string defaultPath = std::string(G05_REPO_ROOT) + "/.runs/G05/qsa-multitok.out";
+#else
+    const std::string defaultPath = ".runs/G05/qsa-multitok.out";
+#endif
+    const std::string path = (env != nullptr && env[0] != '\0') ? env : defaultPath;
     std::ifstream in(path);
     if (!in) {
         std::printf("SKIP dump_truth_anchor_l3_pool（dump 不存在: %s）\n", path.c_str());

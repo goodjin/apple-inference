@@ -152,6 +152,55 @@ QsaStatus qsa_select(const float* block_scores, std::uint32_t n_blocks, std::uin
                      std::uint32_t ratio = kQsaRatio, float tail_bias = kQsaTailBias,
                      std::string_view task = {});
 
+
+// ---- G06：QSA 稀疏注意力读取（top_k 选中集合 ∩ 因果遮罩） ----
+//
+// 对应设计 G-engine.md v2 §5.2「QSA 稀疏注意力读取」行与 §7.2 G06 行，参照
+// gguf/scalar/qwen4exp_qsa.py:qsa_sparse_attn（只读冻结）。本模块是引擎侧
+// 调度/校验：把几何校验放在 engine 层（失败 stage="engine"，不碰 GPU）后
+// 转调 rt::attention_qsa_prefill / rt::attention_qsa_decode；数值口径与在线
+// softmax 在 runtime 内核里。
+//
+// 选中集合：top_k buffer 是 u32 cell 下标（G05 的 qsa_top_k 输出，整块选择
+// 落在块边界上 = 块边界稀疏 mask）。prefill 布局 [seq_len, top_width]（行 t
+// 为查询位置 pos_start+t 的选中列表），decode 布局 [top_width]；内核按
+// 「选中 ∩ cell ≤ 当前查询位置」的可见集合算 GQA 注意力（16 q 头共享 2 kv
+// 头：kvh = h / (n_heads / n_kv_heads)）。因果遮罩保证未来 token 不影响过去。
+//
+// kq_scale 默认 kQsaAttnScale = 1/16（主模型无 attention.scale KV，恒为
+// 1/√head_dim = 1/16，qwen4exp.cpp:838 口径；参照 QSA_KQ_SCALE）。
+inline constexpr float kQsaAttnScale = 1.0f / 16.0f;
+
+// QSA 稀疏注意力 prefill（seq_len ≥ 1，位置 pos_start..pos_start+seq_len−1）。
+//   布局同 rt::attention_prefill：q [seq_len, n_heads, head_dim] f32、
+//   k/v [seq_len, n_kv_heads, head_dim] f32、kv_state [2, n_kv_heads, max_ctx,
+//   head_dim] f32、out [seq_len, n_heads, head_dim] f32、top_k [seq_len,
+//   top_width] u32。prefill 把 k/v 写入 kv_state[pos_start, pos_start+seq_len)，
+//   并在「top_k 选中 ∩ 因果可见」的 cell 上做在线 softmax。
+//   校验（QsaCode::InvalidArgument，stage="engine"，不碰 GPU）：n_heads ∈
+//   [1,1024]、n_kv_heads ∈ [1,n_heads] 且整除、head_dim ∈ [1,256]、max_ctx ∈
+//   [1,2^24]、scale 有限且 > 0、seq_len ≥ 1、pos_start+seq_len ≤ max_ctx、
+//   top_width ∈ [1, max_ctx]、六个缓冲两两不同。
+QsaStatus qsa_sparse_attn(rt::PipelineCache& cache, rt::QueueSet& queues,
+                          rt::BufferId q, rt::BufferId k, rt::BufferId v,
+                          rt::BufferId kv_state, rt::BufferId top_k, rt::BufferId out,
+                          std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                          std::uint32_t head_dim, std::uint32_t max_ctx,
+                          std::uint32_t pos_start, std::uint32_t seq_len,
+                          std::uint32_t top_width, float kq_scale = kQsaAttnScale,
+                          std::string_view task = {});
+
+// QSA 稀疏注意力单 token（decode）：位置 pos < max_ctx，只读 kv_state[0..pos]
+// 中 top_k 选中的 cell（cell > pos 跳过），不写 kv_state。top_k [top_width] u32。
+//   校验同 qsa_sparse_attn（另加 pos < max_ctx；q/kv_state/top_k/out 两两不同）。
+QsaStatus qsa_sparse_attn_decode(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                 rt::BufferId q, rt::BufferId kv_state, rt::BufferId top_k,
+                                 rt::BufferId out, std::uint32_t n_heads,
+                                 std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                                 std::uint32_t max_ctx, std::uint32_t pos,
+                                 std::uint32_t top_width, float kq_scale = kQsaAttnScale,
+                                 std::string_view task = {});
+
 }  // namespace engine
 
 #endif  // ENGINE_QWEN4EXP_QSA_HPP
