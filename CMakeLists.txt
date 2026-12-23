@@ -2042,6 +2042,7 @@ add_executable(qwen4exp_qsa_selftest
   tests/engine/qwen4exp_qsa_test.cpp
   $<TARGET_OBJECTS:engine_qwen4exp_qsa>
   $<TARGET_OBJECTS:runtime_qwen4exp_kernels_qsa>
+  $<TARGET_OBJECTS:runtime_attention>
   $<TARGET_OBJECTS:runtime_core>)
 target_include_directories(qwen4exp_qsa_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/engine
@@ -2079,3 +2080,34 @@ target_include_directories(qwen4exp_moe_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qwen4exp_moe_selftest PRIVATE "-framework Metal" "-framework Foundation")
 add_test(NAME qwen4exp_moe_selftest COMMAND qwen4exp_moe_selftest)
+
+# --- G06.sparse : QSA 稀疏注意力读取 + 因果遮罩 -------------------------------
+# Design of record: docs/engine/design/G-engine.md v2 §5.2 (QSA 稀疏注意力读取),
+# §5.3 G06, §7.2 G06 row, §3.2 (tier A/D + 因果严格逐位).
+# runtime/attention.{hpp,cpp} append-only add attention_qsa_prefill /
+#   attention_qsa_decode (online softmax over top_k selected cells ∩ causal;
+#   existing attention_prefill/attention_decode untouched).
+# engine/qwen4exp_qsa.{hpp,cpp} append qsa_sparse_attn / qsa_sparse_attn_decode
+#   (engine-side geometry validation + dispatch to rt::attention_qsa_*).
+# qwen4exp_qsa_attn_selftest : acceptance suite in
+#   tests/runtime/qwen4exp_qsa_attn_test.cpp (frozen reference qsa_sparse_attn
+#   direct calculation, causal perturbation, GQA 16/2, boundaries, hand anchor).
+# G05 dump anchor path: repo-root relative via CMAKE_SOURCE_DIR (G05_REPO_ROOT).
+target_compile_definitions(qwen4exp_qsa_selftest PRIVATE
+  G05_REPO_ROOT="${CMAKE_SOURCE_DIR}")
+
+add_executable(qwen4exp_qsa_attn_selftest
+  tests/runtime/qwen4exp_qsa_attn_test.cpp
+  $<TARGET_OBJECTS:engine_qwen4exp_qsa>
+  $<TARGET_OBJECTS:runtime_qwen4exp_kernels_qsa>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_core>)
+target_include_directories(qwen4exp_qsa_attn_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_qsa_attn_selftest PRIVATE
+  "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_qsa_attn_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_qsa_attn_selftest COMMAND qwen4exp_qsa_attn_selftest)

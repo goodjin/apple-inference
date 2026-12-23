@@ -9,6 +9,8 @@
 // QsaStatus::runtime，并按错误种类映射 QsaCode。
 #include "qwen4exp_qsa.hpp"
 
+#include "attention.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -200,6 +202,130 @@ QsaStatus qsa_select(const float* block_scores, std::uint32_t n_blocks, std::uin
         return st;
     }
     return qsa_top_k(expanded.data(), n_kv, out, top_k, ratio, task);
+}
+
+
+// ---- G06：QSA 稀疏注意力（引擎侧校验 + 转调 rt::attention_qsa_*） ----
+
+namespace {
+
+// 分层校验（评审 N1）：本函数与 runtime/attention.cpp:qsaValidate 规则重复
+// 是**信任边界**（engine 拦 stage="engine"、runtime 拦 stage="queue"，两处
+// 匿名 namespace 互不可见），重复有意为之；后续收敛归 G09。
+QsaStatus validateSparseGeom(const char* fn, std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                             std::uint32_t head_dim, std::uint32_t max_ctx,
+                             std::uint32_t top_width, float scale, std::string_view task) {
+    if (n_heads == 0) {
+        return invalid("n_heads", std::string(fn) + ": n_heads must be >= 1", task);
+    }
+    if (n_heads > 1024) {
+        return invalid("n_heads", std::string(fn) + ": n_heads must be <= 1024", task);
+    }
+    if (n_kv_heads == 0) {
+        return invalid("n_kv_heads", std::string(fn) + ": n_kv_heads must be >= 1", task);
+    }
+    if (n_kv_heads > n_heads) {
+        return invalid("n_kv_heads", std::string(fn) + ": n_kv_heads must be <= n_heads", task);
+    }
+    if ((n_heads % n_kv_heads) != 0u) {
+        return invalid("n_kv_heads",
+                       std::string(fn) + ": n_heads must be divisible by n_kv_heads", task);
+    }
+    if (head_dim == 0) {
+        return invalid("head_dim", std::string(fn) + ": head_dim must be >= 1", task);
+    }
+    if (head_dim > 256) {
+        return invalid("head_dim", std::string(fn) + ": head_dim must be <= 256", task);
+    }
+    if (max_ctx == 0) {
+        return invalid("max_ctx", std::string(fn) + ": max_ctx must be >= 1", task);
+    }
+    if (max_ctx > (1u << 24)) {
+        return invalid("max_ctx", std::string(fn) + ": max_ctx must be <= 2^24", task);
+    }
+    if (top_width == 0) {
+        return invalid("top_width", std::string(fn) + ": top_width must be >= 1", task);
+    }
+    if (top_width > max_ctx) {
+        return invalid("top_width", std::string(fn) + ": top_width must be <= max_ctx", task);
+    }
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        return invalid("kq_scale", std::string(fn) + ": kq_scale must be a finite positive number",
+                       task);
+    }
+    return QsaStatus{};
+}
+
+bool distinctIds(const rt::BufferId* ids, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = i + 1; j < n; ++j) {
+            if (ids[i] == ids[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+QsaStatus qsa_sparse_attn(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferId q,
+                          rt::BufferId k, rt::BufferId v, rt::BufferId kv_state,
+                          rt::BufferId top_k, rt::BufferId out, std::uint32_t n_heads,
+                          std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                          std::uint32_t max_ctx, std::uint32_t pos_start,
+                          std::uint32_t seq_len, std::uint32_t top_width, float kq_scale,
+                          std::string_view task) {
+    const char* fn = "qsa_sparse_attn";
+    QsaStatus st =
+        validateSparseGeom(fn, n_heads, n_kv_heads, head_dim, max_ctx, top_width, kq_scale, task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (seq_len == 0) {
+        return invalid("seq_len", "qsa_sparse_attn: seq_len must be >= 1", task);
+    }
+    const std::uint64_t pos_end =
+        static_cast<std::uint64_t>(pos_start) + static_cast<std::uint64_t>(seq_len);
+    if (pos_end > static_cast<std::uint64_t>(max_ctx)) {
+        return invalid("pos_start",
+                       "qsa_sparse_attn: pos_start + seq_len must be <= max_ctx", task);
+    }
+    const rt::BufferId ids[6] = {q, k, v, kv_state, top_k, out};
+    if (!distinctIds(ids, 6)) {
+        return invalid("q", "qsa_sparse_attn: q, k, v, kv_state, top_k and out must be distinct",
+                       task);
+    }
+    const rt::Status status = rt::attention_qsa_prefill(
+        cache, queues, q, k, v, kv_state, top_k, out, n_heads, n_kv_heads, head_dim, max_ctx,
+        pos_start, seq_len, top_width, kq_scale, task);
+    return fromRuntime(status, "q", task);
+}
+
+QsaStatus qsa_sparse_attn_decode(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferId q,
+                                 rt::BufferId kv_state, rt::BufferId top_k, rt::BufferId out,
+                                 std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                                 std::uint32_t head_dim, std::uint32_t max_ctx,
+                                 std::uint32_t pos, std::uint32_t top_width, float kq_scale,
+                                 std::string_view task) {
+    const char* fn = "qsa_sparse_attn_decode";
+    QsaStatus st =
+        validateSparseGeom(fn, n_heads, n_kv_heads, head_dim, max_ctx, top_width, kq_scale, task);
+    if (!st.ok()) {
+        return st;
+    }
+    if (pos >= max_ctx) {
+        return invalid("pos", "qsa_sparse_attn_decode: pos must be < max_ctx", task);
+    }
+    const rt::BufferId ids[4] = {q, kv_state, top_k, out};
+    if (!distinctIds(ids, 4)) {
+        return invalid("q", "qsa_sparse_attn_decode: q, kv_state, top_k and out must be distinct",
+                       task);
+    }
+    const rt::Status status = rt::attention_qsa_decode(
+        cache, queues, q, kv_state, top_k, out, n_heads, n_kv_heads, head_dim, max_ctx, pos,
+        top_width, kq_scale, task);
+    return fromRuntime(status, "q", task);
 }
 
 }  // namespace engine

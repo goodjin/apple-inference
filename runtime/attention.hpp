@@ -104,6 +104,58 @@ Status attention_decode(PipelineCache& cache, QueueSet& queues,
                         std::uint32_t head_dim, std::uint32_t max_ctx, std::uint32_t pos,
                         float scale, std::string_view task = {});
 
+
+// ---- G06：QSA 稀疏注意力读取（top_k 选中集合 ∩ 因果遮罩） ----
+//
+// 语义同 attention_prefill / attention_decode 的在线 softmax（f32 累加、MAX
+// 归约 + exp/sum、GQA kvh = h / (n_heads / n_kv_heads)），只把可见集合改为
+// 「top_k 选中 cell ∩ 因果可见（cell ≤ 当前查询位置）」：
+//   - 稀疏遮罩（块边界 mask）：只有 top_k 选中的 cell 参与（G05 的整块选择
+//     保证选中集合落在块边界上；内核按 cell 下标读取，不重算块）；
+//   - 因果遮罩：选中 cell 里 > 当前查询位置的被跳过——未来 token 不影响过去。
+//   top_k 布局：u32 下标，prefill [seq_len, top_width]（行 t 是查询位置
+//   pos_start+t 的选中 cell 列表，按 qsa_top_k 输出顺序），decode [top_width]。
+//   - 顺序契约（G06 找茬 B2）：top_k 缓冲的行顺序 = G05 qsa_top_k 的输出顺序
+//     （std::sort 冻结、同分取低 index）；在线 softmax 按该顺序做 f32 累加，
+//     结果对累加顺序敏感。调用方（G09）不得重排或去重选中集合。
+//   - 未满尾块 cell（G06 找茬 B1）：选中集合里的 cell 一律按自己的下标读
+//     K/V；尾块 cell 也读它自己写入的真实 K/V，**不钳到 cell 0**（源码
+//     qwen4exp.cpp:751-764 在 mask 上置 0 后直接读 get_k/get_v 的这些 cell；
+//     「尾块成员取 cell 0」只发生在 indexer 池化键的 blk_cells，与 attention
+//     无关）。
+//   - kv_state 写一致性（找茬 N1）：prefill 写 kv_state[pos_start, pos_start+
+//     seq_len) 并读 [0, pos_start+seq_len)；调用方保证 [0, pos_start) 已由先前
+//     prefill 填好且 pos_start 单调递增不重叠。decode 只读不写，要求 [0, pos]
+//     已填好。
+//   - 分层校验（评审 N1）：engine/qwen4exp_qsa.cpp 的 validateSparseGeom 与本
+//     文件 qsaValidate 规则重复是信任边界（stage="engine" / "queue"），有意为之。
+//   cell < pos_start 的 K/V 读 kv_state；cell ∈ [pos_start, pos_start+seq_len)
+//   的 K/V 读入参 k/v（同 attention_prefill，写区 [pos_start, pos_start+seq_len)
+//   与读区 [0, pos_start) 不重叠，无数据竞争）。prefill 仍把 k/v 写入
+//   kv_state[pos_start, pos_start+seq_len)；decode 只读 kv_state、不写。
+//   无可见 cell 的 (t, h) 输出 0（确定性；正常 G05 选择下当前或过去 cell
+//   总在选中集里；engine 层已先拒收 top_width == 0）。
+//   校验：同 attention_prefill/decode（形状 / scale / 元素数上限），另加
+//   top_width ∈ [1, max_ctx]、缓冲两两不同（含 top_k）。
+Status attention_qsa_prefill(PipelineCache& cache, QueueSet& queues,
+                             BufferId q, BufferId k, BufferId v, BufferId kv_state,
+                             BufferId top_k, BufferId out,
+                             std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                             std::uint32_t head_dim, std::uint32_t max_ctx,
+                             std::uint32_t pos_start, std::uint32_t seq_len,
+                             std::uint32_t top_width, float scale,
+                             std::string_view task = {});
+
+// QSA 稀疏注意力单 token（decode）：位置 pos，只读 kv_state[0..pos] 中
+// top_k 选中的 cell（cell > pos 跳过），不写 kv_state。
+//   out[h, :] = softmax_{c ∈ top_k, c ≤ pos}( scale · q[h,:] · K[c, kvh, :] ) · V[c, kvh, :]
+Status attention_qsa_decode(PipelineCache& cache, QueueSet& queues,
+                            BufferId q, BufferId kv_state, BufferId top_k, BufferId out,
+                            std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                            std::uint32_t head_dim, std::uint32_t max_ctx, std::uint32_t pos,
+                            std::uint32_t top_width, float scale,
+                            std::string_view task = {});
+
 }  // namespace rt
 
 #endif  // RT_ATTENTION_HPP
