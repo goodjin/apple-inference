@@ -1847,3 +1847,28 @@ target_compile_options(f08_split_selftest PRIVATE
 target_compile_definitions(f08_split_selftest PRIVATE
   F08_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME f08_split_selftest COMMAND f08_split_selftest)
+
+# --- G00-tok : qwen4exp main-model tokenizer (byte-level BPE, qwen4 pre) -----
+# Design of record: docs/engine/design/G-engine.md v2 §7.2 (G00-tok row) and
+# §11 (text prompt entry). Pure C++20 (standard library only): reads the
+# tokenizer KV straight from the GGUF shard that carries it (main model shard
+# 00001-of-00003), implements the qwen4 pre-tokenizer (llama.cpp
+# LLAMA_VOCAB_PRE_TYPE_QWEN35 rule: letter runs absorb \p{M}), byte-level BPE
+# merges, encode/decode (lossless UTF-8 round-trip), and CONTROL special-token
+# parsing (eos=248046, pad=248044, add_bos=False measured from the GGUF KV).
+#
+# qwen4exp_tok_selftest : acceptance suite (10 cases) in
+# tests/engine/qwen4exp_tok_test.cpp. Model path defaults to the main model
+# shard 00001; override with env QWEN4EXP_TOK_MODEL. Exit codes 0/4/5 via
+# src/exit_codes.h unchanged. Only new block; existing targets untouched.
+add_executable(qwen4exp_tok_selftest
+  tests/engine/qwen4exp_tok_test.cpp
+  runtime/tokenizer.cpp)
+target_include_directories(qwen4exp_tok_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(qwen4exp_tok_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_compile_definitions(qwen4exp_tok_selftest PRIVATE
+  QWEN4EXP_TOK_MODEL="/Users/good/local-ai/models/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+add_test(NAME qwen4exp_tok_selftest COMMAND qwen4exp_tok_selftest)
