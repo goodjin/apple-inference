@@ -1,0 +1,319 @@
+// src/qwen4exp_cmd.cpp —— `a04 generate-qwen4exp` 实现（G09）。
+#include "qwen4exp_cmd.hpp"
+
+#include "exit_codes.h"
+#include "qwen4exp.hpp"
+#include "qwen4exp_plan.hpp"
+#include "buffer.hpp"
+#include "device.hpp"
+#include "pipeline.hpp"
+#include "queue.hpp"
+#include "tokenizer.hpp"
+
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace a04 {
+namespace qwen4exp {
+namespace {
+
+namespace fs = std::filesystem;
+
+volatile std::sig_atomic_t g_interrupted = 0;
+void handleSigint(int) { g_interrupted = 1; }
+
+bool parseInt64(const std::string& text, std::int64_t* out) {
+    if (text.empty()) return false;
+    std::size_t i = 0;
+    bool neg = false;
+    if (text[0] == '-' || text[0] == '+') {
+        neg = text[0] == '-';
+        i = 1;
+        if (text.size() == 1) return false;
+    }
+    std::int64_t value = 0;
+    for (; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c < '0' || c > '9') return false;
+        const int d = c - '0';
+        if (value > (9223372036854775807LL - d) / 10) return false;
+        value = value * 10 + d;
+    }
+    *out = neg ? -value : value;
+    return true;
+}
+
+void printUsage(const char* program) {
+    std::fprintf(stderr,
+                 "usage: %s generate-qwen4exp --model <dir> [--spec <spec.json>]\n"
+                 "        (--prompt <text> | --ids <ids.txt|->) --max-tokens <N>\n"
+                 "        [--eos-id <id>] [--max-ctx <N>] [--out <jsonl>]\n",
+                 program);
+}
+
+bool readIds(const std::string& path, std::vector<std::int32_t>* out, std::string* error) {
+    std::ifstream file;
+    std::istream* in = nullptr;
+    if (path == "-") {
+        in = &std::cin;
+    } else {
+        file.open(path);
+        if (!file) {
+            *error = "ids 文件不可打开: " + path;
+            return false;
+        }
+        in = &file;
+    }
+    std::string line;
+    while (std::getline(*in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        if (line.empty()) continue;
+        std::int64_t v = 0;
+        if (!parseInt64(line, &v) || v < 0) {
+            *error = "ids 文件含非法行: '" + line + "'";
+            return false;
+        }
+        out->push_back(static_cast<std::int32_t>(v));
+    }
+    if (out->empty()) {
+        *error = "ids 为空";
+        return false;
+    }
+    return true;
+}
+
+std::string hybridText(const engine::HybridStatus& st) {
+    return std::string("code=") + engine::to_string(st.code) + " stage='" + st.stage +
+           "' object='" + st.object + "' message='" + st.message + "'";
+}
+
+int exitCodeForLoad(const engine::HybridStatus& st) {
+    if (st.code == engine::HybridCode::SpecError || st.code == engine::HybridCode::IoError) {
+        return a04::kExitRuntimeError;  // 3：模型/spec 被拒
+    }
+    return a04::kExitTestFailure;  // 4
+}
+
+int exitCodeForRun(const engine::HybridStatus& st) {
+    if (st.code == engine::HybridCode::InvalidArgument) return a04::kExitInvalidUsage;
+    return a04::kExitTestFailure;
+}
+
+}  // namespace
+
+int generateMain(int argc, char** argv) {
+    std::string modelDir, specPath, prompt, idsPath, outPath;
+    bool havePrompt = false;
+    bool haveIds = false;
+    std::uint32_t maxTokens = 16;
+    std::uint32_t maxCtx = 4096;
+    std::int64_t eosId = -1;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        auto needValue = [&](std::string* dst, const char* name) -> bool {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: 选项 %s 缺参数\n", name);
+                return false;
+            }
+            *dst = argv[++i];
+            return true;
+        };
+        std::string val;
+        if (a == "--model") {
+            if (!needValue(&modelDir, "--model")) return a04::kExitInvalidUsage;
+        } else if (a == "--spec") {
+            if (!needValue(&specPath, "--spec")) return a04::kExitInvalidUsage;
+        } else if (a == "--prompt") {
+            if (!needValue(&prompt, "--prompt")) return a04::kExitInvalidUsage;
+            havePrompt = true;
+        } else if (a == "--ids") {
+            if (!needValue(&idsPath, "--ids")) return a04::kExitInvalidUsage;
+            haveIds = true;
+        } else if (a == "--out") {
+            if (!needValue(&outPath, "--out")) return a04::kExitInvalidUsage;
+        } else if (a == "--max-tokens") {
+            if (!needValue(&val, "--max-tokens")) return a04::kExitInvalidUsage;
+            std::int64_t v = 0;
+            if (!parseInt64(val, &v) || v <= 0 || v > 1000000) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: --max-tokens 非法: '%s'\n", val.c_str());
+                return a04::kExitInvalidUsage;
+            }
+            maxTokens = static_cast<std::uint32_t>(v);
+        } else if (a == "--max-ctx") {
+            if (!needValue(&val, "--max-ctx")) return a04::kExitInvalidUsage;
+            std::int64_t v = 0;
+            if (!parseInt64(val, &v) || v <= 0 || v > (1 << 24)) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: --max-ctx 非法: '%s'\n", val.c_str());
+                return a04::kExitInvalidUsage;
+            }
+            maxCtx = static_cast<std::uint32_t>(v);
+        } else if (a == "--eos-id") {
+            if (!needValue(&val, "--eos-id")) return a04::kExitInvalidUsage;
+            std::int64_t v = 0;
+            if (!parseInt64(val, &v) || v < 0) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: --eos-id 非法: '%s'\n", val.c_str());
+                return a04::kExitInvalidUsage;
+            }
+            eosId = v;
+        } else if (a == "--help" || a == "-h") {
+            printUsage(argv[0]);
+            return a04::kExitOk;
+        } else {
+            std::fprintf(stderr, "a04 generate-qwen4exp: 未知选项 '%.*s'\n",
+                         static_cast<int>(a.size()), a.data());
+            return a04::kExitInvalidUsage;
+        }
+    }
+
+    if (modelDir.empty()) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: 缺少 --model\n");
+        return a04::kExitInvalidUsage;
+    }
+    if (havePrompt == haveIds) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: 必须且只能给 --prompt 或 --ids 之一\n");
+        return a04::kExitInvalidUsage;
+    }
+    std::error_code ec;
+    if (!fs::is_directory(modelDir, ec) || ec) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: --model 不是目录: %s\n", modelDir.c_str());
+        return a04::kExitInvalidUsage;
+    }
+    if (specPath.empty()) {
+        specPath = (fs::path(modelDir) / "spec.json").string();
+    }
+    if (!fs::is_regular_file(specPath, ec) || ec) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: spec.json 不存在: %s\n", specPath.c_str());
+        return a04::kExitInvalidUsage;
+    }
+
+    // 1) plan
+    engine::Qwen4expPlan plan;
+    engine::Qwen4expPlanStatus pst = engine::Qwen4expPlan::load(specPath, plan);
+    if (!pst.ok()) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: spec 加载失败 [%s] %s: %s\n",
+                     engine::to_string(pst.code), pst.object.c_str(), pst.message.c_str());
+        return a04::kExitRuntimeError;
+    }
+    const engine::Qwen4expHparams& hp = plan.hparams();
+
+    // 2) token ids（文本 prompt 走 G00-tok encode）
+    std::vector<std::int32_t> ids;
+    if (havePrompt) {
+        tok::Tokenizer tokenizer;
+        std::string tokErr;
+        bool loaded = false;
+        // G00-tok 契约：QWEN4EXP_TOK_MODEL 环境变量可覆盖分词器 GGUF 路径（优先于
+        // model 目录内的分片）；未设或加载失败则回退逐分片尝试（含 tokenizer KV 的那片）。
+        if (const char* env = std::getenv("QWEN4EXP_TOK_MODEL")) {
+            if (env[0] != '\0') {
+                loaded = tok::Tokenizer::loadFromGguf(env, tokenizer, &tokErr);
+            }
+        }
+        if (!loaded) {
+            for (const auto& shard : hp.shards) {
+                const std::string path = (fs::path(modelDir) / shard.name).string();
+                if (tok::Tokenizer::loadFromGguf(path, tokenizer, &tokErr)) {
+                    loaded = true;
+                    break;
+                }
+            }
+        }
+        if (!loaded) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: 分词器加载失败: %s\n", tokErr.c_str());
+            return a04::kExitRuntimeError;
+        }
+        std::string encErr;
+        if (!tokenizer.encode(prompt, ids, &encErr, true, false) || ids.empty()) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: prompt 编码失败: %s\n", encErr.c_str());
+            return a04::kExitInvalidUsage;
+        }
+    } else {
+        std::string idsErr;
+        if (!readIds(idsPath, &ids, &idsErr)) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: %s\n", idsErr.c_str());
+            return a04::kExitInvalidUsage;
+        }
+    }
+    if (eosId < 0) {
+        eosId = hp.eos_id;  // spec.json tokenizer.eos_id（主模型 248046）
+    }
+
+    // 3) 设备 / 运行时
+    rt::Device device;
+    if (!device.available()) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: 设备不可用: %s\n", device.reason().c_str());
+        return a04::kExitTestFailure;
+    }
+    rt::BufferPool pool(device);
+    rt::PipelineCache cache(device);
+    rt::QueueSet queues(device, pool);
+
+    engine::Qwen4expWeights weights;
+    engine::HybridStatus st = engine::load_qwen4exp_weights(pool, plan, modelDir, weights);
+    if (!st.ok()) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: 权重加载失败: %s\n", hybridText(st).c_str());
+        return exitCodeForLoad(st);
+    }
+    engine::Qwen4expSession session;
+    st = engine::open_qwen4exp_session(pool, plan, maxCtx, session);
+    if (!st.ok()) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: 会话创建失败: %s\n", hybridText(st).c_str());
+        engine::release_qwen4exp_weights(pool, &weights);
+        return exitCodeForRun(st);
+    }
+
+    std::signal(SIGINT, handleSigint);
+    g_interrupted = 0;
+    engine::Qwen4expGenerateResult result;
+    st = engine::generate_qwen4exp(cache, queues, pool, plan, weights, session, ids.data(),
+                                   static_cast<std::uint32_t>(ids.size()),
+                                   static_cast<std::int32_t>(eosId), maxTokens, false, result,
+                                   []() { return g_interrupted != 0; });
+    if (!st.ok()) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: 生成失败: %s\n", hybridText(st).c_str());
+        engine::release_qwen4exp_session(pool, &session);
+        engine::release_qwen4exp_weights(pool, &weights);
+        return exitCodeForRun(st);
+    }
+
+    // 4) JSONL 输出（与 F07 `a04 generate` 同格式）
+    std::ofstream fileOut;
+    std::ostream* os = &std::cout;
+    if (!outPath.empty()) {
+        fileOut.open(outPath, std::ios::binary | std::ios::trunc);
+        if (!fileOut) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: 无法写输出文件: %s\n", outPath.c_str());
+            engine::release_qwen4exp_session(pool, &session);
+            engine::release_qwen4exp_weights(pool, &weights);
+            return a04::kExitTestFailure;
+        }
+        os = &fileOut;
+    }
+    for (std::size_t i = 0; i < result.tokens.size(); ++i) {
+        *os << "{\"step\":" << i << ",\"token\":" << result.tokens[i] << "}\n";
+    }
+    *os << "{\"usage\":{\"prompt_tokens\":" << result.prompt_tokens
+        << ",\"completion_tokens\":" << result.tokens.size()
+        << ",\"finish_reason\":\"" << result.finish_reason << "\"}}\n";
+    os->flush();
+
+    engine::release_qwen4exp_session(pool, &session);
+    engine::release_qwen4exp_weights(pool, &weights);
+    if (result.finish_reason == "cancelled") return a04::kExitTestFailure;
+    return a04::kExitOk;
+}
+
+}  // namespace qwen4exp
+}  // namespace a04
