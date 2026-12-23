@@ -86,10 +86,17 @@ def _kv_bytes(key: str, value) -> bytes:
         vb = value.encode("utf-8")
         out += struct.pack("<I", _T_STR) + struct.pack("<Q", len(vb)) + vb
     elif isinstance(value, (list, tuple)):
-        out += struct.pack("<I", _T_ARR_U32) + struct.pack("<I", _T_U32)
-        out += struct.pack("<Q", len(value))
-        for item in value:
-            out += struct.pack("<I", int(item))
+        # 布尔数组（如 recurrent_layers）按 bool 元素写；其余按 u32 写。
+        if value and all(isinstance(item, bool) for item in value):
+            out += struct.pack("<I", 9) + struct.pack("<I", _T_BOOL)
+            out += struct.pack("<Q", len(value))
+            for item in value:
+                out += struct.pack("<B", 1 if item else 0)
+        else:
+            out += struct.pack("<I", _T_ARR_U32) + struct.pack("<I", _T_U32)
+            out += struct.pack("<Q", len(value))
+            for item in value:
+                out += struct.pack("<I", int(item))
     else:
         raise ValueError(f"test builder: 不支持的 KV 类型 {type(value).__name__}")
     return bytes(out)
@@ -222,6 +229,35 @@ def test_export_synthetic_qwen3_fields(tmp_path):
         assert entry["type_id"] == GGML_TYPES_BY_NAME[entry["type"]], entry
 
 
+def test_export_synthetic_qwen3_bool_array_kv(tmp_path):
+    """qwen3 + 布尔数组 KV：构造器 `_kv_bytes` 的布尔数组编码与解析端一致。
+
+    构造端把布尔数组写成 GGUF 数组（type 9、元素类型 bool=7，每个元素 1
+    字节），解析端（``gguf.view._parse``）读回应为等值 ``bool`` 列表。
+    同时导出 qwen3 spec 成功，且 qwen3 输出不受该 KV 影响（无 qwen4exp 段）。
+    """
+    bool_key = "qwen3.attention.layer_flags"
+    kv = qwen3_kv(**{bool_key: [True, False, True]})
+    model = build_model(tmp_path / "m.gguf", kv, SYNTH_TENSORS)
+
+    # 解析端读回：逐元素相等且元素类型是 bool（不是 int 0/1）
+    from gguf.view import _parse
+
+    view = _parse(model)
+    try:
+        flags = view.kv_get(bool_key)
+        assert flags == [True, False, True]
+        assert [type(v) for v in flags] == [bool, bool, bool]
+    finally:
+        view.close()
+
+    # 导出端：qwen3 照常导出，布尔数组 KV 不进入 spec
+    spec = export_spec(model)
+    assert spec["architecture"] == "qwen3"
+    assert spec["kv"]["head_count"] == 14
+    assert "qwen4exp" not in spec
+
+
 def test_export_type_id_matches_ggml_type_table(tmp_path):
     """type_id 取自文件里的 GGML 类型码，与 gguf.spec.GGML_TYPES 同表。"""
     model = build_model(tmp_path / "m.gguf", qwen3_kv(), SYNTH_TENSORS)
@@ -278,6 +314,42 @@ def test_export_synthetic_qwen4exp_feed_forward_null(tmp_path):
     # add_bos / add_eos 键缺失 → 按 GGUF 惯例取 False
     assert spec["tokenizer"]["add_bos"] is False
     assert spec["tokenizer"]["add_eos"] is False
+
+
+def test_export_synthetic_qwen4exp_section(tmp_path):
+    """qwen4exp 专属段（G01 层描述表用）：有键原样导出、缺键导出 null、不拒收。"""
+    kv = {
+        "general.architecture": "qwen4exp",
+        "qwen4exp.block_count": 4,
+        "qwen4exp.embedding_length": 2048,
+        "qwen4exp.attention.head_count": 16,
+        "qwen4exp.attention.head_count_kv": 2,
+        "qwen4exp.attention.key_length": 256,
+        "qwen4exp.attention.value_length": 256,
+        "qwen4exp.context_length": 1048576,
+        "qwen4exp.attention.layer_norm_rms_epsilon": 9.999999974752427e-07,
+        "qwen4exp.rope.freq_base": 10000000.0,
+        "tokenizer.ggml.eos_token_id": 248046,
+        "qwen4exp.attention.recurrent_layers": [True, False, True, True],
+        "qwen4exp.attention.compress_ratios": [0, 4, 0, 0],
+        "qwen4exp.ple.layers": [2],
+        "qwen4exp.ple.ngram_size": 3,
+        "qwen4exp.hyper_connection.count": 4,
+        "qwen4exp.ssm.inner_size": 4096,
+    }
+    model = build_model(tmp_path / "main.gguf", kv, SYNTH_TENSORS)
+    spec = export_spec(model)
+    q = spec["qwen4exp"]
+    assert q["recurrent_layers"] == [True, False, True, True]
+    assert q["compress_ratios"] == [0, 4, 0, 0]
+    assert q["ple_layers"] == [2]
+    assert q["ple_ngram_size"] == 3
+    assert q["hyper_connection_count"] == 4
+    assert q["ssm_inner_size"] == 4096
+    # 未给的自段键导出 null（不拒收）
+    assert q["ple_head_offsets"] is None
+    assert q["expert_count"] is None
+    assert "spec_version" in spec and spec["spec_version"] == SPEC_VERSION
 
 
 def test_export_missing_eos_id_is_null(tmp_path):
