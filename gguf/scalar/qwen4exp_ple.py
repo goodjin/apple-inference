@@ -171,6 +171,14 @@ def ple_context(
         prev_tokens — 前驱 token，**由近到远**（prev_tokens[0] = 前一个 token，
                       prev_tokens[1] = 前两个 token ...）；缺失位置可少传，
                       或传负数/None 表示无 cell。
+                      与 ``get_prev_tokens``（llama-kv-cache.cpp:1836-1889）的
+                      换算：该函数原始缓冲 ``res[i*n+j]`` 是**最旧在前**
+                      （``d = n - j``：j=0 是往前 n 个，j=n-1 是最近前驱），
+                      ``set_input`` 取 ``prev[i*n_prev + (n_prev - s)]``
+                      （qwen4exp.cpp:1107）；本函数接口取 nearest-first，
+                      即 ``prev_tokens[s-1] == res[i*n_prev + (n_prev - s)]``。
+                      （注：找茬任务书里“j=0 是最近前驱”的说法与源码相反，
+                      以源码为准，见 REPORT.md「评审后修复」。）
         n_gram      — 窗口长度（主模型 3）。
         eos         — PLE EOS token id（主模型 248044）。
 

@@ -291,11 +291,33 @@ def test_inject_deterministic_and_validates():
 # ============================================================
 
 
-@pytest.mark.skipif(not MODEL_SHARD2.exists(), reason="缺 Qwen4 主模型第 2 分片，跳过真模型交叉")
-def test_real_ple_embd_sum_matches_oracle_dump_coarse():
-    """dump 旁证：gen-clean.out:13 的 ple_embd sum = -19.003916（"hello" 位置 0）。
+def test_context_positions_2_3_and_eos_cut_multi_prev():
+    """手算锚点（找茬 N3）：位置 2/3 多前驱，以及前驱里夹 EOS 后的截断。
 
-    只做量级/粗筛核对（oracle 档 ③），不作最终数值判定。
+    prev_tokens 由近到远：[t-1, t-2, t-3]；窗口长度 n_gram 可 > 3。
+    """
+    # 位置 2：3-gram 窗口 = [tok, t-1, t-2]（已有），补 n_gram=4 的位置 3：
+    assert ple_context(100, [5, 7, 9], n_gram=4) == [100, 5, 7, 9]
+    # 只给 2 个前驱但窗口要 4：第三前驱缺失 → 从缺失位起写 EOS
+    assert ple_context(100, [5, 7], n_gram=4) == [100, 5, 7, 248044]
+    # 前驱里夹 EOS：EOS 本身及更早全写 EOS
+    assert ple_context(100, [7, 248044, 9], n_gram=4) == [100, 7, 248044, 248044]
+    # 最近前驱是 EOS：全部前导位写 EOS
+    assert ple_context(100, [248044, 7, 9], n_gram=4) == [100, 248044, 248044, 248044]
+
+
+# ============================================================
+# 真模型 dump 交叉（oracle 档 ③：sum 粗筛 + 边界元素逐值）
+# ============================================================
+
+
+@pytest.mark.skipif(not MODEL_SHARD2.exists(), reason="缺 Qwen4 主模型第 2 分片，跳过真模型交叉")
+def test_real_ple_embd_matches_oracle_dump_elements():
+    """B2 升级：gen-clean.out:14-20 的 ple_embd（"hello" 位置 0）逐边界元素 + sum。
+
+    dump 打印 f32 4 位小数（容差 6e-5），sum 打印 6 位小数（容差 1e-5）：
+    first3 = [0.1307, -0.5435, 0.1986]，last3 = [0.1603, -0.2244, 0.1603]，
+    sum = -19.003916。
     """
     from gguf.lookup.ple import lookup_ple_embedding
     from gguf.view import _parse
@@ -303,9 +325,44 @@ def test_real_ple_embd_sum_matches_oracle_dump_coarse():
     view = _parse(MODEL_SHARD2)
     try:
         rows = ple_hash_rows(ple_context(14556))
-        total = 0.0
-        for r in rows:
-            total += sum(lookup_ple_embedding(view, r))
+        flat = [v for r in rows for v in lookup_ple_embedding(view, r)]
     finally:
         view.close()
-    assert total == pytest.approx(-19.003916, abs=1e-5)
+    assert len(flat) == 2048
+    assert flat[:3] == pytest.approx([0.1307, -0.5435, 0.1986], abs=6e-5)
+    assert flat[-3:] == pytest.approx([0.1603, -0.2244, 0.1603], abs=6e-5)
+    assert sum(flat) == pytest.approx(-19.003916, abs=1e-5)
+
+
+_HELLO_WORLD_DUMP = _REPO_ROOT / ".runs/G00-pre/hello-world.out"
+
+
+@pytest.mark.skipif(
+    not (MODEL_SHARD2.exists() and _HELLO_WORLD_DUMP.exists()),
+    reason="缺 Qwen4 主模型第 2 分片或 .runs/G00-pre/hello-world.out，跳过两位置真值交叉",
+)
+def test_real_ple_embd_hello_world_two_positions():
+    """B2：hello-world.out:14-21 给出 "hello world" 预填（2 token）的两个位置真值。
+
+    prompt 分词（llama-tokenize）：[14556 "hello", 1814 " world"]；dump 的
+    ple_embd 形状 {2048, 2}（第 0 行 = 位置 0，第 1 行 = 位置 1）。
+      - 位置 0：窗口 [14556, 248044, 248044]（无前驱 → EOS 前导）；
+      - 位置 1：窗口 [1814, 14556, 248044] ← 真实多前驱路径（prev_tokens=[14556]）。
+    期望值抄自 hello-world.out:14-21（f32 4 位小数，容差 6e-5）；
+    两 token 合并 sum = -20.421745（容差 1e-5）。
+    """
+    from gguf.lookup.ple import lookup_ple_embedding
+    from gguf.view import _parse
+
+    view = _parse(MODEL_SHARD2)
+    try:
+        flat0 = [v for r in ple_hash_rows(ple_context(14556)) for v in lookup_ple_embedding(view, r)]
+        flat1 = [v for r in ple_hash_rows(ple_context(1814, [14556]))
+                 for v in lookup_ple_embedding(view, r)]
+    finally:
+        view.close()
+    assert flat0[:3] == pytest.approx([0.1307, -0.5435, 0.1986], abs=6e-5)
+    assert flat0[-3:] == pytest.approx([0.1603, -0.2244, 0.1603], abs=6e-5)
+    assert flat1[:3] == pytest.approx([-0.1238, 0.3996, -0.2299], abs=6e-5)
+    assert flat1[-3:] == pytest.approx([0.4638, -0.4974, -0.2124], abs=6e-5)
+    assert sum(flat0) + sum(flat1) == pytest.approx(-20.421745, abs=1e-5)

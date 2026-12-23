@@ -219,7 +219,10 @@ def qsa_expand_scores(
                        ``n_kv // ratio``。
         n_kv         — cell 总数（= 已缓存 token 数）。
         ratio        — 块大小（默认 4）。
-        mask         — 可选 [n_kv] 注意力遮罩加数（0 或 -inf）。
+        mask         — 预留参数：可选 [n_kv] 注意力遮罩加数（0 或 -inf）。
+                       当前唯一调用方 ``qsa_sparse_attn`` 不传它，而是用
+                       ``q_pos`` 做因果过滤——二者等价（未来 cell 加 -inf
+                       与直接剔除该 cell 结果一致）。保留 arg 作接口完整性。
         tail_bias    — 未满尾块 bias（默认 +1e9）。
 
     返回 [n_kv] 展开分数。
@@ -313,7 +316,10 @@ def qsa_sparse_attn(
         v        — [n_kv, n_head_kv, head_dim] KV cache 的 V。
         selected — top_k 选中的 cell 下标（``qsa_top_k`` 输出）。
         q_pos    — 查询 token 位置；标量参照假定 cell 下标 == token 位置，
-                   故 ``cell > q_pos`` 不可见。
+                   故 ``cell > q_pos`` 不可见。**该假定仅对单序列连续生成
+                   有效**（无序列复用/跳跃）；多序列或 §4.3 的 rollback
+                   场景 cell↔位置映射会偏，届时需改为传真实位置表
+                   （找茬 N4，设计稿 §10.2 已登记）。
         kq_scale — 注意力缩放（默认 1/16，qwen4exp.cpp:838）。
         n_head_kv— KV 头数（默认 2）。
 

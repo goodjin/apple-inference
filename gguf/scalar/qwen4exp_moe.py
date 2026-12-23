@@ -13,6 +13,8 @@
 - 专家前向（每专家）：``build_lora_mm_id`` gate/up → ``ggml_swiglu_split
   (gate, up) = silu(gate) * up`` → down（``build_moe_ffn``，llama-graph.cpp
   :2150-2305；``ffn_moe_gate/up`` 在 dump 中为 {512,8,1,1}）。
+  **qwen4exp 不走 swiglu_clamp**：llama-graph.cpp:2225-2231 的 clamp 分支
+  白名单只有 MAPLE / DEEPSEEK4 / DFLASH / HY_V4，不含本架构（找茬 N6）。
 - 共享专家（qwen4exp.cpp:1010-1034）：``build_ffn(up=ffn_up_shexp,
   gate=ffn_gate_shexp, down=ffn_down_shexp, SILU, PAR)`` = ``down @
   (silu(gate @ x) * (up @ x))``；共享门 ``sigmoid(ffn_gate_inp_shexp · x)``
@@ -128,6 +130,9 @@ def moe_expert_forward(
 
     对应 ``build_moe_ffn`` 的 gate/up（``build_lora_mm_id``）→
     ``ggml_swiglu_split`` → down。权重按 ggml 行序 [out, in]。
+    本架构不走 ``swiglu_clamp``（llama-graph.cpp:2225-2231 白名单只有
+    MAPLE / DEEPSEEK4 / DFLASH / HY_V4，不含 qwen4exp），所以是普通
+    ``silu(gate) * up``，没有 clamp 分支。
 
     参数：
         x      — [n_embd] 单 token 输入。

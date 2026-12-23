@@ -12,9 +12,26 @@
   ``linear_attn_qkvz-0 = MUL_MAT(blk.0.attn_qkv_gate.weight{2048, 12288})``，
   见 ``.runs/G00-oracle-g4/logs/gen-clean.out:249``）：前 8192 列 = qkv
   （key_dim*2+value_dim = 2048+2048+4096），后 4096 列 = z（value_dim）。
-  ``ssm_beta_alpha.weight`` [2048, 64] 前 32 列 = beta、后 32 列 = alpha
-  （dump 旁证：``beta_alpha-0`` 首值 3.5713 与 ``beta-0`` 首值相同，
-  ``alpha-0`` 尾值 6.2061 与 ``beta_alpha-0`` 尾值相同，gen-clean.out:495-560）。
+  ``ssm_beta_alpha.weight`` [2048, 64] 前 32 列 = beta、后 32 列 = alpha。
+  切分证据链（找茬 B1 后升级，2026-12-23 核对，详见 ``.runs/G00-pre/REPORT.md``）：
+    (a) 本机 llama.cpp 源码快照（0.4.1）``qwen4exp.cpp:235-236`` 里
+        ``ssm_beta`` / ``ssm_alpha`` 是两张独立张量（各
+        ``create_tensor(..., {n_embd, n_v_heads})``）；
+    (b) 真 GGUF（1.1.1 口径）把两者融合成 ``blk.N.ssm_beta_alpha.weight
+        {2048, 64}``（gen-clean.out:495 等每层 ``beta_alpha-N =
+        MUL_MAT(blk.N.ssm_beta_alpha.weight{2048, 64, 1, 1}, hc_mixed-N)``）；
+    (c) 1.1.1 计算图 dump 里两张视图都是**连续 VIEW**：``beta-N =
+        VIEW(beta_alpha-N{64,1,1,1}, ) = {1, 32, 1, 1}``（gen-clean.out:543 等）、
+        ``alpha-N = VIEW(beta_alpha-N{64,1,1,1}, ) = {32, 1, 1, 1}``
+        （gen-clean.out:502 等）——形状不同且各自连续，排除「按 k 头/维交错
+        切分」（交错块不会是单个连续 VIEW）；
+    (d) 30 个 SSM 层（层 0/1/2/4/5/6/8/10/12/13/14/16/17/18/20/21/22/24/25/26/
+        28/29/30/32/33/34/36/37/38，ATTN 层 3/7/... 无此节点）逐层核对：
+        ``beta-N`` 打印首 3 值 == ``beta_alpha-N`` 打印首 3 值；``alpha-N``
+        打印末 3 值 == ``beta_alpha-N`` 打印末 3 值；``sum(beta-N) +
+        sum(alpha-N) ≈ sum(beta_alpha-N)``（4 位小数打印误差，最大差 7.7e-5）。
+        逐层期望值与 dump 行号见 ``tests/test_gguf/test_qwen4exp_gdn.py`` 的
+        ``BETA_ALPHA_LAYER_ANCHORS``。
   beta 再过 ``sigmoid``（``beta_sigmoid-0``）；alpha 加 ``ssm_dt`` bias 后
   ``softplus``，乘 ``ssm_a``（文件里存的即 ``-A_log.exp()``，dump 中为负值）
   得 ``gate``（qwen4exp.cpp:886-905）。
@@ -358,6 +375,12 @@ def gdn_recurrent_step(
         output    — [n_v_heads, S_v]。
         new_state — [n_v_heads, S_k, S_v] 新状态（新列表）。
 
+    gate 溢出语义（评审①）：源码 ``g = ggml_exp(ctx0, g)`` 在 f32 下溢出为
+    ``+inf`` 不报错。本参照在 Python ``math.exp`` 溢出（gate > ~709.78）时
+    同样取 ``g = +inf``（不抛 ``OverflowError``；随后 ``0 × inf = NaN`` 与
+    C f32 一致）。主模型的 ``gate = softplus(alpha + dt) * ssm_a`` 中
+    ``ssm_a`` 恒负（实测 blk.0.ssm_a 首值 -58.119），gate 恒负，不触发。
+
     失败方式：形状不符/非数值抛 ``ValueError``；S_k != S_v 抛 ``ValueError``
     （源码 GGML_ASSERT(S_k == S_v)）。副作用：无（不修改入参）。
     """
@@ -393,7 +416,11 @@ def gdn_recurrent_step(
         if len(st) != s_k or any(len(r) != s_v for r in st):
             raise ValueError(f"state[{h}] 形状必须是 [{s_k}][{s_v}]")
 
-        g = math.exp(gate_v[h])
+        try:
+            g = math.exp(gate_v[h])
+        except OverflowError:
+            # 源码 ggml_exp 在 f32 下溢出为 +inf（不抛错）；参照同样取 inf
+            g = math.inf
         b = beta_v[h]
         # s = s * g（逐元素，新矩阵）
         s_mat = [[_as_float(st[i][j], f"state[{h}][{i}][{j}]") * g for j in range(s_v)]
