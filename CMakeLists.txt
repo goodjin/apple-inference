@@ -1909,3 +1909,173 @@ target_compile_options(qwen4exp_plan_selftest PRIVATE
 target_compile_definitions(qwen4exp_plan_selftest PRIVATE
   G01_DEFAULT_SPEC="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json")
 add_test(NAME qwen4exp_plan_selftest COMMAND qwen4exp_plan_selftest)
+
+# --- G02.residual : qwen4exp HC mix/combine + PLE 注入（engine + 内核，纯 C++20）--
+# Design of record: docs/engine/design/G-engine.md v2 §2.1/§2.3/§2.4（HC 与 PLE
+# 在层内的位置、1/hc 缩放、PLE 8 步）、§5.2（HC mix / HC combine / PLE 哈希 /
+# PLE 注入新算子）、§7.2 G02 行、§9 验收映射「G02：每处单独比中间结果，不用
+# 普通相加替代」、§10.1-⑤⑥、§10.2-⑪⑳、§3.2 容差档 A/B/E。
+# 参照（冻结）：gguf/scalar/hc.py（D06）、gguf/scalar/qwen4exp_ple.py（G00-pre）。
+#
+# runtime/qwen4exp_kernels_hc.{hpp,cpp} : rmsnorm_long（n<=8192）、grouped_rmsnorm、
+#   hc_gate_mean、hc_combine、silu_scale、ple_gate、ple_gated、ple_conv、
+#   ple_conv_history、ple_add3（本卡写锁内的新内核文件；矩阵乘复用 E05/E06 gemm）。
+# engine/qwen4exp_hc.{hpp,cpp} : engine::hc_mix / hc_combine（组合内核 + gemm）。
+# engine/qwen4exp_ple.{hpp,cpp} : CPU ple_context / ple_hash_rows + GPU ple_inject。
+# qwen4exp_hc_selftest  : 验收套件（tests/engine/qwen4exp_hc_test.cpp）：HC mix 两侧
+#   （attn/ffn）的 norm/gate/mixed/inject 分别对拍、两侧 inject 独立并各自
+#   combine、最终 mix（无 inject）、hc_combine、手算锚点、rmsnorm_long n=8192
+#   与 E04 n<=2049 逐位等价、grouped_rmsnorm、gamma=0/极值、非法参数、确定性。
+# qwen4exp_ple_selftest : 验收套件（tests/engine/qwen4exp_ple_test.cpp）：ple_context /
+#   ple_hash_rows 锚点（含真实 KV 行号）、PLE 注入手算锚点、合成用例逐中间量
+#   对拍（业务历史 9 步）、卷积切块 prefill 逐位一致 + 清零重放、卷积/gate 内核
+#   锚点（含 BF16 核权重）、非法参数。期望值内嵌（.runs/G02/gen_g02_expectations.py
+#   由冻结参照生成，随报告存档），测试不依赖 Python/llama-debug 运行。
+# 只追加本卡块；既有 target 不动。
+add_executable(qwen4exp_hc_selftest
+  tests/engine/qwen4exp_hc_test.cpp
+  engine/qwen4exp_hc.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
+target_include_directories(qwen4exp_hc_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_hc_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_hc_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_hc_selftest COMMAND qwen4exp_hc_selftest)
+
+add_executable(qwen4exp_ple_selftest
+  tests/engine/qwen4exp_ple_test.cpp
+  engine/qwen4exp_ple.cpp
+  engine/qwen4exp_hc.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
+target_include_directories(qwen4exp_ple_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_ple_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_ple_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_ple_selftest COMMAND qwen4exp_ple_selftest)
+# --- G03.01 conv : GDN 输入变换 + 短卷积历史（qwen4exp，G03 卡）---------------
+# Design of record: docs/engine/design/G-engine.md v2 §2.2 / §5.2 / §5.3
+# (G03.01 row) / §7.2 (G03 row). Frozen reference: gguf/scalar/qwen4exp_gdn.py
+# (G00-pre) gdn_input_project / gdn_conv_step.
+#
+# engine/qwen4exp_gdn.{hpp,cpp} : GDN input transform (gemm on
+#   blk.N.attn_qkv_gate [2048,12288] then split at 8192/4096 into qkv/z;
+#   beta=sigmoid, alpha+ssm_dt -> softplus -> *ssm_a -> gate) and the
+#   gdn_conv_step dispatcher (conv history rolling).
+# runtime/qwen4exp_kernels_gdn.{hpp,cpp} : depthwise causal short-conv MSL kernel
+#   (kernel width K>=2, history K-1 rows, silu, same pass writes the rolled
+#   history; matches gguf_ssm_conv accumulation order).
+#
+# qwen4exp_gdn_selftest : acceptance suite in tests/engine/qwen4exp_gdn_test.cpp
+#   — hand-computed anchors (conv zero/nonzero history, kernel-all-zero,
+#   K=2, T=1, history longer than T, split+gates), embedded frozen-reference
+#   vectors, chunk-boundary / clear-replay bit identity (T=7 -> [3,4]; main
+#   shape 8192 channels), toggle-open 12288-column split at the real 8192/4096
+#   cut, weight-format dispatch (F32/BF16/Q8_0), beta/alpha/gate truth anchor
+#   from gen-clean.out (beta_sigmoid-0 / a_softplus-0), and pre-submit
+#   rejection cases. Offline (no model files). Tolerances: conv 4-tap serial
+#   f32 -> tier A (rtol=2e-6, atol=1e-12); gemm -> tier B (E06 §4.3:
+#   atol = 4u*(nnz+1)*S_A, rtol=2u); beta/gate f64->f32 -> tier A.
+add_executable(qwen4exp_gdn_selftest
+  tests/engine/qwen4exp_gdn_test.cpp
+  engine/qwen4exp_gdn.cpp
+  runtime/qwen4exp_kernels_gdn.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
+target_include_directories(qwen4exp_gdn_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_gdn_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_gdn_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_gdn_selftest COMMAND qwen4exp_gdn_selftest)
+# --- G05.index : QSA pool (block mean) + lightning indexer score + top_k -----
+# Design of record: docs/engine/design/G-engine.md v2
+# (md5 c5d7d6a621a4f073e13039af6f9575fa) §2.1 (ATTN layer steps 2/4), §2.2
+# (indexer q/k projections + norms), §5.2 (qsa_pool / qsa_score / qsa_top_k),
+# §7.2 G05 row, §10.1-③⑧, §10.2-⑱⑳, §3.2 (tolerance tier D + exact integers).
+# Reference (frozen G00-pre, read-only): gguf/scalar/qwen4exp_qsa.py.
+#
+# runtime_qwen4exp_kernels_qsa : MSL kernels compiled at runtime via
+#   rt::PipelineCache (qwen4exp_qsa_pool_main: one threadgroup per block,
+#   r-term sum * 1/r; qwen4exp_qsa_score_main: one threadgroup per (block,token),
+#   per-head dot -> relu -> head sum, non-softmax, no head weights) plus the CPU
+#   integer selection qsa_top_k_select (tie -> lower index, width =
+#   min(n_kv, top_k + ratio - 1)).
+# engine_qwen4exp_qsa : scheduling layer (engine::qsa_pool / qsa_score /
+#   qsa_expand_scores / qsa_top_k / qsa_select) with geometry validation and
+#   QsaStatus; expand fills +1e9 tail bias for unfilled tail cells.
+# qwen4exp_qsa_selftest : acceptance suite (17 reports) in
+#   tests/engine/qwen4exp_qsa_test.cpp (hand anchors, frozen-reference exact
+#   and tier-D tolerance checks, unfilled tail / full blocks / tie / fewer
+#   candidates than budget / width=2051 boundaries, determinism, illegal
+#   parameters). Only new block; existing targets untouched.
+add_library(runtime_qwen4exp_kernels_qsa OBJECT runtime/qwen4exp_kernels_qsa.cpp)
+target_include_directories(runtime_qwen4exp_kernels_qsa PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_compile_options(runtime_qwen4exp_kernels_qsa PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_library(engine_qwen4exp_qsa OBJECT engine/qwen4exp_qsa.cpp)
+target_include_directories(engine_qwen4exp_qsa PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_compile_options(engine_qwen4exp_qsa PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(qwen4exp_qsa_selftest
+  tests/engine/qwen4exp_qsa_test.cpp
+  $<TARGET_OBJECTS:engine_qwen4exp_qsa>
+  $<TARGET_OBJECTS:runtime_qwen4exp_kernels_qsa>
+  $<TARGET_OBJECTS:runtime_core>)
+target_include_directories(qwen4exp_qsa_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_qsa_selftest PRIVATE
+  "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_qsa_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_qsa_selftest COMMAND qwen4exp_qsa_selftest)
+# --- G07 : qwen4exp MoE 路由（分数 + 选取 + 权重归一） -----------------------
+# Design of record: docs/engine/design/G-engine.md v2 §5.2 (MoE route row),
+# §5.3 G07 row, §7.2 G07 row, §10.1-⑦ (tie rule), §10.2-⑬ (softmax on CPU),
+# §10.2-⑳ (hand anchors), §3.2 tier E (exact comparison).
+#
+# engine/qwen4exp_moe.{hpp,cpp} : moe_route scheduling — gemv_f32 (T=1) /
+#   gemm_f32 (T>1) over ffn_gate_inp [n_expert, n_embd] f32, then CPU softmax
+#   (256-way) + top-8 + renormalize (clamp 2^-14) following the frozen
+#   reference gguf/scalar/moe_route.py (f64 ops, f32 weights bit-exact).
+# runtime/qwen4exp_kernels_moe.{hpp,cpp} : CPU helper for the route math; no
+#   new GPU kernel on this card (v1 decision: softmax stays on CPU).
+# qwen4exp_moe_selftest : acceptance suite (14 cases, CPU + Metal GPU).
+add_executable(qwen4exp_moe_selftest
+  tests/engine/qwen4exp_moe_test.cpp
+  engine/qwen4exp_moe.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
+target_compile_options(qwen4exp_moe_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_include_directories(qwen4exp_moe_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_moe_selftest PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME qwen4exp_moe_selftest COMMAND qwen4exp_moe_selftest)
