@@ -115,6 +115,20 @@ Status attention_decode(PipelineCache& cache, QueueSet& queues,
 //   - 因果遮罩：选中 cell 里 > 当前查询位置的被跳过——未来 token 不影响过去。
 //   top_k 布局：u32 下标，prefill [seq_len, top_width]（行 t 是查询位置
 //   pos_start+t 的选中 cell 列表，按 qsa_top_k 输出顺序），decode [top_width]。
+//   - 顺序契约（G06 找茬 B2）：top_k 缓冲的行顺序 = G05 qsa_top_k 的输出顺序
+//     （std::sort 冻结、同分取低 index）；在线 softmax 按该顺序做 f32 累加，
+//     结果对累加顺序敏感。调用方（G09）不得重排或去重选中集合。
+//   - 未满尾块 cell（G06 找茬 B1）：选中集合里的 cell 一律按自己的下标读
+//     K/V；尾块 cell 也读它自己写入的真实 K/V，**不钳到 cell 0**（源码
+//     qwen4exp.cpp:751-764 在 mask 上置 0 后直接读 get_k/get_v 的这些 cell；
+//     「尾块成员取 cell 0」只发生在 indexer 池化键的 blk_cells，与 attention
+//     无关）。
+//   - kv_state 写一致性（找茬 N1）：prefill 写 kv_state[pos_start, pos_start+
+//     seq_len) 并读 [0, pos_start+seq_len)；调用方保证 [0, pos_start) 已由先前
+//     prefill 填好且 pos_start 单调递增不重叠。decode 只读不写，要求 [0, pos]
+//     已填好。
+//   - 分层校验（评审 N1）：engine/qwen4exp_qsa.cpp 的 validateSparseGeom 与本
+//     文件 qsaValidate 规则重复是信任边界（stage="engine" / "queue"），有意为之。
 //   cell < pos_start 的 K/V 读 kv_state；cell ∈ [pos_start, pos_start+seq_len)
 //   的 K/V 读入参 k/v（同 attention_prefill，写区 [pos_start, pos_start+seq_len)
 //   与读区 [0, pos_start) 不重叠，无数据竞争）。prefill 仍把 k/v 写入

@@ -472,6 +472,13 @@ Status attention_decode(PipelineCache& cache, QueueSet& queues, BufferId q, Buff
 // 的 K/V 读 kv_state；cell ∈ [pos_start, pos_start+t] 的 K/V 读入参 k/v（同
 // attention_prefill，无数据竞争）。prefill 仍把 k/v 写入 kv_state。无可见
 // cell 的 (t, h) 输出 0（确定性）。decode 只读 kv_state，不写。
+// QSA 稀疏注意力（G06）两条硬口径（详见 attention.hpp 的 G06 段）：
+//   - 选中集合顺序 = top_k 缓冲顺序（G05 qsa_top_k 冻结顺序），在线 softmax
+//     按该顺序 f32 累加，G09 不得重排（找茬 B2）。
+//   - 尾块 cell 读自己的 K/V，不钳到 cell 0（找茬 B1）：qwen4exp.cpp:751 把
+//     top_k 下标在 mask 上置 0、:758 与因果 mask 相加、:761-764 直接读
+//     get_k/get_v 的这些 cell；「尾块成员取 cell 0」只发生在 indexer 池化键
+//     （blk_cells 默认 0，llama-memory-hybrid-idx.cpp:332/508）。
 constexpr const char* kAttentionQsaPrefillMsl = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
@@ -667,6 +674,9 @@ static_assert(offsetof(QsaAttentionParamBlock, seq_len) == 20, "seq_len 必须�
 static_assert(offsetof(QsaAttentionParamBlock, top_width) == 24, "top_width 必须在 offset 24");
 static_assert(offsetof(QsaAttentionParamBlock, scaleBits) == 28, "scaleBits 必须在 offset 28");
 
+// 分层校验（评审 N1）：engine/qwen4exp_qsa.cpp:validateSparseGeom 与本函数的
+// 规则重复是信任边界（engine 拦 stage="engine"、runtime 拦 stage="queue"，
+// 两处匿名 namespace 互不可见），有意为之；后续收敛归 G09。
 Status qsaValidate(const char* kernel, std::string_view task, std::uint32_t n_heads,
                    std::uint32_t n_kv_heads, std::uint32_t head_dim, std::uint32_t max_ctx,
                    std::uint32_t top_width, float scale) {

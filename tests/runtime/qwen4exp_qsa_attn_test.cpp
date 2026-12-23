@@ -22,10 +22,16 @@
 //   5. 在线 softmax 数值：f64 参照 vs f32 内核，容差档 A/D（F04 同款先算后测
 //      上界：rtol = 4u，atol = f32_ceil(Vmax·(2·(head_dim+2)·Smax + 2·n_steps
 //      + 16)·u)），三组输入（混合 / 大 logits / 近均匀）。
-//   6. 手算锚点：单头 2 维（精确分数）与 GQA 4/2 手算；另有冻结 Python 参照
-//      期望值写死的锚点用例。
+//   6. 手算锚点：单头 2 维（精确分数）与 GQA 4/2、16/2（主形状，h/8）手算；
+//      另有冻结 Python 参照期望值写死的锚点用例。
 //   7. 附加：确定性重跑逐位相同、缓存计数；kv_state 写入范围/哨兵；非法参数
 //      全部拒收且不碰 GPU。
+//   8. 评审后修复（找茬 B1/B2 + N3/N4/N5）：
+//      - tail_block_cells_own_kv：未满尾块 cell 进入选中集合时按自己的 K/V
+//        参与（源码 qwen4exp.cpp:751-764；不钳到 cell 0，也不遮掉）；
+//      - topk_shuffled_order：全选乱序缓冲下因果过滤正确（顺序 = 缓冲顺序）；
+//      - hand_anchor_gqa_16h_2kv：16 头 / 2 kv 头手算锚点（h/8）；
+//      - online_softmax_v_bound：v 值上界（有限累加的界 + 溢出确定性）。
 //
 // 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误、4=有失败、5=无用例。
 #include "qwen4exp_qsa.hpp"
@@ -1118,6 +1124,276 @@ void caseDenseEquivalence() {
     report("topk_all_equals_dense", true, "");
 }
 
+void caseTailBlockCellsOwnKv() {
+    // 找茬 B1：未满尾块 cell（n_kv=6、ratio=4 → 尾块 = cell 4,5）进入选中
+    // 集合时，内核按 cell 自己的 K/V 参与注意力。源码口径：
+    //   - qwen4exp.cpp:751 kq_mask 在 top_k 下标处置 0，:758 与因果 mask 相加，
+    //     :761-764 build_attn_mha 直接读 get_k/get_v 的这些 cell；
+    //   - 「尾块成员取 cell 0」只发生在 indexer 池化键（blk_cells 默认 0，
+    //     llama-memory-hybrid-idx.cpp:332/508，qwen4exp.cpp:610 get_rows），
+    //     与 attention 的 K/V 无关。
+    // 断言：(a) 与「尾块读自己的 K/V」的 f64 参照一致；
+    //       (b) 与「尾块按 cell0 钳位」参照明显不同（排除钳位口径）；
+    //       (c) 与「尾块被遮掉」参照明显不同（排除跳过尾块口径）。
+    const Shape s{4, 2, 8, 8};
+    const std::uint32_t seq_len = 6;
+    PrefillInput in;
+    in.s = s;
+    in.pos_start = 0;
+    in.seq_len = seq_len;
+    in.top_width = seq_len;
+    in.scale = engine::kQsaAttnScale;
+    in.q = makeVec(static_cast<std::size_t>(seq_len) * s.n_heads * s.head_dim, 81);
+    in.kFull = makeVec(static_cast<std::size_t>(seq_len) * s.n_kv_heads * s.head_dim, 82);
+    in.vFull = makeVec(static_cast<std::size_t>(seq_len) * s.n_kv_heads * s.head_dim, 83);
+    in.topK.resize(static_cast<std::size_t>(seq_len) * seq_len);
+    for (std::uint32_t t = 0; t < seq_len; ++t) {
+        for (std::uint32_t i = 0; i < seq_len; ++i) {
+            in.topK[static_cast<std::size_t>(t) * seq_len + i] = i;  // 选中含尾块 4,5
+        }
+    }
+    Fixture f;
+    std::vector<float> out;
+    std::vector<float> kvOut;
+    std::string error;
+    if (!runPrefill(f, in, out, kvOut, error)) {
+        report("tail_block_cells_own_kv", false, error);
+        return;
+    }
+    const RefResult own = refSparse(s, 0, seq_len, in.q.data(), in.kFull.data(),
+                                    in.vFull.data(), in.topK.data(), seq_len, in.scale, false);
+    TolResult tol;
+    if (!checkTolerance(out, own.out, own, s.head_dim, seq_len, error, tol)) {
+        report("tail_block_cells_own_kv", false, "own-KV ref: " + error);
+        return;
+    }
+    // (b) 尾块按 cell0 钳位：k/v[4],k/v[5] := cell 0 的值。
+    std::vector<float> kClamp = in.kFull;
+    std::vector<float> vClamp = in.vFull;
+    for (std::uint32_t c = 4; c < seq_len; ++c) {
+        for (std::uint32_t kvh = 0; kvh < s.n_kv_heads; ++kvh) {
+            for (std::uint32_t d = 0; d < s.head_dim; ++d) {
+                kClamp[kvInIndex(s, c, kvh, d)] = kClamp[kvInIndex(s, 0, kvh, d)];
+                vClamp[kvInIndex(s, c, kvh, d)] = vClamp[kvInIndex(s, 0, kvh, d)];
+            }
+        }
+    }
+    const RefResult clamped = refSparse(s, 0, seq_len, in.q.data(), kClamp.data(),
+                                        vClamp.data(), in.topK.data(), seq_len, in.scale, false);
+    // (c) 尾块被遮掉：每行只选整块 0..3（其余槽位填 0，不影响参照的可见集合）。
+    std::vector<std::uint32_t> topMasked = in.topK;
+    for (std::uint32_t t = 0; t < seq_len; ++t) {
+        for (std::uint32_t i = 4; i < seq_len; ++i) {
+            topMasked[static_cast<std::size_t>(t) * seq_len + i] = 0;
+        }
+    }
+    const RefResult masked = refSparse(s, 0, seq_len, in.q.data(), in.kFull.data(),
+                                       in.vFull.data(), topMasked.data(), seq_len, in.scale, false);
+    double diffClamp = 0.0;
+    double diffMasked = 0.0;
+    for (std::uint32_t t = 4; t < seq_len; ++t) {  // 只有 t≥4 的可见集合含尾块
+        for (std::uint32_t h = 0; h < s.n_heads; ++h) {
+            for (std::uint32_t d = 0; d < s.head_dim; ++d) {
+                const std::size_t i = qIndex(s, t, h, d);
+                diffClamp = std::max(diffClamp, std::fabs(static_cast<double>(out[i]) - clamped.out[i]));
+                diffMasked = std::max(diffMasked, std::fabs(static_cast<double>(out[i]) - masked.out[i]));
+            }
+        }
+    }
+    if (diffClamp <= 1e-2 || diffMasked <= 1e-2) {
+        report("tail_block_cells_own_kv", false,
+               "discrimination too small diffClamp=" + std::to_string(diffClamp) +
+                   " diffMasked=" + std::to_string(diffMasked));
+        return;
+    }
+    // decode 路径同样按自己的 K/V 读尾块：pos=5、选 {0..5}。
+    DecodeInput din;
+    din.s = s;
+    din.pos = seq_len - 1;
+    din.top_width = seq_len;
+    din.scale = in.scale;
+    din.q.assign(in.q.begin() + 5 * 4 * s.head_dim, in.q.begin() + 6 * 4 * s.head_dim);
+    din.kFull = in.kFull;
+    din.vFull = in.vFull;
+    din.topK.assign(in.topK.begin() + 5 * seq_len, in.topK.begin() + 6 * seq_len);
+    Fixture f2;
+    std::vector<float> dout;
+    if (!runDecode(f2, din, dout, error)) {
+        report("tail_block_cells_own_kv", false, error);
+        return;
+    }
+    const RefResult dref = refSparse(s, seq_len - 1, 1, din.q.data(), in.kFull.data(),
+                                     in.vFull.data(), din.topK.data(), seq_len, in.scale, false);
+    TolResult dtol;
+    if (!checkTolerance(dout, dref.out, dref, s.head_dim, seq_len, error, dtol)) {
+        report("tail_block_cells_own_kv", false, "decode own-KV ref: " + error);
+        return;
+    }
+    std::printf("  tail_block_cells_own_kv: max_abs=%g atol=%g diffClamp=%g diffMasked=%g\n",
+                tol.maxAbs, tol.atol, diffClamp, diffMasked);
+    report("tail_block_cells_own_kv", true, "");
+}
+
+void caseShuffledTopK() {
+    // 找茬 N3 + B2 顺序契约：top_k 全选但按降序（乱序）填缓冲，因果过滤仍按
+    // 「cell ≤ 当前查询位置」生效，结果与 f64 参照一致；累加顺序 = 缓冲顺序
+    // （G05 qsa_top_k 冻结顺序，G09 不得重排）。
+    const Shape s{4, 2, 8, 8};
+    const std::uint32_t seq_len = 4;
+    PrefillInput in;
+    in.s = s;
+    in.pos_start = 0;
+    in.seq_len = seq_len;
+    in.top_width = seq_len;
+    in.scale = engine::kQsaAttnScale;
+    in.q = makeVec(static_cast<std::size_t>(seq_len) * s.n_heads * s.head_dim, 91);
+    in.kFull = makeVec(static_cast<std::size_t>(seq_len) * s.n_kv_heads * s.head_dim, 92);
+    in.vFull = makeVec(static_cast<std::size_t>(seq_len) * s.n_kv_heads * s.head_dim, 93);
+    in.topK.resize(static_cast<std::size_t>(seq_len) * seq_len);
+    for (std::uint32_t t = 0; t < seq_len; ++t) {
+        for (std::uint32_t i = 0; i < seq_len; ++i) {
+            in.topK[static_cast<std::size_t>(t) * seq_len + i] = seq_len - 1 - i;  // {3,2,1,0}
+        }
+    }
+    Fixture f;
+    std::vector<float> out;
+    std::vector<float> kvOut;
+    std::string error;
+    if (!runPrefill(f, in, out, kvOut, error)) {
+        report("topk_shuffled_order", false, error);
+        return;
+    }
+    const RefResult ref = refSparse(s, 0, seq_len, in.q.data(), in.kFull.data(),
+                                    in.vFull.data(), in.topK.data(), seq_len, in.scale, false);
+    TolResult tol;
+    if (!checkTolerance(out, ref.out, ref, s.head_dim, seq_len, error, tol)) {
+        report("topk_shuffled_order", false, error);
+        return;
+    }
+    // t=0 只见 cell 0（缓冲里排最后）→ 精确等于 v[0, h/2, :]。
+    for (std::uint32_t h = 0; h < s.n_heads; ++h) {
+        for (std::uint32_t d = 0; d < s.head_dim; ++d) {
+            const float want = det(kvInIndex(s, 0, h / 2, d), 93);
+            if (std::fabs(out[qIndex(s, 0, h, d)] - want) > 1e-6f) {
+                report("topk_shuffled_order", false,
+                       "t=0 h=" + std::to_string(h) + " d=" + std::to_string(d) +
+                           " got=" + std::to_string(out[qIndex(s, 0, h, d)]) +
+                           " want=" + std::to_string(want));
+                return;
+            }
+        }
+    }
+    std::printf("  topk_shuffled_order: max_abs=%g atol=%g\n", tol.maxAbs, tol.atol);
+    report("topk_shuffled_order", true, "");
+}
+
+void caseHandAnchorGqa16h2kv() {
+    // 找茬 N4：主模型 16 q 头 / 2 kv 头（group=8）手算锚点。
+    // head_dim=1、两 cell 可见、scale=1：kv0 k=[1,0] v=[10,20]；kv1 k=[0,1]
+    // v=[30,40]；q[h]=h+1。h∈[0,8)（kv0）：logits=[q,0] →
+    //   out = (10·e^q + 20)/(e^q + 1)；
+    // h∈[8,16)（kv1）：logits=[0,q] →
+    //   out = (30 + 40·e^q)/(e^q + 1)。
+    // 若错用 h%2 映射，奇数 h 会落到 kv1，立刻超差。
+    const Shape s{16, 2, 1, 4};
+    PrefillInput in;
+    in.s = s;
+    in.pos_start = 1;  // n_kv = 2：cell 0 在 kv_state，cell 1 是当前输入
+    in.seq_len = 1;
+    in.top_width = 2;
+    in.scale = 1.0f;
+    in.q.resize(16);
+    for (std::uint32_t h = 0; h < 16; ++h) in.q[h] = static_cast<float>(h + 1);
+    in.kFull.assign(4, 0.0f);
+    in.vFull.assign(4, 0.0f);
+    in.kFull[kvInIndex(s, 0, 0, 0)] = 1.0f;  // cell0 kv0
+    in.kFull[kvInIndex(s, 1, 1, 0)] = 1.0f;  // cell1 kv1
+    in.vFull[kvInIndex(s, 0, 0, 0)] = 10.0f;
+    in.vFull[kvInIndex(s, 1, 0, 0)] = 20.0f;
+    in.vFull[kvInIndex(s, 0, 1, 0)] = 30.0f;
+    in.vFull[kvInIndex(s, 1, 1, 0)] = 40.0f;
+    in.topK = {0, 1};
+    Fixture f;
+    std::vector<float> out;
+    std::vector<float> kvOut;
+    std::string error;
+    if (!runPrefill(f, in, out, kvOut, error)) {
+        report("hand_anchor_gqa_16h_2kv", false, error);
+        return;
+    }
+    for (std::uint32_t h = 0; h < 16; ++h) {
+        const double qv = static_cast<double>(h + 1);
+        const double eq = std::exp(qv);
+        const double want = h < 8 ? (10.0 * eq + 20.0) / (eq + 1.0)
+                                  : (30.0 + 40.0 * eq) / (1.0 + eq);
+        const double got = static_cast<double>(out[h]);
+        if (std::fabs(got - want) > 1e-5 * std::max(1.0, std::fabs(want))) {
+            report("hand_anchor_gqa_16h_2kv", false,
+                   "h=" + std::to_string(h) + " got=" + std::to_string(got) +
+                       " want=" + std::to_string(want));
+            return;
+        }
+    }
+    report("hand_anchor_gqa_16h_2kv", true, "");
+}
+
+void caseOnlineSoftmaxVBound() {
+    // 找茬 N5：v 值上界。在线 softmax 的 acc 在 f32 下有限的条件是
+    // |v|·n_visible ≲ FLT_MAX（等权时 acc 为 n_visible 个 |v| 之和）。
+    //  (a) v=5e37、5 个可见 cell（等权）→ 2.5e38 < 3.4e38：输出有限且 =
+    //      v 的均值（相对误差 ≤ 1e-5）；
+    //  (b) v=1e38、5 个可见 cell → 累加溢出为 +inf：输出 +inf（确定性，非 NaN）。
+    const Shape s{1, 1, 2, 8};
+    auto run = [&](float vVal, std::vector<float>& out, std::string& error) {
+        DecodeInput in;
+        in.s = s;
+        in.pos = 4;
+        in.top_width = 5;
+        in.scale = engine::kQsaAttnScale;
+        in.q.assign(2, 0.0f);  // q=0 → 所有 logit 相等（等权）
+        in.kFull.assign(5 * 2, 0.0f);
+        in.vFull.assign(5 * 2, 0.0f);
+        for (std::uint32_t c = 0; c < 5; ++c) {
+            in.vFull[kvInIndex(s, c, 0, 0)] = vVal;
+            in.vFull[kvInIndex(s, c, 0, 1)] = 0.5f * vVal;
+        }
+        in.topK = {0, 1, 2, 3, 4};
+        Fixture f;
+        return runDecode(f, in, out, error);
+    };
+    std::string error;
+    std::vector<float> outA;
+    if (!run(5e37f, outA, error)) {
+        report("online_softmax_v_bound", false, error);
+        return;
+    }
+    const double wantA0 = 5e37;
+    const double wantA1 = 2.5e37;
+    if (!std::isfinite(outA[0]) || !std::isfinite(outA[1]) ||
+        std::fabs(static_cast<double>(outA[0]) - wantA0) > 1e-5 * wantA0 ||
+        std::fabs(static_cast<double>(outA[1]) - wantA1) > 1e-5 * wantA1) {
+        report("online_softmax_v_bound", false,
+               "finite case: out0=" + std::to_string(outA[0]) + " out1=" +
+                   std::to_string(outA[1]));
+        return;
+    }
+    std::vector<float> outB;
+    if (!run(1e38f, outB, error)) {
+        report("online_softmax_v_bound", false, error);
+        return;
+    }
+    if (!std::isinf(outB[0]) || outB[0] < 0.0f || std::isnan(outB[0]) ||
+        !std::isfinite(outB[1])) {
+        report("online_softmax_v_bound", false,
+               "overflow case: out0=" + std::to_string(outB[0]) + " out1=" +
+                   std::to_string(outB[1]));
+        return;
+    }
+    std::printf("  online_softmax_v_bound: outA=[%g,%g] outB=[%g,%g]\n", outA[0], outA[1],
+                outB[0], outB[1]);
+    report("online_softmax_v_bound", true, "");
+}
+
 void caseOnlineSoftmaxTolerance() {
     const Shape s{16, 2, 256, 256};
     struct Mode {
@@ -1350,7 +1626,11 @@ int main() {
     caseCausalityPrefill();
     caseCausalityDecode();
     caseBoundarySelections();
+    caseTailBlockCellsOwnKv();
+    caseShuffledTopK();
+    caseHandAnchorGqa16h2kv();
     caseDenseEquivalence();
+    caseOnlineSoftmaxVBound();
     caseOnlineSoftmaxTolerance();
     caseDeterminism();
     caseIllegalParams();

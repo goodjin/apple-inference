@@ -161,14 +161,41 @@ QsaStatus qsa_select(const float* block_scores, std::uint32_t n_blocks, std::uin
 // 转调 rt::attention_qsa_prefill / rt::attention_qsa_decode；数值口径与在线
 // softmax 在 runtime 内核里。
 //
-// 选中集合：top_k buffer 是 u32 cell 下标（G05 的 qsa_top_k 输出，整块选择
-// 落在块边界上 = 块边界稀疏 mask）。prefill 布局 [seq_len, top_width]（行 t
-// 为查询位置 pos_start+t 的选中列表），decode 布局 [top_width]；内核按
-// 「选中 ∩ cell ≤ 当前查询位置」的可见集合算 GQA 注意力（16 q 头共享 2 kv
-// 头：kvh = h / (n_heads / n_kv_heads)）。因果遮罩保证未来 token 不影响过去。
+// 选中集合与顺序契约（G06 找茬 B2）：
+//   - top_k buffer 是 u32 cell 下标（G05 的 qsa_top_k 输出，整块选择落在块
+//     边界上 = 块边界稀疏 mask）。prefill 布局 [seq_len, top_width]（行 t 为
+//     查询位置 pos_start+t 的选中列表），decode 布局 [top_width]；内核按
+//     「选中 ∩ cell ≤ 当前查询位置」的可见集合算 GQA 注意力（16 q 头共享 2
+//     kv 头：kvh = h / (n_heads / n_kv_heads)）。因果遮罩保证未来 token 不
+//     影响过去。
+//   - **选中集合顺序 = G05 qsa_top_k 的输出顺序**（qsa_top_k 用 std::sort +
+//     排序键 (-score, index)、同分取低 index，顺序已冻结）。内核按缓冲行顺序
+//     遍历，在线 softmax 按该顺序做 f32 累加，f32 累加顺序敏感；**G09 不得对
+//     选中集合重排或去重**（重排会改变末位舍入，端到端 logits 对不上）。
 //
-// kq_scale 默认 kQsaAttnScale = 1/16（主模型无 attention.scale KV，恒为
-// 1/√head_dim = 1/16，qwen4exp.cpp:838 口径；参照 QSA_KQ_SCALE）。
+// 未满尾块（未凑满 ratio 的尾块）cell 的读取口径（G06 找茬 B1；按 llama.cpp
+// 源码核对，不钳位）：
+//   - 源码里「尾块成员取 cell 0」只发生在 **indexer 池化键**：blk_cells 只
+//     填满块成员（llama-memory-hybrid-idx.cpp:508），其余初始化成 0（:332），
+//     所以备用块（dead_bid，:498/:511）的池化键 = get_rows 取到 cell 0
+//     （qwen4exp.cpp:610）；尾块得分再被 +1e9 bias 顶成恒可见（:544-565）。
+//   - attention 侧**不做钳位**：selected 是真实 cell 下标，kq_mask 在 top_k
+//     下标处置 0（qwen4exp.cpp:751 ggml_set_rows），再与因果 mask 相加
+//     （:758），build_attn_mha 直接读这些 cell 的真实 K/V（:761-764
+//     mctx_cur->get_k/get_v），尾块 cell 的 K/V 就是该 token 自己写入的真实
+//     值（cpy_k/cpy_v :728-729），不是 cell 0 的值。
+//   - 因此本模块与内核**按 cell 下标读该 cell 自己的 K/V**（尾块 cell 亦同），
+//     与 1.1.1 一致；测试 tail_block_cells_own_kv 同时断言与「尾块按 cell0
+//     钳位」「尾块被遮掉」两种口径均不同。
+//
+// 分层校验：engine 层 validateSparseGeom 与 rt 层 qsaValidate 规则重复是
+// **信任边界**（engine 拦 stage="engine"，runtime 拦 stage="queue"，两处
+// 匿名 namespace 互不可见），有意为之；后续收敛归 G09（评审 N1）。
+//
+// kq_scale：主模型无 attention.scale KV，恒为 1/√head_dim = 1/16
+// （qwen4exp.cpp:838：f_attention_scale == 0 → 1/sqrt(n_embd_head)；参照
+// QSA_KQ_SCALE）。参数只为主模型之外的形状/单测保留，**G09 总装必须用默认
+// kQsaAttnScale，不得覆盖**（覆盖后结果静默错，找茬 N2）。
 inline constexpr float kQsaAttnScale = 1.0f / 16.0f;
 
 // QSA 稀疏注意力 prefill（seq_len ≥ 1，位置 pos_start..pos_start+seq_len−1）。

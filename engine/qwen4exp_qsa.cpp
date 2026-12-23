@@ -209,6 +209,9 @@ QsaStatus qsa_select(const float* block_scores, std::uint32_t n_blocks, std::uin
 
 namespace {
 
+// 分层校验（评审 N1）：本函数与 runtime/attention.cpp:qsaValidate 规则重复
+// 是**信任边界**（engine 拦 stage="engine"、runtime 拦 stage="queue"，两处
+// 匿名 namespace 互不可见），重复有意为之；后续收敛归 G09。
 QsaStatus validateSparseGeom(const char* fn, std::uint32_t n_heads, std::uint32_t n_kv_heads,
                              std::uint32_t head_dim, std::uint32_t max_ctx,
                              std::uint32_t top_width, float scale, std::string_view task) {
