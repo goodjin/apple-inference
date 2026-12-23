@@ -2111,3 +2111,79 @@ target_link_libraries(qwen4exp_qsa_attn_selftest PRIVATE
 target_compile_options(qwen4exp_qsa_attn_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 add_test(NAME qwen4exp_qsa_attn_selftest COMMAND qwen4exp_qsa_attn_selftest)
+
+# --- G09.hybrid : Qwen4 混合架构总装（40 层 + 输出头 + greedy 生成）-----------
+# Design of record: docs/engine/design/G-engine.md v2 §1.3 / §2.1 / §2.2 / §2.4 /
+# §3.2 / §4 / §5.2 / §7.2 G09 row / §10.2-16 / §11.
+# engine/qwen4exp.{hpp,cpp} : load_qwen4exp_weights (32.9 GB, PLE table chunked
+#   at <= min(maxBufferLength, 2GB), hc_*_down_inject split), Qwen4expSession
+#   (KV/indexer/SSM/PLE state in BufferPool), run_qwen4exp_layer /
+#   run_qwen4exp_stack / run_qwen4exp_final, append + greedy generate.
+# src/qwen4exp_cmd.{hpp,cpp} : `a04 generate-qwen4exp` subcommand (--model /
+#   --spec / --prompt (G00-tok encode) / --ids / --max-tokens; JSONL per F §1.4,
+#   exit codes per F §4.7).
+# qwen4exp_selftest : acceptance suite in tests/engine/qwen4exp_test.cpp
+#   (synthetic SSM/PLE/ATTN layer wiring + full stack + final; real-model
+#   16-step logits comparison vs llama-debug --save-logits; gated on model presence).
+target_sources(a04 PRIVATE
+  src/qwen4exp_cmd.cpp
+  engine/qwen4exp.cpp
+  engine/qwen4exp_plan.cpp
+  engine/qwen4exp_hc.cpp
+  engine/qwen4exp_ple.cpp
+  engine/qwen4exp_gdn.cpp
+  engine/qwen4exp_qsa.cpp
+  engine/qwen4exp_moe.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  runtime/qwen4exp_kernels_gdn.cpp
+  runtime/qwen4exp_kernels_qsa.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  runtime/tokenizer.cpp
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_attention>)
+
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_g09_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_g09_home "$ENV{USERPROFILE}")
+endif()
+set(G09_MODEL_DIR_DEFAULT
+  "${_qwen4exp_g09_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env G09_MODEL_DIR overrides")
+file(GLOB _g09_tests_placeholder "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_test.cpp")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_test.cpp")
+  add_executable(qwen4exp_selftest
+    tests/engine/qwen4exp_test.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_selftest PRIVATE
+    G09_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    G09_MODEL_DIR_DEFAULT="${G09_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_selftest COMMAND qwen4exp_selftest)
+endif()
