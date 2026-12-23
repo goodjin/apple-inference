@@ -28,8 +28,16 @@
 //        （128 步参考运行）逐位一致、token 序列一致；
 //      - real_qsa_topk_2051：>=2100 token 长 prompt 单次前向（n_kv=2111>2051，
 //        width=min(n_kv,2051)=2051 生效；无越界/错误），末位 logits 对拍
-//        llama-debug --save-logits（若 argmax 不一致按 G09 B2 基线归因并如实
-//        报告，不视为失败）。
+//        llama-debug --save-logits：硬门 = argmax 逐位一致（不一致即 FAIL），
+//        max_abs 仅记录为观测量（详见 REPORT §3.5/§4）；默认跳过（~40 min，
+//        可手动设 G10_RUN_2051=1 运行）；
+//      - real_multi_prompt_generate：2 个不同 prompt 的 16 步短生成对拍
+//        （hello world / Qwen4 是一个混合架构模型。），硬门：token 序列与
+//        llama-completion 参考逐 id 一致；
+//      - real_commit_incremental_from_k：checkpoint=k>0（k=3）增量回滚，
+//        commit 只重放 [k, target) 步，续跑与连续生成逐位一致；
+//      - real_concurrent_diff_t_pingpong：两会话不同 T 交替（A append 2 /
+//        B append 3），各自每步 logits 与独跑逐位一致。
 //
 // 退出码：0 全过、2 用法错误、4 有失败、5 无用例（src/exit_codes.h）。
 #include "qwen4exp.hpp"
@@ -485,7 +493,7 @@ void testOfflineForkCommit() {
 
     info = "state_bytes=" + std::to_string(totalBytes) + " ranges=" +
            std::to_string(src.clear_ranges.size()) +
-           (ok ? " fork=逐字节一致+深拷贝 commit=4 拒收+零重放复位" : "");
+           (ok ? " fork=逐字节一致+深拷贝 拒收=6(2 fork+4 commit)+零重放复位" : "");
     report("offline_fork_commit", ok, why, info);
 
     engine::release_qwen4exp_session(fx.pool, &small);
@@ -551,6 +559,9 @@ void testRealReplay() {
         skip("real_long_generate_128", why);
         skip("real_cancel_commit_rollback", why);
         skip("real_qsa_topk_2051", why);
+        skip("real_multi_prompt_generate", why);
+        skip("real_commit_incremental_from_k", why);
+        skip("real_concurrent_diff_t_pingpong", why);
         return;
     }
     std::error_code ec;
@@ -563,6 +574,9 @@ void testRealReplay() {
         skip("real_long_generate_128", "设备不可用");
         skip("real_cancel_commit_rollback", "设备不可用");
         skip("real_qsa_topk_2051", "设备不可用");
+        skip("real_multi_prompt_generate", "设备不可用");
+        skip("real_commit_incremental_from_k", "设备不可用");
+        skip("real_concurrent_diff_t_pingpong", "设备不可用");
         return;
     }
     Qwen4expPlan plan;
@@ -572,7 +586,8 @@ void testRealReplay() {
             "spec 加载失败: " + std::string(engine::to_string(pst.code)) + " " + pst.message;
         for (const char* n : {"real_new_session_interleaved", "real_chunk_prefill_multi5",
                               "real_long_generate_128", "real_cancel_commit_rollback",
-                              "real_qsa_topk_2051"}) {
+                              "real_qsa_topk_2051", "real_multi_prompt_generate",
+                              "real_commit_incremental_from_k", "real_concurrent_diff_t_pingpong"}) {
             report(n, false, msg);
         }
         return;
@@ -598,7 +613,8 @@ void testRealReplay() {
         const std::string msg = "权重加载失败: " + st.message;
         for (const char* n : {"real_new_session_interleaved", "real_chunk_prefill_multi5",
                               "real_long_generate_128", "real_cancel_commit_rollback",
-                              "real_qsa_topk_2051"}) {
+                              "real_qsa_topk_2051", "real_multi_prompt_generate",
+                              "real_commit_incremental_from_k", "real_concurrent_diff_t_pingpong"}) {
             report(n, false, msg);
         }
         return;
@@ -1387,6 +1403,423 @@ void testRealReplay() {
     }
 
     // =======================================================================
+    // 4b) 多 prompt 短生成对拍（G 退出条件补强）：hello world（T=2）与
+    //     Qwen4 是一个混合架构模型。（T=9，多 token + CJK）各 16 步 greedy；
+    //     硬门：token 序列与 llama-completion 参考逐 id 一致（零容差）。
+    //     参考由 .runs/G10/prep_oracle_prompts.py 产出（与 128 步同口径：
+    //     llama-completion 出字节 → llama-debug Token ids → decode 回字节断言）。
+    // =======================================================================
+    {
+        const std::string name = "real_multi_prompt_generate";
+        struct PromptCase {
+            const char* text;
+            const char* refName;
+            std::vector<std::int32_t> promptIds;
+        };
+        const std::vector<PromptCase> cases = {
+            {"hello world", "ref-hello-world.ids.txt", {14556, 1814}},
+            {"Qwen4 是一个混合架构模型。",
+             "ref-zh.ids.txt",
+             {48, 16451, 19, 220, 98267, 101742, 100900, 103725, 1710}},
+        };
+        bool ok = true;
+        std::string failWhy;
+        std::string info;
+        bool refsOk = true;
+        std::vector<std::vector<std::int32_t>> refs;
+        for (const auto& c : cases) {
+            const std::string refPath = paths.oracleDir + "/" + c.refName;
+            bool refOk = false;
+            std::vector<std::int32_t> ref;
+            if (std::filesystem::is_regular_file(refPath, ec) && !ec) {
+                ref = parseIdLines(readTextFile(refPath, &refOk));
+            }
+            if (!refOk || ref.size() != 16) {
+                refsOk = false;
+                skip(name, "多 prompt 参考缺失/不等长: " + refPath);
+                break;
+            }
+            refs.push_back(ref);
+        }
+        if (refsOk) {
+            if (!tokLoaded) {
+                ok = false;
+                failWhy = "tokenizer 未加载";
+            }
+            for (std::size_t ci = 0; ci < cases.size() && ok; ++ci) {
+                const PromptCase& c = cases[ci];
+                // 前置硬门：text → ids 与 G00-tok / llama-debug 口径一致
+                std::vector<std::int32_t> enc;
+                std::string encErr;
+                if (!tokenizer.encode(c.text, enc, &encErr) || enc != c.promptIds) {
+                    ok = false;
+                    failWhy = std::string("prompt 分词不一致: ") + c.text +
+                              (encErr.empty() ? "" : (" (" + encErr + ")"));
+                    break;
+                }
+                Qwen4expSession s;
+                engine::HybridStatus r = engine::open_qwen4exp_session(fx.pool, plan, 4096, s);
+                if (!r.ok()) {
+                    ok = false;
+                    failWhy = "open: " + r.message;
+                    break;
+                }
+                engine::Qwen4expGenerateResult g;
+                r = engine::generate_qwen4exp(
+                    fx.cache, fx.queues, fx.pool, plan, weights, s, c.promptIds.data(),
+                    static_cast<std::uint32_t>(c.promptIds.size()), hp.eos_id,
+                    static_cast<std::uint32_t>(refs[ci].size()), false, g);
+                if (!r.ok()) {
+                    ok = false;
+                    failWhy = std::string("generate(") + c.text + "): " + r.message;
+                } else if (g.finish_reason != "length") {
+                    ok = false;
+                    failWhy = std::string("finish_reason=") + g.finish_reason +
+                              "（期望 length）: " + c.text;
+                } else if (g.tokens != refs[ci]) {
+                    ok = false;
+                    failWhy = std::string("token 序列与参考不一致: ") + c.text + " (mine n=" +
+                              std::to_string(g.tokens.size()) + " ref n=" +
+                              std::to_string(refs[ci].size()) + ")";
+                } else {
+                    info += std::string("[") + c.text + " T=" +
+                            std::to_string(c.promptIds.size()) + " gen=" +
+                            std::to_string(g.tokens.size()) + " 逐 id 一致 first=" +
+                            std::to_string(g.tokens[0]) + "] ";
+                }
+                engine::release_qwen4exp_session(fx.pool, &s);
+            }
+            report(name, ok, failWhy, ok ? info : "");
+        }
+    }
+
+    // =======================================================================
+    // 4c) checkpoint=k>0 的增量回滚（设计 §10.2-⑫「丢弃 k 之后，从 k 重跑」）：
+    //     5 token prompt 连续生成到位置 13；回滚会话生成到 10 后追加 2 个
+    //     未提交候选；checkpoint 为消费前 3 个 token（pos=3）的会话；
+    //     commit(target=10) 只重放 [3,10) 共 7 步，续跑与连续生成逐位一致。
+    //     当前签名 commit(session, checkpoint, target)：checkpoint 由调用方持有，
+    //     等价于设计 §4.3 的「保留 k 步的 checkpoint」。
+    // =======================================================================
+    {
+        const std::string name = "real_commit_incremental_from_k";
+        const std::vector<std::int32_t> ids5 = {14556, 1814, 1204, 513, 488};
+        constexpr std::uint32_t kK = 3;
+        constexpr std::uint32_t kTarget = 10;
+        constexpr std::uint32_t kEnd = 13;
+        bool ok = true;
+        std::string failWhy;
+        std::string info;
+
+        // 连续生成：位置 5（prompt 后）到 13 的每步 logits；contLogits[p] = 消费 p 个 token 后
+        std::vector<std::int32_t> contTokens(ids5.begin(), ids5.end());
+        std::vector<std::vector<float>> contLogits(kEnd + 1);
+        {
+            Qwen4expSession s;
+            engine::HybridStatus r = engine::open_qwen4exp_session(fx.pool, plan, 4096, s);
+            if (!r.ok()) {
+                ok = false;
+                failWhy = "open continuous: " + r.message;
+            }
+            TBufs tb(fx.pool);
+            Buf lb;
+            std::string err;
+            if (ok && !appendGetLastLogits(s, ids5.data(), 5, tb, lb, contLogits[5], err)) {
+                ok = false;
+                failWhy = "continuous prefill: " + err;
+            }
+            for (std::uint32_t p = 5; ok && p < kEnd; ++p) {
+                const std::int32_t tok = argmaxRow(contLogits[p].data(), vocab);
+                contTokens.push_back(tok);
+                if (!appendGetLastLogits(s, &tok, 1, tb, lb, contLogits[p + 1], err)) {
+                    ok = false;
+                    failWhy = "continuous step: " + err;
+                }
+            }
+            engine::release_qwen4exp_session(fx.pool, &s);
+        }
+
+        // checkpoint：消费前 k=3 个 token 的会话（pos=3）
+        Qwen4expSession cp;
+        if (ok) {
+            engine::HybridStatus r = engine::open_qwen4exp_session(fx.pool, plan, 4096, cp);
+            if (!r.ok()) {
+                ok = false;
+                failWhy = "open checkpoint: " + r.message;
+            } else {
+                TBufs tb(fx.pool);
+                Buf lb;
+                std::vector<float> tmp;
+                std::string err;
+                if (!appendGetLastLogits(cp, ids5.data(), kK, tb, lb, tmp, err)) {
+                    ok = false;
+                    failWhy = "checkpoint append: " + err;
+                } else if (cp.position != kK) {
+                    ok = false;
+                    failWhy = "checkpoint position " + std::to_string(cp.position) + " != k";
+                }
+            }
+        }
+
+        std::uint32_t replayed = 0;
+        double replaySec = 0.0;
+        std::size_t contSteps = 0;
+        if (ok) {
+            Qwen4expSession sr;
+            engine::HybridStatus r = engine::open_qwen4exp_session(fx.pool, plan, 4096, sr);
+            if (!r.ok()) {
+                ok = false;
+                failWhy = "open sr: " + r.message;
+            }
+            TBufs tb(fx.pool);
+            Buf lb;
+            std::vector<float> cur;
+            std::string err;
+            if (ok && !appendGetLastLogits(sr, ids5.data(), 5, tb, lb, cur, err)) {
+                ok = false;
+                failWhy = "sr prefill: " + err;
+            }
+            for (std::uint32_t p = 5; ok && p < kTarget; ++p) {
+                const std::int32_t tok = contTokens[p];
+                if (!appendGetLastLogits(sr, &tok, 1, tb, lb, cur, err)) {
+                    ok = false;
+                    failWhy = "sr step: " + err;
+                }
+            }
+            const std::int32_t junk[2] = {100, 101};  // 模拟被丢弃的未提交尾部
+            if (ok) {
+                if (!appendGetLastLogits(sr, junk, 2, tb, lb, cur, err)) {
+                    ok = false;
+                    failWhy = "sr junk: " + err;
+                } else if (sr.position != kTarget + 2) {
+                    ok = false;
+                    failWhy = "sr position " + std::to_string(sr.position) + " != target+2";
+                }
+            }
+            Buf nextLogits;
+            if (ok && !tb.allocFloats(vocab, nextLogits, err)) {
+                ok = false;
+                failWhy = err;
+            }
+            if (ok) {
+                const double t0 = nowSec();
+                r = engine::commit_qwen4exp_session(fx.cache, fx.queues, fx.pool, plan, weights, sr,
+                                                    cp, kTarget, &replayed, nextLogits.id);
+                replaySec = nowSec() - t0;
+                if (!r.ok()) {
+                    ok = false;
+                    failWhy = "commit: " + r.message;
+                } else if (replayed != kTarget - kK) {
+                    ok = false;
+                    failWhy = "重放步数 " + std::to_string(replayed) + " != " +
+                              std::to_string(kTarget - kK);
+                } else if (sr.position != kTarget || sr.tokens_seen.size() != kTarget ||
+                           !std::equal(sr.tokens_seen.begin(), sr.tokens_seen.end(),
+                                       contTokens.begin())) {
+                    ok = false;
+                    failWhy = "回滚后 position/tokens_seen 与连续生成不一致";
+                }
+            }
+            if (ok) {
+                const float* nl = static_cast<const float*>(nextLogits.ptr);
+                if (!bitsEqual(nl, contLogits[kTarget].data(), vocab)) {
+                    ok = false;
+                    failWhy = "回滚后 next_logits 与连续生成不逐位一致: " +
+                              diffBitsInfo(nl, contLogits[kTarget].data(), vocab);
+                }
+            }
+            if (ok) {
+                std::vector<float> cur2(static_cast<const float*>(nextLogits.ptr),
+                                        static_cast<const float*>(nextLogits.ptr) + vocab);
+                for (std::uint32_t p = kTarget; p < kEnd; ++p) {
+                    const std::int32_t tok = argmaxRow(cur2.data(), vocab);
+                    if (tok != contTokens[p]) {
+                        ok = false;
+                        failWhy = "续跑 step " + std::to_string(p) + " token 与连续生成不一致";
+                        break;
+                    }
+                    ++contSteps;
+                    if (p + 1 < kEnd) {
+                        if (!appendGetLastLogits(sr, &tok, 1, tb, lb, cur2, err)) {
+                            ok = false;
+                            failWhy = "续跑 append: " + err;
+                            break;
+                        }
+                        if (!bitsEqual(cur2.data(), contLogits[p + 1].data(), vocab)) {
+                            ok = false;
+                            failWhy = "续跑 step " + std::to_string(p + 1) +
+                                      " logits 与连续生成不逐位一致: " +
+                                      diffBitsInfo(cur2.data(), contLogits[p + 1].data(), vocab);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ok) {
+                info = "checkpoint k=3(pos=3) target=10: replayed=" +
+                       std::to_string(replayed) + "(=target-k), " +
+                       std::to_string(replaySec) + " s; 续跑 " +
+                       std::to_string(contSteps) + " 步与连续生成逐位一致";
+            }
+            engine::release_qwen4exp_session(fx.pool, &sr);
+        }
+        engine::release_qwen4exp_session(fx.pool, &cp);
+        report(name, ok, failWhy, ok ? info : "");
+    }
+
+    // =======================================================================
+    // 4d) 不同 T 的 ping-pong 并发（G10-findings N6）：会话 A 每次 append 2
+    //     token、会话 B 每次 append 3 token，交替推进；各自每步 logits 与
+    //     独跑逐位一致（覆盖同小 T 之外的交叉写串扰边界 / per-layer 指针
+    //     在不同 T 交替下互不干扰）。
+    // =======================================================================
+    {
+        const std::string name = "real_concurrent_diff_t_pingpong";
+        const std::vector<std::int32_t> seqA = {14556, 1814, 1204, 513, 488, 220};
+        const std::vector<std::int32_t> seqB = {14556, 1814, 1204, 513, 488,
+                                                220,   14556, 1814, 1204};
+        constexpr std::uint32_t kStepA = 2;
+        constexpr std::uint32_t kStepB = 3;
+        constexpr std::uint32_t kExtra = 2;
+        struct Run {
+            std::vector<std::vector<float>> rows;
+            std::vector<std::int32_t> extraTokens;
+            bool ok = false;
+            std::string why;
+        };
+        auto runSolo = [&](const std::vector<std::int32_t>& seq, std::uint32_t chunk, Run& o) {
+            Qwen4expSession s;
+            engine::HybridStatus r = engine::open_qwen4exp_session(fx.pool, plan, 4096, s);
+            if (!r.ok()) {
+                o.why = "open: " + r.message;
+                return;
+            }
+            TBufs tb(fx.pool);
+            Buf lb;
+            std::vector<float> cur;
+            std::string err;
+            bool good = true;
+            for (std::size_t pos = 0; good && pos < seq.size(); pos += chunk) {
+                const std::uint32_t n = static_cast<std::uint32_t>(
+                    std::min<std::size_t>(chunk, seq.size() - pos));
+                if (!appendGetLastLogits(s, &seq[pos], n, tb, lb, cur, err)) {
+                    good = false;
+                    o.why = err;
+                    break;
+                }
+                o.rows.push_back(cur);
+            }
+            for (std::uint32_t e = 0; good && e < kExtra; ++e) {
+                const std::int32_t tok = argmaxRow(cur.data(), vocab);
+                o.extraTokens.push_back(tok);
+                if (!appendGetLastLogits(s, &tok, 1, tb, lb, cur, err)) {
+                    good = false;
+                    o.why = err;
+                    break;
+                }
+                o.rows.push_back(cur);
+            }
+            o.ok = good;
+            engine::release_qwen4exp_session(fx.pool, &s);
+        };
+        Run soloA, soloB;
+        runSolo(seqA, kStepA, soloA);
+        runSolo(seqB, kStepB, soloB);
+
+        bool ok = soloA.ok && soloB.ok;
+        std::string failWhy;
+        std::string info;
+        if (!ok) failWhy = !soloA.ok ? ("solo A: " + soloA.why) : ("solo B: " + soloB.why);
+        std::size_t compared = 0;
+        if (ok) {
+            Qwen4expSession sa, sb;
+            engine::HybridStatus r = engine::open_qwen4exp_session(fx.pool, plan, 4096, sa);
+            if (r.ok()) r = engine::open_qwen4exp_session(fx.pool, plan, 4096, sb);
+            if (!r.ok()) {
+                ok = false;
+                failWhy = "open: " + r.message;
+            }
+            TBufs tbA(fx.pool), tbB(fx.pool);
+            Buf lbA, lbB;
+            std::vector<float> curA, curB;
+            std::string err;
+            std::size_t idxA = 0, idxB = 0;
+            for (std::size_t posA = 0, posB = 0;
+                 ok && (posA < seqA.size() || posB < seqB.size()); posA += kStepA, posB += kStepB) {
+                if (posA < seqA.size()) {
+                    const std::uint32_t n = static_cast<std::uint32_t>(
+                        std::min<std::size_t>(kStepA, seqA.size() - posA));
+                    if (!appendGetLastLogits(sa, &seqA[posA], n, tbA, lbA, curA, err)) {
+                        ok = false;
+                        failWhy = "A append: " + err;
+                        break;
+                    }
+                    if (!bitsEqual(curA.data(), soloA.rows[idxA].data(), vocab)) {
+                        ok = false;
+                        failWhy = "A chunk " + std::to_string(idxA) +
+                                  " logits 与独跑不逐位一致: " +
+                                  diffBitsInfo(curA.data(), soloA.rows[idxA].data(), vocab);
+                        break;
+                    }
+                    ++idxA;
+                    ++compared;
+                }
+                if (posB < seqB.size()) {
+                    const std::uint32_t n = static_cast<std::uint32_t>(
+                        std::min<std::size_t>(kStepB, seqB.size() - posB));
+                    if (!appendGetLastLogits(sb, &seqB[posB], n, tbB, lbB, curB, err)) {
+                        ok = false;
+                        failWhy = "B append: " + err;
+                        break;
+                    }
+                    if (!bitsEqual(curB.data(), soloB.rows[idxB].data(), vocab)) {
+                        ok = false;
+                        failWhy = "B chunk " + std::to_string(idxB) +
+                                  " logits 与独跑不逐位一致: " +
+                                  diffBitsInfo(curB.data(), soloB.rows[idxB].data(), vocab);
+                        break;
+                    }
+                    ++idxB;
+                    ++compared;
+                }
+            }
+            for (std::uint32_t e = 0; ok && e < kExtra; ++e) {
+                const std::int32_t tokA = argmaxRow(curA.data(), vocab);
+                if (tokA != soloA.extraTokens[e] ||
+                    !appendGetLastLogits(sa, &tokA, 1, tbA, lbA, curA, err) ||
+                    !bitsEqual(curA.data(), soloA.rows[idxA].data(), vocab)) {
+                    ok = false;
+                    failWhy = "A extra " + std::to_string(e) + " 与独跑不一致" +
+                              (err.empty() ? "" : (": " + err));
+                    break;
+                }
+                ++idxA;
+                ++compared;
+                const std::int32_t tokB = argmaxRow(curB.data(), vocab);
+                if (tokB != soloB.extraTokens[e] ||
+                    !appendGetLastLogits(sb, &tokB, 1, tbB, lbB, curB, err) ||
+                    !bitsEqual(curB.data(), soloB.rows[idxB].data(), vocab)) {
+                    ok = false;
+                    failWhy = "B extra " + std::to_string(e) + " 与独跑不一致" +
+                              (err.empty() ? "" : (": " + err));
+                    break;
+                }
+                ++idxB;
+                ++compared;
+            }
+            if (ok) {
+                info = "A chunk=2/B chunk=3 alternating, rows_cmp=" +
+                       std::to_string(compared) + " bitwise_diffs=0; A_extra0=" +
+                       std::to_string(soloA.extraTokens[0]) + " B_extra0=" +
+                       std::to_string(soloB.extraTokens[0]);
+            }
+            engine::release_qwen4exp_session(fx.pool, &sb);
+            engine::release_qwen4exp_session(fx.pool, &sa);
+        }
+        report(name, ok, failWhy, ok ? info : "");
+    }
+
+    // =======================================================================
     // 5) n_kv > 2051 的 QSA 路径（≥2100 token prompt，单次前向）
     // =======================================================================
     {
@@ -1406,7 +1839,8 @@ void testRealReplay() {
         } else if (std::getenv("G10_RUN_2051") == nullptr) {
             skip(name, "耗时门控：2111 token 单次前向实测 ~40 min（G09 总装逐 token 同步 "
                        "dispatch：MoE 每 token×专家 gemv + ATTN 每 token rope）；设 "
-                       "G10_RUN_2051=1 运行（实测记录见 .runs/G10/REPORT.md §5）");
+                       "G10_RUN_2051=1 运行（该用例存在且可手动跑；实测记录见 "
+                       ".runs/G10/REPORT.md §3.5）");
         } else if (!tokLoaded) {
             skip(name, "tokenizer 未加载");
         } else {
@@ -1484,22 +1918,22 @@ void testRealReplay() {
                                       c.oracleBestVal, c.worstIdx, sec,
                                       static_cast<long long>(maxRssBytes() / (1024 * 1024)));
                         info = d;
-                        if (c.argmaxEqual) {
-                            if (c.maxAbs > kLogitsMaxAbsTol) {
-                                // 判据：无越界/无错误 + argmax 一致即通过；差值如实记录并
-                                // 按 G09 B2 基线归因：n_kv>2051 触发 top_k 裁剪（我方向量
-                                // 选择来自 f32 indexer cache，llama 为 f16 口径）+ 长上下文
-                                // 路径漂移（见 REPORT §5）。
-                                info += " [argmax 一致；max_abs>档F 记为基线差值：n_kv>2051 "
-                                        "触发 top_k 裁剪（indexer cache f32 vs f16）+ 长上下文"
-                                        "路径漂移]";
-                            }
-                        } else {
-                            // G09 REPORT §9.3 B2 基线：我方 indexer cache 为 f32、llama 为 f16；
-                            // n_kv>2051 触发 top_k 淘汰后舍入差可能使选中集合翻牌。按基线
-                            // 归因并如实报告，不视为失败（记录差值与两侧 argmax 值）。
-                            info += " [argmax 不一致，按 G09 B2 基线（indexer cache f32 vs f16）"
-                                    "归因，不视为失败]";
+                        // 判据（评审后按 lead 裁夺）：硬门 = argmax 逐位一致（不一致即
+                        // FAIL）；max_abs 仅记录为观测量，不判失败。依据：设计 §3.2 档 F
+                        // 的 1e-2 是短程（≤16 步）路径差校准；T=2111 时 fused-vs-AR 累积
+                        // 差 + indexer cache f16-vs-f32（G09 B2 基线，oracle 自差 0.0415）
+                        // 叠加，逐元素 1e-2 不适用。「1.887 是 top_k 翻牌还是数值放大」需
+                        // 逐层分析才能分辨，登记为 H 阶段/后续工作（见 .runs/G10/REPORT.md
+                        // §3.5/§4）。
+                        if (!c.argmaxEqual) {
+                            ok = false;
+                            failWhy = "argmax 不一致（硬门）：mine=" +
+                                      std::to_string(c.mineBest) + " oracle=" +
+                                      std::to_string(c.oracleBest) + " max_abs=" +
+                                      std::to_string(c.maxAbs);
+                        } else if (c.maxAbs > kLogitsMaxAbsTol) {
+                            info += " [max_abs>档F 记为观测量不判失败；见 .runs/G10/REPORT.md "
+                                    "§3.5/§4]";
                         }
                     }
                 }
