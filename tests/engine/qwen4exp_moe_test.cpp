@@ -9,7 +9,7 @@
 // 由 .runs/G07/gen_expectations.py 用参照现算并写死在本文件；手算锚点（1/2/3）
 // 的期望值由公式直接推导（见各用例注释）。
 //
-// 用例清单（26 条：G07 路由 15 条 + G08 experts 11 条）；G08 的 11 条见文末
+// 用例清单（28 条：G07 路由 15 条 + G08 experts 13 条）；G08 的 13 条见文末
 // 「G08」分节，用例名以 anchor_/mul_mat_id_/gpu_experts_ 开头。G07 的 15 条：
 //   CPU（不碰 GPU，engine::moe_route_logits）：
 //   1.  anchor_all_equal_256     手算锚点：256 个 logits 全 0 → probs 全 1/256 →
@@ -812,7 +812,7 @@ void test_gpu_invalid_arguments() {
 }
 
 // ===========================================================================
-// G08：experts —— 被选专家 + 共享专家 + 加权合并（16–26）
+// G08：experts —— 被选专家 + 共享专家 + 加权合并（16–28）
 // ===========================================================================
 
 // ---- 权重构造辅助（测试内独立构造 Q4_K / Q8_0 字节，不调用被测代码）----
@@ -1445,6 +1445,225 @@ void test_mul_mat_id_invalid_arguments() {
     report("mul_mat_id_invalid_arguments", ok, why);
 }
 
+// ---- 27. mul_mat_id 专家边界切片（id=0 与 id=n_expert−1；含 n_expert=256 的
+//          id=255 偏移；找茬 N2）----
+//
+// 子例 A：n_expert=4、in_dim=256、out_dim=2、ids={0,3}（首尾专家）。
+//   W[e][r][0] = 1 + 2e + r（其余列 0），x[0]=1 → 槽 k 输出 = 该专家矩阵列 0：
+//   id=0 → [1, 2]；id=3 → [7, 8]（精确整数，逐位）。
+// 子例 B：n_expert=256（主模型档，合成小形状）、in_dim=256、out_dim=2、n_used=4、
+//   ids={0,1,254,255}（含 0/1/254/255 四个边界）。每专家切片 = out_dim ×
+//   ceil(in/256)×144 = 2×144 = 288 字节（手动 stride 对照），整块 256×288 =
+//   73728 字节。W[e][r][i]：i==0 → (e+2r)%16；i==255 → (e+2r+7)%16（行尾最后
+//   一个元素，验证 288 字节拷贝覆盖到整行/整块末尾）；x[0]=x[255]=1 → 期望 =
+//   两列之和（≤30，精确）。id=255 的偏移算错会读到专家 254 的切片（值不同）。
+void test_mul_mat_id_expert_boundary() {
+    GpuFixture fx;
+    std::string why;
+    bool ok = true;
+
+    // ---- 子例 A：n_expert=4，ids 含首尾专家 0 与 3 ----
+    {
+        const std::uint32_t in_dim = 256, out_dim = 2, n_expert = 4, n_used = 2;
+        auto wq = [](std::uint32_t e, std::uint32_t r, std::uint32_t i) -> int {
+            return i == 0u ? static_cast<int>(1u + 2u * e + r) : 0;
+        };
+        const auto w = makeQ4K3D(in_dim, out_dim, n_expert, wq);
+        std::vector<float> x(in_dim, 0.0f);
+        x[0] = 1.0f;
+        const std::vector<std::uint32_t> ids = {0, 3};
+        rt::BufferId wId = 0, xId = 0, yId = 0;
+        void* hw = nullptr;
+        void* hy = nullptr;
+        float* hx = nullptr;
+        ok = allocBytesCopy(fx.pool, w, wId, hw, why) &&
+             allocFloatsCopy(fx.pool, x, xId, hx, why) &&
+             allocRaw(fx.pool, static_cast<rt::Bytes>(n_used * out_dim * sizeof(float)), yId, hy,
+                      why);
+        if (ok) {
+            float* y = static_cast<float*>(hy);
+            const rt::Status st = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, yId,
+                                                      ids.data(), in_dim, out_dim, n_expert, n_used,
+                                                      1u, 1u, "g08.moe.selftest");
+            if (st.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "子例 A 状态非 OK：" + st.message;
+            } else {
+                const float expect[2][2] = {{1, 2}, {7, 8}};
+                for (std::uint32_t k = 0; ok && k < n_used; ++k) {
+                    for (std::uint32_t r = 0; r < out_dim; ++r) {
+                        if (bits(y[k * out_dim + r]) != bits(expect[k][r])) {
+                            ok = false;
+                            why = "子例 A 槽 " + std::to_string(k) + " 行 " +
+                                  std::to_string(r) + " 不符：got " +
+                                  std::to_string(y[k * out_dim + r]) + " expected " +
+                                  std::to_string(expect[k][r]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (rt::BufferId id : {wId, xId, yId}) {
+            if (id != 0) fx.pool.release(id, "g08.moe.selftest");
+        }
+    }
+
+    // ---- 子例 B：n_expert=256，ids={0,1,254,255}（id=255 偏移 = 255×288 字节）----
+    if (ok) {
+        const std::uint32_t in_dim = 256, out_dim = 2, n_expert = 256, n_used = 4;
+        const std::uint32_t sliceBytes = out_dim * q4kRowStride(in_dim);  // 2×144 = 288
+        auto wq = [](std::uint32_t e, std::uint32_t r, std::uint32_t i) -> int {
+            if (i == 0u) return static_cast<int>((e + 2u * r) % 16u);
+            if (i == 255u) return static_cast<int>((e + 2u * r + 7u) % 16u);
+            return 0;
+        };
+        const auto w = makeQ4K3D(in_dim, out_dim, n_expert, wq);
+        if (w.size() != static_cast<std::size_t>(n_expert) * sliceBytes) {
+            ok = false;
+            why = "子例 B 权重字节数不符（手动 stride 对照）";
+        }
+        std::vector<float> x(in_dim, 0.0f);
+        x[0] = 1.0f;
+        x[255] = 1.0f;
+        const std::vector<std::uint32_t> ids = {0, 1, 254, 255};
+        rt::BufferId wId = 0, xId = 0, yId = 0;
+        void* hw = nullptr;
+        void* hy = nullptr;
+        float* hx = nullptr;
+        if (ok) {
+            ok = allocBytesCopy(fx.pool, w, wId, hw, why) &&
+                 allocFloatsCopy(fx.pool, x, xId, hx, why) &&
+                 allocRaw(fx.pool,
+                          static_cast<rt::Bytes>(n_used * out_dim * sizeof(float)), yId, hy, why);
+        }
+        if (ok) {
+            float* y = static_cast<float*>(hy);
+            const rt::Status st = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, yId,
+                                                      ids.data(), in_dim, out_dim, n_expert, n_used,
+                                                      1u, 1u, "g08.moe.selftest");
+            if (st.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "子例 B 状态非 OK：" + st.message;
+            } else {
+                for (std::uint32_t k = 0; ok && k < n_used; ++k) {
+                    const std::uint32_t e = ids[k];
+                    for (std::uint32_t r = 0; r < out_dim; ++r) {
+                        const float exp =
+                            static_cast<float>(wq(e, r, 0u) + wq(e, r, 255u));
+                        if (bits(y[k * out_dim + r]) != bits(exp)) {
+                            ok = false;
+                            why = "子例 B 槽 " + std::to_string(k) + "（id=" +
+                                  std::to_string(e) + "）行 " + std::to_string(r) +
+                                  " 不符：got " + std::to_string(y[k * out_dim + r]) +
+                                  " expected " + std::to_string(exp);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (rt::BufferId id : {wId, xId, yId}) {
+            if (id != 0) fx.pool.release(id, "g08.moe.selftest");
+        }
+    }
+    report("mul_mat_id_expert_boundary", ok, why);
+}
+
+// ---- 28. mul_mat_id x_used=1 与 T>1 / n_used=1 组合（找茬 N4）----
+//
+// tokens=2、n_used=2、x_used=1（gate/up 风格：同一 token 的所有 slot 共用 x 行）：
+//   W[e][r][0] = 1 + 2e + r（其余列 0），x[0][0]=1、x[1][0]=2；
+//   ids = {{0, 1}, {1, 0}} → t0(x=1)：slot0(e0)=[1,2]、slot1(e1)=[3,4]；
+//   t1(x=2)：slot0(e1)=[6,8]、slot1(e0)=[2,4]（精确整数，逐位）。
+// 再跑 n_used=1 退化：tokens=2、ids={1,0} → t0(e1)=[3,4]、t1(e0)=[2,4]。
+void test_mul_mat_id_x_used_mixed() {
+    const std::uint32_t in_dim = 256, out_dim = 2, n_expert = 2, n_used = 2, tokens = 2;
+    auto wq = [](std::uint32_t e, std::uint32_t r, std::uint32_t i) -> int {
+        return i == 0u ? static_cast<int>(1u + 2u * e + r) : 0;
+    };
+    const auto w = makeQ4K3D(in_dim, out_dim, n_expert, wq);
+    std::vector<float> x(static_cast<std::size_t>(tokens) * in_dim, 0.0f);
+    x[0] = 1.0f;
+    x[in_dim] = 2.0f;
+    const std::vector<std::uint32_t> ids = {0, 1, 1, 0};
+    const std::vector<std::uint32_t> idsSingle = {1, 0};
+
+    GpuFixture fx;
+    rt::BufferId wId = 0, xId = 0, yId = 0, ySingleId = 0;
+    void* hw = nullptr;
+    void* hy = nullptr;
+    void* hySingle = nullptr;
+    float* hx = nullptr;
+    std::string why;
+    bool ok = allocBytesCopy(fx.pool, w, wId, hw, why) &&
+              allocFloatsCopy(fx.pool, x, xId, hx, why) &&
+              allocRaw(fx.pool,
+                       static_cast<rt::Bytes>(tokens * n_used * out_dim * sizeof(float)), yId, hy,
+                       why) &&
+              allocRaw(fx.pool, static_cast<rt::Bytes>(tokens * out_dim * sizeof(float)),
+                       ySingleId, hySingle, why);
+    if (!ok) {
+        report("mul_mat_id_x_used_mixed", false, why);
+        for (rt::BufferId id : {wId, xId, yId, ySingleId}) {
+            if (id != 0) fx.pool.release(id, "g08.moe.selftest");
+        }
+        return;
+    }
+    float* y = static_cast<float*>(hy);
+    rt::Status st = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, yId, ids.data(),
+                                        in_dim, out_dim, n_expert, n_used, tokens, 1u,
+                                        "g08.moe.selftest");
+    if (st.code != rt::Status::Code::Ok) {
+        ok = false;
+        why = "n_used=2 状态非 OK：" + st.message;
+    } else {
+        const float expect[2][2][2] = {{{1, 2}, {3, 4}}, {{6, 8}, {2, 4}}};
+        for (std::uint32_t t = 0; ok && t < tokens; ++t) {
+            for (std::uint32_t k = 0; ok && k < n_used; ++k) {
+                for (std::uint32_t r = 0; r < out_dim; ++r) {
+                    const float got = y[(t * n_used + k) * out_dim + r];
+                    if (bits(got) != bits(expect[t][k][r])) {
+                        ok = false;
+                        why = "n_used=2 t=" + std::to_string(t) + " k=" + std::to_string(k) +
+                              " r=" + std::to_string(r) + " 不符：got " + std::to_string(got) +
+                              " expected " + std::to_string(expect[t][k][r]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (ok) {
+        float* ys = static_cast<float*>(hySingle);
+        st = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, ySingleId,
+                                 idsSingle.data(), in_dim, out_dim, n_expert, 1u, tokens, 1u,
+                                 "g08.moe.selftest");
+        if (st.code != rt::Status::Code::Ok) {
+            ok = false;
+            why = "n_used=1 状态非 OK：" + st.message;
+        } else {
+            const float expect1[2][2] = {{3, 4}, {2, 4}};
+            for (std::uint32_t t = 0; ok && t < tokens; ++t) {
+                for (std::uint32_t r = 0; r < out_dim; ++r) {
+                    const float got = ys[t * out_dim + r];
+                    if (bits(got) != bits(expect1[t][r])) {
+                        ok = false;
+                        why = "n_used=1 t=" + std::to_string(t) + " r=" + std::to_string(r) +
+                              " 不符：got " + std::to_string(got) + " expected " +
+                              std::to_string(expect1[t][r]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (rt::BufferId id : {wId, xId, yId, ySingleId}) {
+        if (id != 0) fx.pool.release(id, "g08.moe.selftest");
+    }
+    report("mul_mat_id_x_used_mixed", ok, why);
+}
+
 // ---- G08 engine 测试共用的权重构造（小形状，整数 q → 精确整数反量化值）----
 
 struct G8Weights {
@@ -1996,6 +2215,8 @@ int main() {
     test_gpu_experts_repeated_cross_position();
     test_gpu_experts_invalid_arguments();
     test_gpu_experts_determinism();
+    test_mul_mat_id_expert_boundary();
+    test_mul_mat_id_x_used_mixed();
 
     std::printf("[qwen4exp_moe_selftest] 总计：通过 %d / 失败 %d\n", g_ran - g_failures,
                 g_failures);

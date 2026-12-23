@@ -91,12 +91,28 @@ void moe_route_cpu(const float* logits, std::uint32_t tokens, std::uint32_t n_ex
 //   - merge：out[t][j] = Σ_{k=0}^{n_used−1} down[t,k,j] * weights[t,k]
 //     + shared_val[t,j] * sig[t]：先按 slot 0→n_used−1 顺序累加（路由顺序，
 //     **不排序、不去重**，§10.2-⑲），最后加共享专家项（对应 llama-graph.cpp
-//     2307-2338 的 cur_experts[0] + cur_experts[1] + … + cur_experts[7] 与
-//     qwen4exp.cpp:1032 的 ffn_out = ADD(moe_out, ffn_shexp_gated)）。
+//     2331-2345 的 cur_experts[i] 视图（i=0..n_expert_used−1）与 :2339/2342 的
+//     moe_out = cur_experts[0]; moe_out = ADD(moe_out, cur_experts[i])，以及
+//     qwen4exp.cpp:1029-1030 的 ffn_out = ADD(moe_out, ffn_shexp_gated)；
+//     行号经本机 llama.cpp 源码快照核对）。
 //
 // 缓冲布局（全部 f32 行主序，调用方借还；mul_mat_id 自己借还临时缓冲）：
 //   cur       [tokens, n_embd]
-//   exps 权重 [in_dim, out_dim, n_expert]（ggml 行序 [out, in] × n_expert）
+//   exps 权重 **维度口径（G09 加载前必读，评审 N1）**：真 GGUF ffn_{gate,up}_exps
+//             的 ne = [in_dim, out_dim, n_expert]（**ne0 = in_dim 最快**；
+//             gate/up 为 [2048, 512, 256]、down 为 [512, 2048, 256]），专家维
+//             在最外层；每个专家的切片是一张 [out_dim, in_dim] 行主序矩阵
+//             （out=行、in=列），位于缓冲的 [id × sliceBytes, (id+1) × sliceBytes)
+//             连续块，sliceBytes = out_dim × ceil(in_dim/256) × 144。
+//             gate/up: 512×1152 = 589824；down: 2048×288 = 589824。
+//             **实测 nb = [144, 1152, 589824]**（gate/up；nb[2] 即专家切片
+//             字节数，与 out_dim×rowStride 一致；down 的 nb[2] 同为 589824）。
+//             该内存布局与 E05 gemv_q4_k / E06 gemm_q4_k 的 [rows=out_dim,
+//             cols=in_dim] 行主序矩阵**逐字节同构**（in 都是最快维，行步长
+//             = ceil(in/256)×144），**无需转置、无需重排**：G09 加载后直接把整块
+//             ffn_*_exps 传入，本内核按 id×sliceBytes 取切片即可。**不要**把 ne
+//             顺序再调换、按 k 头交错切分，或把 [in, out] 当作 [out, in] 转置
+//             （那会静默算错）。
 //   y         [tokens, n_used, out_dim]
 //   gate/up   [total] → swiglu 输出 [total]
 //   sig       [tokens]（shexp_gate 输出）
@@ -136,6 +152,11 @@ Status moe_swiglu(PipelineCache& cache, QueueSet& queues, BufferId gate, BufferI
 
 // 共享专家门（逐 token 一个标量，无 clamp）：
 //   sig[t] = sigmoid(Σ_i gate_inp[i] * cur[t*n_embd + i])，sigmoid = 1/(1+exp(-x))。
+// 数值前提（找茬 N5）：内核是 f32 顺序累加；llama.cpp 的 MUL_MAT
+// (ffn_gate_inp_shexp, hc_mixed) 在 GPU 上的归约顺序未必逐位相同 → 真实 f32
+// 权重路径只承诺档 B 容差（atol = 4u·(n_embd+1)·Σ|a_i·x_i| + 2u·|dot|），
+// 不承诺逐位相等（G07 头文件有同样口径的前提声明）。本卡测试用整数权重时
+// dot 精确，不体现该差异；真实模型属 G09 端到端对拍。
 // 三个缓冲两两不同。
 Status moe_shexp_gate(PipelineCache& cache, QueueSet& queues, BufferId cur, BufferId gate_inp,
                       BufferId sig, std::uint32_t n_embd, std::uint32_t tokens,

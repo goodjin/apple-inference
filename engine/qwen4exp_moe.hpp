@@ -122,19 +122,22 @@ MoeStatus moe_route(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPo
 //   1. 被选专家 gate/up：mul_mat_id（Q4_K 三维权重按 expert_ids 切片）→
 //      gate[T, n_used, ff]、up[T, n_used, ff]；
 //   2. swiglu：h = silu(gate) * up（**无 swiglu_clamp**：llama-graph.cpp:2225
-//      -2231 的白名单 MAPLE/DEEPSEEK4/DFLASH/HY_V4 不含 qwen4exp，找茬 N6）；
+//      -2229 的 limit 分支（白名单在 :2228：MAPLE/DEEPSEEK4/DFLASH/HY_V4 不含
+//      qwen4exp）；找茬 N6；行号经本机 llama.cpp 源码快照核对）；
 //   3. 被选专家 down：mul_mat_id（输入按 slot：x 为 [T, n_used, ff]）→
 //      down[T, n_used, n_embd]（MUL_MAT_ID 的 slot 顺序 = expert_ids 顺序）；
 //   4. 共享专家：gate_shexp/up_shexp 用 E06 gemm_q8_0（T>1）或 E05 gemv_q8_0
-//      （T=1）→ swiglu → down_shexp → shared_val[T, n_embd]（qwen4exp.cpp:1010
-//      -1024 build_ffn(SILU, PAR)）；
+//      （T=1）→ swiglu → down_shexp → shared_val[T, n_embd]（qwen4exp.cpp:1009
+//      -1017 build_ffn(SILU, PAR)）；
 //   5. 共享门：sig[t] = sigmoid(ffn_gate_inp_shexp · cur[t])（逐 token 标量，
-//      **无 clamp**；qwen4exp.cpp:1026-1027 build_lora_mm + ggml_sigmoid）；
+//      **无 clamp**；qwen4exp.cpp:1020-1024 build_lora_mm + ggml_sigmoid）；
 //   6. 合并：ffn_out[t] = Σ_{k=0}^{n_used−1} down[t,k] · weights[t,k] +
 //      shared_val[t] · sig[t]——前一项先按 **slot 0→n_used−1 顺序**（= 路由
-//     顺序，不排序不去重）加权求和，最后加共享项（llama-graph.cpp:2307-2338
-//     的 cur_experts[0] + cur_experts[1] + … 与 qwen4exp.cpp:1032 的
-//      ffn_out = ADD(moe_out, ffn_shexp_gated)）。
+//     顺序，不排序不去重）加权求和，最后加共享项（llama-graph.cpp:2331-2345
+//     的 cur_experts[i] 视图（:2333）与 moe_out = cur_experts[0]（:2339）、
+//     moe_out = ADD(moe_out, cur_experts[i])（:2342），以及 qwen4exp.cpp:
+//     1029-1030 的 ffn_out = ADD(moe_out, ffn_shexp_gated)；行号经本机
+//     llama.cpp 源码快照核对）。
 //
 // 专家顺序与权重（§10.2-⑲；G07 的 moe_route 输出已按此序）：expert_ids[t][k]
 // 与 weights[t][k] 的 k = slot；**moe_experts 不读 ffn_gate_inp、不做路由**，
@@ -152,6 +155,10 @@ MoeStatus moe_route(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPo
 //   ffn_down_shexp   [ff, n_embd] Q8_0（in=ff, out=n_embd）
 //   expert_ids       host [tokens*n_used] u32，0 基、顺序=权重顺序=累加顺序
 //   weights          host [tokens*n_used] f32（moe_route 的重归一权重）
+//                    **数值契约（找茬 N6）**：weights 语义 = G07 `moe_route` 的
+//                    输出（softmax 重归一后恒正）。本函数只查 nullptr，**不校验
+//                    数值**——NaN/Inf/负值会原样参与加权累加并静默扩散到
+//                    ffn_out；调用方不得把未经 G07 路由校验的权重传进来。
 //   ffn_out          [tokens, n_embd] f32（本函数写）
 //
 // 约束：1 ≤ n_embd ≤ 8192、1 ≤ ff ≤ 8192、1 ≤ tokens ≤ 2097152、
