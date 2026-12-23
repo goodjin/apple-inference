@@ -39,7 +39,13 @@
 #ifndef RT_QWEN4EXP_KERNELS_MOE_HPP
 #define RT_QWEN4EXP_KERNELS_MOE_HPP
 
+#include "buffer.hpp"
+#include "pipeline.hpp"
+#include "queue.hpp"
+#include "runtime.hpp"
+
 #include <cstdint>
+#include <string_view>
 
 namespace rt {
 
@@ -57,6 +63,93 @@ void moe_route_cpu_row(const float* logits, std::uint32_t n_expert, std::uint32_
 // expert_ids[t*top_k + j]、weights[t*top_k + j]。tokens ≥ 1。
 void moe_route_cpu(const float* logits, std::uint32_t tokens, std::uint32_t n_expert,
                    std::uint32_t top_k, std::uint32_t* expert_ids, float* weights);
+
+// ===========================================================================
+// G08：MoE 专家前向的 GPU 内核与调度（mul_mat_id / swiglu / 共享门 / 合并）
+//
+// 权威设计：docs/engine/design/G-engine.md v2 §2.2（ffn_{gate,up,down}_exps
+// [n_embd, ff, n_expert] Q4_K、shared 专家 Q8_0）、§5.2「MoE 专家合并」行、
+// §5.3/§7.2 G08 行、§10.2-⑭（mul_mat_id 调度）、§10.2-⑲（加权顺序 = 路由
+// 顺序 slot 0→n_used−1，不排序不去重）。
+//
+// mul_mat_id 的调度（§10.2-⑭）：按 id 循环调 E05 gemv_q4_k（三维权重
+// [in, out, n_expert] 按 id 切片；**不另写 Q4_K 解码**，解码与累加完全复用
+// E05 的 gemv_q4_k，因此每个 (token, slot) 的结果与对切片单跑 gemv_q4_k 逐位
+// 相同）。E05/E06 的入口只接受从缓冲起点开始的二维权重、没有字节偏移参数，
+// 所以「按 id 切片」用内存拷贝完成：每 (t, k) 用 blit 把 w 的该专家切片拷进
+// 临时缓冲 → gemv_q4_k → blit 结果回 y 的 (t, k) 槽。T=1 与 T>1 都走同一
+// 路径（每 (t, k) 一次 gemv；**不用 gemm**：不同 token 选中的专家 id 不同，
+// gemm 要求 T 个位置共用同一份 W，无法跨 token 合并；性能不在 G 阶段验收）。
+//
+// 数值口径：
+//   - mul_mat_id：完全复用 E05 gemv_q4_k（Q4_K 解码 + f32 顺序累加），容差
+//     档 B（E06 §4.3）；
+//   - swiglu：silu(gate) * up，silu(x) = x/(1+exp(-x))（f32，f64 参照
+//     gguf/scalar/activation.py:swiglu，档 A）；
+//   - shexp_gate：dot = Σ_i gate_inp[i] * cur[t*n_embd + i]（f32 顺序累加，
+//     档 B，nnz=n_embd）→ sigmoid(dot) = 1/(1+exp(-dot))（**无 clamp**）；
+//   - merge：out[t][j] = Σ_{k=0}^{n_used−1} down[t,k,j] * weights[t,k]
+//     + shared_val[t,j] * sig[t]：先按 slot 0→n_used−1 顺序累加（路由顺序，
+//     **不排序、不去重**，§10.2-⑲），最后加共享专家项（对应 llama-graph.cpp
+//     2307-2338 的 cur_experts[0] + cur_experts[1] + … + cur_experts[7] 与
+//     qwen4exp.cpp:1032 的 ffn_out = ADD(moe_out, ffn_shexp_gated)）。
+//
+// 缓冲布局（全部 f32 行主序，调用方借还；mul_mat_id 自己借还临时缓冲）：
+//   cur       [tokens, n_embd]
+//   exps 权重 [in_dim, out_dim, n_expert]（ggml 行序 [out, in] × n_expert）
+//   y         [tokens, n_used, out_dim]
+//   gate/up   [total] → swiglu 输出 [total]
+//   sig       [tokens]（shexp_gate 输出）
+//   down      [tokens, n_used, n_embd]、weights [tokens, n_used]、
+//   shared_val [tokens, n_embd] → ffn_out [tokens, n_embd]
+// ===========================================================================
+
+inline constexpr std::uint64_t kMoeWaitTimeoutMs = 60000;
+
+// 通用字节拷贝：dst[dstOffset + i] = src[srcOffset + i]（0 ≤ i < nbytes）。
+// 偏移是 64 位字节偏移（不要求对齐：逐字节拷贝，MSL 侧按 uchar 读）。
+// 校验：src == dst 或缓冲 id 为 0 → InvalidArgument；srcOffset / dstOffset /
+// nbytes 相加溢出 uint64 → InvalidArgument；nbytes == 0 → Ok（不提交）。
+Status moe_copy_bytes(PipelineCache& cache, QueueSet& queues, BufferId src, BufferId dst,
+                      std::uint64_t srcOffset, std::uint64_t dstOffset, std::uint64_t nbytes,
+                      std::string_view task = "g08.moe");
+
+// MUL_MAT_ID（Q4_K 三维专家权重，按 id 循环调 E05 gemv_q4_k）：
+//   y[t][k][o] = Σ_i W[ids[t*n_used + k]][o][i] · x_row[(t, k)][i]
+// ids 按给定顺序使用（不排序、不去重；重复 id 产生重复输出槽）。
+// x_used == 1：x 是 [tokens, in_dim]，同一 token 的所有 slot 共用该行
+//   （gate/up 投影）；x_used == n_used：x 是 [tokens, n_used, in_dim]，每 slot
+//   一行（down 投影，输入是 swiglu 输出）。
+// 失败：ids 为空 / 含 ≥ n_expert 的 id / 参数越界 / 缓冲 id 为 0 或别名 →
+// InvalidArgument（stage="queue"）；临时缓冲分配或 GPU 失败 → 原样返回底层
+// Status；失败时临时缓冲已归还。
+Status mul_mat_id_q4_k(PipelineCache& cache, QueueSet& queues, BufferPool& pool, BufferId w,
+                       BufferId x, BufferId y, const std::uint32_t* ids, std::uint32_t in_dim,
+                       std::uint32_t out_dim, std::uint32_t n_expert, std::uint32_t n_used,
+                       std::uint32_t n_tokens, std::uint32_t x_used,
+                       std::string_view task = "g08.moe");
+
+// SwiGLU 逐元素（无 clamp）：y[i] = silu(gate[i]) * up[i]，i ∈ [0, total)。
+// 三个缓冲两两不同。total ∈ [1, 2^32−1]。
+Status moe_swiglu(PipelineCache& cache, QueueSet& queues, BufferId gate, BufferId up,
+                  BufferId y, std::uint32_t total, std::string_view task = "g08.moe");
+
+// 共享专家门（逐 token 一个标量，无 clamp）：
+//   sig[t] = sigmoid(Σ_i gate_inp[i] * cur[t*n_embd + i])，sigmoid = 1/(1+exp(-x))。
+// 三个缓冲两两不同。
+Status moe_shexp_gate(PipelineCache& cache, QueueSet& queues, BufferId cur, BufferId gate_inp,
+                      BufferId sig, std::uint32_t n_embd, std::uint32_t tokens,
+                      std::string_view task = "g08.moe");
+
+// 加权合并 + 共享合并（slot 顺序 = 路由顺序，不排序不去重）：
+//   out[t][j] = ((Σ_{k=0}^{n_used−1} down[t,k,j] · weights[t,k])
+//                + shared_val[t,j] · sig[t])
+// 累加按 k 升序（f32 顺序累加，固定顺序）；最后一项 = 源码 ffn_out =
+// moe_out + ffn_shexp_gated。五个缓冲两两不同。
+Status moe_merge(PipelineCache& cache, QueueSet& queues, BufferId down, BufferId weights,
+                 BufferId shared_val, BufferId sig, BufferId out, std::uint32_t n_embd,
+                 std::uint32_t n_used, std::uint32_t tokens,
+                 std::string_view task = "g08.moe");
 
 }  // namespace rt
 
