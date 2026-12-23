@@ -7,7 +7,8 @@
 // 满块、并列、候选少于预算」、§10.1-③⑧、§10.2-⑱⑳、§3.2（容差档 D + 整数精确）。
 // 数值参照（G00-pre 冻结）：gguf/scalar/qwen4exp_qsa.py。
 //
-// 覆盖（共 17 条 report；GPU 用例在真实 Metal 后端跑，不做 CPU 回退）：
+// 覆盖（17 条合成用例 + 1 条真值锚点 dump_truth_anchor_l3_pool；dump 缺失时该
+// 用例打印 SKIP、不计入 cases。GPU 用例在真实 Metal 后端跑，不做 CPU 回退）：
 //   - 手算锚点（§10.2-⑳）：
 //     * hand_anchor_pool_score_topk：1 整块 + 1 尾 cell，r=4、idx_dim=1、2 头
 //       （q=[[1],[-1]]）；pooled=(2+4+6+8)/4=5；head0 dot=5、head1 dot=-5 →
@@ -51,6 +52,12 @@
 //     全员入选，成员集合不受并列影响。**真实 dump 里没有同分落在选择边界上的
 //     样本**（无法检测有限分的全部 64 个值），冻结规则「同分取低 index」无实证
 //     反例，端到端 logits 精对（G09）兜底（见 REPORT「真实 dump 扫描」）。
+//   - 真值锚点（llama-debug 1.1.1 dump，.runs/G05/qsa-multitok.out；可用环境变量
+//     G05_QSA_DUMP 覆盖路径；dump 不存在则 SKIP）：
+//     dump_truth_anchor_l3_pool：层 3（首个 ATTN 层）indexer_k_raw-3 {128,5} 的
+//     首/末 3 列 → 跑 qsa_pool（整块 0 = token 0..3 均值），逐元素对 dump 的
+//     pooled（norm 之前，node_485=SCALE）块 0，容差 2e-3（f16 cache 舍入 + 4 位
+//     小数打印）；并断言 1.1.1 ceil 尾块池化值 == token 0 raw k（被 +1e9 遮掉）。
 //
 // 判据：手算/参照精确用例逐位相等（f32 值都是二进制分数，运算精确）；
 // 容差用例 |actual − ref| ≤ atol + rtol·|ref|，其中
@@ -78,7 +85,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -1223,6 +1232,203 @@ void caseExpandDetails() {
     report("expand_details", true, "");
 }
 
+// ---- 真值锚点（llama-debug 1.1.1 多层 dump；dump 不存在则 SKIP） ----
+//
+// 来源：.worktrees/G05/.runs/G05/qsa-multitok.out（Metal -ngl 99，prompt
+// "hello world how are you"（5 token）、-n 1；命令与 REPORT 一致）。首个 ATTN 层
+// 是层 3：
+//   indexer_k_raw-3 = MUL_MAT(...) = {128, 5, 1, 1}（raw k，f32，未归一未旋转）
+//   node_485 = SCALE(成员相加…) = {128, 2, 1, 1}（= 源码 :621 pooled，norm 之前；
+//   节点号取 norm-3=RMS_NORM(node_485) 的输入名，实际名以 dump 为准）
+//   pooled 的块 0 = 前 4 个 token 的 raw k（f16 cache 舍入后）按成员升序均值 ×1/4。
+//   注：1.1.1 用 n_blocks=ceil(n_kv/r)=2 把尾块也池化，尾块成员全是 cell 0
+//   （blk_cells=[0,1,2,3,0,0,0,0]，dump `RESHAPE(leaf_97{4,2})` sum=6）且被
+//   +1e9 bias 遮掉；我方只池化整块（n_blocks=n_kv/r=1），尾块由 +1e9 展开等价处理。
+// 判定：用 dump 打印的 raw k（首/末 3 列，共 6 维）构造输入跑 qsa_pool，块 0 的
+// 池化结果与 dump 的 pooled 块 0 逐元素比，容差 2e-3（dump 的 pooled 是 f16 cache
+// 舍入后的均值：f16 相对半 ulp 2^-11 × |k|≤3.4 ≈ 1.7e-3，加 4 位小数打印 ±5e-5）；
+// 同时断言 dump 的尾块池化值 == token 0 的 raw k（±2e-3），把 1.1.1 的 ceil 尾块
+// 结构钉进证据（我方不产生该块，等价性见上）。
+constexpr double kDumpTol = 2.0e-3;
+
+bool dumpRowLike(const std::string& line) {
+    const std::size_t b = line.find_first_not_of(" \t");
+    if (b == std::string::npos || line[b] != '[') {
+        return false;
+    }
+    return line.find_first_of("0123456789") != std::string::npos;
+}
+
+std::vector<float> dumpRowFloats(const std::string& line) {
+    std::vector<float> out;
+    std::string token;
+    auto flush = [&]() {
+        const std::size_t b = token.find_first_not_of(" \t");
+        if (b != std::string::npos) {
+            const std::size_t e = token.find_last_not_of(" \t");
+            const std::string t = token.substr(b, e - b + 1);
+            if (t.find_first_of("0123456789") != std::string::npos) {
+                char* end = nullptr;
+                const float v = std::strtof(t.c_str(), &end);
+                if (end != t.c_str()) {
+                    out.push_back(v);
+                }
+            }
+        }
+        token.clear();
+    };
+    for (const char ch : line) {
+        if (ch == ',' || ch == '[' || ch == ']') {
+            flush();
+        } else {
+            token.push_back(ch);
+        }
+    }
+    flush();
+    return out;
+}
+
+bool dumpParseNode(const std::vector<std::string>& lines, std::size_t at,
+                   std::vector<std::vector<float>>& rows) {
+    for (std::size_t i = at + 1; i < lines.size(); ++i) {
+        if (lines[i].find("sum =") != std::string::npos) {
+            break;
+        }
+        if (dumpRowLike(lines[i])) {
+            rows.push_back(dumpRowFloats(lines[i]));
+        }
+    }
+    return !rows.empty();
+}
+
+void caseDumpTruthAnchor() {
+    const char* env = std::getenv("G05_QSA_DUMP");
+    const std::string path =
+        (env != nullptr && env[0] != '\0')
+            ? env
+            : "/Users/good/local-ai/apps/apple-inference/.worktrees/G05/.runs/G05/qsa-multitok.out";
+    std::ifstream in(path);
+    if (!in) {
+        std::printf("SKIP dump_truth_anchor_l3_pool（dump 不存在: %s）\n", path.c_str());
+        return;
+    }
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) {
+        lines.push_back(line);
+    }
+    std::size_t rawAt = lines.size();
+    std::size_t norm3At = lines.size();
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].find("indexer_k_raw-3 = (f32)") != std::string::npos) {
+            rawAt = i;
+        }
+        if (lines[i].find("norm-3 = (f32)") != std::string::npos &&
+            lines[i].find("RMS_NORM(node_") != std::string::npos) {
+            norm3At = i;
+        }
+    }
+    if (rawAt == lines.size() || norm3At == lines.size()) {
+        std::printf("SKIP dump_truth_anchor_l3_pool（dump 缺层 3 节点: %s）\n", path.c_str());
+        return;
+    }
+    std::vector<std::vector<float>> rawRows;
+    if (!dumpParseNode(lines, rawAt, rawRows) || rawRows.size() != 5) {
+        report("dump_truth_anchor_l3_pool", false, "indexer_k_raw-3 解析失败（期望 5 行）");
+        return;
+    }
+    const std::size_t nmStart = lines[norm3At].find("RMS_NORM(node_");
+    const std::string nodeName =
+        lines[norm3At].substr(nmStart + 9, lines[norm3At].find('{', nmStart) - (nmStart + 9));
+    std::size_t scaleAt = lines.size();
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].find(" " + nodeName + " = (f32)") != std::string::npos &&
+            lines[i].find("SCALE(") != std::string::npos) {
+            scaleAt = i;
+        }
+    }
+    std::vector<std::vector<float>> pooledRows;
+    if (scaleAt == lines.size() || !dumpParseNode(lines, scaleAt, pooledRows) ||
+        pooledRows.size() != 2) {
+        report("dump_truth_anchor_l3_pool", false,
+               "pooled 节点（" + nodeName + "）解析失败（期望 2 行）");
+        return;
+    }
+    for (const auto& r : rawRows) {
+        if (r.size() != 6) {
+            report("dump_truth_anchor_l3_pool", false, "indexer_k_raw-3 行宽不是 6");
+            return;
+        }
+    }
+    for (const auto& r : pooledRows) {
+        if (r.size() != 6) {
+            report("dump_truth_anchor_l3_pool", false, "pooled 行宽不是 6");
+            return;
+        }
+    }
+
+    // 6 维 = dump 打印的首 3 列（d=0..2）与末 3 列（d=125..127），按顺序拼接。
+    constexpr std::uint32_t kDim = 6;
+    constexpr std::uint32_t kNkv = 5;
+    constexpr std::uint32_t kRatio = 4;
+    std::vector<float> kRaw(static_cast<std::size_t>(kNkv) * kDim);
+    for (std::uint32_t t = 0; t < kNkv; ++t) {
+        for (std::uint32_t d = 0; d < kDim; ++d) {
+            kRaw[t * kDim + d] = rawRows[t][d];
+        }
+    }
+    Fixture f;
+    BufferId kId = 0;
+    BufferId pId = 0;
+    float* k = nullptr;
+    float* p = nullptr;
+    std::string failure;
+    if (!allocSentinel(f.pool, kRaw.size(), kId, k, failure) ||
+        !allocSentinel(f.pool, kDim, pId, p, failure)) {
+        report("dump_truth_anchor_l3_pool", false, failure);
+        return;
+    }
+    std::memcpy(k, kRaw.data(), kRaw.size() * sizeof(float));
+    const QsaStatus st =
+        engine::qsa_pool(f.cache, f.queues, kId, pId, kDim, kNkv, kRatio, kCustomTask);
+    if (!st.ok()) {
+        report("dump_truth_anchor_l3_pool", false, "qsa_pool failed: " + qsaText(st));
+        f.pool.release(kId, kTask);
+        f.pool.release(pId, kTask);
+        return;
+    }
+    if (!checkSentinel(p, kDim, "pooled", failure)) {
+        report("dump_truth_anchor_l3_pool", false, failure);
+        return;
+    }
+    // 1) 块 0（整块，token 0..3 均值）逐元素对 dump pooled 块 0。
+    for (std::uint32_t d = 0; d < kDim; ++d) {
+        const float dumpV = pooledRows[0][d];
+        const double diff = std::fabs(static_cast<double>(p[d]) - static_cast<double>(dumpV));
+        if (diff > kDumpTol) {
+            report("dump_truth_anchor_l3_pool", false,
+                   "block0 d=" + std::to_string(d) + " ours=" + std::to_string(p[d]) +
+                       " dump=" + std::to_string(dumpV) + " diff=" + std::to_string(diff));
+            return;
+        }
+    }
+    // 2) 1.1.1 尾块池化值 == token 0 的 raw k（f16 舍入；尾块被 +1e9 遮掉）。
+    for (std::uint32_t d = 0; d < kDim; ++d) {
+        const double diff = std::fabs(static_cast<double>(pooledRows[1][d]) -
+                                      static_cast<double>(rawRows[0][d]));
+        if (diff > kDumpTol) {
+            report("dump_truth_anchor_l3_pool", false,
+                   "tail block d=" + std::to_string(d) + " pooled=" +
+                       std::to_string(pooledRows[1][d]) + " raw0=" +
+                       std::to_string(rawRows[0][d]));
+            return;
+        }
+    }
+    f.pool.release(kId, kTask);
+    f.pool.release(pId, kTask);
+    report("dump_truth_anchor_l3_pool", true, "");
+}
+
 }  // namespace
 
 int main() {
@@ -1251,6 +1457,7 @@ int main() {
     caseDeterminism();
     caseIllegal();
     caseExpandDetails();
+    caseDumpTruthAnchor();
 
     std::printf("cases=%d failures=%d\n", g_cases, g_failures);
     if (g_cases == 0) {

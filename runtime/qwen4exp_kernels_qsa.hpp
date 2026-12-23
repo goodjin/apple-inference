@@ -18,8 +18,12 @@
 //      indexer_score-3 = LIGHTNING_INDEXER(indexer_q-3{128,4,1,1},
 //      indexer_k-3{128,1,64,1})，只有两个输入、无权重张量，gen-clean.out:4951）。
 //      输入按参照口径：q 已做过 indexer.q_norm + IMROPE（位置 = token 位置），
-//      k_pooled 已做过 indexer.k_norm + IMROPE（位置 = 块起始位置 block*r）——
-//      norm 与 rope 由调用方复用 E04 rmsnorm / rope，本模块只做打分。
+//      k_pooled 是 **qsa_pool 先对 raw k 池化、再对 pooled 结果做
+//      indexer.k_norm + IMROPE（位置 = 块起始位置 block*r）** 的结果——
+//      **不是先 norm 再池化**（qwen4exp.cpp:598 "cached indexer keys are raw:
+//      pooling precedes norm and rotation"；:610-621 池化 → :626 build_norm →
+//      :630 ggml_rope_multi）。norm 与 rope 由调用方复用 E04 rmsnorm / rope，
+//      本模块只做池化、打分与选择。
 //   3. qsa_top_k_select —— 对展开后的每 cell 分数做整数选择，预算
 //      width = min(n_kv, indexer_top_k + r − 1) = min(n_kv, 2051)。**冻结并列
 //      规则：同分取低 index**（排序键 (-score, index)，与 gguf/scalar/moe_route.py
@@ -83,6 +87,14 @@ inline constexpr std::uint64_t kQsaMaxUintIndex = 0xFFFFFFFFull;
 // 块均值池化（整块才池化；未满尾块不写）。
 //   对 b ∈ [0, n_blocks)（n_blocks = n_kv / ratio），列 d ∈ [0, idx_dim)：
 //     pooled[b,d] = (Σ_{i=0}^{ratio-1} k_raw[(b*ratio + i), d]) * (1/ratio)
+//   输入 k_raw **是 indexer cache 里的 raw k（未归一未旋转，直接读 cache）**；
+//   池化是第一步：调用方随后对 **pooled 结果** 施加 indexer.k_norm（E04 rmsnorm）
+//   与 IMROPE（位置 = 块起始位置 block*r），再送 qsa_score——**不是先 norm 再
+//   池化**（qwen4exp.cpp:598 注释 "cached indexer keys are raw: pooling precedes
+//   norm and rotation"；:610-621 池化 → :626 build_norm → :630 ggml_rope_multi）。
+//   1.1.1 二进制额外把池化+norm+rope 后的键（indexer_pool_k_new-N）写回 cache
+//   （SET_ROWS，gen-clean.out:4550 / qsa-multitok.out:10156），那是它的布局优化，
+//   不影响本内核的输入口径（本内核只吃 raw k）。
 //   校验（InvalidArgument(stage="queue")）：idx_dim ∈ [1,4096]、ratio ∈
 //   [1,1024]、n_kv ≥ 1、k_raw != pooled、各缓冲元素数 ≤ 2^32−1。
 //   n_kv < ratio（无整块，n_blocks == 0）时**不提交 GPU、直接返回 Ok**（pooled

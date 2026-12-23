@@ -16,15 +16,32 @@
 // 缓冲全部由调用方持有（BufferPool 借还）；本模块不分配、不释放，也不改权重。
 //
 // 语义口径（对应设计 §10.1-⑧ 与 §10.2-⑱）：
-//   - indexer cache 存的是 **raw k**（未归一、未旋转；qwen4exp.cpp:598 注释
-//     "cached indexer keys are raw: pooling precedes norm and rotation"），
-//     池化之后才做 indexer.k_norm（RMSNorm）+ IMROPE（位置 = 块起始位置
-//     block*r）；q 由 indexer.q_proj 出 4 头 × 128 维，做 q_norm + IMROPE
-//     （位置 = token 位置）。norm/rope 由调用方复用 E04 rmsnorm / rope，本模块
-//     只做池化、打分与选择。
-//   - indexer cache **推断 f16**（与 attention cache 一致，源码未明写；dump 旁证：
-//     `cache_idx_k_l3 (view) = (f16) SET_ROWS(...)`，gen-clean.out:4550；
-//     `indexer_sel-3 = (f16) TOP_K_MASK(...)`，gen-clean.out:4965）。
+//   - 数学链固定为 **raw k → 池化 → norm → rope → score**：
+//     ① indexer cache 存的是 **raw k**（未归一、未旋转；qwen4exp.cpp:598 注释
+//        "cached indexer keys are raw: pooling precedes norm and rotation"，
+//        :603 cpy_k(k_raw)）；**qsa_pool 的输入就是从 cache 读出的 raw k**。
+//     ② **先池化**（块均值，qwen4exp.cpp:610-621：get_rows 取块成员 → 逐成员
+//        相加 → ×1/r）。
+//     ③ 调用方再对 **pooled 结果** 施加 indexer.k_norm（RMSNorm，E04 rmsnorm）
+//        与 IMROPE（位置 = 块起始位置 block*r）（qwen4exp.cpp:626 build_norm →
+//        :630 ggml_rope_multi），然后才送 qsa_score。**不是先 norm 再池化。**
+//     ④ q 由 indexer.q_proj 出 4 头 × 128 维，做 q_norm + IMROPE（位置 = token
+//        位置）后送 qsa_score。norm/rope 由调用方复用 E04 rmsnorm / rope，
+//        本模块只做池化、打分与选择（qsa_score 收到的两路输入都已 norm+rope）。
+//   - 1.1.1 布局细节（实测，仅作 G09 布线参考）：llama.cpp 1.1.1 把池化+norm+
+//     rope 之后的键（`indexer_pool_k_new-N`，RESHAPE(ROPE(…))）也写回 indexer
+//     cache（SET_ROWS；gen-clean.out:4550，qsa-multitok.out:10148/10156），随后
+//     打分用的 `indexer_k-N` 由 cache GET_ROWS 直读（qsa-multitok.out:10289）；
+//     甚至用 n_blocks=ceil(n_kv/r) 把未满尾块也池化（尾块成员取 cell 0，得分被
+//     +1e9 bias 遮掉，不影响选择）。**这是 1.1.1 的布局/调度优化：我方引擎的
+//     cache 布局自由（可照源码快照存 raw k、读时池化），但数学链
+//     raw→pool→norm→rope→score 必须与源码一致；池化只对整块（n_blocks =
+//     n_kv/r），尾块由 +1e9 展开遮罩等价处理（见 REPORT 真值锚点一节）。**
+//   - indexer cache 的 dtype = **params.type_k**（llama-model.cpp:2616 创建
+//     idx cache 时传 `/* attn_type_k */ params.type_k`，与 attention K cache
+//     同型；主模型即 f16；dump 旁证：`cache_idx_k_l3 (view) = (f16) SET_ROWS(...)`，
+//     gen-clean.out:4550；`indexer_sel-3 = (f16) TOP_K_MASK(...)`，
+//     gen-clean.out:4965）。
 //     生命周期 = 与 attention cache cell 对齐（`mctx_idx->n_kv == attn n_kv`，
 //     qwen4exp.cpp:376）：n_kv 就是已缓存 token 数，cell index == token 位置
 //     （单序列连续生成；多序列 / §4.3 回滚需改真实位置表，见 G06）。
@@ -88,16 +105,22 @@ struct QsaStatus {
 };
 
 // 块均值池化（GPU 调度）：调用 rt::qsa_pool。
-//   布局：k_raw [n_kv, idx_dim] f32（raw indexer k，未归一未旋转）；
-//         pooled [n_blocks, idx_dim] f32，n_blocks = n_kv / ratio（未满尾块不写）。
+//   布局：k_raw [n_kv, idx_dim] f32（**从 indexer cache 读出的 raw k**，未归一
+//         未旋转；本函数之前不做任何 norm/rope）；
+//         pooled [n_blocks, idx_dim] f32，n_blocks = n_kv / ratio（未满尾块不写；
+//         尾块的 +1e9 可见性由 qsa_expand_scores 负责）。
+//   **池化在前、norm/rope 在后**：调用方对 pooled 结果施加 indexer.k_norm
+//   （E04 rmsnorm）与 IMROPE（位置 = 块起始位置 block*r）后，再送 qsa_score；
+//   不是先 norm 再池化。
 //   n_kv < ratio（无整块）时直接返回 Ok，不提交 GPU；n_kv == 0 非法。
 QsaStatus qsa_pool(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferId k_raw,
                    rt::BufferId pooled, std::uint32_t idx_dim, std::uint32_t n_kv,
                    std::uint32_t ratio = kQsaRatio, std::string_view task = {});
 
 // lightning indexer 打分（GPU 调度）：调用 rt::qsa_score。
-//   布局：q [n_tokens, n_idx_h, idx_dim]（已 norm + rope）；
-//         k_pooled [n_blocks, idx_dim]（已 norm + rope 的池化 key）；
+//   布局：q [n_tokens, n_idx_h, idx_dim]（q_norm + IMROPE 后，位置 = token 位置）；
+//         k_pooled [n_blocks, idx_dim]（**先由 qsa_pool 池化，再对 pooled 结果做
+//         k_norm + IMROPE**，位置 = 块起始位置 block*r；不是先 norm 再池化）；
 //         score [n_tokens, n_blocks]，score[t,b] = Σ_h relu(Σ_d q·k_pooled)。
 //   n_blocks == 0（没有整块）或 n_tokens == 0 均报 InvalidArgument（空 score 集）。
 QsaStatus qsa_score(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferId q,
