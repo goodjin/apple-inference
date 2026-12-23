@@ -889,13 +889,7 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
                 : static_cast<std::uint32_t>((static_cast<std::uint64_t>(g.ple_head_dim) / 32u) * 18u);
         ShardFile& sf = lc.shards.at(t->shard_index);
         std::uint64_t done = 0;
-        bool first = true;
         while (done < t->nbytes) {
-            if (!first) {
-                // 块失败（OutOfMemory）时对半缩小块上限重试
-                const std::uint64_t remaining = t->nbytes - done;
-                (void)remaining;
-            }
             const std::uint64_t thisChunk = std::min<std::uint64_t>(cap, t->nbytes - done);
             rt::BufferDesc desc;
             desc.bytes = thisChunk;
@@ -923,7 +917,6 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
             c.bytes = thisChunk;
             w.ple_table.chunks.push_back(c);
             done += thisChunk;
-            first = false;
         }
         w.ple_table.total_bytes = t->nbytes;
         w.ple_table.chunk_cap = w.chunk_cap;
@@ -1114,12 +1107,13 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
     }
 
     w.total_weight_bytes = totalBytes;
-    std::printf("g09: weights loaded: %llu bytes (%.2f GB), maxBufferLength probe >= %llu bytes "
-                "(chunk cap %llu)\n",
-                static_cast<unsigned long long>(totalBytes),
-                static_cast<double>(totalBytes) / 1e9,
-                static_cast<unsigned long long>(cap),
-                static_cast<unsigned long long>(w.chunk_cap));
+    // 进度类输出走 stderr（stdout 只留给 JSONL 结果，便于管道消费）。
+    // 打印的是分块上限（min(maxBufferLength, 2GB)），设备实测 maxBufferLength 见
+    // selftest 的 INFO 行，两者分开两行以免误读。
+    std::fprintf(stderr, "g09: weights loaded: %llu bytes (%.2f GB), chunk cap = min(maxBufferLength, 2GB) = %llu bytes\n",
+                 static_cast<unsigned long long>(totalBytes),
+                 static_cast<double>(totalBytes) / 1e9,
+                 static_cast<unsigned long long>(w.chunk_cap));
     out = std::move(w);
     return okStatus(task);
 }
@@ -2202,10 +2196,13 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
     out.step_logits.clear();
 
     Scratch sc(pool);
+    // append 的 logits 输出是 [T, vocab]：多 token prompt 的 prefill 需要
+    // prompt_tokens*vocab 的缓冲（取最后一行的 logits）；后续单 token 追加复用首行。
     rt::BufferId logitsBuf = 0;
     void* logitsP = nullptr;
-    HybridStatus st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(g.vocab)), "gen.logits", task,
-                               &logitsBuf, &logitsP);
+    HybridStatus st = sc.alloc(
+        floatsBytes(static_cast<std::uint64_t>(g.vocab) * prompt_tokens), "gen.logits", task,
+        &logitsBuf, &logitsP);
     if (!st.ok()) return st;
 
     // prompt prefill（T = prompt_tokens）：logits 取最后一个位置
@@ -2232,7 +2229,11 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
             out.finish_reason = "cancelled";
             break;
         }
-        const float* row = static_cast<const float*>(logitsP);
+        const float* row =
+            generated == 0
+                ? static_cast<const float*>(logitsP) +
+                      static_cast<std::size_t>(prompt_tokens - 1) * g.vocab
+                : static_cast<const float*>(logitsP);
         if (collect_logits) {
             out.step_logits.emplace_back(row, row + g.vocab);
         }

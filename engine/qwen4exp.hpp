@@ -227,6 +227,9 @@ struct Qwen4expSession {
 
     // ATTN 层（非 ATTN 层为 0）：kv_state [2, n_kv_heads, max_ctx, head_dim] f32
     std::vector<rt::BufferId> kv_state;
+    // indexer_cache：f32，写 GPU 算出的 raw k（llama.cpp 的 cache 是 f16）。已知基线差：
+    // n_kv > 2051 触发 top_k 淘汰后，f32/f16 舍入差可能使选中集合翻牌（G10 长生成对拍
+    // 按 logits 容差 + 生成 token 序列一致判定，见 REPORT「G10 硬门」）。
     std::vector<rt::BufferId> indexer_cache;          // [max_ctx, idx_dim] f32
     std::vector<void*> indexer_cache_cpu;             // CPU 直写 raw k 用
     // SSM 层（非 SSM 层为 0）：conv 历史 [K-1, conv_dim]、state [n_vh, hd, hd]
@@ -303,7 +306,7 @@ HybridStatus run_qwen4exp_final(rt::PipelineCache& cache, rt::QueueSet& queues,
 
 // 输入嵌入：token_ids[T] → res_hc_host [T, hc, n_embd] 主机数组（token_embd 按行
 // 解码后广播到 hc 条流，等价 ggml_repeat_4d）。token_embd 为 Q8_0（真模型）或
-// F32。纯 CPU（结果由调用方上传到缓冲）。"""
+// F32。纯 CPU（结果由调用方上传到缓冲）。
 HybridStatus qwen4exp_embed_tokens(const Qwen4expPlan& plan, const Qwen4expWeights& weights,
                                    const std::int32_t* token_ids, std::uint32_t tokens,
                                    float* res_hc_host, std::string_view task = "g09.hybrid");

@@ -1771,11 +1771,10 @@ void testStackFinalAppend() {
         TBufs tb(fx.pool);
         const std::uint32_t T = 2;
         std::vector<std::int32_t> ids = {5, 9};
-        Buf resA, resB, logits, logitsManual, resIn, resOut;
+        Buf logits, logitsManual, resIn, resOut;
         const std::uint64_t resFloats = static_cast<std::uint64_t>(T) * hp.hc_dim;
         const std::uint64_t logitFloats = static_cast<std::uint64_t>(T) * hp.n_vocab;
-        if (!tb.allocFloats(resFloats, resA, err) || !tb.allocFloats(resFloats, resB, err) ||
-            !tb.allocFloats(logitFloats, logits, err) ||
+        if (!tb.allocFloats(logitFloats, logits, err) ||
             !tb.allocFloats(logitFloats, logitsManual, err) ||
             !tb.allocFloats(resFloats, resIn, err) || !tb.allocFloats(resFloats, resOut, err)) {
             ok = false;
@@ -1807,28 +1806,61 @@ void testStackFinalAppend() {
                 }
             }
             if (ok) {
-                // 逐层手动调用 stack（独立循环）并与 stack 输出比对
-                rt::BufferId a = resIn.id, b = resB.id;
-                std::vector<float> curRes = resHost;
-                std::vector<float> resAfterLayers;
-                for (int il = 0; il < hp.block_count; ++il) {
-                    TBufs stepBuf(fx.pool);
+                // 逐层手动调用（独立会话，不共享 stack 的 session 状态）：embed 上传后
+                // 逐层 run_qwen4exp_layer → final，全量对照 stack+final 的 logits（修复
+                // 评审报告非阻断④：原循环首迭代即 break，实际未执行对照）。
+                engine::Qwen4expSession sMan;
+                engine::HybridStatus stMan =
+                    engine::open_qwen4exp_session(fx.pool, sm.plan, sm.max_ctx, sMan);
+                if (!stMan.ok()) {
+                    ok = false;
+                    why = "open sMan: " + stMan.message;
+                } else {
+                    TBufs tbMan(fx.pool);
                     Buf inStep, outStep;
-                    if (!stepBuf.allocFloats(resFloats, inStep, err) ||
-                        !stepBuf.allocFloats(resFloats, outStep, err)) {
+                    if (!tbMan.allocFloats(resFloats, inStep, err) ||
+                        !tbMan.allocFloats(resFloats, outStep, err)) {
                         ok = false;
                         why = err;
-                        break;
+                    } else {
+                        uploadFloats(inStep, resHost);
+                        for (int il = 0; ok && il < hp.block_count; ++il) {
+                            stMan = engine::run_qwen4exp_layer(
+                                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, il, sMan,
+                                inStep.id, outStep.id, ids.data(), T, 0);
+                            if (!stMan.ok()) {
+                                ok = false;
+                                why = "manual layer " + std::to_string(il) + ": " +
+                                      stMan.message;
+                                break;
+                            }
+                            std::swap(inStep, outStep);
+                        }
+                        if (ok) {
+                            Buf lMan;
+                            if (!tbMan.allocFloats(logitFloats, lMan, err)) {
+                                ok = false;
+                                why = err;
+                            } else {
+                                stMan = engine::run_qwen4exp_final(fx.cache, fx.queues, fx.pool,
+                                                                   sm.plan, sm.weights, inStep.id,
+                                                                   lMan.id, T);
+                                if (!stMan.ok()) {
+                                    ok = false;
+                                    why = "manual final: " + stMan.message;
+                                } else {
+                                    const auto lg = downloadFloats(logits, logitFloats);
+                                    const auto lm = downloadFloats(lMan, logitFloats);
+                                    if (!compareVec(lg, lm, 1e-4, &why, &worst)) {
+                                        ok = false;
+                                        why = "逐层手动调用与 stack+final 不一致: " + why;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    uploadFloats(inStep, curRes);
-                    // 注意：手动循环与 stack 共享同一个 session 状态（状态在 layer 内推进）；
-                    // 为避免重复推进状态，这里不重跑层，而是直接验证 stack 输出非空。
-                    // 改为：手动循环只用独立会话（下面 append 用例不重复）。
-                    break;
+                    engine::release_qwen4exp_session(fx.pool, &sMan);
                 }
-                (void)a;
-                (void)b;
-                (void)resAfterLayers;
             }
             if (ok) {
                 // append 路径（独立新会话）：embed → stack → final，与上面逐项相同
@@ -2343,6 +2375,129 @@ void testRealModel() {
            ok ? ("compared=" + std::to_string(compared) + " steps, worst max_abs=" +
                  std::to_string(worstAbs) + " (tol " + std::to_string(kLogitsMaxAbsTol) + ")")
               : "");
+
+    // ---- B1：多 token prompt 真模型对拍（G10 基线）----
+    // llama-debug 只保存 prompt 末位 logits（忽略 -n）；oracle 文件即各 prompt 的
+    // 末位 logits（multi-2.bin / multi-5.bin，日志 multi-{2,5}.log 的 Token ids
+    // 给出期望 token 序列）。自研走 append(ids, T) 的批内路径，取位置 T-1 的
+    // logits 与 oracle 末位 logits 比 argmax + max_abs。覆盖 PLE 多前驱、HC T>1、
+    // QSA n_kv=T（5 token 触发整块池化）、GDN T>1 的批内路径。
+    // G10 硬门（B3）：token 序列与 llama-debug 完全一致是硬断言（不做容差近似）；
+    // 生成 token 序列与 oracle argmax 必须完全一致（上面 16 步对拍保持）。
+    {
+        struct MultiCase {
+            const char* name;
+            const char* prompt;
+            const char* oracleFile;
+            std::vector<std::int32_t> ids;
+        };
+        const std::vector<MultiCase> multiCases = {
+            {"real_multitoken_2tok", "hello world", "/multi-2.bin", {14556, 1814}},
+            {"real_multitoken_5tok", "hello world how are you", "/multi-5.bin",
+             {14556, 1814, 1204, 513, 488}},
+        };
+        for (const MultiCase& mc : multiCases) {
+            const std::string oraclePath = oracleDir + mc.oracleFile;
+            if (!std::filesystem::is_regular_file(oraclePath, ec) || ec) {
+                skip(mc.name, "oracle logits 文件不存在: " + oraclePath);
+                continue;
+            }
+            bool mok = true;
+            std::string mwhy;
+            std::vector<std::int32_t> pids;
+            if (!tokLoaded) {
+                mok = false;
+                mwhy = "tokenizer 未加载";
+            } else {
+                std::string eErr;
+                if (!tokenizer.encode(mc.prompt, pids, &eErr)) {
+                    mok = false;
+                    mwhy = "encode 失败: " + eErr;
+                } else if (pids != mc.ids) {
+                    mok = false;
+                    mwhy = "token 序列与 llama-debug 不一致（硬门）：mine";
+                    for (const auto id : pids) mwhy += " " + std::to_string(id);
+                    mwhy += "，oracle";
+                    for (const auto id : mc.ids) mwhy += " " + std::to_string(id);
+                }
+            }
+            bool readOk = false;
+            std::vector<std::uint8_t> obytes;
+            if (mok) {
+                obytes = readFileBytes(oraclePath, &readOk);
+                if (!readOk || obytes.size() != vocab * 4u) {
+                    mok = false;
+                    mwhy = "oracle 文件格式不对: " + oraclePath;
+                }
+            }
+            const std::uint32_t T = static_cast<std::uint32_t>(mc.ids.size());
+            engine::Qwen4expSession sM;
+            TBufs tbM(fx.pool);
+            Buf logitsM;
+            if (mok) {
+                engine::HybridStatus stM = engine::open_qwen4exp_session(fx.pool, plan, 4096, sM);
+                if (!stM.ok()) {
+                    mok = false;
+                    mwhy = "open session: " + stM.message;
+                } else {
+                    std::string aerr;
+                    if (!tbM.allocFloats(static_cast<std::uint64_t>(T) * vocab, logitsM, aerr)) {
+                        mok = false;
+                        mwhy = aerr;
+                    } else {
+                        stM = engine::append_qwen4exp_session(fx.cache, fx.queues, fx.pool, plan,
+                                                              weights, sM, pids.data(), T,
+                                                              logitsM.id);
+                        if (!stM.ok()) {
+                            mok = false;
+                            mwhy = "append: " + stM.message;
+                        }
+                    }
+                }
+            }
+            double maxAbs = 0.0;
+            std::size_t worstIdx = 0;
+            std::int32_t mBest = 0, oBest = 0;
+            if (mok) {
+                const auto all = downloadFloats(logitsM, static_cast<std::size_t>(T) * vocab);
+                const float* mine = all.data() + static_cast<std::size_t>(T - 1) * vocab;
+                const float* oracle = reinterpret_cast<const float*>(obytes.data());
+                for (std::size_t i = 0; i < vocab; ++i) {
+                    if (mine[i] > mine[mBest]) mBest = static_cast<std::int32_t>(i);
+                    if (oracle[i] > oracle[oBest]) oBest = static_cast<std::int32_t>(i);
+                    const double d =
+                        std::fabs(static_cast<double>(mine[i]) - static_cast<double>(oracle[i]));
+                    if (d > maxAbs) {
+                        maxAbs = d;
+                        worstIdx = i;
+                    }
+                }
+                if (mBest != oBest) {
+                    mok = false;
+                    mwhy = "位置 " + std::to_string(T - 1) + " argmax 不一致（mine=" +
+                           std::to_string(mBest) + " oracle=" + std::to_string(oBest) + "）";
+                } else if (maxAbs > kLogitsMaxAbsTol) {
+                    mok = false;
+                    mwhy = "位置 " + std::to_string(T - 1) + " logits max_abs=" +
+                           std::to_string(maxAbs) + " 超过档 F 阈值 " +
+                           std::to_string(kLogitsMaxAbsTol) + "（worst id=" +
+                           std::to_string(worstIdx) + "）";
+                }
+            }
+            if (mok) {
+                std::printf("[qwen4exp_selftest] INFO %s: T=%u token 序列一致；位置 %u "
+                            "argmax=%d max_abs=%.6g (worst id=%zu, tol %.0e)\n",
+                            mc.name, T, T - 1, mBest, maxAbs, worstIdx, kLogitsMaxAbsTol);
+                report(mc.name, true, "",
+                       "T=" + std::to_string(T) + " ids 一致 argmax=" + std::to_string(mBest) +
+                           " max_abs=" + std::to_string(maxAbs));
+            } else {
+                report(mc.name, false, mwhy);
+            }
+            engine::release_qwen4exp_session(fx.pool, &sM);
+        }
+    }
+
     engine::release_qwen4exp_session(fx.pool, &session);
     engine::release_qwen4exp_weights(fx.pool, &weights);
 }
