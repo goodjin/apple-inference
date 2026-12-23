@@ -109,6 +109,82 @@ MoeStatus moe_route(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPo
                     std::uint32_t top_k = kQwen4NExpertUsed,
                     std::string_view task = "g07.moe");
 
+// ===========================================================================
+// G08：MoE 专家合并（被选专家 SwiGLU + 共享专家 SwiGLU/门 + 加权合并）
+//
+// 权威设计：docs/engine/design/G-engine.md v2 §2.2（ffn_gate_exps/ffn_up_exps
+// [n_embd, ff, n_expert] Q4_K、ffn_down_exps [ff, n_embd, n_expert] Q4_K、
+// ffn_gate_inp_shexp [n_embd] F32、ffn_{gate,up,down}_shexp Q8_0）、§5.2
+// 「MoE 专家合并」行、§5.3/§7.2 G08 行、§10.2-⑭（mul_mat_id 按 id 循环调
+// E05 gemv_q4_k）、§10.2-⑲（加权顺序 = 路由顺序）、§3.2 档 B/E。
+//
+// 计算（逐 token；全部 f32 行主序，布局与 dump 张量形状一致）：
+//   1. 被选专家 gate/up：mul_mat_id（Q4_K 三维权重按 expert_ids 切片）→
+//      gate[T, n_used, ff]、up[T, n_used, ff]；
+//   2. swiglu：h = silu(gate) * up（**无 swiglu_clamp**：llama-graph.cpp:2225
+//      -2229 的 limit 分支（白名单在 :2228：MAPLE/DEEPSEEK4/DFLASH/HY_V4 不含
+//      qwen4exp）；找茬 N6；行号经本机 llama.cpp 源码快照核对）；
+//   3. 被选专家 down：mul_mat_id（输入按 slot：x 为 [T, n_used, ff]）→
+//      down[T, n_used, n_embd]（MUL_MAT_ID 的 slot 顺序 = expert_ids 顺序）；
+//   4. 共享专家：gate_shexp/up_shexp 用 E06 gemm_q8_0（T>1）或 E05 gemv_q8_0
+//      （T=1）→ swiglu → down_shexp → shared_val[T, n_embd]（qwen4exp.cpp:1009
+//      -1017 build_ffn(SILU, PAR)）；
+//   5. 共享门：sig[t] = sigmoid(ffn_gate_inp_shexp · cur[t])（逐 token 标量，
+//      **无 clamp**；qwen4exp.cpp:1020-1024 build_lora_mm + ggml_sigmoid）；
+//   6. 合并：ffn_out[t] = Σ_{k=0}^{n_used−1} down[t,k] · weights[t,k] +
+//      shared_val[t] · sig[t]——前一项先按 **slot 0→n_used−1 顺序**（= 路由
+//     顺序，不排序不去重）加权求和，最后加共享项（llama-graph.cpp:2331-2345
+//     的 cur_experts[i] 视图（:2333）与 moe_out = cur_experts[0]（:2339）、
+//     moe_out = ADD(moe_out, cur_experts[i])（:2342），以及 qwen4exp.cpp:
+//     1029-1030 的 ffn_out = ADD(moe_out, ffn_shexp_gated)；行号经本机
+//     llama.cpp 源码快照核对）。
+//
+// 专家顺序与权重（§10.2-⑲；G07 的 moe_route 输出已按此序）：expert_ids[t][k]
+// 与 weights[t][k] 的 k = slot；**moe_experts 不读 ffn_gate_inp、不做路由**，
+// 调用方把 moe_route 的 expert_ids/weights（host 侧 [tokens*n_used] 行主序）
+// 原样传入；本函数不排序、不去重、不重归一权重。
+//
+// 参数：
+//   cur              [tokens, n_embd] f32（ffn 侧 hc_mixed，G09 传）
+//   ffn_gate_exps    [n_embd, ff, n_expert] Q4_K（in=n_embd, out=ff）
+//   ffn_up_exps      [n_embd, ff, n_expert] Q4_K
+//   ffn_down_exps    [ff, n_embd, n_expert] Q4_K（in=ff, out=n_embd）
+//   ffn_gate_inp_shexp [n_embd] f32（共享门）
+//   ffn_gate_shexp   [n_embd, ff] Q8_0（in=n_embd, out=ff）
+//   ffn_up_shexp     [n_embd, ff] Q8_0
+//   ffn_down_shexp   [ff, n_embd] Q8_0（in=ff, out=n_embd）
+//   expert_ids       host [tokens*n_used] u32，0 基、顺序=权重顺序=累加顺序
+//   weights          host [tokens*n_used] f32（moe_route 的重归一权重）
+//                    **数值契约（找茬 N6）**：weights 语义 = G07 `moe_route` 的
+//                    输出（softmax 重归一后恒正）。本函数只查 nullptr，**不校验
+//                    数值**——NaN/Inf/负值会原样参与加权累加并静默扩散到
+//                    ffn_out；调用方不得把未经 G07 路由校验的权重传进来。
+//   ffn_out          [tokens, n_embd] f32（本函数写）
+//
+// 约束：1 ≤ n_embd ≤ 8192、1 ≤ ff ≤ 8192、1 ≤ tokens ≤ 2097152、
+// 1 ≤ n_expert ≤ 1048576、1 ≤ n_used ≤ 1024（允许重复 id，不要求 n_used ≤ n_expert）、
+// 各缓冲元素数 ≤ 2^32−1；
+// **expert_ids 全部在 [0, n_expert) 内（越界 → InvalidArgument，object=
+// "expert_ids"，报错带 (t, k) 与实际 id）**。参数非法在碰 GPU 之前拒绝。
+// 临时缓冲（10 块，随 tokens 缩放）由本函数向 pool 借并在返回前归还；任何
+// 失败路径（含底层 rt 错误）都先归还临时缓冲再返回。底层 rt 错误包装为
+// MoeCode::RuntimeError（runtime 字段保留原错误，object 指出环节）。
+//
+// 档 B（矩阵乘，E06 §4.3：atol = 4u·(nnz+1)·S_A、rtol = 2u）与档 A（swiglu/
+// sigmoid 逐点：rtol=2e-6、atol=1e-12）的逐元素判定见 G08 测试；加权顺序与
+// 重复专家用精确整数用例（档 E，逐位）。性能不在 G 阶段（按 id 循环调 gemv，
+// 每 (t, k) 三次字节拷贝 + 一次 gemv）。
+MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                      rt::BufferId cur, rt::BufferId ffn_gate_exps,
+                      rt::BufferId ffn_up_exps, rt::BufferId ffn_down_exps,
+                      rt::BufferId ffn_gate_inp_shexp, rt::BufferId ffn_gate_shexp,
+                      rt::BufferId ffn_up_shexp, rt::BufferId ffn_down_shexp,
+                      const std::uint32_t* expert_ids, const float* weights,
+                      rt::BufferId ffn_out, std::uint32_t n_embd, std::uint32_t ff,
+                      std::uint32_t tokens, std::uint32_t n_expert = kQwen4NExpert,
+                      std::uint32_t n_used = kQwen4NExpertUsed,
+                      std::string_view task = "g08.moe");
+
 }  // namespace engine
 
 #endif  // ENGINE_QWEN4EXP_MOE_HPP

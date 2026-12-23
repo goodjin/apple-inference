@@ -12,10 +12,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace engine {
 
@@ -184,6 +186,209 @@ MoeStatus moe_route(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPo
     rt::moe_route_cpu(logits, tokens, n_expert, top_k, out.expert_ids.data(), out.weights.data());
 
     pool.release(logitsId, task);
+    return okStatus(task);
+}
+
+MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                      rt::BufferId cur, rt::BufferId ffn_gate_exps,
+                      rt::BufferId ffn_up_exps, rt::BufferId ffn_down_exps,
+                      rt::BufferId ffn_gate_inp_shexp, rt::BufferId ffn_gate_shexp,
+                      rt::BufferId ffn_up_shexp, rt::BufferId ffn_down_shexp,
+                      const std::uint32_t* expert_ids, const float* weights,
+                      rt::BufferId ffn_out, std::uint32_t n_embd, std::uint32_t ff,
+                      std::uint32_t tokens, std::uint32_t n_expert, std::uint32_t n_used,
+                      std::string_view task) {
+    // ---- 参数校验（不碰 GPU / 不借缓冲）----
+    if (n_embd == 0 || n_embd > 8192) {
+        return invalidArg("n_embd",
+                          "n_embd 必须在 1..8192 内（实际 " + std::to_string(n_embd) + "）",
+                          task);
+    }
+    if (ff == 0 || ff > 8192) {
+        return invalidArg("ff", "ff 必须在 1..8192 内（实际 " + std::to_string(ff) + "）", task);
+    }
+    if (tokens == 0 || tokens > 2097152u) {
+        return invalidArg("tokens",
+                          "tokens 必须在 1..2097152 内（实际 " + std::to_string(tokens) + "）",
+                          task);
+    }
+    if (n_expert == 0 || n_expert > 1048576u) {
+        return invalidArg("n_expert",
+                          "n_expert 必须在 1..1048576 内（实际 " + std::to_string(n_expert) +
+                              "）",
+                          task);
+    }
+    if (n_used == 0 || n_used > 1024u) {
+        return invalidArg("n_used",
+                          "n_used 必须在 1..1024 内（实际 " + std::to_string(n_used) + "）", task);
+    }
+    const std::uint64_t T = tokens;
+    const std::uint64_t used = n_used;
+    if (T * n_embd > 0xFFFFFFFFull || T * ff > 0xFFFFFFFFull ||
+        T * used * ff > 0xFFFFFFFFull || T * used * n_embd > 0xFFFFFFFFull) {
+        return invalidArg("tokens", "tokens·n_embd / tokens·ff / tokens·n_used·out 超过 2^32−1",
+                          task);
+    }
+    if (cur == 0) return invalidArg("cur", "cur 缓冲 id 为 0", task);
+    if (ffn_gate_exps == 0) return invalidArg("ffn_gate_exps", "ffn_gate_exps 缓冲 id 为 0", task);
+    if (ffn_up_exps == 0) return invalidArg("ffn_up_exps", "ffn_up_exps 缓冲 id 为 0", task);
+    if (ffn_down_exps == 0) {
+        return invalidArg("ffn_down_exps", "ffn_down_exps 缓冲 id 为 0", task);
+    }
+    if (ffn_gate_inp_shexp == 0) {
+        return invalidArg("ffn_gate_inp_shexp", "ffn_gate_inp_shexp 缓冲 id 为 0", task);
+    }
+    if (ffn_gate_shexp == 0) {
+        return invalidArg("ffn_gate_shexp", "ffn_gate_shexp 缓冲 id 为 0", task);
+    }
+    if (ffn_up_shexp == 0) return invalidArg("ffn_up_shexp", "ffn_up_shexp 缓冲 id 为 0", task);
+    if (ffn_down_shexp == 0) {
+        return invalidArg("ffn_down_shexp", "ffn_down_shexp 缓冲 id 为 0", task);
+    }
+    if (ffn_out == 0) return invalidArg("ffn_out", "ffn_out 缓冲 id 为 0", task);
+    if (expert_ids == nullptr) return invalidArg("expert_ids", "expert_ids 指针为空", task);
+    if (weights == nullptr) return invalidArg("weights", "weights 指针为空", task);
+    // 专家 id 越界（逐个查，带 (t, k)）。
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        for (std::uint32_t k = 0; k < n_used; ++k) {
+            const std::uint32_t id = expert_ids[static_cast<std::size_t>(t) * n_used + k];
+            if (id >= n_expert) {
+                return invalidArg("expert_ids",
+                                  "expert_ids[" + std::to_string(t) + "][" +
+                                      std::to_string(k) + "] = " + std::to_string(id) +
+                                      " 越界：专家号必须在 [0, " + std::to_string(n_expert) +
+                                      ") 内",
+                                  task);
+            }
+        }
+    }
+
+    // ---- 临时缓冲（10 块；任一失败按已借列表逆序归还）----
+    std::vector<rt::BufferId> temps;
+    const std::string_view poolTask = task;
+    auto allocTemp = [&](std::uint64_t bytes, const char* what, rt::BufferId& outId) -> rt::Status {
+        rt::BufferDesc desc;
+        desc.bytes = bytes;
+        desc.access = rt::Access::ReadWrite;
+        void* ptr = nullptr;
+        rt::Bytes outBytes = 0;
+        rt::Status st = pool.allocate(desc, outId, ptr, outBytes, poolTask);
+        if (st.code == rt::Status::Code::Ok) {
+            temps.push_back(outId);
+        } else {
+            st.message = std::string("moe_experts: 临时缓冲 ") + what + " 分配失败：" + st.message;
+        }
+        return st;
+    };
+    auto releaseTemps = [&]() {
+        for (auto it = temps.rbegin(); it != temps.rend(); ++it) {
+            pool.release(*it, poolTask);
+        }
+        temps.clear();
+    };
+
+    const std::uint64_t ffnSlots = T * used * ff;    // gate/up/swiglu：每 (t,k) 行
+    const std::uint64_t downSlots = T * used * n_embd;
+    const std::uint64_t shexpSlots = T * ff;
+    const std::uint64_t outElems = T * n_embd;
+    rt::BufferId gateE = 0, upE = 0, hE = 0, downE = 0;
+    rt::BufferId sGate = 0, sUp = 0, sH = 0, sVal = 0;
+    rt::BufferId sigBuf = 0, wBuf = 0;
+    rt::Status rs = allocTemp(ffnSlots * sizeof(float), "gateE", gateE);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(ffnSlots * sizeof(float), "upE", upE);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(ffnSlots * sizeof(float), "hE", hE);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(downSlots * sizeof(float), "downE", downE);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(shexpSlots * sizeof(float), "sGate", sGate);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(shexpSlots * sizeof(float), "sUp", sUp);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(shexpSlots * sizeof(float), "sH", sH);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(outElems * sizeof(float), "sVal", sVal);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(T * sizeof(float), "sig", sigBuf);
+    void* wPtr = nullptr;
+    if (rs.code == rt::Status::Code::Ok) {
+        rt::BufferDesc desc;
+        desc.bytes = T * used * sizeof(float);
+        desc.access = rt::Access::ReadWrite;
+        rt::Bytes outBytes = 0;
+        rs = pool.allocate(desc, wBuf, wPtr, outBytes, poolTask);
+        if (rs.code == rt::Status::Code::Ok) {
+            temps.push_back(wBuf);
+            std::memcpy(wPtr, weights, static_cast<std::size_t>(T * used) * sizeof(float));
+        } else {
+            rs.message = "moe_experts: 临时缓冲 wBuf 分配失败：" + rs.message;
+        }
+    }
+    if (rs.code != rt::Status::Code::Ok) {
+        releaseTemps();
+        return runtimeError(rs, "temps", task);
+    }
+
+    auto fail = [&](const rt::Status& err, const char* object) -> MoeStatus {
+        releaseTemps();
+        return runtimeError(err, object, task);
+    };
+
+    // ---- 1. 被选专家 gate / up（Q4_K mul_mat_id，x_used=1：所有 slot 共用 cur 行）----
+    rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_gate_exps, cur, gateE, expert_ids, n_embd,
+                             ff, n_expert, n_used, tokens, 1u, task);
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_exps");
+    rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_up_exps, cur, upE, expert_ids, n_embd, ff,
+                             n_expert, n_used, tokens, 1u, task);
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_up_exps");
+
+    // ---- 2. swiglu（无 clamp）----
+    rs = rt::moe_swiglu(cache, queues, gateE, upE, hE, static_cast<std::uint32_t>(ffnSlots),
+                        task);
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "swiglu");
+
+    // ---- 3. 被选专家 down（x_used=n_used：每 slot 一行 swiglu 输出）----
+    rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_down_exps, hE, downE, expert_ids, ff,
+                             n_embd, n_expert, n_used, tokens, n_used, task);
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_exps");
+
+    // ---- 4. 共享专家（Q8_0 二维权重；T=1 gemv / T>1 gemm，照 G07 分派）----
+    if (tokens == 1u) {
+        rs = rt::gemv_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, nullptr, task);
+    } else {
+        rs = rt::gemm_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, tokens, nullptr,
+                           task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_shexp");
+    if (tokens == 1u) {
+        rs = rt::gemv_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, nullptr, task);
+    } else {
+        rs = rt::gemm_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, tokens, nullptr,
+                           task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_up_shexp");
+    rs = rt::moe_swiglu(cache, queues, sGate, sUp, sH, static_cast<std::uint32_t>(shexpSlots),
+                        task);
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "shexp_swiglu");
+    if (tokens == 1u) {
+        rs = rt::gemv_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, nullptr, task);
+    } else {
+        rs = rt::gemm_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, tokens, nullptr,
+                           task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_shexp");
+
+    // ---- 5. 共享门：sigmoid(ffn_gate_inp_shexp · cur)（无 clamp）----
+    rs = rt::moe_shexp_gate(cache, queues, cur, ffn_gate_inp_shexp, sigBuf, n_embd, tokens, task);
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_inp_shexp");
+
+    // ---- 6. 加权合并（slot 0→n_used−1，路由顺序）+ 共享项 ----
+    rs = rt::moe_merge(cache, queues, downE, wBuf, sVal, sigBuf, ffn_out, n_embd, n_used, tokens,
+                       task);
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_out");
+
+    releaseTemps();
     return okStatus(task);
 }
 
