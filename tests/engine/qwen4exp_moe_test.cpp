@@ -9,7 +9,7 @@
 // 由 .runs/G07/gen_expectations.py 用参照现算并写死在本文件；手算锚点（1/2/3）
 // 的期望值由公式直接推导（见各用例注释）。
 //
-// 用例清单（14 条）：
+// 用例清单（15 条）：
 //   CPU（不碰 GPU，engine::moe_route_logits）：
 //   1.  anchor_all_equal_256     手算锚点：256 个 logits 全 0 → probs 全 1/256 →
 //                                top-8 = 0..7（并列索引小者优先），sum=8/256=1/32，
@@ -50,6 +50,10 @@
 //  14.  gpu_invalid_arguments    参数非法（n_embd=0/8193、tokens=0、top_k=0/257、
 //                                cur=0、ffn_gate_inp=0）→ INVALID_ARGUMENT，
 //                                不碰 GPU（缓冲池/缓存计数不变）。
+//  15.  gpu_nembd8192_exact      评审 N3：n_embd=8192（API 上限）的整数点积
+//                                （|logit| ≤ 49152 < 2^24 精确）→ GPU 路由与
+//                                「整数精确点积 logits 的 CPU 路由」逐位一致；
+//                                重跑逐位相同；缓冲池无泄漏（live=2、in-flight=0）。
 //
 // 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误、4=有失败、5=无用例。
 #include "qwen4exp_moe.hpp"
@@ -647,6 +651,82 @@ void test_gpu_t4_gemm_independent() {
     report("gpu_t4_gemm_independent", ok, why);
 }
 
+void test_gpu_nembd8192_exact() {
+    // 评审 N3：n_embd 上限 8192 的整数点积精确性。denseW∈[-2,2]、denseX∈[-3,3]，
+    // 点积上界 8192·6 = 49152 < 2^24 → f32 乘加无舍入。期望值由本测试用整数
+    // 精确点积（int64 累加）算出 logits 后交给 CPU 路由入口现算：GPU 路由结果
+    // 与它逐位一致 ⇔ gemv 产出的 f32 logits 恰为这些精确整数。
+    const std::uint32_t n_embd = 8192, n_expert = 256, top_k = 8;
+    std::vector<float> w(static_cast<std::size_t>(n_expert) * n_embd);
+    for (std::uint32_t r = 0; r < n_expert; ++r)
+        for (std::uint32_t i = 0; i < n_embd; ++i)
+            w[static_cast<std::size_t>(r) * n_embd + i] =
+                static_cast<float>(denseW(static_cast<int>(r), static_cast<int>(i)));
+    std::vector<float> x(n_embd);
+    for (std::uint32_t i = 0; i < n_embd; ++i)
+        x[i] = static_cast<float>(denseX(0, static_cast<int>(i)));
+    std::vector<float> logits(n_expert);
+    for (std::uint32_t r = 0; r < n_expert; ++r) {
+        long long acc = 0;
+        for (std::uint32_t i = 0; i < n_embd; ++i) {
+            acc += static_cast<long long>(denseW(static_cast<int>(r), static_cast<int>(i))) *
+                   static_cast<long long>(denseX(0, static_cast<int>(i)));
+        }
+        logits[r] = static_cast<float>(acc);
+    }
+    MoeRouteResult exp;
+    if (!routeCpu(logits, 1, n_expert, top_k, exp).ok()) {
+        report("gpu_nembd8192_exact", false, "CPU 期望值路由状态非 OK");
+        return;
+    }
+
+    GpuFixture fx;
+    rt::BufferId wId = 0, xId = 0;
+    float* wHost = nullptr;
+    float* xHost = nullptr;
+    std::string why;
+    if (!allocFloats(fx.pool, w, wId, wHost, why) || !allocFloats(fx.pool, x, xId, xHost, why)) {
+        report("gpu_nembd8192_exact", false, why);
+        return;
+    }
+    MoeRouteResult r1, r2;
+    const MoeStatus st1 =
+        engine::moe_route(fx.cache, fx.queues, fx.pool, xId, wId, n_embd, 1, r1, n_expert, top_k);
+    const MoeStatus st2 =
+        engine::moe_route(fx.cache, fx.queues, fx.pool, xId, wId, n_embd, 1, r2, n_expert, top_k);
+    bool ok = st1.ok() && st2.ok();
+    if (!ok) {
+        why = std::string("状态非 OK: ") + engine::to_string(st1.code) + "/" +
+              engine::to_string(st2.code);
+    } else {
+        ok = r1.expert_ids == exp.expert_ids && r1.weights.size() == exp.weights.size();
+        for (std::size_t j = 0; ok && j < r1.weights.size(); ++j) {
+            ok = bits(r1.weights[j]) == bits(exp.weights[j]);
+        }
+        if (!ok) {
+            why = "与精确整数 logits 的 CPU 路由不一致：got " + idsStr(r1.expert_ids) +
+                  " weights " + bitsStr(r1.weights) + " expected " + idsStr(exp.expert_ids) +
+                  " weights " + bitsStr(exp.weights);
+        }
+        if (ok) {
+            ok = r1.expert_ids == r2.expert_ids;
+            for (std::size_t j = 0; ok && j < r1.weights.size(); ++j) {
+                ok = bits(r1.weights[j]) == bits(r2.weights[j]);
+            }
+            if (!ok) why = "两次 GPU 路由结果不一致";
+        }
+        const rt::BufferStats stats = fx.pool.stats();
+        if (ok && (stats.liveCount != 2 || stats.inFlightCount != 0)) {
+            ok = false;
+            why = "缓冲池状态异常：liveCount=" + std::to_string(stats.liveCount) +
+                  " inFlightCount=" + std::to_string(stats.inFlightCount);
+        }
+    }
+    fx.pool.release(xId, "g07.moe.selftest");
+    fx.pool.release(wId, "g07.moe.selftest");
+    report("gpu_nembd8192_exact", ok, why);
+}
+
 void test_gpu_invalid_arguments() {
     GpuFixture fx;
     const std::uint32_t n_embd = 2048;
@@ -724,6 +804,7 @@ int main() {
     test_gpu_t1_gemv_exact();
     test_gpu_t1_tie_exact();
     test_gpu_t4_gemm_independent();
+    test_gpu_nembd8192_exact();
     test_gpu_invalid_arguments();
 
     std::printf("[qwen4exp_moe_selftest] 总计：通过 %d / 失败 %d\n", g_ran - g_failures,

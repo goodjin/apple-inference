@@ -17,8 +17,24 @@
 //      float32 权重（= float32(参照) 逐位一致）与整数专家 ID。
 //
 // 并列规则（§10.1-⑦）：按 (-prob, index) 排序 —— 权重降序、并列索引小者
-// 优先（冻结，与 moe_route.py 一致；llama.cpp ggml_argsort_top_k 的 std::sort
-// 对等价元素未定义，本实现按冻结规则写）。
+// 优先（冻结，与 moe_route.py 一致）。llama.cpp ggml_argsort_top_k 用
+// std::sort(DESC)，对并列元素的相对顺序未定义（实测选索引大者），与冻结规则
+// 「索引小者优先」不一致；G07/G08 不走 llama.cpp 式 argsort（本实现用显式
+// (-prob, index) comparator + partial_sort，参照用 key=(-prob, index)），若将来
+// 改走 llama.cpp 式 argsort 需先钉死并列口径。
+//
+// 档 E「逐位相等」的前提声明（评审 N1 / 找茬观察1）：
+//   - 逐位相等只承诺「给定 logits 之后的路由数学段」（softmax / top-8 / 重归一），
+//     且成立前提是输入 logits 为精确值——本卡测试用整数权重与输入把点积钉成
+//     精确整数（|logit| ≤ 2048·6 = 12288 < 2^24，f32 乘加无舍入），GPU gemv/gemm
+//     算出的 f32 logits 与参照对同一组 f32 logits 现算的 logits 逐位相同；
+//   - 真实推理路径（G09 传入真实量化权重）上 logits 由 GPU 按量化权重做 f32 分块
+//     累加得到，与参照 f32 顺序累加舍入路径不同 → logits 不会逐位相等，那条路径
+//     按档 A（rtol/atol）比对，属 G09 端到端对拍，不在本卡承诺内；
+//   - 等价性论证依赖 softmax 概率全正且同量级。参照 weights_sum 用 Python 内置
+//     sum（CPython 3.12+ 对浮点做 Neumaier 补偿求和），本实现按选中顺序累加；
+//     两者在本卡覆盖的测试向量上一致（测试逐位验证），一般输入下末位可能不同，
+//     届时按档 A。若将来 MoE 权重分布出现负概率或异量级，等价性论证需重做。
 //
 // 错误返回（contracts.md「错误带对象定位」）：MoeStatus{code, stage, object,
 // task="g07.moe", message, runtime}；来自底层 rt 的错误原样保留在 runtime。

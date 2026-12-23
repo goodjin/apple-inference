@@ -20,6 +20,22 @@
 //   4. 重归一：weights_sum = 顺序 Σ 选中 prob；clamp 到 ≥ 2^-14
 //      （6.103515625e-5 = F16 最小正规数，moe_route.py:67-69）；inv = 1.0 /
 //      weights_sum；weights[i] = prob * inv（乘逆和）；转 float32 存储。
+//
+// 档 E「逐位相等」的前提声明（评审 N1 / 找茬观察1）：
+//   - 逐位相等只承诺「给定 logits 之后的路由数学段」，前提是输入 logits 为精确值
+//     （测试用整数权重/输入使点积为精确整数）。真实量化权重路径上 logits 由 GPU
+//     f32 分块累加得到，与参照 f32 顺序累加舍入不同 → 不逐位，按档 A（rtol/atol）
+//     比对，属 G09 端到端对拍。
+//   - 本文件 weights_sum 按选中顺序累加；参照 moe_route.py 用 Python 内置 sum
+//     （CPython 3.12+ 对浮点做 Neumaier 补偿求和）。本卡测试向量（等值/下溢/
+//     并列/二进有理混合）上两者逐位一致（测试验证），一般输入下末位可能不同。
+//   - 上述等价性论证依赖 softmax 概率全正且同量级；若权重分布出现负概率或
+//     异量级，等价性论证需重做。
+//
+// 并列口径：llama.cpp ggml_argsort_top_k 用 std::sort(DESC)，对并列顺序未定义
+// （实测选索引大者），与冻结规则「索引小者优先」（§10.1-⑦）不一致；本实现不走
+// 该路径（显式 (-prob, index) comparator + partial_sort），若未来改走 llama.cpp
+// 式 argsort，需先钉死并列口径。
 #ifndef RT_QWEN4EXP_KERNELS_MOE_HPP
 #define RT_QWEN4EXP_KERNELS_MOE_HPP
 
