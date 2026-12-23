@@ -35,6 +35,19 @@
 //   w     = 2 * sigmoid(inject * (1/hc))                          # :332-333
 //   cur   = residual + block_out * w                              # :338-341
 //
+// gemm 收缩维/行数上限（找茬 N2，已核对 E06）：gemm_apply 走 rt::gemm_*，
+//   runtime/gemm.hpp:29-31（gemm.cpp:42 kGemmMaxN=8192）限定
+//   1 <= n <= 8192、1 <= rows <= 1048576、1 <= tokens <= 2097152。
+//   主模型 hc_dim = hc*n_embd = 8192 正好顶格、合法：w_down 走 n=8192/rows=256，
+//   w_up 走 n=256/rows=8192，都在界内；本模块只额外校验 hc*n_embd <= 8192。
+// 真实权重路径的容差（找茬 Q1）：真模型 w_down/w_up 是 Q8_0/BF16，ggml mul_mat
+//   会先把 f32 激活量化为 Q8_0（vec_dot_type），与冻结参照的纯 f32 输入有量化
+//   分量——G09 真模型对拍须用档 Q（实测见 tests/test_gguf/test_qwen4exp_real_dump.py：
+//   mixed 元素 0.0130 / sum 0.892），不能把本卡 f32 对拍的档 A 直接套到真权重路径。
+// trace 出口（找茬 N4）：只给 norm(xn)/gate；inject 是终值 gemm 输出，无中间量
+//   出口——需要定位 inject 偏差（w_inject 权重 vs xn 输入）时，复用 trace.norm
+//   作 xn 代理（inject = w_inject · xn）。
+//
 // 错误返回（Qwen4expStatus，contracts「错误带对象定位」）：
 //   code = OK / INVALID_ARGUMENT / RUNTIME_ERROR；stage ∈ engine|spec|io|gpu；
 //   object 指出错对象（字段名 / "weights" / "trace" / 缓冲名）；来自底层 rt 的

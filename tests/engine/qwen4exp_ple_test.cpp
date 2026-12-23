@@ -1164,6 +1164,290 @@ void testKernelAnchors(std::string& info) {
     report("kernel_hand_anchors", ok, failure, r);
 }
 
+// 找茬 N5：ple_gate 膝点（s≈0 → gate≈0.5，|s| 被 clamp 到 1e-6）。
+// n_embd=4 → inv_sqrt=0.5；key=[1,0,0,0]、query=[q,0,0,0]（两流同值）→ s=q/2。
+// q=±2e-7/±2e-6 → |s|=1e-7/1e-6（clamp 幅度 1e-3）；q=±2e-5 → |s|=1e-5（幅度 √1e-5）。
+// 期望 gate = sigmoid(sgn(s)·√max(|s|,1e-6))（与 qwen4exp_kernels_hc.cpp:200-204 同式）。
+void testPleGateKnee(std::string& info) {
+    const std::uint32_t n_embd = 4, hc = 2, tokens = 1;
+    const float qs[5] = {2e-7f, -2e-7f, 2e-6f, 2e-5f, -2e-5f};
+    Fixture fx;
+    std::string failure;
+    bool ok = true;
+    std::string r;
+    for (const float q : qs) {
+        std::vector<float> key(tokens * hc * n_embd, 0.0f);
+        std::vector<float> query(tokens * hc * n_embd, 0.0f);
+        for (std::uint32_t c = 0; c < hc; ++c) {
+            key[c * n_embd + 0] = 1.0f;
+            query[c * n_embd + 0] = q;
+        }
+        float* gateP = nullptr;
+        const rt::BufferId kB = fx.upload(key.data(), key.size());
+        const rt::BufferId qB = fx.upload(query.data(), query.size());
+        const rt::BufferId gB = fx.alloc(tokens * hc, &gateP);
+        const rt::Status st = rt::ple_gate(fx.cache, fx.queues, kB, qB, gB, n_embd, hc, tokens, kTask);
+        if (st.code != rt::Status::Code::Ok) {
+            ok = false;
+            failure = "ple_gate 失败: " + st.message;
+            break;
+        }
+        const double s = static_cast<double>(q) * 0.5;  // q/2（f32，q*0.5 精确）
+        const double a = s < 0.0 ? -s : s;
+        const double mag = std::sqrt(a < 1e-6 ? 1e-6 : a);
+        const double sgn = s > 0.0 ? 1.0 : (s < 0.0 ? -1.0 : 0.0);
+        const double expGate = 1.0 / (1.0 + std::exp(-sgn * mag));
+        const double expected[2] = {expGate, expGate};
+        std::string f2;
+        if (!expectArray("ple_gate_knee", gateP, expected, 2, 1e-6, 0.0, f2, &r)) {
+            ok = false;
+            failure = "q=" + std::to_string(q) + " " + f2;
+            break;
+        }
+    }
+    info = r;
+    report("ple_gate_knee_boundary", ok, failure, r);
+}
+
+// 找茬 Q2（内核级）：T=12 > hist_len=9，覆盖历史耗尽后 tap 读 x 的多步续接
+// （t=9 的窗口 = x[0],x[3],x[6],x[9]）。单块对 double 参照（档 A）+ 5+7 切块
+// （ple_conv + ple_conv_history）与单块逐位一致 + 新历史 = x 尾 9 行（逐位）。
+void testConvLongHistory(std::string& info) {
+    const std::uint32_t channels = 2, T = 12, K = 4, dil = 3;
+    const std::uint32_t hist_len = (K - 1) * dil;  // 9
+    std::vector<float> x(T * channels), hist(hist_len * channels), kern(channels * K);
+    for (std::uint32_t t = 0; t < T; ++t) {
+        for (std::uint32_t c = 0; c < channels; ++c) {
+            x[t * channels + c] = 0.125f * static_cast<float>((t + 1) * (c + 1));
+        }
+    }
+    for (std::uint32_t row = 0; row < hist_len; ++row) {
+        for (std::uint32_t c = 0; c < channels; ++c) {
+            hist[row * channels + c] = 0.0625f * static_cast<float>(row + 1 + 10 * c);
+        }
+    }
+    kern[0] = 1.0f;
+    kern[1] = 10.0f;
+    kern[2] = 100.0f;
+    kern[3] = 1000.0f;
+    kern[4] = -1.0f;
+    kern[5] = 0.5f;
+    kern[6] = -0.25f;
+    kern[7] = 0.125f;
+    std::vector<double> padded((hist_len + T) * channels);
+    for (std::uint32_t row = 0; row < hist_len; ++row) {
+        for (std::uint32_t c = 0; c < channels; ++c) {
+            padded[row * channels + c] = hist[row * channels + c];
+        }
+    }
+    for (std::uint32_t t = 0; t < T; ++t) {
+        for (std::uint32_t c = 0; c < channels; ++c) {
+            padded[(hist_len + t) * channels + c] = x[t * channels + c];
+        }
+    }
+    std::vector<double> ref(T * channels);
+    for (std::uint32_t t = 0; t < T; ++t) {
+        for (std::uint32_t c = 0; c < channels; ++c) {
+            double acc = 0.0;
+            for (std::uint32_t k = 0; k < K; ++k) {
+                acc += padded[(t + k * dil) * channels + c] * kern[c * K + k];
+            }
+            ref[t * channels + c] = acc / (1.0 + std::exp(-acc));
+        }
+    }
+    Fixture fx;
+    float* outP = nullptr;
+    float* out2P = nullptr;
+    float* out3P = nullptr;
+    float* hist2P = nullptr;
+    float* histFinalP = nullptr;
+    std::vector<float> xFirst(x.begin(), x.begin() + 5 * channels);
+    std::vector<float> xRest(x.begin() + 5 * channels, x.end());
+    const rt::BufferId xB = fx.upload(x.data(), x.size());
+    const rt::BufferId x1B = fx.upload(xFirst.data(), xFirst.size());
+    const rt::BufferId x2B = fx.upload(xRest.data(), xRest.size());
+    const rt::BufferId histB = fx.upload(hist.data(), hist.size());
+    const rt::BufferId kernB = fx.upload(kern.data(), kern.size());
+    const rt::BufferId outB = fx.alloc(T * channels, &outP);
+    const rt::BufferId out2B = fx.alloc(5 * channels, &out2P);
+    const rt::BufferId out3B = fx.alloc(7 * channels, &out3P);
+    const rt::BufferId hist2B = fx.alloc(hist_len * channels, &hist2P);
+    const rt::BufferId histFinalB = fx.alloc(hist_len * channels, &histFinalP);
+    std::string failure;
+    std::string r;
+    bool ok = true;
+    const rt::Status s1 = rt::ple_conv(fx.cache, fx.queues, xB, histB, kernB, outB, channels, T, K,
+                                       dil, false, kTask);
+    if (s1.code != rt::Status::Code::Ok) {
+        ok = false;
+        failure = "ple_conv(T=12) 失败: " + s1.message;
+    }
+    if (ok) {
+        ok = expectArray("conv_T12_hist9", outP, ref.data(), T * channels, kAtolA, kRtolA, failure,
+                         &r);
+    }
+    if (ok) {
+        const rt::Status s2 =
+            rt::ple_conv(fx.cache, fx.queues, x1B, histB, kernB, out2B, channels, 5, K, dil, false,
+                         kTask);
+        if (s2.code != rt::Status::Code::Ok) {
+            ok = false;
+            failure = "ple_conv(chunk1) 失败: " + s2.message;
+        }
+    }
+    if (ok) {
+        const rt::Status s3 = rt::ple_conv_history(fx.cache, fx.queues, histB, x1B, hist2B,
+                                                   channels, 5, hist_len, kTask);
+        if (s3.code != rt::Status::Code::Ok) {
+            ok = false;
+            failure = "ple_conv_history 失败: " + s3.message;
+        }
+    }
+    if (ok) {
+        const rt::Status s4 = rt::ple_conv(fx.cache, fx.queues, x2B, hist2B, kernB, out3B, channels,
+                                           7, K, dil, false, kTask);
+        if (s4.code != rt::Status::Code::Ok) {
+            ok = false;
+            failure = "ple_conv(chunk2) 失败: " + s4.message;
+        }
+    }
+    if (ok) {
+        if (std::memcmp(out2P, outP, 5 * channels * sizeof(float)) != 0 ||
+            std::memcmp(out3P, outP + 5 * channels, 7 * channels * sizeof(float)) != 0) {
+            ok = false;
+            failure = "T=12 的 5+7 切块输出与单块不逐位相同";
+        }
+    }
+    if (ok) {
+        // 第二块后再滚一次 → 最终历史 = padded[T .. T+hist_len-1] = x 尾 9 行
+        // （x[3..11]，纯拷贝，逐位）；第一块后的中间历史 = [hist5..hist8, x0..x4]。
+        const rt::Status s5 = rt::ple_conv_history(fx.cache, fx.queues, hist2B, x2B, histFinalB,
+                                                   channels, 7, hist_len, kTask);
+        if (s5.code != rt::Status::Code::Ok) {
+            ok = false;
+            failure = "ple_conv_history(chunk2) 失败: " + s5.message;
+        } else if (std::memcmp(histFinalP, x.data() + (T - hist_len) * channels,
+                               hist_len * channels * sizeof(float)) != 0) {
+            ok = false;
+            failure = "5+7 切块的最终滚动历史与 x 尾 9 行不逐位相同";
+        }
+    }
+    if (ok) {
+        std::vector<float> expectMid(x.begin(), x.begin() + 5 * channels);
+        std::vector<float> gotMid(hist2P, hist2P + hist_len * channels);
+        std::vector<float> expectMid2(hist.begin() + 5 * channels, hist.end());
+        expectMid2.insert(expectMid2.end(), expectMid.begin(), expectMid.end());
+        if (std::memcmp(gotMid.data(), expectMid2.data(), hist_len * channels * sizeof(float)) != 0) {
+            ok = false;
+            failure = "第一块后的中间历史 != [hist5..hist8, x0..x4]";
+        }
+    }
+    info = r;
+    report("conv_T_gt_hist_len", ok, failure, r);
+}
+
+// 找茬 Q2（引擎级）：T=12 > hist_len=9 的 ple_inject 切块链对拍（长生成路径）。
+// 单块 T=12 vs 切块 {3,4,5} / {1,11} / {9,3}：out 与最终历史逐位一致。
+void testInjectLongTChunked(std::string& info) {
+    const std::uint32_t T = 12, hc = 4, n_embd = 4, ple_dim = 4, hc_dim = 16, hist_len = 9;
+    auto val = [](std::size_t i) {
+        return (static_cast<float>((i * 37) % 101) - 50.0f) / 50.0f;
+    };
+    std::vector<float> hidden(T * hc * n_embd), emb(T * ple_dim);
+    std::vector<float> histIn(hist_len * hc_dim);
+    for (std::size_t i = 0; i < hidden.size(); ++i) hidden[i] = val(i + 1);
+    for (std::size_t i = 0; i < emb.size(); ++i) emb[i] = val(i + 1000);
+    for (std::size_t i = 0; i < histIn.size(); ++i) histIn[i] = val(i + 2000);
+    Fixture fx;
+    const rt::BufferId keyB = fx.upload(kPleA_key, hc_dim * ple_dim);
+    const rt::BufferId valueB = fx.upload(kPleA_value, n_embd * ple_dim);
+    const rt::BufferId nkB = fx.upload(kPleA_norm_key, hc_dim);
+    const rt::BufferId nqB = fx.upload(kPleA_norm_query, hc_dim);
+    const rt::BufferId ncB = fx.upload(kPleA_norm_conv, hc_dim);
+    const rt::BufferId convB = fx.upload(kPleA_conv1d, hc_dim * 4);
+    const rt::BufferId hidFullB = fx.upload(hidden.data(), hidden.size());
+    const rt::BufferId embFullB = fx.upload(emb.data(), emb.size());
+    const rt::BufferId histInB = fx.upload(histIn.data(), histIn.size());
+    PleInjectParams p;
+    p.n_embd = n_embd;
+    p.hc = hc;
+    p.ple_dim = ple_dim;
+    p.kernel_size = 4;
+    p.dilation = 3;
+    p.tokens = T;
+    p.hist_len = hist_len;
+    p.eps = 1e-6f;
+    PleInjectWeights w;
+    w.key = keyB;
+    w.value = valueB;
+    w.norm_key = nkB;
+    w.norm_query = nqB;
+    w.norm_conv = ncB;
+    w.conv1d = convB;
+    w.key_dtype = engine::WeightDtype::F32;
+    w.value_dtype = engine::WeightDtype::F32;
+    w.conv_bf16 = false;
+    float* fullP = nullptr;
+    float* fullHistP = nullptr;
+    const rt::BufferId fullOut = fx.alloc(T * hc * n_embd, &fullP);
+    const rt::BufferId fullHist = fx.alloc(hist_len * hc_dim, &fullHistP);
+    std::string failure;
+    bool ok = expectOk(engine::ple_inject(fx.cache, fx.queues, fx.pool, p, w, hidFullB, embFullB,
+                                          histInB, fullHist, fullOut, nullptr, kTask),
+                       failure);
+    const auto runChunked = [&](const std::vector<std::uint32_t>& cuts, const char* label) {
+        if (!ok) return;
+        rt::BufferId histPrev = histInB;
+        std::vector<float> collected;
+        std::vector<float> lastHist(hist_len * hc_dim, 0.0f);
+        std::size_t offset = 0;
+        for (std::size_t ci = 0; ci < cuts.size(); ++ci) {
+            const std::uint32_t tt = cuts[ci];
+            std::vector<float> hidChunk(hidden.begin() + offset * hc * n_embd,
+                                        hidden.begin() + (offset + tt) * hc * n_embd);
+            std::vector<float> embChunk(emb.begin() + offset * ple_dim,
+                                        emb.begin() + (offset + tt) * ple_dim);
+            const rt::BufferId hidB = fx.upload(hidChunk.data(), hidChunk.size());
+            const rt::BufferId embB = fx.upload(embChunk.data(), embChunk.size());
+            float* chunkOutP = nullptr;
+            float* nextHistP = nullptr;
+            const rt::BufferId chunkOut = fx.alloc(tt * hc * n_embd, &chunkOutP);
+            const rt::BufferId nextHist = fx.alloc(hist_len * hc_dim, &nextHistP);
+            PleInjectParams pc = p;
+            pc.tokens = tt;
+            std::string f2;
+            if (!expectOk(engine::ple_inject(fx.cache, fx.queues, fx.pool, pc, w, hidB, embB,
+                                             histPrev, nextHist, chunkOut, nullptr, kTask),
+                          f2)) {
+                failure = std::string(label) + ": " + f2;
+                ok = false;
+                return;
+            }
+            collected.insert(collected.end(), chunkOutP, chunkOutP + tt * hc * n_embd);
+            for (std::uint32_t i = 0; i < hist_len * hc_dim; ++i) lastHist[i] = nextHistP[i];
+            histPrev = nextHist;
+            offset += tt;
+        }
+        if (ok) {
+            if (collected.size() != hidden.size() ||
+                std::memcmp(collected.data(), fullP, hidden.size() * sizeof(float)) != 0) {
+                ok = false;
+                failure = std::string(label) + ": 分块输出与单块不逐位相同";
+                return;
+            }
+            if (std::memcmp(lastHist.data(), fullHistP, hist_len * hc_dim * sizeof(float)) != 0) {
+                ok = false;
+                failure = std::string(label) + ": 分块最终历史与单块不逐位相同";
+            }
+        }
+    };
+    runChunked({3, 4, 5}, "long_chunk_3+4+5");
+    runChunked({1, 11}, "long_chunk_1+11");
+    runChunked({9, 3}, "long_chunk_9+3");
+    info = "T=12 (> hist_len=9) single-vs-chunked bitwise + nonzero hist in";
+    report("ple_inject_t_gt_hist_chunked", ok, failure, info);
+}
+
 // 非法参数：空输入、非法几何、hist_len 不符、缓冲缺失/别名。
 void testIllegalArguments(std::string& info) {
     (void)info;
@@ -1337,6 +1621,12 @@ int main(int argc, char** argv) {
     testInjectChunkedBitwise(info);
     info.clear();
     testKernelAnchors(info);
+    info.clear();
+    testPleGateKnee(info);
+    info.clear();
+    testConvLongHistory(info);
+    info.clear();
+    testInjectLongTChunked(info);
     info.clear();
     testIllegalArguments(info);
     testDeterminism(info);

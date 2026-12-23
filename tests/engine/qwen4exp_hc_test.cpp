@@ -1034,6 +1034,116 @@ void testHandAnchors(std::string& info) {
     report("hc_hand_anchors", ok, failure, r);
 }
 
+// 找茬 Q3：hc=3 的 1/hc 常量在生成侧与内核同为 f32(1/3)。
+// 内核 silu_scale / hc_gate_mean 用 1.0f/static_cast<float>(hc)（qwen4exp_hc.cpp:270、
+// qwen4exp_kernels_hc.cpp:134）；期望侧显式用 static_cast<double>(1.0f/3.0f) 同口径。
+// 权重全零 → gate=0 → sigmoid(0)=0.5；mixed[e] = (Σ_c xn_c[e])*0.5*f32(1/3)，
+// xn 为逐流 rms_norm(x（w_norm=1）)。逐点档 A 判定。
+void testHc3OneOverHc(std::string& info) {
+    const std::uint32_t n_embd = 2, hc = 3, hc_lr = 2, T = 1;
+    const std::uint32_t hc_dim = n_embd * hc;
+    const float eps = 1e-6f;
+    const float x[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};  // [T=1][c=0..2][e=0..1]
+    std::vector<float> wn(hc_dim, 1.0f);
+    std::vector<float> wd(hc_lr * hc_dim, 0.0f);  // 2 行 × 6 列
+    std::vector<float> wu(hc_dim * hc_lr, 0.0f);  // 6 行 × 2 列
+    Fixture fx;
+    const rt::BufferId xB = fx.upload(x, 6);
+    const rt::BufferId wnB = fx.upload(wn.data(), wn.size());
+    const rt::BufferId wdB = fx.upload(wd.data(), wd.size());
+    const rt::BufferId wuB = fx.upload(wu.data(), wu.size());
+    float* mixedP = nullptr;
+    const rt::BufferId mixedB = fx.alloc(T * n_embd, &mixedP);
+    HcMixParams p;
+    p.n_embd = n_embd;
+    p.hc = hc;
+    p.hc_lr = hc_lr;
+    p.tokens = T;
+    p.eps = eps;
+    HcMixWeights w;
+    w.w_norm = wnB;
+    w.w_down = wdB;
+    w.w_up = wuB;
+    std::string failure;
+    bool ok = expectOk(engine::hc_mix(fx.cache, fx.queues, fx.pool, p, xB, w, mixedB, 0, nullptr,
+                                      kTask),
+                       failure);
+    const double inv3 = static_cast<double>(1.0f / 3.0f);
+    double expected[2] = {0.0, 0.0};
+    for (std::uint32_t c = 0; c < hc; ++c) {
+        const double a = static_cast<double>(x[c * n_embd + 0]);
+        const double b = static_cast<double>(x[c * n_embd + 1]);
+        const double scale = 1.0 / std::sqrt((a * a + b * b) / 2.0 + static_cast<double>(eps));
+        expected[0] += a * scale * 0.5;
+        expected[1] += b * scale * 0.5;
+    }
+    expected[0] *= inv3;
+    expected[1] *= inv3;
+    std::string r;
+    if (ok) {
+        ok = expectArray("hc3_mixed_1overhc", mixedP, expected, 2, kAtolA, kRtolA, failure, &r);
+    }
+    info = r;
+    report("hc3_one_over_hc_f32", ok, failure, r);
+}
+
+// 找茬 N2：hc_dim 顶格 8192（主模型 n_embd=2048, hc=4, hc_lr=256）。
+// E06 gemm 上限：n <= 8192、rows <= 1048576（runtime/gemm.hpp:29-31、
+// runtime/gemm.cpp:42 kGemmMaxN=8192）→ w_down 走 n=8192/rows=256、w_up 走
+// n=256/rows=8192 均合法。权重全零 → gate=0 → sigmoid=0.5；x 四流同值 →
+// mixed[e] = 0.5 * v[e]/sqrt(Σv²/2048 + eps)，闭式逐点对拍（档 A）。
+void testHcDimTopRung(std::string& info) {
+    const std::uint32_t n_embd = 2048, hc = 4, hc_lr = 256, T = 1;
+    const std::uint32_t hc_dim = n_embd * hc;  // 8192
+    const float eps = 1e-6f;
+    std::vector<float> v(n_embd);
+    double ss = 0.0;
+    for (std::uint32_t e = 0; e < n_embd; ++e) {
+        v[e] = 1.0f + 0.01f * static_cast<float>(static_cast<int>(e % 37) - 18);
+        ss += static_cast<double>(v[e]) * static_cast<double>(v[e]);
+    }
+    std::vector<float> x(T * hc * n_embd);
+    for (std::uint32_t c = 0; c < hc; ++c) {
+        for (std::uint32_t e = 0; e < n_embd; ++e) x[c * n_embd + e] = v[e];
+    }
+    std::vector<float> wn(hc_dim, 1.0f);
+    std::vector<float> wd(static_cast<std::size_t>(hc_lr) * hc_dim, 0.0f);
+    std::vector<float> wu(static_cast<std::size_t>(hc_dim) * hc_lr, 0.0f);
+    Fixture fx;
+    const rt::BufferId xB = fx.upload(x.data(), x.size());
+    const rt::BufferId wnB = fx.upload(wn.data(), wn.size());
+    const rt::BufferId wdB = fx.upload(wd.data(), wd.size());
+    const rt::BufferId wuB = fx.upload(wu.data(), wu.size());
+    float* mixedP = nullptr;
+    const rt::BufferId mixedB = fx.alloc(T * n_embd, &mixedP);
+    HcMixParams p;
+    p.n_embd = n_embd;
+    p.hc = hc;
+    p.hc_lr = hc_lr;
+    p.tokens = T;
+    p.eps = eps;
+    HcMixWeights w;
+    w.w_norm = wnB;
+    w.w_down = wdB;
+    w.w_up = wuB;
+    std::string failure;
+    bool ok = expectOk(engine::hc_mix(fx.cache, fx.queues, fx.pool, p, xB, w, mixedB, 0, nullptr,
+                                      kTask),
+                       failure);
+    std::vector<double> expected(n_embd);
+    const double rms = std::sqrt(ss / static_cast<double>(n_embd) + static_cast<double>(eps));
+    for (std::uint32_t e = 0; e < n_embd; ++e) {
+        expected[e] = 0.5 * static_cast<double>(v[e]) / rms;
+    }
+    std::string r;
+    if (ok) {
+        ok = expectArray("hc_dim_8192_mixed", mixedP, expected.data(), n_embd, kAtolA, kRtolA,
+                         failure, &r);
+    }
+    info = r;
+    report("hc_dim_top_rung_8192", ok, failure, r);
+}
+
 // rmsnorm_long n=8192（「8192 全量」）+ 与 E04 rmsnorm 在 n ≤ 2049 逐位相同。
 void testRmsnormLong(std::string& info) {
     constexpr std::uint32_t n = 8192;
@@ -1418,6 +1528,11 @@ int main(int argc, char** argv) {
     testHcMixFinalNoInject(info);
     testHcCombineCases(info);
     testHandAnchors(info);
+    info.clear();
+    testHc3OneOverHc(info);
+    info.clear();
+    testHcDimTopRung(info);
+    info.clear();
     testRmsnormLong(info);
     testGroupedRmsnorm(info);
     testIllegalArguments(info);

@@ -20,12 +20,33 @@
 //                        value 加权 → 卷积归一 → depthwise 因果膨胀卷积（核宽 4、
 //                        膨胀 3、历史 9 步）→ 三路相加（§2.4 的 8 步）。
 //
-// 数据布局：
-//   hidden / out_hidden : [T, hc, n_embd]（元素 (e,c,t) 下标 = (t*hc+c)*n_embd+e）
-//   ple_emb             : [T, ple_dim]（16 头 × 128 维拼接，ple_dim=2048）
+// 数据布局与逐字段摊平公式（找茬 N3，G09 接口契约，与 hc.hpp 同一写法——不得按
+//   [hc, T, n_embd] 喂入；T 维口径：gemm 的 x 按 token 行，grouped_rmsnorm 的
+//   rows=tokens*hc，add3 的 n_total=tokens*hc_dim，三处都由下面的同一摊平导出）：
+//   hidden / out_hidden / x : [T, hc, n_embd]，元素 (t,c,e) → (t*hc + c)*n_embd + e
+//     （= ggml [n_embd, hc, T] 内存摊平：e 最快、c 次之、t 最慢）
+//   ple_emb                 : [T, ple_dim]（16 头 × 128 维拼接，ple_dim=2048），
+//     (t,d) → t*ple_dim + d
+//   key = gemm(ple_key, ple_emb)：x=ple_emb [T, ple_dim]（tokens=T, n=ple_dim），
+//     W=ple_key [hc*n_embd 行, ple_dim 列]，y=key [T, hc*n_embd]，
+//     (t,k) → t*(hc*n_embd) + k，k = c*n_embd + e
+//   value = gemm(ple_value, ple_emb)：W=ple_value [n_embd 行, ple_dim 列]，
+//     y=value [T, n_embd]，(t,e) → t*n_embd + e
+//   grouped_rmsnorm（key_norm/query_norm/normalized 三路）：rows = T*hc，行号
+//     r = t*hc + c，行内 n_embd（流 c 乘 gamma 段 [c*n_embd,(c+1)*n_embd)）；
+//     行内元素即 hidden 的 (t*hc+c)*n_embd + e
 //   key_norm / gated / normalized / conv_out（trace）: [T, hc*n_embd]（行 = t*hc+c）
-//   gate（trace）       : [T, hc]
-//   conv_hist           : [hist_len, hc*n_embd]，最旧在前；hist_len = (K-1)·dilation
+//   gate（trace）       : [T, hc]，下标 t*hc + c
+//   conv_hist           : [hist_len, hc*n_embd]，最旧在前（hist[0] 最旧）；
+//     hist_len = (K-1)·dilation；行内下标 = c*n_embd + e
+//   out_hidden = hidden + (gated + conv_out)：ple_add3 下标 (t*hc+c)*n_embd+e
+//     （与 hidden 同摊平）
+//
+// 哈希与查行是两步（找茬 N6）：ple_hash_rows 只算行号（不校验 head_offsets 单调，
+//   也不校验 offset[h]+vocab[h] <= table_rows）；ple_check_rows 是独立的
+//   [0, table_rows) 越界守卫。head_offsets 的正确性靠主模型常量
+//   （kQwen4PleHeadOffsets，来自 GGUF KV qwen4exp.ple.head_offsets）——G09 传参
+//   须取同一来源。
 //   权重（ggml 行主序 = [输出行, 收缩维]）：
 //     key   : [hc*n_embd 行, ple_dim 列]（GGUF ple_key.weight dims {2048, 8192}）
 //     value : [n_embd 行, ple_dim 列]（GGUF ple_value.weight dims {2048, 2048}）
@@ -124,6 +145,9 @@ PleHashConfig ple_main_model_hash_config();
 //   rows[h] = mixed_n % head_vocab_sizes[h] + head_offsets[h]。
 // 返回行数 n_heads = (n_gram-1)*heads_per_ngram（主模型 16）；rows_out 由调用方
 // 提供 n_heads 个 int64。整数运算精确（§3.2 档 E）。
+// 注意（找茬 N6）：本函数只算行号，不校验 head_offsets 的单调性，也不校验
+// offset[h]+vocab[h] <= table_rows——越界由下一步的 ple_check_rows 独立守卫。
+// offsets/vocab 的正确性靠主模型常量（kQwen4PleHeadOffsets / kQwen4PleHeadVocabSizes）。
 // 失败（InvalidArgument）：ctx 为空 / multipliers 长度 < n_gram / vocab 或 offsets
 // 长度 != n_heads / vocab 含 0 / 权重长度或 n_gram 越界 / rows_out 为空。
 Qwen4expStatus ple_hash_rows(const std::int64_t* ctx, const PleHashConfig& config,
