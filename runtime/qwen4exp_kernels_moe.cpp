@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -257,6 +258,14 @@ void storeU64(unsigned char* dst, std::size_t off, std::uint64_t v) {
 
 std::uint32_t ceilDiv(std::uint32_t a, std::uint32_t b) { return (a + b - 1u) / b; }
 
+// H02 pack 开关：QWEN4EXP_H02_PACK=1 开（默认关 = G10 路径零变化，照
+// QWEN4EXP_PROFILE 的取值口径）。每次 mul_mat_id 调用现读环境（每层每 token
+// 只调 3 次，开销可忽略），测试可在同一进程内切换两态对拍。
+bool h02PackEnabled() {
+    const char* v = std::getenv("QWEN4EXP_H02_PACK");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 // 提交 + 等真实完成 + 收尾（同 E04 submitAndWait；wait 超时不 forget）。
 Status submitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
                      const char* kernelName, std::vector<KernelArgDesc> args,
@@ -399,7 +408,14 @@ Status mul_mat_id_q4_k(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
         return invalidArgument(task, "mul_mat_id: element count exceeds 2^32-1");
     }
 
-    // 临时缓冲：一个专家切片 + 一行输入 + 一行输出（按 (t, k) 反复复用）。
+    // H02 pack（QWEN4EXP_H02_PACK=1，默认关）：专家切片本就是缓冲里按
+    // id×sliceBytes 连续存放的块（布局契约见头文件），开态直接用
+    // gemv_q4_k_offset 从 w 的 id×sliceBytes 处读，省掉 copy_w 的一次拷贝与
+    // 一次同步（也不再借 wSlice 临时缓冲）。copy_x / copy_y 保留：gemv 入口
+    // 没有 x/y 字节偏移参数，x 行与 y 行仍经临时缓冲与 blit 搬运（本次不改
+    // E05 的 x/y 寻址；H05 合批时再按批处理）。关态路径逐句保持 G10 原样。
+    const bool pack = h02PackEnabled();
+    // 临时缓冲：一个专家切片（仅关态）+ 一行输入 + 一行输出（按 (t, k) 反复复用）。
     std::vector<BufferId> temps;
     auto allocTemp = [&](std::uint64_t bytes, std::string_view what, BufferId& outId) -> Status {
         BufferDesc desc;
@@ -416,7 +432,8 @@ Status mul_mat_id_q4_k(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
         return st;
     };
     BufferId wSlice = 0, xRow = 0, yRow = 0;
-    Status st = allocTemp(sliceBytes, "wSlice", wSlice);
+    Status st = ok();
+    if (!pack) st = allocTemp(sliceBytes, "wSlice", wSlice);
     if (st.code == Status::Code::Ok) st = allocTemp(xRowBytes, "xRow", xRow);
     if (st.code == Status::Code::Ok) st = allocTemp(yRowBytes, "yRow", yRow);
     if (st.code != Status::Code::Ok) {
@@ -425,12 +442,14 @@ Status mul_mat_id_q4_k(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
         return st;
     }
 
-    // 按 id 循环：blit 切片 → gemv_q4_k → blit 写回 y[t][k]。
+    // 按 id 循环：关态 = blit 切片 → gemv_q4_k；开态（H02）= 直取偏移切片
+    // （gemv_q4_k_offset）跳过 copy_w（mulmatid.copy_w 作用域随之不出现；
+    // mulmatid.gemv 作用域名两态相同）。之后两态都是 blit 写回 y[t][k]。
     for (std::uint32_t t = 0; t < n_tokens && st.code == Status::Code::Ok; ++t) {
         for (std::uint32_t k = 0; k < n_used && st.code == Status::Code::Ok; ++k) {
             const std::uint32_t id = ids[static_cast<std::size_t>(t) * n_used + k];
             const std::uint64_t wOff = static_cast<std::uint64_t>(id) * sliceBytes;
-            {
+            if (!pack) {
                 RT_PROFILE_SCOPE("mulmatid.copy_w");
                 st = moe_copy_bytes(cache, queues, w, wSlice, wOff, 0, sliceBytes, task);
             }
@@ -444,7 +463,13 @@ Status mul_mat_id_q4_k(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
             if (st.code != Status::Code::Ok) break;
             {
                 RT_PROFILE_SCOPE("mulmatid.gemv");
-                st = gemv_q4_k(cache, queues, wSlice, xRow, yRow, in_dim, out_dim, nullptr, task);
+                if (pack) {
+                    st = gemv_q4_k_offset(cache, queues, w, xRow, yRow, in_dim, out_dim, wOff,
+                                          nullptr, task);
+                } else {
+                    st = gemv_q4_k(cache, queues, wSlice, xRow, yRow, in_dim, out_dim, nullptr,
+                                   task);
+                }
             }
             if (st.code != Status::Code::Ok) break;
             const std::uint64_t yOff =
