@@ -2347,6 +2347,11 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
     return okStatus(task);
 }
 
+bool qwen4exp_spec_enabled() {
+    const char* v = std::getenv("QWEN4EXP_SPEC");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
                                rt::BufferPool& pool, const Qwen4expPlan& plan,
                                const Qwen4expWeights& weights, Qwen4expSession& session,

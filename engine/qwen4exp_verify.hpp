@@ -1,0 +1,229 @@
+// engine/qwen4exp_verify.hpp —— I02：因果块验证与首个不匹配纠正（贪心先行）。
+//
+// 权威设计：docs/engine/design/I-engine.md v1 §2.1（verify_draft 契约）、§2.2
+// （confidence 透传）、§2.3（失败与边界）、§2.4（状态推进口径：commit 滚动重放
+// 到 checkpoint+accepted）、§3.0（DraftSource / PromptState，共享头
+// engine/qwen4exp_draft.hpp 为唯一结构定义）、§8-③（k>5 批量前向口径）。
+// 任务卡：docs/engine/tasks/I.md I02「实现因果块验证与首个不匹配纠正，先做贪心」
+// （验收：候选全错、部分正确、全对与逐步生成相同）。
+//
+// 语义总览（贪心 / argmax 对拍，无容差）：
+//   会话在位置 p，last_logits 是「预测位置 p 的 logits」（prefill 末行或上一步
+//   append 的输出，与 G10 greedy 在位置 p 使用的 row 逐位相同）。草稿块
+//   D[0..k) 是草稿源对位置 p, p+1, …, p+k-1 的候选。
+//   1) verify_draft 先 branch(All)（I01），对 D 做一次 T=k 的批量 append，拿到
+//      [k, vocab] logits：行 i（0≤i<k）是「位置 p+i 之后」的输出，即预测位置
+//      p+i+1 的 logits。
+//   2) 逐位对拍：位置 p+0 用 last_logits 的 argmax 对 D[0]；位置 p+i（i≥1）用
+//      批量行 i-1 的 argmax 对 D[i]。首个 argmax != D[i] 的位置即 m
+//      （first_mismatch）；全对 m=k。若 eos_id>=0 且在 ≤m 的位置出现 argmax==eos，
+//      在最先的 eos 位置截断。
+//   3) 接受前 m 个（m∈[0,k]），第 m 位取主模型的 argmax 作为纠正 token
+//      （m==k 时为 bonus token）。
+//   4) 状态推进（一致部分接受，I01 B2 契约）：append 后 accept(All) 收分支，再
+//      commit_qwen4exp_session(checkpoint → session, target = p+m)：从位置 p 的
+//      checkpoint 逐 token 滚动重放 m 步，会话落在 p+m，状态与「不投机直接推进
+//      m 步」逐位一致；重放末步输出（或 m==0 时的 last_logits）就是位置 p+m 的
+//      精确 logits，其 argmax 即纠正/bonus token（== 逐步 greedy 的下一步）。
+//   5) 调用方随后 append 纠正 token（T=1）得到位置 p+m+1 的 logits 继续下一轮；
+//      全对时本轮产出 m+1 个已确认 token（m 个草稿 + bonus），全错时产出 1 个
+//      （纠正 token == G10 的普通单步）。
+//
+// 写锁：本头 + qwen4exp_verify.cpp（新）；qwen4exp.hpp/cpp 只加 QWEN4EXP_SPEC 开关；
+// 不碰 MoE/内核/布局（H 卡写锁）、不碰 I01 事务实现、不改共享头 qwen4exp_draft.hpp。
+#ifndef ENGINE_QWEN4EXP_VERIFY_HPP
+#define ENGINE_QWEN4EXP_VERIFY_HPP
+
+#include "qwen4exp.hpp"
+#include "qwen4exp_draft.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace engine {
+
+// 验证器单次接受的草稿块长度上限（设计 §2.1-5：k 建议 2–8；超出的草稿块拒收）。
+inline constexpr std::uint32_t kQwen4expVerifyMaxBlock = 8;
+
+// 投机生成的有效 k 上限默认值。降级条款（设计 §2.1-5）：若 k=6..8 的 T=k 批量前向
+// 与逐 token 的 argmax 一致性用例不过，则改为 5。实测：合成栈 k=2..8 与真模型
+// k=6/7/8 的 logits 均逐位一致、argmax 全一致（见 .runs/I02/REPORT.md），不降级，保持 8。
+inline constexpr std::uint32_t kQwen4expSpecMaxBlock = 8;
+
+// ---------------------------------------------------------------------------
+// verify_draft：验证一个草稿块并把会话推进到「一致部分接受」边界 p + accepted
+// ---------------------------------------------------------------------------
+
+struct VerifyOptions {
+    // eos_id >= 0：在最先出现 argmax==eos 的位置截断（不产出、不消费 eos）；
+    // < 0：不做 eos 截断（只按 argmax 对拍）。
+    std::int32_t eos_id = -1;
+    // 本轮最多还能产出多少 token（generate 的 max_tokens - generated，>= 1；默认
+    // 不限）。accepted >= emit_budget 时说明已接受草稿就能填满上限，commit 目标取
+    // p + emit_budget - 1（照 G10 greedy 在 max_tokens 处不消费最后 emitted token）。
+    std::uint32_t emit_budget = 0xFFFFFFFFu;
+    // 拷贝验证批量 [k, vocab] logits 到 VerifyResult::draft_logits（逐位对拍用）。
+    bool collect_draft_logits = false;
+    // 拷贝纠正/bonus 位置的 logits（默认开：结果里始终给 bonus_logits）。
+    bool collect_bonus_logits = true;
+};
+
+struct VerifyResult {
+    std::uint32_t draft_len = 0;       // 实际验证的草稿前缀长度 k（非法 id 截断后）
+    std::uint32_t accepted = 0;        // 接受位数 s ∈ [0, k]（eos 截断后）
+    std::uint32_t first_mismatch = 0;  // 首个 argmax != D[i] 的位置 m ∈ [0, k]
+    std::int32_t bonus_token = 0;      // 位置 p+s 的主模型 argmax：s<k 纠正 token；s==k bonus
+    std::vector<float> bonus_logits;   // 位置 p+s 的精确 logits（collect_bonus_logits 时）
+    bool eos_at_bonus = false;         // bonus_token == eos_id
+    bool budget_stop = false;          // accepted >= emit_budget：提交到 p+emit_budget-1
+    bool committed = false;            // 是否做了 branch→append→accept→commit（空块/非法首位=false）
+    std::uint32_t committed_position = 0;  // 调用后 session.position
+    std::uint32_t replayed = 0;        // commit 滚动重放步数
+    double verify_wall_sec = 0.0;      // 验证耗时计数（观测量，不做计时结论）
+    std::vector<std::vector<float>> draft_logits;  // collect_draft_logits 时：k 行
+};
+
+// 验证草稿块并推进会话。前置：
+//   - session 已 open、无活动事务分支、tokens_seen.size()==position==p；
+//   - checkpoint 已 open（同 plan/max_ctx），是 session 在位置 p 的 fork
+//     （fork_qwen4exp_session(session → checkpoint)），无活动分支；
+//     （空草稿块/首位非法时不使用 checkpoint，也不要求它已 fork。）
+//   - last_logits 长度 vocab 的 f32：预测位置 p 的 logits。
+// 行为（非空块）：branch(All) → append(D[0..k), T=k) → 对拍 → accept(All) →
+//   commit(checkpoint → session, target = p+accepted [或 p+emit_budget-1])。
+// 调用后：session.position == committed_position（正常 = p+accepted），状态与
+//   「直接推进 accepted 步」逐位一致；无活动分支；checkpoint 不变。
+// 空草稿块（tokens 空）：不改会话（committed=false），结果等价单步：
+//   accepted=0, first_mismatch=0, bonus_token=argmax(last_logits)。
+// 失败：commit 失败时 session 状态不保证（同 G10 commit 口径）；append 失败时尽力
+//   discard(All) 恢复（KV/indexer 失败前已写入的行不在 high-water 内、可能残留，
+//   调用方应放弃该会话或从 checkpoint 重来，与 G10 append 失败同口径）。
+//   draft.tokens.size() > kQwen4expVerifyMaxBlock 或 p + size > max_ctx 时拒收
+//   （InvalidArgument / CapacityExceeded）。
+HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                          const Qwen4expPlan& plan, const Qwen4expWeights& weights,
+                          Qwen4expSession& session, const Qwen4expSession& checkpoint,
+                          const DraftBlock& draft, const float* last_logits, VerifyResult& out,
+                          const VerifyOptions& options = {}, std::string_view task = "i02.verify");
+
+// ---------------------------------------------------------------------------
+// ScriptedDraftSource：确定性测试草稿源（实现共享头 DraftSource 接口）
+// ---------------------------------------------------------------------------
+// I02 先用「固定/随机测试源」验证接口；I03/I04/I05 实现真实源。本测试源持有一条
+// 参考链 chain[0..N)（chain[i] = 从起始位置 base_position 起第 i 个生成 token 的
+// 真值）与逐轮注入表 schedule（按 draft() 调用次数循环取用）：
+//   AllCorrect：D[j] = chain[i+j]（全对）；
+//   Partial(m)：前 m 位 = chain[i+j]，第 m 位起取错 token（wrong != chain）；
+//   AllWrong  ：全部取错 token（首不匹配 m=0）；
+//   Empty     ：返回空 DraftBlock（空块退回单步）。
+// 草稿块长度取 min(block_len, chain 剩余)；chain 用尽或 position < base_position 时
+// 返回空块。wrong token 取 (t+1)%n_vocab（保证 != t，且对 chain 真值必然不匹配）。
+struct DraftInjection {
+    enum class Pattern : std::uint8_t { AllCorrect = 0, Partial = 1, AllWrong = 2, Empty = 3 };
+    Pattern pattern = Pattern::AllCorrect;
+    std::uint32_t partial_m = 1;  // Partial：前 partial_m 位正确，第 partial_m 位起错
+};
+
+class ScriptedDraftSource final : public DraftSource {
+public:
+    ScriptedDraftSource(std::string name, std::vector<std::int32_t> chain, std::uint32_t block_len,
+                        std::vector<DraftInjection> schedule, std::uint32_t base_position = 0);
+
+    ScriptedDraftSource(std::string name, std::vector<std::int32_t> chain, std::uint32_t block_len,
+                        DraftInjection injection, std::uint32_t base_position = 0)
+        : ScriptedDraftSource(std::move(name), std::move(chain), block_len,
+                              std::vector<DraftInjection>{injection}, base_position) {}
+
+    std::string name() const override { return name_; }
+    DraftBlock draft(const PromptState& st, const Qwen4expPlan& plan,
+                     std::string_view task = "i02.draft") override;
+    std::uint32_t max_block() const override { return block_len_; }
+    bool available() const override { return true; }
+
+    std::uint64_t calls() const { return calls_; }  // draft() 被调用次数（开关关态应保持 0）
+
+private:
+    std::string name_;
+    std::vector<std::int32_t> chain_;
+    std::uint32_t block_len_ = 0;
+    std::vector<DraftInjection> schedule_;
+    std::uint32_t base_position_ = 0;
+    std::uint64_t calls_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// generate_qwen4exp_spec：投机贪心生成循环（开关 QWEN4EXP_SPEC）
+// ---------------------------------------------------------------------------
+// 开关（engine::qwen4exp_spec_enabled()，env QWEN4EXP_SPEC，默认 0）：
+//   0 / 未设：不进入投机循环，直接委托 generate_qwen4exp（G10 原路径，零变化）；
+//             source 不被调用（draft_calls 保持 0），out.spec_active=false。
+//   1       ：prefill（G10 同款）→ 循环 { source.draft() → fork checkpoint →
+//             verify_draft → 产出 accepted 草稿 + 纠正/bonus token → append 纠正
+//             token 取下一步 logits }。草稿源为空/不可用/空块 → 该轮退回单步
+//             （verify_draft 空块路径 == G10 单步，token 与 logits 逐位一致）。
+//   取消（should_cancel）与 eos / max_tokens 停止条件与 G10 同口径。
+struct Qwen4expSpecConfig {
+    std::uint32_t block_len = 4;                         // 请求草稿块长 k
+    std::uint32_t max_block_cap = kQwen4expSpecMaxBlock; // 有效 k 上限
+    bool collect_step_logits = false;  // 收集每个 emitted token 的预测 logits（逐位对拍用）
+    bool collect_rounds = true;        // 收集每轮观测量（首不匹配、接受数、重放步数）
+    bool collect_draft_logits = false; // 额外保留每轮验证批量 logits 行
+};
+
+struct Qwen4expSpecRound {
+    std::uint32_t draft_len = 0;         // 本轮草稿块长度（source 给出，截断后）
+    std::uint32_t accepted = 0;          // accepted（eos 截断后）
+    std::uint32_t first_mismatch = 0;    // 首个不匹配位置 m
+    std::int32_t correction_token = 0;   // 纠正/bonus token（== 逐步 greedy 的下一步）
+    bool correction_emitted = false;     // 是否作为输出 emitted
+    bool correction_is_eos = false;      // correction == eos_id
+    bool budget_stop = false;            // 本轮在 accepted 内达到 max_tokens
+    std::uint32_t emitted = 0;           // 本轮 emitted token 数
+    std::uint32_t replayed = 0;          // commit 重放步数
+    std::uint32_t position_before = 0;
+    std::uint32_t position_after = 0;
+    double verify_wall_sec = 0.0;        // 本轮流验证墙钟（观测量）
+};
+
+struct Qwen4expSpecStats {
+    std::uint64_t rounds = 0;
+    std::uint64_t draft_calls = 0;       // source->draft() 调用次数
+    std::uint64_t empty_blocks = 0;      // 空块轮数（退回单步）
+    std::uint64_t drafted_tokens = 0;    // 各轮草稿块长度之和
+    std::uint64_t accepted_tokens = 0;   // 实际 emitted 的草稿接受 token 数
+    std::uint64_t correction_tokens = 0; // 实际 emitted 的纠正/bonus token 数
+    std::uint64_t bonus_tokens = 0;      // accepted == draft_len 的轮数（bonus）
+    std::uint64_t replay_steps = 0;      // commit 重放步数之和
+    std::uint64_t verify_ops = 0;        // verify_draft 调用次数
+    double verify_wall_sec = 0.0;        // 验证累计墙钟（观测量，不做计时结论）
+    double generate_wall_sec = 0.0;      // 整次生成墙钟（观测量）
+};
+
+struct Qwen4expSpecResult {
+    std::uint32_t prompt_tokens = 0;
+    std::vector<std::int32_t> tokens;      // 生成的 token（不含 prompt、不含 eos）
+    std::vector<std::int32_t> prompt_ids;
+    std::string finish_reason = "length";  // "eos" | "length" | "cancelled"
+    std::vector<std::vector<float>> step_logits;  // collect_step_logits 时：每个 emitted token
+    std::vector<Qwen4expSpecRound> rounds;
+    Qwen4expSpecStats stats;
+    bool cancelled = false;
+    bool spec_active = false;              // false = 开关关，走 G10 路径
+};
+
+HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                    rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                    const Qwen4expWeights& weights, Qwen4expSession& session,
+                                    const std::int32_t* prompt_ids, std::uint32_t prompt_tokens,
+                                    std::int32_t eos_id, std::uint32_t max_tokens,
+                                    DraftSource* source, const Qwen4expSpecConfig& config,
+                                    Qwen4expSpecResult& out,
+                                    const std::function<bool()>& should_cancel = {},
+                                    std::string_view task = "i02.spec");
+
+}  // namespace engine
+
+#endif  // ENGINE_QWEN4EXP_VERIFY_HPP
