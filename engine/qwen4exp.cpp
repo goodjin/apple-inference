@@ -37,6 +37,7 @@
 #include "pipeline.hpp"
 #include "q4_1_cpu.hpp"
 #include "qwen4exp_kernels_hc.hpp"
+#include "profile.hpp"
 #include "queue.hpp"
 #include "runtime.hpp"
 
@@ -1372,9 +1373,13 @@ HybridStatus runSsmBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
     dims.head_dim = static_cast<std::uint32_t>(g.ssm_head_dim);
     dims.tokens = tokens;
     GdnInputProjectOutputs proj;
-    GdnStatus gs = gdn_input_project(cache, queues, pool, cur, lw.attn_qkv_gate, lw.qkv_dtype,
-                                     lw.ssm_beta_alpha, lw.beta_alpha_dtype, lw.ssm_dt.data(),
-                                     lw.ssm_a.data(), dims, proj, task);
+    GdnStatus gs;
+    {
+        RT_PROFILE_SCOPE("ssm.input_proj");
+        gs = gdn_input_project(cache, queues, pool, cur, lw.attn_qkv_gate, lw.qkv_dtype,
+                               lw.ssm_beta_alpha, lw.beta_alpha_dtype, lw.ssm_dt.data(),
+                               lw.ssm_a.data(), dims, proj, task);
+    }
     if (!gs.ok()) return fromGdn(gs, task);
     sc.adopt(proj.qkv);
     sc.adopt(proj.z);
@@ -1390,9 +1395,12 @@ HybridStatus runSsmBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
     const bool convCur = session.ssm_conv_cur[li] != 0;
     rt::BufferId convIn = convCur ? session.ssm_conv_b[li] : session.ssm_conv_a[li];
     rt::BufferId convNext = convCur ? session.ssm_conv_a[li] : session.ssm_conv_b[li];
-    gs = gdn_conv_step(cache, queues, proj.qkv, convIn, lw.ssm_conv1d, convOut, convNext,
-                       static_cast<std::uint32_t>(g.conv_dim),
-                       static_cast<std::uint32_t>(g.ssm_conv_kernel), tokens, task);
+    {
+        RT_PROFILE_SCOPE("ssm.conv");
+        gs = gdn_conv_step(cache, queues, proj.qkv, convIn, lw.ssm_conv1d, convOut, convNext,
+                           static_cast<std::uint32_t>(g.conv_dim),
+                           static_cast<std::uint32_t>(g.ssm_conv_kernel), tokens, task);
+    }
     if (!gs.ok()) {
         sc.finishError(statusInFlight(fromGdn(gs, task)));
         return fromGdn(gs, task);
@@ -1404,8 +1412,11 @@ HybridStatus runSsmBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
     std::vector<float> qAll(static_cast<std::size_t>(tokens * v_hd));
     std::vector<float> kAll(static_cast<std::size_t>(tokens * v_hd));
     std::vector<float> vAll(static_cast<std::size_t>(tokens * v_hd));
-    gs = gdn_prepare_qkv(static_cast<const float*>(convOutPtr), dims, g.eps, qAll.data(),
-                         kAll.data(), vAll.data(), task);
+    {
+        RT_PROFILE_SCOPE("ssm.prepare_qkv_cpu");
+        gs = gdn_prepare_qkv(static_cast<const float*>(convOutPtr), dims, g.eps, qAll.data(),
+                             kAll.data(), vAll.data(), task);
+    }
     if (!gs.ok()) return fromGdn(gs, task);
 
     // 4) 逐 token AR 递推（state 双缓冲）
@@ -1431,25 +1442,41 @@ HybridStatus runSsmBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
     rt::BufferId stateIn = stateCur ? session.ssm_state_b[li] : session.ssm_state_a[li];
     rt::BufferId stateNext = stateCur ? session.ssm_state_a[li] : session.ssm_state_b[li];
     std::vector<float> outAll(static_cast<std::size_t>(tokens * v_hd));
-    for (std::uint32_t t = 0; t < tokens; ++t) {
-        std::memcpy(qp, qAll.data() + static_cast<std::size_t>(t * v_hd), v_hd * sizeof(float));
-        std::memcpy(kp, kAll.data() + static_cast<std::size_t>(t * v_hd), v_hd * sizeof(float));
-        std::memcpy(vp, vAll.data() + static_cast<std::size_t>(t * v_hd), v_hd * sizeof(float));
-        std::memcpy(gp, proj.gate_host + static_cast<std::size_t>(t) * g.ssm_v_heads,
-                    static_cast<std::size_t>(g.ssm_v_heads) * sizeof(float));
-        std::memcpy(bp, proj.beta_host + static_cast<std::size_t>(t) * g.ssm_v_heads,
-                    static_cast<std::size_t>(g.ssm_v_heads) * sizeof(float));
-        GdnDims one = dims;
-        one.tokens = 1;
-        gs = gdn_recurrent_step(cache, queues, qb, kb, vb, gateB, betaB, stateIn, outB, stateNext,
-                                one, task);
-        if (!gs.ok()) {
-            tokSc.finishError(statusInFlight(fromGdn(gs, task)));
-            sc.finishError(statusInFlight(fromGdn(gs, task)));
-            return fromGdn(gs, task);
+    {
+        RT_PROFILE_SCOPE("ssm.recurrent_loop");
+        for (std::uint32_t t = 0; t < tokens; ++t) {
+            {
+                RT_PROFILE_SCOPE("ssm.rec_cpu_pack");
+                std::memcpy(qp, qAll.data() + static_cast<std::size_t>(t * v_hd),
+                            v_hd * sizeof(float));
+                std::memcpy(kp, kAll.data() + static_cast<std::size_t>(t * v_hd),
+                            v_hd * sizeof(float));
+                std::memcpy(vp, vAll.data() + static_cast<std::size_t>(t * v_hd),
+                            v_hd * sizeof(float));
+                std::memcpy(gp, proj.gate_host + static_cast<std::size_t>(t) * g.ssm_v_heads,
+                            static_cast<std::size_t>(g.ssm_v_heads) * sizeof(float));
+                std::memcpy(bp, proj.beta_host + static_cast<std::size_t>(t) * g.ssm_v_heads,
+                            static_cast<std::size_t>(g.ssm_v_heads) * sizeof(float));
+            }
+            GdnDims one = dims;
+            one.tokens = 1;
+            {
+                RT_PROFILE_SCOPE("ssm.rec_gpu");
+                gs = gdn_recurrent_step(cache, queues, qb, kb, vb, gateB, betaB, stateIn, outB,
+                                        stateNext, one, task);
+            }
+            if (!gs.ok()) {
+                tokSc.finishError(statusInFlight(fromGdn(gs, task)));
+                sc.finishError(statusInFlight(fromGdn(gs, task)));
+                return fromGdn(gs, task);
+            }
+            std::swap(stateIn, stateNext);
+            {
+                RT_PROFILE_SCOPE("ssm.rec_cpu_out");
+                std::memcpy(outAll.data() + static_cast<std::size_t>(t * v_hd), op,
+                            v_hd * sizeof(float));
+            }
         }
-        std::swap(stateIn, stateNext);
-        std::memcpy(outAll.data() + static_cast<std::size_t>(t * v_hd), op, v_hd * sizeof(float));
     }
     // G09 移入缺陷（G10 修）：循环内每 token 交换 stateIn/stateNext，最终状态总是落在
     // stateIn；仅 T 为奇数时 stateIn 恰为「写后翻转」的缓冲。原实现无条件翻转
@@ -1459,22 +1486,28 @@ HybridStatus runSsmBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
     tokSc.releaseAll();
 
     // 5) 门控归一（CPU：rms_norm(output, ssm_norm) × sigmoid(z)）
-    std::vector<float> normedAll(static_cast<std::size_t>(tokens * v_hd));
-    gs = gdn_norm_gated(outAll.data(), lw.ssm_norm_host.data(), proj.z_host, dims, g.eps,
-                        normedAll.data(), task);
-    if (!gs.ok()) return fromGdn(gs, task);
     rt::BufferId normedBuf = 0;
     void* normedPtr = nullptr;
-    st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * v_hd), "ssm.normed", task,
-                  &normedBuf, &normedPtr);
-    if (!st.ok()) return st;
-    copyToBuf(normedPtr, normedAll.data(), normedAll.size() * sizeof(float));
+    {
+        RT_PROFILE_SCOPE("ssm.norm_gated_cpu");
+        std::vector<float> normedAll(static_cast<std::size_t>(tokens * v_hd));
+        gs = gdn_norm_gated(outAll.data(), lw.ssm_norm_host.data(), proj.z_host, dims, g.eps,
+                            normedAll.data(), task);
+        if (!gs.ok()) return fromGdn(gs, task);
+        st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * v_hd), "ssm.normed", task,
+                      &normedBuf, &normedPtr);
+        if (!st.ok()) return st;
+        copyToBuf(normedPtr, normedAll.data(), normedAll.size() * sizeof(float));
+    }
 
     // 6) ssm_out 投影 → block_out [T, n_embd]
-    const Qwen4expStatus gst =
-        gemm_apply(lw.ssm_out_dtype, cache, queues, lw.ssm_out, normedBuf, block_out,
-                   static_cast<std::uint32_t>(v_hd), static_cast<std::uint32_t>(g.n_embd), tokens,
-                   task);
+    Qwen4expStatus gst;
+    {
+        RT_PROFILE_SCOPE("ssm.out_proj");
+        gst = gemm_apply(lw.ssm_out_dtype, cache, queues, lw.ssm_out, normedBuf, block_out,
+                         static_cast<std::uint32_t>(v_hd), static_cast<std::uint32_t>(g.n_embd),
+                         tokens, task);
+    }
     if (!gst.ok()) return fromHc(gst, task);
     return okStatus(task);
 }
@@ -1519,22 +1552,44 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         if (!s.ok()) return fromHc(s, task);
         return okStatus(task);
     };
-    st = gemm(lw.attn_q_dtype, lw.attn_q, cur, qgate, q_rows);
+    {
+        RT_PROFILE_SCOPE("attn.proj.q");
+        st = gemm(lw.attn_q_dtype, lw.attn_q, cur, qgate, q_rows);
+    }
     if (!st.ok()) return st;
-    st = gemm(lw.attn_k_dtype, lw.attn_k, cur, kraw, k_rows);
+    {
+        RT_PROFILE_SCOPE("attn.proj.k");
+        st = gemm(lw.attn_k_dtype, lw.attn_k, cur, kraw, k_rows);
+    }
     if (!st.ok()) return st;
-    st = gemm(lw.attn_v_dtype, lw.attn_v, cur, vraw, v_rows);
+    {
+        RT_PROFILE_SCOPE("attn.proj.v");
+        st = gemm(lw.attn_v_dtype, lw.attn_v, cur, vraw, v_rows);
+    }
     if (!st.ok()) return st;
-    st = gemm(lw.indexer_q_dtype, lw.indexer_q_proj, cur, idxqraw, idx_q_rows);
+    {
+        RT_PROFILE_SCOPE("attn.proj.idxq");
+        st = gemm(lw.indexer_q_dtype, lw.indexer_q_proj, cur, idxqraw, idx_q_rows);
+    }
     if (!st.ok()) return st;
-    st = gemm(lw.indexer_k_dtype, lw.indexer_k_proj, cur, idxkraw,
-              static_cast<std::uint32_t>(g.idx_dim));
+    {
+        RT_PROFILE_SCOPE("attn.proj.idxk");
+        st = gemm(lw.indexer_k_dtype, lw.indexer_k_proj, cur, idxkraw,
+                  static_cast<std::uint32_t>(g.idx_dim));
+    }
     if (!st.ok()) return st;
 
     // 2) q/gate 拆包（按 head 交错 [q(head_dim) | gate(head_dim)]）
     const std::uint64_t hd_tot = static_cast<std::uint64_t>(g.n_head) * g.head_dim;
     std::vector<float> qHost(static_cast<std::size_t>(tokens * hd_tot));
     std::vector<float> gateHost(static_cast<std::size_t>(tokens * hd_tot));
+    rt::BufferId qBuf = 0, qNormed = 0, kNormed = 0, idxQNormed = 0;
+    void* qBufP = nullptr;
+    void* qNormedP = nullptr;
+    void* kNormedP = nullptr;
+    void* idxQNormedP = nullptr;
+    {
+    RT_PROFILE_SCOPE("attn.unpack_cpu");
     for (std::uint32_t t = 0; t < tokens; ++t) {
         const float* src = static_cast<const float*>(qgateP) + static_cast<std::size_t>(t) * q_rows;
         for (int h = 0; h < g.n_head; ++h) {
@@ -1546,11 +1601,6 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                         static_cast<std::size_t>(g.head_dim) * sizeof(float));
         }
     }
-    rt::BufferId qBuf = 0, qNormed = 0, kNormed = 0, idxQNormed = 0;
-    void* qBufP = nullptr;
-    void* qNormedP = nullptr;
-    void* kNormedP = nullptr;
-    void* idxQNormedP = nullptr;
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * hd_tot), "attn.q", task, &qBuf,
                   &qBufP);
     if (!st.ok()) return st;
@@ -1564,6 +1614,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * idx_q_rows), "attn.idxq_normed",
                   task, &idxQNormed, &idxQNormedP);
     if (!st.ok()) return st;
+    }
 
     auto rms = [&](rt::BufferId x, rt::BufferId y, rt::BufferId normW, std::uint32_t n,
                    std::uint32_t rows, const char* what) -> HybridStatus {
@@ -1572,15 +1623,18 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         if (rs.code != rt::Status::Code::Ok) return runtimeError(rs, what, task);
         return okStatus(task);
     };
-    st = rms(qBuf, qNormed, lw.attn_q_norm, static_cast<std::uint32_t>(g.head_dim),
-             tokens * static_cast<std::uint32_t>(g.n_head), "attn.q_norm");
-    if (!st.ok()) return st;
-    st = rms(kraw, kNormed, lw.attn_k_norm, static_cast<std::uint32_t>(g.head_dim),
-             tokens * static_cast<std::uint32_t>(g.n_kv_head), "attn.k_norm");
-    if (!st.ok()) return st;
-    st = rms(idxqraw, idxQNormed, lw.indexer_q_norm, static_cast<std::uint32_t>(g.idx_dim),
-             tokens * static_cast<std::uint32_t>(g.idx_h), "attn.idxq_norm");
-    if (!st.ok()) return st;
+    {
+        RT_PROFILE_SCOPE("attn.rmsnorm");
+        st = rms(qBuf, qNormed, lw.attn_q_norm, static_cast<std::uint32_t>(g.head_dim),
+                 tokens * static_cast<std::uint32_t>(g.n_head), "attn.q_norm");
+        if (!st.ok()) return st;
+        st = rms(kraw, kNormed, lw.attn_k_norm, static_cast<std::uint32_t>(g.head_dim),
+                 tokens * static_cast<std::uint32_t>(g.n_kv_head), "attn.k_norm");
+        if (!st.ok()) return st;
+        st = rms(idxqraw, idxQNormed, lw.indexer_q_norm, static_cast<std::uint32_t>(g.idx_dim),
+                 tokens * static_cast<std::uint32_t>(g.idx_h), "attn.idxq_norm");
+        if (!st.ok()) return st;
+    }
 
     // IMRoPE 旋转维数 = 2·Σsections（主模型 sections=[11,11,10,0] → 64）
     std::uint32_t n_dims_rot = 0;
@@ -1611,6 +1665,8 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
 
     // q rope（每个 token 按 ≤8 头一片调 rt::rope：n_heads*head_dim ≤ 2049）
     std::vector<float> qRope(static_cast<std::size_t>(tokens * hd_tot));
+    {
+    RT_PROFILE_SCOPE("attn.rope.q");
     for (std::uint32_t t = 0; t < tokens; ++t) {
         for (int h0 = 0; h0 < g.n_head; h0 += 8) {
             const int chunk = std::min(8, g.n_head - h0);
@@ -1625,8 +1681,11 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
             if (!st.ok()) return st;
         }
     }
+    }
     // k rope（每 token 一次：n_kv_head 个头）
     std::vector<float> kRope(static_cast<std::size_t>(tokens) * k_rows);
+    {
+    RT_PROFILE_SCOPE("attn.rope.k");
     for (std::uint32_t t = 0; t < tokens; ++t) {
         st = doRope(static_cast<const float*>(kNormedP) + static_cast<std::size_t>(t) * k_rows,
                     static_cast<std::uint32_t>(g.n_kv_head),
@@ -1634,21 +1693,28 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                     &kRope[static_cast<std::size_t>(t) * k_rows]);
         if (!st.ok()) return st;
     }
+    }
     // indexer q rope（每 token 一次：idx_h 个头）
     std::vector<float> idxQRope(static_cast<std::size_t>(tokens) * idx_q_rows);
+    {
+    RT_PROFILE_SCOPE("attn.rope.idxq");
     for (std::uint32_t t = 0; t < tokens; ++t) {
         st = doRope(static_cast<const float*>(idxQNormedP) + static_cast<std::size_t>(t) * idx_q_rows,
                     static_cast<std::uint32_t>(g.idx_h), static_cast<std::uint32_t>(g.idx_dim),
                     pos_start + t, &idxQRope[static_cast<std::size_t>(t) * idx_q_rows]);
         if (!st.ok()) return st;
     }
+    }
 
     // 3) indexer raw k 写入 cache（行 = token 位置；CPU 直写 Shared 存储）
-    for (std::uint32_t t = 0; t < tokens; ++t) {
-        std::memcpy(static_cast<float*>(session.indexer_cache_cpu[li]) +
-                        static_cast<std::size_t>(pos_start + t) * g.idx_dim,
-                    static_cast<const float*>(idxkP) + static_cast<std::size_t>(t) * g.idx_dim,
-                    static_cast<std::size_t>(g.idx_dim) * sizeof(float));
+    {
+        RT_PROFILE_SCOPE("attn.cache_write_cpu");
+        for (std::uint32_t t = 0; t < tokens; ++t) {
+            std::memcpy(static_cast<float*>(session.indexer_cache_cpu[li]) +
+                            static_cast<std::size_t>(pos_start + t) * g.idx_dim,
+                        static_cast<const float*>(idxkP) + static_cast<std::size_t>(t) * g.idx_dim,
+                        static_cast<std::size_t>(g.idx_dim) * sizeof(float));
+        }
     }
 
     // 4) 逐 token QSA + 稀疏注意力 + gate
@@ -1672,105 +1738,142 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     void *pooledNormP = nullptr, *scoreP = nullptr;
     std::vector<float> gatedHost(static_cast<std::size_t>(tokens * hd_tot));
 
+    {
+    RT_PROFILE_SCOPE("attn.qsa_loop");
     for (std::uint32_t t = 0; t < tokens; ++t) {
         const std::uint32_t pos = pos_start + t;
         const std::uint32_t n_kv = pos + 1;
-        copyToBuf(qTokP, &qRope[static_cast<std::size_t>(t) * hd_tot], hd_tot * sizeof(float));
-        copyToBuf(kTokP, &kRope[static_cast<std::size_t>(t) * k_rows], k_rows * sizeof(float));
-        copyToBuf(vTokP, static_cast<const float*>(vrawP) + static_cast<std::size_t>(t) * v_rows,
-                  v_rows * sizeof(float));
-        copyToBuf(idxQTokP, &idxQRope[static_cast<std::size_t>(t) * idx_q_rows],
-                  idx_q_rows * sizeof(float));
+        {
+            RT_PROFILE_SCOPE("attn.qsa.pack_cpu");
+            copyToBuf(qTokP, &qRope[static_cast<std::size_t>(t) * hd_tot], hd_tot * sizeof(float));
+            copyToBuf(kTokP, &kRope[static_cast<std::size_t>(t) * k_rows], k_rows * sizeof(float));
+            copyToBuf(vTokP,
+                      static_cast<const float*>(vrawP) + static_cast<std::size_t>(t) * v_rows,
+                      v_rows * sizeof(float));
+            copyToBuf(idxQTokP, &idxQRope[static_cast<std::size_t>(t) * idx_q_rows],
+                      idx_q_rows * sizeof(float));
+        }
 
         const std::uint32_t n_blocks = n_kv / static_cast<std::uint32_t>(ratio);
         std::vector<float> blockScores(n_blocks, 0.0f);
         if (n_blocks > 0) {
-            st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
-                          "attn.qsa_pooled", task, &pooledBuf, nullptr);
-            if (!st.ok()) return st;
-            QsaStatus qs = engine::qsa_pool(cache, queues, session.indexer_cache[li], pooledBuf,
-                                    static_cast<std::uint32_t>(g.idx_dim), n_kv,
-                                    static_cast<std::uint32_t>(ratio), task);
-            if (!qs.ok()) return fromQsa(qs, task);
-            st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
-                          "attn.qsa_pooled_norm", task, &pooledNormBuf, &pooledNormP);
-            if (!st.ok()) return st;
-            st = rms(pooledBuf, pooledNormBuf, lw.indexer_k_norm,
-                     static_cast<std::uint32_t>(g.idx_dim), n_blocks, "attn.indexer_k_norm");
-            if (!st.ok()) return st;
-            // pooled k 的 IMROPE：位置 = 块起始位置 block*ratio（四轴同值）
-            std::vector<float> pooledRope(static_cast<std::size_t>(n_blocks) * g.idx_dim);
-            for (std::uint32_t b = 0; b < n_blocks; ++b) {
-                st = doRope(static_cast<const float*>(pooledNormP) +
-                                static_cast<std::size_t>(b) * g.idx_dim,
-                            1, static_cast<std::uint32_t>(g.idx_dim),
-                            b * static_cast<std::uint32_t>(ratio),
-                            &pooledRope[static_cast<std::size_t>(b) * g.idx_dim]);
+            {
+                RT_PROFILE_SCOPE("attn.qsa.pool");
+                st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
+                              "attn.qsa_pooled", task, &pooledBuf, nullptr);
+                if (!st.ok()) return st;
+                QsaStatus qs = engine::qsa_pool(cache, queues, session.indexer_cache[li], pooledBuf,
+                                        static_cast<std::uint32_t>(g.idx_dim), n_kv,
+                                        static_cast<std::uint32_t>(ratio), task);
+                if (!qs.ok()) return fromQsa(qs, task);
+            }
+            {
+                RT_PROFILE_SCOPE("attn.qsa.pooled_norm");
+                st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
+                              "attn.qsa_pooled_norm", task, &pooledNormBuf, &pooledNormP);
+                if (!st.ok()) return st;
+                st = rms(pooledBuf, pooledNormBuf, lw.indexer_k_norm,
+                         static_cast<std::uint32_t>(g.idx_dim), n_blocks, "attn.indexer_k_norm");
                 if (!st.ok()) return st;
             }
-            void* pooledRopeUp = nullptr;
-            st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
-                          "attn.qsa_pooled_rope", task, &pooledRopeBuf, &pooledRopeUp);
-            if (!st.ok()) return st;
-            copyToBuf(pooledRopeUp, pooledRope.data(), pooledRope.size() * sizeof(float));
-            st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks)), "attn.qsa_score", task,
-                          &scoreBuf, &scoreP);
-            if (!st.ok()) return st;
-            qs = engine::qsa_score(cache, queues, idxQTok, pooledRopeBuf, scoreBuf, 1,
-                           static_cast<std::uint32_t>(g.idx_h),
-                           static_cast<std::uint32_t>(g.idx_dim), n_blocks, task);
-            if (!qs.ok()) return fromQsa(qs, task);
-            std::memcpy(blockScores.data(), scoreP,
-                        static_cast<std::size_t>(n_blocks) * sizeof(float));
+            {
+                RT_PROFILE_SCOPE("attn.qsa.pooled_rope");
+                // pooled k 的 IMROPE：位置 = 块起始位置 block*ratio（四轴同值）
+                std::vector<float> pooledRope(static_cast<std::size_t>(n_blocks) * g.idx_dim);
+                for (std::uint32_t b = 0; b < n_blocks; ++b) {
+                    st = doRope(static_cast<const float*>(pooledNormP) +
+                                    static_cast<std::size_t>(b) * g.idx_dim,
+                                1, static_cast<std::uint32_t>(g.idx_dim),
+                                b * static_cast<std::uint32_t>(ratio),
+                                &pooledRope[static_cast<std::size_t>(b) * g.idx_dim]);
+                    if (!st.ok()) return st;
+                }
+                void* pooledRopeUp = nullptr;
+                st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
+                              "attn.qsa_pooled_rope", task, &pooledRopeBuf, &pooledRopeUp);
+                if (!st.ok()) return st;
+                copyToBuf(pooledRopeUp, pooledRope.data(), pooledRope.size() * sizeof(float));
+            }
+            {
+                RT_PROFILE_SCOPE("attn.qsa.score");
+                st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks)), "attn.qsa_score",
+                              task, &scoreBuf, &scoreP);
+                if (!st.ok()) return st;
+                QsaStatus qs = engine::qsa_score(cache, queues, idxQTok, pooledRopeBuf, scoreBuf,
+                                                 1, static_cast<std::uint32_t>(g.idx_h),
+                                                 static_cast<std::uint32_t>(g.idx_dim), n_blocks,
+                                                 task);
+                if (!qs.ok()) return fromQsa(qs, task);
+                std::memcpy(blockScores.data(), scoreP,
+                            static_cast<std::size_t>(n_blocks) * sizeof(float));
+            }
         }
         // 选择：展开（未满尾块 +1e9 恒可见）→ top_k（width = min(n_kv, top_k+ratio-1)）
         std::vector<std::uint32_t> selected;
-        float dummyScore = 0.0f;
-        const float* blockPtr = n_blocks > 0 ? blockScores.data() : &dummyScore;
-        QsaStatus qs = qsa_select(blockPtr, n_blocks, n_kv, selected,
-                                  static_cast<std::uint32_t>(g.idx_topk),
-                                  static_cast<std::uint32_t>(ratio), kQsaTailBias, task);
-        if (!qs.ok()) return fromQsa(qs, task);
-        const std::uint32_t topWidth = static_cast<std::uint32_t>(selected.size());
         rt::BufferId topkBuf = 0;
         void* topkP = nullptr;
-        st = sc.alloc(floatsBytes(topWidth), "attn.topk", task, &topkBuf, &topkP);
-        if (!st.ok()) return st;
-        std::memcpy(topkP, selected.data(), static_cast<std::size_t>(topWidth) * sizeof(std::uint32_t));
+        {
+            RT_PROFILE_SCOPE("attn.qsa.select_cpu");
+            float dummyScore = 0.0f;
+            const float* blockPtr = n_blocks > 0 ? blockScores.data() : &dummyScore;
+            QsaStatus qs = qsa_select(blockPtr, n_blocks, n_kv, selected,
+                                      static_cast<std::uint32_t>(g.idx_topk),
+                                      static_cast<std::uint32_t>(ratio), kQsaTailBias, task);
+            if (!qs.ok()) return fromQsa(qs, task);
+            const std::uint32_t topWidth = static_cast<std::uint32_t>(selected.size());
+            st = sc.alloc(floatsBytes(topWidth), "attn.topk", task, &topkBuf, &topkP);
+            if (!st.ok()) return st;
+            std::memcpy(topkP, selected.data(),
+                        static_cast<std::size_t>(topWidth) * sizeof(std::uint32_t));
+        }
+        const std::uint32_t topWidth = static_cast<std::uint32_t>(selected.size());
 
         rt::BufferId attnOut = 0;
         void* attnOutP = nullptr;
-        st = sc.alloc(floatsBytes(hd_tot), "attn.out", task, &attnOut, &attnOutP);
-        if (!st.ok()) return st;
-        // 选中集合顺序 = qsa_top_k 输出顺序，不重排不去重；kq_scale 恒 1/16。
-        qs = qsa_sparse_attn(cache, queues, qTok, kTok, vTok, session.kv_state[li], topkBuf,
-                             attnOut, static_cast<std::uint32_t>(g.n_head),
-                             static_cast<std::uint32_t>(g.n_kv_head),
-                             static_cast<std::uint32_t>(g.head_dim), session.max_ctx, pos, 1,
-                             topWidth, kQsaAttnScale, task);
-        if (!qs.ok()) return fromQsa(qs, task);
-
-        const float* ao = static_cast<const float*>(attnOutP);
-        const float* gt = gateHost.data() + static_cast<std::size_t>(t) * hd_tot;
-        float* dst = gatedHost.data() + static_cast<std::size_t>(t) * hd_tot;
-        for (std::uint64_t i = 0; i < hd_tot; ++i) {
-            const float g = gt[i];
-            const float sig = 1.0f / (1.0f + std::exp(-g));
-            dst[i] = ao[i] * sig;
+        {
+            RT_PROFILE_SCOPE("attn.qsa.attn");
+            st = sc.alloc(floatsBytes(hd_tot), "attn.out", task, &attnOut, &attnOutP);
+            if (!st.ok()) return st;
+            // 选中集合顺序 = qsa_top_k 输出顺序，不重排不去重；kq_scale 恒 1/16。
+            QsaStatus qs = qsa_sparse_attn(cache, queues, qTok, kTok, vTok, session.kv_state[li],
+                                           topkBuf, attnOut, static_cast<std::uint32_t>(g.n_head),
+                                           static_cast<std::uint32_t>(g.n_kv_head),
+                                           static_cast<std::uint32_t>(g.head_dim),
+                                           session.max_ctx, pos, 1, topWidth, kQsaAttnScale, task);
+            if (!qs.ok()) return fromQsa(qs, task);
         }
+
+        {
+            RT_PROFILE_SCOPE("attn.qsa.gate_scale_cpu");
+            const float* ao = static_cast<const float*>(attnOutP);
+            const float* gt = gateHost.data() + static_cast<std::size_t>(t) * hd_tot;
+            float* dst = gatedHost.data() + static_cast<std::size_t>(t) * hd_tot;
+            for (std::uint64_t i = 0; i < hd_tot; ++i) {
+                const float g = gt[i];
+                const float sig = 1.0f / (1.0f + std::exp(-g));
+                dst[i] = ao[i] * sig;
+            }
+        }
+    }
     }
 
     // 5) attn_output 投影 → block_out [T, n_embd]
     rt::BufferId attnGated = 0;
     void* attnGatedP = nullptr;
-    st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * hd_tot), "attn.gated", task,
-                  &attnGated, &attnGatedP);
-    if (!st.ok()) return st;
-    copyToBuf(attnGatedP, gatedHost.data(), gatedHost.size() * sizeof(float));
-    const Qwen4expStatus wo = gemm_apply(lw.attn_output_dtype, cache, queues, lw.attn_output,
-                                         attnGated, block_out,
-                                         static_cast<std::uint32_t>(hd_tot),
-                                         static_cast<std::uint32_t>(g.n_embd), tokens, task);
+    {
+        RT_PROFILE_SCOPE("attn.out_gated_cpu");
+        st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * hd_tot), "attn.gated", task,
+                      &attnGated, &attnGatedP);
+        if (!st.ok()) return st;
+        copyToBuf(attnGatedP, gatedHost.data(), gatedHost.size() * sizeof(float));
+    }
+    Qwen4expStatus wo;
+    {
+        RT_PROFILE_SCOPE("attn.out_proj");
+        wo = gemm_apply(lw.attn_output_dtype, cache, queues, lw.attn_output, attnGated, block_out,
+                        static_cast<std::uint32_t>(hd_tot),
+                        static_cast<std::uint32_t>(g.n_embd), tokens, task);
+    }
     if (!wo.ok()) return fromHc(wo, task);
     return okStatus(task);
 }
@@ -1781,18 +1884,25 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
                          std::string_view task) {
     (void)sc;
     MoeRouteResult route;
-    MoeStatus ms = moe_route(cache, queues, pool, cur, lw.ffn_gate_inp,
-                             static_cast<std::uint32_t>(g.n_embd), tokens, route,
-                             static_cast<std::uint32_t>(g.n_expert),
-                             static_cast<std::uint32_t>(g.n_used), task);
+    MoeStatus ms;
+    {
+        RT_PROFILE_SCOPE("moe.route");
+        ms = moe_route(cache, queues, pool, cur, lw.ffn_gate_inp,
+                       static_cast<std::uint32_t>(g.n_embd), tokens, route,
+                       static_cast<std::uint32_t>(g.n_expert),
+                       static_cast<std::uint32_t>(g.n_used), task);
+    }
     if (!ms.ok()) return fromMoe(ms, task);
-    ms = moe_experts(cache, queues, pool, cur, lw.ffn_gate_exps, lw.ffn_up_exps,
-                     lw.ffn_down_exps, lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp,
-                     lw.ffn_up_shexp, lw.ffn_down_shexp, route.expert_ids.data(),
-                     route.weights.data(), ffn_out, static_cast<std::uint32_t>(g.n_embd),
-                     static_cast<std::uint32_t>(g.n_ff), tokens,
-                     static_cast<std::uint32_t>(g.n_expert),
-                     static_cast<std::uint32_t>(g.n_used), task);
+    {
+        RT_PROFILE_SCOPE("moe.experts");
+        ms = moe_experts(cache, queues, pool, cur, lw.ffn_gate_exps, lw.ffn_up_exps,
+                         lw.ffn_down_exps, lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp,
+                         lw.ffn_up_shexp, lw.ffn_down_shexp, route.expert_ids.data(),
+                         route.weights.data(), ffn_out, static_cast<std::uint32_t>(g.n_embd),
+                         static_cast<std::uint32_t>(g.n_ff), tokens,
+                         static_cast<std::uint32_t>(g.n_expert),
+                         static_cast<std::uint32_t>(g.n_used), task);
+    }
     if (!ms.ok()) return fromMoe(ms, task);
     return okStatus(task);
 }
@@ -1828,6 +1938,7 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (res_hc == 0 || res_hc_out == 0 || res_hc == res_hc_out) {
         return invalidArg("res_hc", "res_hc / res_hc_out 非法或相同", task);
     }
+    RT_PROFILE_SCOPE("layer.total");
     const auto kind = plan.layer_kind(il);
     const Qwen4expLayerWeights& lw = weights.layers[static_cast<std::size_t>(il)];
     Scratch sc(pool);
@@ -1855,6 +1966,11 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
             static_cast<int>(cfg.head_offsets.size()) != g.ple_heads) {
             return invalidArg("ple_hash_config", "PLE 哈希配置与几何不符", task);
         }
+        rt::BufferId pleEmbBuf = 0;
+        void* pleEmbP = nullptr;
+        HybridStatus st;
+        {
+        RT_PROFILE_SCOPE("layer.ple_lookup_cpu");
         std::vector<float> pleEmbHost(static_cast<std::size_t>(tokens) * g.ple_dim);
         auto tokenAt = [&](std::uint32_t pos) -> std::int32_t {
             if (pos < pos_start) return session.tokens_seen[pos];
@@ -1897,12 +2013,11 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
                 }
             }
         }
-        rt::BufferId pleEmbBuf = 0;
-        void* pleEmbP = nullptr;
-        HybridStatus st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.ple_dim),
-                                   "ple.emb", task, &pleEmbBuf, &pleEmbP);
+        st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.ple_dim),
+                      "ple.emb", task, &pleEmbBuf, &pleEmbP);
         if (!st.ok()) return st;
         copyToBuf(pleEmbP, pleEmbHost.data(), pleEmbHost.size() * sizeof(float));
+        }
 
         rt::BufferId histIn = 0, histOut = 0;
         if (g.ple_kernel <= 1 || g.ple_ngram <= 0) {
@@ -1937,8 +2052,12 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
         pw.key_dtype = lw.ple_key_dtype;
         pw.value_dtype = lw.ple_value_dtype;
         pw.conv_bf16 = lw.ple_conv_bf16;
-        Qwen4expStatus ps = ple_inject(cache, queues, pool, pp, pw, hcIn, pleEmbBuf, histIn,
-                                       histOut, pleOut, nullptr, task);
+        Qwen4expStatus ps;
+        {
+            RT_PROFILE_SCOPE("layer.ple_inject");
+            ps = ple_inject(cache, queues, pool, pp, pw, hcIn, pleEmbBuf, histIn, histOut, pleOut,
+                            nullptr, task);
+        }
         if (!ps.ok()) {
             sc.finishError(statusInFlight(fromHc(ps, task)));
             return fromHc(ps, task);
@@ -1981,9 +2100,12 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
         (void)what;
         return okStatus(task);
     };
-    st = mix(hcIn, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject,
-             lw.hc_attn_down_dtype, lw.hc_attn_up_dtype, lw.hc_attn_inject_dtype, cur,
-             injectAttn, "attn");
+    {
+        RT_PROFILE_SCOPE("layer.hc_mix_attn");
+        st = mix(hcIn, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject,
+                 lw.hc_attn_down_dtype, lw.hc_attn_up_dtype, lw.hc_attn_inject_dtype, cur,
+                 injectAttn, "attn");
+    }
     if (!st.ok()) return st;
 
     // 3) attn / linear 子块
@@ -1992,8 +2114,10 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
                   &blockOut, nullptr);
     if (!st.ok()) return st;
     if (kind == Qwen4expLayerKind::Ssm || kind == Qwen4expLayerKind::Ple) {
+        RT_PROFILE_SCOPE("layer.ssm_block");
         st = runSsmBlock(cache, queues, pool, g, lw, session, il, cur, blockOut, tokens, sc, task);
     } else {
+        RT_PROFILE_SCOPE("layer.attn_block");
         st = runAttnBlock(cache, queues, pool, g, lw, session, il, cur, blockOut, tokens,
                           pos_start, sc, task);
     }
@@ -2008,7 +2132,11 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
     cp.n_embd = static_cast<std::uint32_t>(g.n_embd);
     cp.hc = static_cast<std::uint32_t>(g.hc);
     cp.tokens = tokens;
-    Qwen4expStatus cs = hc_combine(cache, queues, cp, hcIn, blockOut, injectAttn, res2, task);
+    Qwen4expStatus cs;
+    {
+        RT_PROFILE_SCOPE("layer.hc_combine_attn");
+        cs = hc_combine(cache, queues, cp, hcIn, blockOut, injectAttn, res2, task);
+    }
     if (!cs.ok()) {
         sc.finishError(statusInFlight(fromHc(cs, task)));
         return fromHc(cs, task);
@@ -2022,9 +2150,12 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.hc), "hc.inject_ffn", task,
                   &injectFfn, nullptr);
     if (!st.ok()) return st;
-    st = mix(res2, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject,
-             lw.hc_ffn_down_dtype, lw.hc_ffn_up_dtype, lw.hc_ffn_inject_dtype, cur2, injectFfn,
-             "ffn");
+    {
+        RT_PROFILE_SCOPE("layer.hc_mix_ffn");
+        st = mix(res2, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject,
+                 lw.hc_ffn_down_dtype, lw.hc_ffn_up_dtype, lw.hc_ffn_inject_dtype, cur2,
+                 injectFfn, "ffn");
+    }
     if (!st.ok()) return st;
 
     // 6) MoE（路由 + 选中专家 + 共享专家 + 合并）
@@ -2032,11 +2163,17 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.n_embd), "moe.out", task,
                   &ffnOut, nullptr);
     if (!st.ok()) return st;
-    st = runFfnBlock(cache, queues, pool, g, lw, cur2, ffnOut, tokens, sc, task);
+    {
+        RT_PROFILE_SCOPE("layer.moe_block");
+        st = runFfnBlock(cache, queues, pool, g, lw, cur2, ffnOut, tokens, sc, task);
+    }
     if (!st.ok()) return st;
 
     // 7) ffn 侧 HC combine（residual = res2，用 ffn 侧 inject）→ res_hc_out
-    cs = hc_combine(cache, queues, cp, res2, ffnOut, injectFfn, res_hc_out, task);
+    {
+        RT_PROFILE_SCOPE("layer.hc_combine_ffn");
+        cs = hc_combine(cache, queues, cp, res2, ffnOut, injectFfn, res_hc_out, task);
+    }
     if (!cs.ok()) {
         sc.finishError(statusInFlight(fromHc(cs, task)));
         return fromHc(cs, task);
@@ -2115,15 +2252,22 @@ HybridStatus run_qwen4exp_final(rt::PipelineCache& cache, rt::QueueSet& queues,
     mw.w_inject = 0;  // 最终 mixer 只产 mixed，不产 inject
     mw.down_dtype = weights.output_hc_down_dtype;
     mw.up_dtype = weights.output_hc_up_dtype;
-    const Qwen4expStatus hs = hc_mix(cache, queues, pool, mp, res_hc, mw, mixed, 0, nullptr,
-                                     task);
+    Qwen4expStatus hs;
+    {
+        RT_PROFILE_SCOPE("final.hc_mix");
+        hs = hc_mix(cache, queues, pool, mp, res_hc, mw, mixed, 0, nullptr, task);
+    }
     if (!hs.ok()) {
         sc.finishError(statusInFlight(fromHc(hs, task)));
         return fromHc(hs, task);
     }
-    const Qwen4expStatus gs = gemm_apply(weights.output_dtype, cache, queues, weights.output,
-                                         mixed, logits, static_cast<std::uint32_t>(g.n_embd),
-                                         static_cast<std::uint32_t>(g.vocab), tokens, task);
+    Qwen4expStatus gs;
+    {
+        RT_PROFILE_SCOPE("final.output_gemv");
+        gs = gemm_apply(weights.output_dtype, cache, queues, weights.output, mixed, logits,
+                        static_cast<std::uint32_t>(g.n_embd),
+                        static_cast<std::uint32_t>(g.vocab), tokens, task);
+    }
     if (!gs.ok()) return fromHc(gs, task);
     return okStatus(task);
 }
@@ -2159,10 +2303,13 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
     st = sc.alloc(bytes, "append.res_b", task, &resB, nullptr);
     if (!st.ok()) return st;
 
-    std::vector<float> resHost(static_cast<std::size_t>(tokens) * g.hc_dim);
-    st = qwen4exp_embed_tokens(plan, weights, token_ids, tokens, resHost.data(), task);
-    if (!st.ok()) return st;
-    copyToBuf(resAP, resHost.data(), resHost.size() * sizeof(float));
+    {
+        RT_PROFILE_SCOPE("append.embed_cpu");
+        std::vector<float> resHost(static_cast<std::size_t>(tokens) * g.hc_dim);
+        st = qwen4exp_embed_tokens(plan, weights, token_ids, tokens, resHost.data(), task);
+        if (!st.ok()) return st;
+        copyToBuf(resAP, resHost.data(), resHost.size() * sizeof(float));
+    }
 
     rt::BufferId a = resA, b = resB;
     for (int il = 0; il < hp.block_count; ++il) {
@@ -2210,8 +2357,11 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (!st.ok()) return st;
 
     // prompt prefill（T = prompt_tokens）：logits 取最后一个位置
-    st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, prompt_ids,
-                                 prompt_tokens, logitsBuf, task);
+    {
+        RT_PROFILE_SCOPE("gen.prefill");
+        st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, prompt_ids,
+                                     prompt_tokens, logitsBuf, task);
+    }
     if (!st.ok()) return st;
 
     auto argmaxRow = [&](const float* row) -> std::int32_t {
@@ -2241,7 +2391,11 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
         if (collect_logits) {
             out.step_logits.emplace_back(row, row + g.vocab);
         }
-        const std::int32_t tok = argmaxRow(row);
+        std::int32_t tok = 0;
+        {
+            RT_PROFILE_SCOPE("gen.argmax_cpu");
+            tok = argmaxRow(row);
+        }
         if (tok == eos_id) {
             out.finish_reason = "eos";
             break;
@@ -2254,8 +2408,11 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
         }
         // 追加刚生成的 token，等下步 logits
         const std::int32_t one = tok;
-        st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, &one, 1,
-                                     logitsBuf, task);
+        {
+            RT_PROFILE_SCOPE("gen.decode_step");
+            st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, &one, 1,
+                                         logitsBuf, task);
+        }
         if (!st.ok()) return st;
     }
     return okStatus(task);

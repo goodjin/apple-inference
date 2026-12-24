@@ -8,6 +8,7 @@
 // 分派）、silu·scale（rt::silu_scale）、sigmoid 门均值（rt::hc_gate_mean）、
 // combine（rt::hc_combine）。不在本文件重写任何内核公式。
 #include "qwen4exp_hc.hpp"
+#include "profile.hpp"
 
 #include "gemm.hpp"
 #include "qwen4exp_kernels_hc.hpp"
@@ -253,6 +254,7 @@ Qwen4expStatus hc_mix(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
 
     // ---- ① grouped RMSNorm（qwen4exp.cpp:281-283）----
     {
+        RT_PROFILE_SCOPE("hc.mix.rmsnorm");
         const rt::Status st = rt::grouped_rmsnorm(cache, queues, x, xn, weights.w_norm,
                                                   params.n_embd, params.hc,
                                                   params.tokens * params.hc, params.eps, task);
@@ -262,11 +264,13 @@ Qwen4expStatus hc_mix(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     }
     // ---- ② lo = silu(w_down · xn × 1/hc)（:285-286）----
     {
+        RT_PROFILE_SCOPE("hc.mix.gemm_down");
         Qwen4expStatus st = gemm_apply(weights.down_dtype, cache, queues, weights.w_down, xn, lo,
                                        hc_dim, params.hc_lr, params.tokens, task);
         if (!st.ok()) return st;
     }
     {
+        RT_PROFILE_SCOPE("hc.mix.silu_scale");
         const rt::Status st =
             rt::silu_scale(cache, queues, lo, loAct, params.tokens * params.hc_lr,
                            1.0f / static_cast<float>(params.hc), task);
@@ -276,12 +280,14 @@ Qwen4expStatus hc_mix(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     }
     // ---- ③ gate = w_up · lo（:287）----
     {
+        RT_PROFILE_SCOPE("hc.mix.gemm_up");
         Qwen4expStatus st = gemm_apply(weights.up_dtype, cache, queues, weights.w_up, loAct, gate,
                                        params.hc_lr, hc_dim, params.tokens, task);
         if (!st.ok()) return st;
     }
     // ---- ④ mixed = mean_hc(xn × sigmoid(gate))（:298-311）----
     {
+        RT_PROFILE_SCOPE("hc.mix.gate_mean");
         const rt::Status st = rt::hc_gate_mean(cache, queues, xn, gate, mixed, params.n_embd,
                                                params.hc, params.tokens, task);
         if (st.code != rt::Status::Code::Ok) {
@@ -290,6 +296,7 @@ Qwen4expStatus hc_mix(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     }
     // ---- ⑤ inject = w_inject · xn（:315-318，可选）----
     if (weights.w_inject != 0) {
+        RT_PROFILE_SCOPE("hc.mix.gemm_inject");
         Qwen4expStatus st =
             gemm_apply(weights.inject_dtype, cache, queues, weights.w_inject, xn, inject, hc_dim,
                        params.hc, params.tokens, task);
@@ -326,8 +333,11 @@ Qwen4expStatus hc_combine(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (total > 0xFFFFFFFFull || mulU64(params.tokens, params.hc) > 0xFFFFFFFFull) {
         return invalidArg("tokens", "tokens 使内部下标超出 uint32 范围", task);
     }
-    const rt::Status st = rt::hc_combine(cache, queues, residual, block_out, inject, cur,
-                                         params.n_embd, params.hc, params.tokens, task);
+    const rt::Status st = [&] {
+        RT_PROFILE_SCOPE("hc.combine.gpu");
+        return rt::hc_combine(cache, queues, residual, block_out, inject, cur, params.n_embd,
+                              params.hc, params.tokens, task);
+    }();
     if (st.code != rt::Status::Code::Ok) {
         return runtimeError(st, "hc_combine", task);
     }

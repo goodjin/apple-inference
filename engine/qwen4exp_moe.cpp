@@ -9,6 +9,7 @@
 #include "gemm.hpp"
 #include "gemv.hpp"
 #include "qwen4exp_kernels_moe.hpp"
+#include "profile.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -162,12 +163,15 @@ MoeStatus moe_route(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPo
 
     // ---- 路由 logits：T=1 gemv_f32（E05），T>1 gemm_f32（E06）----
     rt::Status rs;
-    if (tokens == 1) {
-        rs = rt::gemv_f32(cache, queues, ffn_gate_inp, cur, logitsId, n_embd, n_expert, nullptr,
-                          task);
-    } else {
-        rs = rt::gemm_f32(cache, queues, ffn_gate_inp, cur, logitsId, n_embd, n_expert, tokens,
-                          nullptr, task);
+    {
+        RT_PROFILE_SCOPE("moe.route.gemm");
+        if (tokens == 1) {
+            rs = rt::gemv_f32(cache, queues, ffn_gate_inp, cur, logitsId, n_embd, n_expert,
+                              nullptr, task);
+        } else {
+            rs = rt::gemm_f32(cache, queues, ffn_gate_inp, cur, logitsId, n_embd, n_expert, tokens,
+                              nullptr, task);
+        }
     }
     if (rs.code != rt::Status::Code::Ok) {
         pool.release(logitsId, task);
@@ -175,15 +179,19 @@ MoeStatus moe_route(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPo
     }
 
     // ---- CPU：softmax → top-8 → 重归一（共享存储，gemv/gemm 返回即完成）----
-    out.tokens = tokens;
-    out.n_expert = n_expert;
-    out.top_k = top_k;
-    const std::uint64_t totalOut =
-        static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(top_k);
-    out.expert_ids.resize(static_cast<std::size_t>(totalOut));
-    out.weights.resize(static_cast<std::size_t>(totalOut));
-    const float* logits = static_cast<const float*>(logitsPtr);
-    rt::moe_route_cpu(logits, tokens, n_expert, top_k, out.expert_ids.data(), out.weights.data());
+    {
+        RT_PROFILE_SCOPE("moe.route.cpu_top8");
+        out.tokens = tokens;
+        out.n_expert = n_expert;
+        out.top_k = top_k;
+        const std::uint64_t totalOut =
+            static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(top_k);
+        out.expert_ids.resize(static_cast<std::size_t>(totalOut));
+        out.weights.resize(static_cast<std::size_t>(totalOut));
+        const float* logits = static_cast<const float*>(logitsPtr);
+        rt::moe_route_cpu(logits, tokens, n_expert, top_k, out.expert_ids.data(),
+                          out.weights.data());
+    }
 
     pool.release(logitsId, task);
     return okStatus(task);
@@ -336,56 +344,88 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     };
 
     // ---- 1. 被选专家 gate / up（Q4_K mul_mat_id，x_used=1：所有 slot 共用 cur 行）----
-    rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_gate_exps, cur, gateE, expert_ids, n_embd,
-                             ff, n_expert, n_used, tokens, 1u, task);
+    {
+        RT_PROFILE_SCOPE("moe.mulmatid.gate");
+        rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_gate_exps, cur, gateE, expert_ids,
+                                 n_embd, ff, n_expert, n_used, tokens, 1u, task);
+    }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_exps");
-    rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_up_exps, cur, upE, expert_ids, n_embd, ff,
-                             n_expert, n_used, tokens, 1u, task);
+    {
+        RT_PROFILE_SCOPE("moe.mulmatid.up");
+        rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_up_exps, cur, upE, expert_ids, n_embd,
+                                 ff, n_expert, n_used, tokens, 1u, task);
+    }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_up_exps");
 
     // ---- 2. swiglu（无 clamp）----
-    rs = rt::moe_swiglu(cache, queues, gateE, upE, hE, static_cast<std::uint32_t>(ffnSlots),
-                        task);
+    {
+        RT_PROFILE_SCOPE("moe.swiglu");
+        rs = rt::moe_swiglu(cache, queues, gateE, upE, hE, static_cast<std::uint32_t>(ffnSlots),
+                            task);
+    }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "swiglu");
 
     // ---- 3. 被选专家 down（x_used=n_used：每 slot 一行 swiglu 输出）----
-    rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_down_exps, hE, downE, expert_ids, ff,
-                             n_embd, n_expert, n_used, tokens, n_used, task);
+    {
+        RT_PROFILE_SCOPE("moe.mulmatid.down");
+        rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_down_exps, hE, downE, expert_ids, ff,
+                                 n_embd, n_expert, n_used, tokens, n_used, task);
+    }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_exps");
 
     // ---- 4. 共享专家（Q8_0 二维权重；T=1 gemv / T>1 gemm，照 G07 分派）----
-    if (tokens == 1u) {
-        rs = rt::gemv_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, nullptr, task);
-    } else {
-        rs = rt::gemm_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, tokens, nullptr,
-                           task);
+    {
+        RT_PROFILE_SCOPE("moe.shexp.gemm_gate");
+        if (tokens == 1u) {
+            rs = rt::gemv_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, nullptr,
+                               task);
+        } else {
+            rs = rt::gemm_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, tokens,
+                               nullptr, task);
+        }
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_shexp");
-    if (tokens == 1u) {
-        rs = rt::gemv_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, nullptr, task);
-    } else {
-        rs = rt::gemm_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, tokens, nullptr,
-                           task);
+    {
+        RT_PROFILE_SCOPE("moe.shexp.gemm_up");
+        if (tokens == 1u) {
+            rs = rt::gemv_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, nullptr, task);
+        } else {
+            rs = rt::gemm_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, tokens, nullptr,
+                               task);
+        }
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_up_shexp");
-    rs = rt::moe_swiglu(cache, queues, sGate, sUp, sH, static_cast<std::uint32_t>(shexpSlots),
-                        task);
+    {
+        RT_PROFILE_SCOPE("moe.shexp.swiglu");
+        rs = rt::moe_swiglu(cache, queues, sGate, sUp, sH,
+                            static_cast<std::uint32_t>(shexpSlots), task);
+    }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "shexp_swiglu");
-    if (tokens == 1u) {
-        rs = rt::gemv_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, nullptr, task);
-    } else {
-        rs = rt::gemm_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, tokens, nullptr,
-                           task);
+    {
+        RT_PROFILE_SCOPE("moe.shexp.gemm_down");
+        if (tokens == 1u) {
+            rs = rt::gemv_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, nullptr, task);
+        } else {
+            rs = rt::gemm_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, tokens,
+                               nullptr, task);
+        }
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_shexp");
 
     // ---- 5. 共享门：sigmoid(ffn_gate_inp_shexp · cur)（无 clamp）----
-    rs = rt::moe_shexp_gate(cache, queues, cur, ffn_gate_inp_shexp, sigBuf, n_embd, tokens, task);
+    {
+        RT_PROFILE_SCOPE("moe.shexp.sigmoid");
+        rs = rt::moe_shexp_gate(cache, queues, cur, ffn_gate_inp_shexp, sigBuf, n_embd, tokens,
+                                task);
+    }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_inp_shexp");
 
     // ---- 6. 加权合并（slot 0→n_used−1，路由顺序）+ 共享项 ----
-    rs = rt::moe_merge(cache, queues, downE, wBuf, sVal, sigBuf, ffn_out, n_embd, n_used, tokens,
-                       task);
+    {
+        RT_PROFILE_SCOPE("moe.merge");
+        rs = rt::moe_merge(cache, queues, downE, wBuf, sVal, sigBuf, ffn_out, n_embd, n_used,
+                           tokens, task);
+    }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_out");
 
     releaseTemps();

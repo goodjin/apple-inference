@@ -9,6 +9,7 @@
 #include "pipeline.hpp"
 #include "queue.hpp"
 #include "tokenizer.hpp"
+#include "profile.hpp"
 
 #include <csignal>
 #include <cstdint>
@@ -113,6 +114,9 @@ int exitCodeForRun(const engine::HybridStatus& st) {
 }  // namespace
 
 int generateMain(int argc, char** argv) {
+    // H01 插桩（QWEN4EXP_PROFILE=1 才生效）：AutoDump 在任意 return 路径上落盘。
+    rt::profile::AutoDump prof_auto_dump;
+    RT_PROFILE_SCOPE("cmd.total");
     std::string modelDir, specPath, prompt, idsPath, outPath;
     bool havePrompt = false;
     bool haveIds = false;
@@ -200,7 +204,11 @@ int generateMain(int argc, char** argv) {
 
     // 1) plan
     engine::Qwen4expPlan plan;
-    engine::Qwen4expPlanStatus pst = engine::Qwen4expPlan::load(specPath, plan);
+    engine::Qwen4expPlanStatus pst;
+    {
+        RT_PROFILE_SCOPE("cmd.plan_load");
+        pst = engine::Qwen4expPlan::load(specPath, plan);
+    }
     if (!pst.ok()) {
         std::fprintf(stderr, "a04 generate-qwen4exp: spec 加载失败 [%s] %s: %s\n",
                      engine::to_string(pst.code), pst.object.c_str(), pst.message.c_str());
@@ -210,6 +218,8 @@ int generateMain(int argc, char** argv) {
 
     // 2) token ids（文本 prompt 走 G00-tok encode）
     std::vector<std::int32_t> ids;
+    {
+        RT_PROFILE_SCOPE("cmd.tokenizer");
     if (havePrompt) {
         tok::Tokenizer tokenizer;
         std::string tokErr;
@@ -246,6 +256,7 @@ int generateMain(int argc, char** argv) {
             return a04::kExitInvalidUsage;
         }
     }
+    }
     if (eosId < 0) {
         eosId = hp.eos_id;  // spec.json tokenizer.eos_id（主模型 248046）
     }
@@ -261,13 +272,20 @@ int generateMain(int argc, char** argv) {
     rt::QueueSet queues(device, pool);
 
     engine::Qwen4expWeights weights;
-    engine::HybridStatus st = engine::load_qwen4exp_weights(pool, plan, modelDir, weights);
+    engine::HybridStatus st;
+    {
+        RT_PROFILE_SCOPE("cmd.weights_load");
+        st = engine::load_qwen4exp_weights(pool, plan, modelDir, weights);
+    }
     if (!st.ok()) {
         std::fprintf(stderr, "a04 generate-qwen4exp: 权重加载失败: %s\n", hybridText(st).c_str());
         return exitCodeForLoad(st);
     }
     engine::Qwen4expSession session;
-    st = engine::open_qwen4exp_session(pool, plan, maxCtx, session);
+    {
+        RT_PROFILE_SCOPE("cmd.session_open");
+        st = engine::open_qwen4exp_session(pool, plan, maxCtx, session);
+    }
     if (!st.ok()) {
         std::fprintf(stderr, "a04 generate-qwen4exp: 会话创建失败: %s\n", hybridText(st).c_str());
         engine::release_qwen4exp_weights(pool, &weights);
@@ -277,10 +295,13 @@ int generateMain(int argc, char** argv) {
     std::signal(SIGINT, handleSigint);
     g_interrupted = 0;
     engine::Qwen4expGenerateResult result;
-    st = engine::generate_qwen4exp(cache, queues, pool, plan, weights, session, ids.data(),
-                                   static_cast<std::uint32_t>(ids.size()),
-                                   static_cast<std::int32_t>(eosId), maxTokens, false, result,
-                                   []() { return g_interrupted != 0; });
+    {
+        RT_PROFILE_SCOPE("cmd.generate");
+        st = engine::generate_qwen4exp(cache, queues, pool, plan, weights, session, ids.data(),
+                                       static_cast<std::uint32_t>(ids.size()),
+                                       static_cast<std::int32_t>(eosId), maxTokens, false, result,
+                                       []() { return g_interrupted != 0; });
+    }
     if (!st.ok()) {
         std::fprintf(stderr, "a04 generate-qwen4exp: 生成失败: %s\n", hybridText(st).c_str());
         engine::release_qwen4exp_session(pool, &session);
@@ -289,6 +310,8 @@ int generateMain(int argc, char** argv) {
     }
 
     // 4) JSONL 输出（与 F07 `a04 generate` 同格式）
+    {
+    RT_PROFILE_SCOPE("cmd.output");
     std::ofstream fileOut;
     std::ostream* os = &std::cout;
     if (!outPath.empty()) {
@@ -311,6 +334,7 @@ int generateMain(int argc, char** argv) {
 
     engine::release_qwen4exp_session(pool, &session);
     engine::release_qwen4exp_weights(pool, &weights);
+    }
     if (result.finish_reason == "cancelled") return a04::kExitTestFailure;
     return a04::kExitOk;
 }
