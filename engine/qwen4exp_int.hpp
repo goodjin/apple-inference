@@ -22,6 +22,10 @@
 //               ④ 空块（pred.position != position）是常态信号 → 普通空块退回单步；
 //               ⑤ 集成断言见 selftest（attach+prefill 后 draft 非空；拒绝一轮 commit 后
 //                  pred.position == session.position）；⑥ nextn_fail_count 记入 stats。
+//   已知限制（本卡范围）：胶水挂在 I02 贪心循环（QWEN4EXP_SAMPLING 未设/0）。若同时开
+//   QWEN4EXP_SAMPLING=1（I06 采样循环），采样循环不读 glue：lookup 仍可用（无需胶水）；
+//   mtp/dflash 因未 attach / 未导出特征而空块 → 退回单步采样（等价 G10 采样，无投机）。
+//   采样 × 真实源的闭环归后续卡（I07）。
 //   I05 dflash：① prefill / 验证批量 / 纠正单步 append 带层导出（target_layer_ids 五层，
 //                attn 输入读）→ 把导出的特征按位置喂给 DFlashDraftSource（上下文 KV）；
 //                ② 每次 draft() 前 set_anchor_token(argmax(last_logits), position)；
