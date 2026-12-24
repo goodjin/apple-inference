@@ -807,14 +807,16 @@ Status mul_mat_id_q4_k_grouped(PipelineCache& cache, QueueSet& queues, BufferPoo
                                             (rowBase + j) * xRowBytes, xRowBytes));
             }
             // 2. 每专家一次多位置 gemm（T 维 = 本段行数；权重偏移直取切片）。
-            BatchCommand gemmCmd;
-            st = gemm_q4_k_offset_command(
+            //    用 _commands 版本：单条命令网格 groupsPerGrid[0] =
+            //    ceil(segCount·out_dim/256) 必须 ≤ 65535；极端大 out_dim/行数时自动
+            //    按 T 切块成多条命令追加进同一批（每行独立 → 逐位不变）。主模型
+            //    形状（out_dim ≤ 2048、segCount ≤ 512 → grid ≤ 4096）不触发切块。
+            st = gemm_q4_k_offset_commands(
                 cache, w, xGather, yGather, in_dim, out_dim,
                 static_cast<std::uint32_t>(segCount),
                 static_cast<std::uint64_t>(g.expert_id) * sliceBytes, rowBase * in_dim,
-                rowBase * out_dim, gemmCmd, task);
+                rowBase * out_dim, commands, task);
             if (st.code != Status::Code::Ok) return fail(st);
-            commands.push_back(std::move(gemmCmd));
             // 3. 散射：输出行 → y[(t*n_used + k)*out_dim + j]（原逐 slot 布局，B3 红线）。
             for (std::uint64_t j = 0; j < segCount; ++j) {
                 const std::uint32_t slot = plan.slots[segBegin + j];

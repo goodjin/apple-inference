@@ -13,6 +13,13 @@
 //      即 T<8 默认关、T≥8 默认开；dec128 强制聚组 +9.8% wall（1/3 负）证实
 //      decode 默认必须关）。
 //
+// **tokens 语义（找茬 N2 钉死）**：这里的 tokens 是**单次 moe_experts 调用（即
+// 一次 append / 一个 prefill chunk）的 tokens 参数**，不是会话绝对位置。分块
+// 预填（J04）把一个长 prompt 拆成多次 append 时，每次调用的 T 就是该块大小——
+// 若块大小 < 8，聚组在分块预填里不会触发（静默走 H05 路径，无报错）。因此
+// J04 的分块预填块大小建议 ≥ 8（块 = append 调用）；单次大 T 的 prefill 不受
+// 影响（H01/H06 A/B 的 pre64/pre256 即单次 append）。
+//
 // 每次调用现读环境变量（照 h05BatchEnabled / h04SimdgroupEnabled 的口径）：
 // 每层 moe_experts 只读一次，相对单次 submitBatch+wait 可忽略；好处是同一进程
 // 内自测可以 setenv/unsetenv 切换两态对拍，不必起子进程。

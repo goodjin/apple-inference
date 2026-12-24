@@ -205,6 +205,9 @@ Status moe_merge(PipelineCache& cache, QueueSet& queues, BufferId down, BufferId
 // 聚组计划（由 engine 调用侧按 expert_id 聚合 ids 得到，见 engine/qwen4exp_moe.cpp）：
 //   groups  按 expert_id 升序（每组：expert_id、在 slots 中的起始偏移 offset、数量 count）
 //   slots   平铺 slot 索引 = t*n_used + k；组内按 slot 升序；每个 slot 恰好出现一次
+// **次序语义（找茬 N4）**：聚集第 j 行与散射写回 plan.slots[segBegin+j] 按同一 index
+// 配对，散射正确性**不依赖**组内 slot 的数值次序；升序只为确定性/可复现。任意合法
+// 排列（每个 slot 恰好一次）都正确（h06_grouped_plan_invalid 验证重复 slot 拒收）。
 //
 // mul_mat_id_q4_k_grouped：按计划逐专家执行一次多位置 Q4_K gemm（T 维 = 该组
 // 位置数），再**散射回原逐 token 布局**（B3 散射契约，红线）：

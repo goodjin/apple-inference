@@ -309,6 +309,9 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     // ---- H06 grouped：调用侧按 expert_id 聚合 ids（一次性，gate/up/down 共用）----
     // H06 生效且 tokens ≥ 阈值（设计 N2：T=5 默认关）才分组；关态/低 T 不建计划，
     // 下面 mulMatIdQ4K 仍走 H05/H04/G10 原路径（零变化）。
+    // 阈值语义（找茬 N2）：这里的 tokens 是**单次 moe_experts 调用（一次 append /
+    // 一个 prefill chunk）的 tokens**，不是会话绝对位置；J04 分块预填的块大小
+    // 建议 ≥8（块 = append 调用）才能启用聚组，否则静默走 H05 路径。
     rt::MoeGroupPlan groupPlan;
     const bool grouped = rt::h06GroupActive(tokens);
     if (grouped) {

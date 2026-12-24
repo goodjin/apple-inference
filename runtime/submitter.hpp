@@ -58,6 +58,9 @@ class Submitter {
     //   - 执行失败（N2）：整批一个完成回调、一个完成事实；批内任一命令 GPU 失败
     //     即整批失败，输出缓冲为未定义的部分写（调用方不得消费）。失败覆盖范围
     //     以整批为单位，不与逐条 submit 的「前 k−1 条已落盘」对齐。
+    //   - 提交前校验（H06 找茬 B1）：除空批/空 kernel/dispatch 含 0/threadsPerGroup
+    //     超限/ConstBytes 超 4 KiB 外，groupsPerGrid[0..2] > 65535 也拒绝
+    //     （InvalidArgument(stage="queue")、out=0、不绑块、不留批次记录）。
     Status submitBatchOnce(const std::vector<BatchCommand>& commands,
                            std::function<void(const Completion&)> onDone, SubmissionId& out,
                            std::string_view task = {});

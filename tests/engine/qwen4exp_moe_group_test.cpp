@@ -13,6 +13,8 @@
 //   阈值默认（T<16 默认不开 H06，N2）；聚组计划拒收清单；缓冲池无泄漏。
 //
 // 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误、4=有失败、5=无用例。
+#include "gemm.hpp"
+#include "gemv.hpp"
 #include "qwen4exp_kernels_moe.hpp"
 #include "qwen4exp_moe.hpp"
 #include "h06_switch.hpp"
@@ -129,6 +131,32 @@ std::vector<std::uint8_t> makeQ4K3D(std::uint32_t in_dim, std::uint32_t out_dim,
                 }
             }
         }
+    }
+    return buf;
+}
+
+// 固定种子伪随机 Q4_K 权重（真实解码路径：d/dmin 取有限 fp16 值、scales/min 字节
+// 与 qs 随机 → 覆盖 6 位 scale/min 解包、4×64 大组低/高 nibble 与尾块掩码）。
+std::vector<std::uint8_t> makeQ4K3DRandom(std::uint32_t in_dim, std::uint32_t out_dim,
+                                          std::uint32_t n_expert, std::uint64_t seed) {
+    const std::uint32_t stride = q4kRowStride(in_dim);
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(n_expert) * out_dim * stride, 0u);
+    std::uint64_t st = seed != 0 ? seed : 0x9E3779B97F4A7C15ull;
+    auto next = [&st]() -> std::uint8_t {
+        st = st * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint8_t>(st >> 56);
+    };
+    // 有限 fp16 小值表：0、0.0625、0.125、0.25、0.5、1.0（0x2C00..0x3C00，小端）。
+    const std::uint8_t f16[6][2] = {{0x00, 0x00}, {0x00, 0x2C}, {0x00, 0x30},
+                                    {0x00, 0x34}, {0x00, 0x38}, {0x00, 0x3C}};
+    for (std::size_t b = 0; b < buf.size(); b += 144u) {
+        const std::uint8_t* d = f16[next() % 6u];
+        const std::uint8_t* dm = f16[next() % 6u];
+        buf[b] = d[0];
+        buf[b + 1] = d[1];
+        buf[b + 2] = dm[0];
+        buf[b + 3] = dm[1];
+        for (std::size_t j = 4; j < 144u; ++j) buf[b + j] = next();
     }
     return buf;
 }
@@ -325,9 +353,9 @@ void test_h06_grouped_layout_exact() {
         return static_cast<int>((e * 3u + r * 5u + i * 7u) % 16u);
     };
     const std::vector<std::uint8_t> wBytes = makeQ4K3D(in_dim, out_dim, n_expert, qv);
-    // x 行数按最大用例（T=65, x_used=n_used → 520 行）一次性构造。
+    // x 行数按最大用例（T=256, x_used=n_used → 2048 行）一次性构造。
     const std::vector<float> xData = [&]() {
-        std::vector<float> x(static_cast<std::size_t>(65u) * n_used * in_dim);
+        std::vector<float> x(static_cast<std::size_t>(256u) * n_used * in_dim);
         for (std::size_t i = 0; i < x.size(); ++i) {
             x[i] = static_cast<float>(static_cast<int>((i * 13u) % 29u) - 14) * 0.0078125f +
                    static_cast<float>(i % 7u) * 0.001953125f;
@@ -352,7 +380,8 @@ void test_h06_grouped_layout_exact() {
 
     const std::vector<std::pair<std::string, std::uint32_t>> cases = {
         {"dup_all", tokens}, {"dup_same8", tokens}, {"dispersed", tokens}, {"mixed", tokens},
-        {"mixed", 65u},      {"dup_all", 65u},     {"dup_same8", 65u}};
+        {"mixed", 65u},      {"dup_all", 65u},     {"dup_same8", 65u},
+        {"dup_all", 256u}};  // 找茬 N5：单组 2048 行跨 4 批、每批切段
     for (const auto& c : cases) {
         const std::uint32_t T = c.second;
         const std::vector<std::uint32_t> ids = makeIds(c.first, T, n_used, n_expert);
@@ -657,7 +686,8 @@ void test_h06_grouped_experts_bitwise() {
     std::string why;
     const std::vector<std::pair<std::string, std::uint32_t>> cases = {
         {"dup_all", 17u}, {"dup_same8", 17u}, {"dispersed", 17u}, {"mixed", 17u},
-        {"mixed", 65u},   {"dup_all", 65u},   {"dup_same8", 65u}};
+        {"mixed", 65u},   {"dup_all", 65u},   {"dup_same8", 65u},
+        {"dup_all", 256u}};  // 找茬 N5：单组 2048 行跨 4 批
     for (const auto& c : cases) {
         const std::uint32_t T = c.second;
         const std::vector<std::uint32_t> ids = makeIds(c.first, T, n_used, n_expert);
@@ -802,11 +832,442 @@ void test_h06_switch_off_equals_h05() {
     report("h06_switch_off_equals_h05", ok, why);
 }
 
+// ===========================================================================
+// 6. 找茬 B2：真实维度变体（in=2048/out=512 gate/up；in=512/out=2048 down；
+//    256 专家；T=65/257；随机固定种子权重走完整 Q4_K 解码；另加尾块 nibble 路径
+//    in=752/out=8）——H02 逐 slot / H05 合批 / 聚组 三路整缓冲逐位 + 按 slot 逐元素。
+// ===========================================================================
+void test_h06_grouped_layout_real_dims() {
+    EnvGuard guard;
+    clearAllSwitches();
+    const std::uint32_t n_expert = 256, n_used = 8;
+    bool ok = true;
+    std::string why;
+    GpuFixture fx;
+    struct Shape {
+        std::uint32_t in_dim, out_dim, x_used;
+        std::vector<std::uint32_t> Ts;
+    };
+    const std::vector<Shape> shapes = {
+        {2048, 512, 1, {65, 257}},        // gate/up 真实维度（每行 8 个 Q4_K 块）
+        {512, 2048, n_used, {65, 257}},   // down 真实维度（每行 2 个 Q4_K 块）
+        {752, 8, 1, {17}},                // 尾块 nibble：3 块，末块 240 元素（低/高 nibble 都带尾掩码）
+    };
+    for (const Shape& sh : shapes) {
+        std::vector<std::uint8_t> wBytes = makeQ4K3DRandom(
+            sh.in_dim, sh.out_dim, n_expert,
+            0x9E3779B97F4A7C15ull ^ (static_cast<std::uint64_t>(sh.in_dim) * 131u +
+                                     static_cast<std::uint64_t>(sh.out_dim)));
+        rt::BufferId wId = 0;
+        void* host = nullptr;
+        std::string err;
+        if (!allocBytesCopy(fx.pool, wBytes, wId, host, err)) {
+            ok = false;
+            why = "权重分配失败：" + err;
+            break;
+        }
+        wBytes.clear();
+        wBytes.shrink_to_fit();
+        for (std::uint32_t T : sh.Ts) {
+            const std::string tag = "in=" + std::to_string(sh.in_dim) + " out=" +
+                                    std::to_string(sh.out_dim) + " T=" + std::to_string(T);
+            const std::vector<std::uint32_t> ids = makeIds("mixed", T, n_used, n_expert);
+            const rt::MoeGroupPlan plan = makePlan(ids, T, n_used);
+            const std::uint32_t xRows = (sh.x_used == 1u) ? T : T * n_used;
+            std::vector<float> xData(static_cast<std::size_t>(xRows) * sh.in_dim);
+            std::uint64_t st = 0x123456789ABCDEFull + T * 17u + sh.in_dim;
+            for (std::size_t i = 0; i < xData.size(); ++i) {
+                st = st * 6364136223846793005ull + 1442695040888963407ull;
+                xData[i] =
+                    static_cast<float>(static_cast<int>((st >> 33) % 2001u) - 1000) / 1000.0f;
+            }
+            rt::BufferId xId = 0, yId = 0;
+            float* xHost = nullptr;
+            float* yHost = nullptr;
+            const std::size_t yElems = static_cast<std::size_t>(T) * n_used * sh.out_dim;
+            if (!allocFloatsCopy(fx.pool, xData, xId, xHost, err) ||
+                !allocRaw(fx.pool, static_cast<rt::Bytes>(yElems * sizeof(float)), yId,
+                          reinterpret_cast<void*&>(yHost), err)) {
+                ok = false;
+                why = tag + " 缓冲分配失败：" + err;
+                fx.pool.release(wId, "h06.grouped.selftest");
+                break;
+            }
+            std::vector<float> ref;
+            bool routeOk = true;
+            auto run = [&](int mode) -> bool {
+                rt::Status st2{};
+                if (mode == 0) {
+                    setenv("QWEN4EXP_H02_PACK", "1", 1);
+                    unsetenv("QWEN4EXP_H05_BATCH");
+                    st2 = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, yId,
+                                              ids.data(), sh.in_dim, sh.out_dim, n_expert, n_used,
+                                              T, sh.x_used, "h06.grouped.selftest");
+                } else if (mode == 1) {
+                    setenv("QWEN4EXP_H02_PACK", "1", 1);
+                    setenv("QWEN4EXP_H05_BATCH", "1", 1);
+                    st2 = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, yId,
+                                              ids.data(), sh.in_dim, sh.out_dim, n_expert, n_used,
+                                              T, sh.x_used, "h06.grouped.selftest");
+                } else {
+                    st2 = rt::mul_mat_id_q4_k_grouped(fx.cache, fx.queues, fx.pool, wId, xId, yId,
+                                                      plan, sh.in_dim, sh.out_dim, n_expert,
+                                                      n_used, T, sh.x_used, "h06.grouped.selftest");
+                }
+                if (st2.code != rt::Status::Code::Ok) {
+                    why = tag + " 调用失败 mode=" + std::to_string(mode) + " code=" +
+                          std::to_string(static_cast<int>(st2.code)) + " " + st2.message;
+                    return false;
+                }
+                return true;
+            };
+            auto compareAndSlots = [&](const char* what) -> bool {
+                std::string d;
+                if (!bitwiseEqual(ref, std::vector<float>(yHost, yHost + yElems), d)) {
+                    why = tag + " " + what + " vs H02 整缓冲：" + d;
+                    return false;
+                }
+                for (std::uint32_t sl = 0; sl < T * n_used; ++sl) {
+                    if (std::memcmp(ref.data() + static_cast<std::size_t>(sl) * sh.out_dim,
+                                    yHost + static_cast<std::size_t>(sl) * sh.out_dim,
+                                    static_cast<std::size_t>(sh.out_dim) * sizeof(float)) != 0) {
+                        why = tag + " " + what + " vs H02 slot " + std::to_string(sl) + " 不符";
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (!run(0)) {
+                routeOk = false;
+            } else {
+                ref.assign(yHost, yHost + yElems);
+                routeOk = run(1) && compareAndSlots("H05 合批");
+                if (routeOk) routeOk = run(2) && compareAndSlots("聚组");
+            }
+            fx.pool.release(xId, "h06.grouped.selftest");
+            fx.pool.release(yId, "h06.grouped.selftest");
+            if (!routeOk) {
+                ok = false;
+                break;
+            }
+        }
+        fx.pool.release(wId, "h06.grouped.selftest");
+        if (!ok) break;
+    }
+    const rt::BufferStats after = fx.pool.stats();
+    if (ok && (after.liveCount != 0 || after.inFlightCount != 0)) {
+        ok = false;
+        why = "缓冲池泄漏 live=" + std::to_string(after.liveCount) +
+              " inFlight=" + std::to_string(after.inFlightCount);
+    }
+    report("h06_grouped_layout_real_dims", ok, why);
+}
+
+// ===========================================================================
+// 7. 找茬 B1：大形状网格切块 + submitBatchOnce grid 维守卫
+//    (a) gemm_q4_k_offset_command 单条 tokens·rows > 16,776,960 拒收；
+//        gemm_q4_k_offset_commands 按 T 切块（2 条命令同一批），输出与 CPU 精确
+//        参考逐位、与边界行逐行 gemv_q4_k_offset 逐位；
+//    (b) submitBatchOnce 对 groupsPerGrid[0/1/2] > 65535 拒收 InvalidArgument；
+//    (c) 聚组路径本身触发切块：out_dim=65536、单组 256 行（256·65536=16,777,216 >
+//        上限）→ grouped 成功且与 H02/H05 逐位（若不切块会被 submitBatchOnce 拒收）。
+// ===========================================================================
+void test_h06_gemm_grid_chunking() {
+    EnvGuard guard;
+    clearAllSwitches();
+    bool ok = true;
+    std::string why;
+    GpuFixture fx;
+    std::string err;
+
+    // ---- (a) rows=512, n=8, tokens=33000 → 16,896,000 > 16,776,960（2 段：32767+233）
+    {
+        const std::uint32_t n = 8, rows = 512, tokens = 33000;
+        auto qv = [](std::uint32_t, std::uint32_t r, std::uint32_t i) -> int {
+            return static_cast<int>((r * 5u + i * 7u + 1u) % 16u);
+        };
+        const std::vector<std::uint8_t> wBytes = makeQ4K3D(n, rows, 1, qv);
+        std::vector<float> xData(static_cast<std::size_t>(tokens) * n);
+        for (std::size_t i = 0; i < xData.size(); ++i) {
+            xData[i] = static_cast<float>(static_cast<int>((i * 7u + 3u) % 5u) - 2);
+        }
+        rt::BufferId wId = 0, xId = 0, yId = 0;
+        void* host = nullptr;
+        float* xHost = nullptr;
+        float* yHost = nullptr;
+        const std::size_t yElems = static_cast<std::size_t>(tokens) * rows;
+        if (!allocBytesCopy(fx.pool, wBytes, wId, host, err) ||
+            !allocFloatsCopy(fx.pool, xData, xId, xHost, err) ||
+            !allocRaw(fx.pool, static_cast<rt::Bytes>(yElems * sizeof(float)), yId,
+                      reinterpret_cast<void*&>(yHost), err)) {
+            ok = false;
+            why = "B1a 缓冲分配失败：" + err;
+        }
+        if (ok) {
+            // 单条命令越界拒收
+            rt::BatchCommand one;
+            rt::Status st = rt::gemm_q4_k_offset_command(fx.cache, wId, xId, yId, n, rows, tokens,
+                                                         0, 0, 0, one, "h06.grouped.selftest");
+            if (st.code != rt::Status::Code::InvalidArgument || st.stage != "queue" ||
+                one.kernel || !one.args.empty()) {
+                ok = false;
+                why = "单条命令 tokens·rows 越界未拒收 code=" +
+                      std::to_string(static_cast<int>(st.code));
+            }
+        }
+        if (ok) {
+            std::vector<rt::BatchCommand> cmds;
+            rt::Status st = rt::gemm_q4_k_offset_commands(fx.cache, wId, xId, yId, n, rows, tokens,
+                                                          0, 0, 0, cmds, "h06.grouped.selftest");
+            if (st.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "切块命令构造失败 code=" + std::to_string(static_cast<int>(st.code)) +
+                      " " + st.message;
+            } else if (cmds.size() != 2) {
+                ok = false;
+                why = "期望 2 段（32767+233），实际 " + std::to_string(cmds.size());
+            } else {
+                for (const auto& c : cmds) {
+                    if (c.dispatch.groupsPerGrid[0] == 0 ||
+                        c.dispatch.groupsPerGrid[0] > 65535u) {
+                        ok = false;
+                        why = "切块后 grid.x 越界：" +
+                              std::to_string(c.dispatch.groupsPerGrid[0]);
+                    }
+                }
+                if (ok && cmds[0].dispatch.groupsPerGrid[0] != 65534u) {
+                    ok = false;
+                    why = "首段 grid.x 期望 65534，实际 " +
+                          std::to_string(cmds[0].dispatch.groupsPerGrid[0]);
+                }
+            }
+            if (ok) {
+                rt::BatchId batch = 0;
+                st = fx.queues.submitBatch(1, cmds, batch, "h06.grouped.selftest");
+                if (st.code == rt::Status::Code::Ok) {
+                    rt::BatchInfo info;
+                    st = fx.queues.wait(batch, rt::kMoeWaitTimeoutMs, info);
+                    if (st.code != rt::Status::Code::Timeout) {
+                        fx.queues.forget(batch, "h06.grouped.selftest");
+                    }
+                }
+                if (st.code != rt::Status::Code::Ok) {
+                    ok = false;
+                    why = "切块批提交失败 code=" + std::to_string(static_cast<int>(st.code)) +
+                          " " + st.message;
+                }
+            }
+            if (ok) {
+                // CPU 精确参考（d=1/sc=1/dmin=0/m=0 → 值 = q；x 为小整数 → f32 精确）
+                for (std::uint32_t t = 0; t < tokens && ok; ++t) {
+                    for (std::uint32_t r = 0; r < rows; ++r) {
+                        int acc = 0;
+                        for (std::uint32_t i = 0; i < n; ++i) {
+                            acc += qv(0, r, i) * static_cast<int>(xData[static_cast<std::size_t>(t) * n + i]);
+                        }
+                        const float want = static_cast<float>(acc);
+                        std::uint32_t a = 0, b = 0;
+                        std::memcpy(&a, &want, sizeof(a));
+                        std::memcpy(&b, &yHost[static_cast<std::size_t>(t) * rows + r], sizeof(b));
+                        if (a != b) {
+                            ok = false;
+                            why = "切块输出与 CPU 精确参考不符 t=" + std::to_string(t) +
+                                  " r=" + std::to_string(r);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ok) {
+                // 边界行与单行 gemv_q4_k_offset 逐位（块边界 32766/32767/32768 等）
+                rt::BufferId xRowId = 0, yRowId = 0;
+                float* xRowHost = nullptr;
+                float* yRowHost = nullptr;
+                if (!allocRaw(fx.pool, static_cast<rt::Bytes>(n * sizeof(float)), xRowId,
+                              reinterpret_cast<void*&>(xRowHost), err) ||
+                    !allocRaw(fx.pool, static_cast<rt::Bytes>(rows * sizeof(float)), yRowId,
+                              reinterpret_cast<void*&>(yRowHost), err)) {
+                    ok = false;
+                    why = "边界行缓冲分配失败：" + err;
+                } else {
+                    const std::uint32_t boundary[] = {0u, 1u, 32766u, 32767u, 32768u, 32999u};
+                    for (std::uint32_t t : boundary) {
+                        if (!ok) break;
+                        std::memcpy(xRowHost, xData.data() + static_cast<std::size_t>(t) * n,
+                                    n * sizeof(float));
+                        rt::Status st = rt::gemv_q4_k_offset(fx.cache, fx.queues, wId, xRowId,
+                                                             yRowId, n, rows, 0, nullptr,
+                                                             "h06.grouped.selftest");
+                        if (st.code != rt::Status::Code::Ok) {
+                            ok = false;
+                            why = "边界行 gemv 失败 t=" + std::to_string(t);
+                            break;
+                        }
+                        if (std::memcmp(yRowHost, yHost + static_cast<std::size_t>(t) * rows,
+                                        static_cast<std::size_t>(rows) * sizeof(float)) != 0) {
+                            ok = false;
+                            why = "边界行与 gemv_q4_k_offset 逐位不符 t=" + std::to_string(t);
+                        }
+                    }
+                    fx.pool.release(xRowId, "h06.grouped.selftest");
+                    fx.pool.release(yRowId, "h06.grouped.selftest");
+                }
+            }
+        }
+        if (wId != 0) fx.pool.release(wId, "h06.grouped.selftest");
+        if (xId != 0) fx.pool.release(xId, "h06.grouped.selftest");
+        if (yId != 0) fx.pool.release(yId, "h06.grouped.selftest");
+    }
+
+    // ---- (b) submitBatchOnce grid 维守卫（防线前移）：groupsPerGrid[i] > 65535 拒收
+    if (ok) {
+        const std::uint32_t n = 8, rows = 8;
+        const std::vector<std::uint8_t> wBytes =
+            makeQ4K3D(n, rows, 1, [](std::uint32_t, std::uint32_t, std::uint32_t) { return 1; });
+        std::vector<float> xData(static_cast<std::size_t>(n), 1.0f);
+        rt::BufferId wId = 0, xId = 0, yId = 0;
+        void* host = nullptr;
+        float* xHost = nullptr;
+        float* yHost = nullptr;
+        if (!allocBytesCopy(fx.pool, wBytes, wId, host, err) ||
+            !allocFloatsCopy(fx.pool, xData, xId, xHost, err) ||
+            !allocRaw(fx.pool, static_cast<rt::Bytes>(rows * sizeof(float)), yId,
+                      reinterpret_cast<void*&>(yHost), err)) {
+            ok = false;
+            why = "B1b 缓冲分配失败：" + err;
+        }
+        if (ok) {
+            rt::BatchCommand small;
+            rt::Status st = rt::gemm_q4_k_offset_command(fx.cache, wId, xId, yId, n, rows, 1, 0, 0,
+                                                         0, small, "h06.grouped.selftest");
+            if (st.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "小命令构造失败";
+            }
+            const rt::BufferStats base = fx.pool.stats();
+            const std::uint64_t compile0 = fx.cache.compileCount();
+            for (int dim = 0; dim < 3 && ok; ++dim) {
+                rt::BatchCommand bad = small;
+                bad.dispatch.groupsPerGrid[dim] = 65536u;
+                std::vector<rt::BatchCommand> one{bad};
+                rt::BatchId batch = 123;
+                st = fx.queues.submitBatch(1, one, batch, "h06.grouped.selftest");
+                if (st.code != rt::Status::Code::InvalidArgument || st.stage != "queue" ||
+                    batch != 0) {
+                    ok = false;
+                    why = "grid 维 " + std::to_string(dim) +
+                          " > 65535 未拒收 code=" + std::to_string(static_cast<int>(st.code));
+                }
+                const rt::BufferStats s2 = fx.pool.stats();
+                if (ok && (s2.liveCount != base.liveCount || s2.inFlightCount != 0 ||
+                           fx.cache.compileCount() != compile0)) {
+                    ok = false;
+                    why = "grid 越界拒收路径动了池/缓存";
+                }
+            }
+        }
+        if (wId != 0) fx.pool.release(wId, "h06.grouped.selftest");
+        if (xId != 0) fx.pool.release(xId, "h06.grouped.selftest");
+        if (yId != 0) fx.pool.release(yId, "h06.grouped.selftest");
+    }
+
+    // ---- (c) 聚组路径触发切块：out_dim=65536、单组 256 行（256·65536 = 16,777,216 > 上限）
+    if (ok) {
+        const std::uint32_t in_dim = 8, out_dim = 65536, n_expert = 1, n_used = 8, T = 32;
+        const std::vector<std::uint8_t> wBytes =
+            makeQ4K3D(in_dim, out_dim, n_expert,
+                      [](std::uint32_t, std::uint32_t r, std::uint32_t i) -> int {
+                          return static_cast<int>((r * 3u + i * 5u + 1u) % 16u);
+                      });
+        std::vector<float> xData(static_cast<std::size_t>(T) * in_dim);
+        for (std::size_t i = 0; i < xData.size(); ++i) {
+            xData[i] = static_cast<float>(static_cast<int>((i * 11u + 5u) % 13u) - 6) * 0.125f;
+        }
+        rt::BufferId wId = 0, xId = 0, yId = 0;
+        void* host = nullptr;
+        float* xHost = nullptr;
+        float* yHost = nullptr;
+        const std::size_t yElems = static_cast<std::size_t>(T) * n_used * out_dim;
+        if (!allocBytesCopy(fx.pool, wBytes, wId, host, err) ||
+            !allocFloatsCopy(fx.pool, xData, xId, xHost, err) ||
+            !allocRaw(fx.pool, static_cast<rt::Bytes>(yElems * sizeof(float)), yId,
+                      reinterpret_cast<void*&>(yHost), err)) {
+            ok = false;
+            why = "B1c 缓冲分配失败：" + err;
+        }
+        if (ok) {
+            const std::vector<std::uint32_t> ids(static_cast<std::size_t>(T) * n_used, 0u);
+            const rt::MoeGroupPlan plan = makePlan(ids, T, n_used);
+            // 单条命令对 256 行会越界 → 必须切块
+            rt::BatchCommand one;
+            rt::Status st = rt::gemm_q4_k_offset_command(fx.cache, wId, xId, yId, in_dim, out_dim,
+                                                         256, 0, 0, 0, one, "h06.grouped.selftest");
+            if (st.code != rt::Status::Code::InvalidArgument) {
+                ok = false;
+                why = "B1c 单条命令 256×65536 未拒收";
+            }
+            std::vector<float> ref;
+            if (ok) {
+                setenv("QWEN4EXP_H02_PACK", "1", 1);
+                unsetenv("QWEN4EXP_H05_BATCH");
+                st = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, yId, ids.data(),
+                                         in_dim, out_dim, n_expert, n_used, T, 1u,
+                                         "h06.grouped.selftest");
+                if (st.code != rt::Status::Code::Ok) {
+                    ok = false;
+                    why = "B1c H02 基线失败 code=" + std::to_string(static_cast<int>(st.code)) +
+                          " " + st.message;
+                } else {
+                    ref.assign(yHost, yHost + yElems);
+                }
+            }
+            std::string d;
+            if (ok) {
+                setenv("QWEN4EXP_H05_BATCH", "1", 1);
+                st = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, yId, ids.data(),
+                                         in_dim, out_dim, n_expert, n_used, T, 1u,
+                                         "h06.grouped.selftest");
+                if (st.code != rt::Status::Code::Ok ||
+                    !bitwiseEqual(ref, std::vector<float>(yHost, yHost + yElems), d)) {
+                    ok = false;
+                    why = "B1c H05 vs H02 不符：" + d;
+                }
+            }
+            if (ok) {
+                st = rt::mul_mat_id_q4_k_grouped(fx.cache, fx.queues, fx.pool, wId, xId, yId, plan,
+                                                 in_dim, out_dim, n_expert, n_used, T, 1u,
+                                                 "h06.grouped.selftest");
+                if (st.code != rt::Status::Code::Ok) {
+                    ok = false;
+                    why = "B1c 聚组切块失败 code=" + std::to_string(static_cast<int>(st.code)) +
+                          " " + st.message;
+                } else if (!bitwiseEqual(ref, std::vector<float>(yHost, yHost + yElems), d)) {
+                    ok = false;
+                    why = "B1c 聚组切块 vs H02 不符：" + d;
+                }
+            }
+        }
+        if (wId != 0) fx.pool.release(wId, "h06.grouped.selftest");
+        if (xId != 0) fx.pool.release(xId, "h06.grouped.selftest");
+        if (yId != 0) fx.pool.release(yId, "h06.grouped.selftest");
+    }
+
+    const rt::BufferStats after = fx.pool.stats();
+    if (ok && (after.liveCount != 0 || after.inFlightCount != 0)) {
+        ok = false;
+        why = "缓冲池泄漏 live=" + std::to_string(after.liveCount) +
+              " inFlight=" + std::to_string(after.inFlightCount);
+    }
+    report("h06_gemm_grid_chunking", ok, why);
+}
+
 }  // namespace
 
 int main() {
     test_h06_switch_matrix();
     test_h06_grouped_layout_exact();
+    test_h06_grouped_layout_real_dims();
+    test_h06_gemm_grid_chunking();
     test_h06_grouped_plan_invalid();
     test_h06_grouped_experts_bitwise();
     test_h06_switch_off_equals_h05();

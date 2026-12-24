@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 namespace rt {
 
@@ -96,8 +97,10 @@ Status gemm_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
 //     gemm_q4_k 逐位相同（H06 硬门「聚组后逐 token 输出与未聚组逐位一致」）。
 //   - 校验：validateGemm（n/rows/tokens/体积/别名）→ weightOffset % 144 == 0 →
 //     weightOffset + rows·stride 不溢出 uint64 → xElemOffset + tokens·n、
-//     yElemOffset + tokens·rows 不溢出 uint64；全部 InvalidArgument(stage=queue)，
-//     失败发生在 cache.get 之前，out 置空。
+//     yElemOffset + tokens·rows 不溢出 uint64 → **单条命令网格上限**：
+//     groupsPerGrid[0] = ceil(tokens·rows/256) ≤ 65535（Apple GPU 每维上限；即
+//     tokens·rows ≤ 16,776,960），超限拒收（InvalidArgument(stage=queue)，提示改用
+//     gemm_q4_k_offset_commands 切块）；全部失败发生在 cache.get 之前，out 置空。
 //   - args = W(Read) / x(Read) / y(ReadWrite) / 40 字节参数块 ConstBytes
 //     （n(u32)@0 + rows(u32)@4 + tokens(u32)@8 + 0(u32)@12 + weightOffset(u64)@16 +
 //     xElemOffset(u64)@24 + yElemOffset(u64)@32，小端，字节写进 out.constBytes）；
@@ -107,6 +110,21 @@ Status gemm_q4_k_offset_command(PipelineCache& cache, BufferId w, BufferId x, Bu
                                 std::uint64_t weightOffset, std::uint64_t xElemOffset,
                                 std::uint64_t yElemOffset, BatchCommand& out,
                                 std::string_view task = {});
+
+// H06 grouped（B1 修复；E06 纯追加）：与 gemm_q4_k_offset_command 同一条命令
+// 形状，但按 T 维**切块**——把 tokens 拆成若干段（每段 tokens·rows ≤
+// 65535·256 = 16,776,960，即单条命令 groupsPerGrid[0] ≤ 65535），每段一条
+// gemm_q4_k_offset 命令**追加**到 out（不清空 out；同一批 submitBatch 内按序
+// 串行 + buffer 屏障）。段内 xElemOffset/yElemOffset 自动加 done·n / done·rows；
+// 权重切片偏移不变。每行输出独立计算（同内核/同参数/同调度）→ 切块与不切块
+// 逐位相同。校验同 gemm_q4_k_offset_command（对完整 tokens 做溢出检查；rows ≤
+// 1048576 → 每段至少 16 行）。失败时 out 可能已追加部分命令（调用方丢弃即可），
+// 不碰 GPU。
+Status gemm_q4_k_offset_commands(PipelineCache& cache, BufferId w, BufferId x, BufferId y,
+                                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                                 std::uint64_t weightOffset, std::uint64_t xElemOffset,
+                                 std::uint64_t yElemOffset, std::vector<BatchCommand>& out,
+                                 std::string_view task = {});
 
 }  // namespace rt
 

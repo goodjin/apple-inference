@@ -2432,7 +2432,11 @@ add_test(NAME h05_submit_selftest COMMAND h05_submit_selftest)
 # runtime/gemm.{hpp,cpp}               : E06 纯追加 gemm_q4_k_offset_command（Q4_K 多位置
 #                                        gemm 的 BatchCommand：权重 64 位字节偏移 + x/y 元素
 #                                        偏移；内核 gemm_q4_k_offset 与 gemm_q4_k /
-#                                        gemv_q4_k_offset 逐语句同算术；既有入口一行不动）。
+#                                        gemv_q4_k_offset 逐语句同算术；既有入口一行不动）
+#                                        + gemm_q4_k_offset_commands（找茬 B1：按 T 切块，
+#                                        每段 tokens·rows ≤ 65535·256，单条命令超限拒收）。
+# runtime/runtime.mm / queue.hpp / submitter.hpp : submitBatchOnce 补 grid 各维 ≤ 65535 守卫
+#                                        （防线前移；越界整批 InvalidArgument(stage=queue)）。
 # runtime/qwen4exp_kernels_moe.{hpp,cpp}: 纯追加 MoeExpertGroup / MoeGroupPlan 与
 #                                        mul_mat_id_q4_k_grouped（聚集拷贝 → 每组一次多位置
 #                                        gemm → 散射回原逐 slot 布局 y[(t*n_used+k)*out_dim+j]，
@@ -2442,8 +2446,12 @@ add_test(NAME h05_submit_selftest COMMAND h05_submit_selftest)
 #                                        计时）+ H06 开时 mulMatIdQ4K 优先走聚组路径。
 # h06_grouped_selftest                 : H06 验收套件（tests/engine/qwen4exp_moe_group_test.cpp）：
 #                                        开关矩阵；B3 硬门① 聚组 down 布局 == 逐 slot 布局
-#                                        逐位；B3 硬门②③ 完全重复/完全分散/混合 × T=17/65 ×
-#                                        256 专家 engine 输出逐位；计划拒收；开关关 = H05 零变化。
+#                                        逐位（含真实维度 in=2048/out=512、in=512/out=2048、
+#                                        T=65/257、随机权重 + 尾块 nibble 路径、T=256 超大组）；
+#                                        B3 硬门②③ 完全重复/完全分散/混合 × T=17/65/256 ×
+#                                        256 专家 engine 输出逐位；B1 大形状切块（tokens·rows>
+#                                        16.7M）+ submitBatchOnce grid 守卫；计划拒收；开关关 =
+#                                        H05 零变化。
 add_executable(h06_grouped_selftest
   tests/engine/qwen4exp_moe_group_test.cpp
   engine/qwen4exp_moe.cpp
