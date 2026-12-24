@@ -1,0 +1,18 @@
+kernel gemv_bf16
+n 33
+rows 2
+weight_bytes 132
+x_nnz 1
+atol 0x1.be00000000000p-28
+rtol 0x1.0000000000000p-23
+input x
+32 0x1.0000000000000p+0
+weights
+87aeefad2db7063a55ba90b98a3bdd35d2bc8c2f00bb243c94b6de3dd0b51c39
+90bcf4b1473c7db0cbb4fbb9653808b98e3c4b3ca4b5133d7d3d383dfebc1fbc
+5f3c90bd2cbda7b8af34b5b69e38b5bb0cbc83b8a7b75ebdcfbd123defb8e0b9
+d2bdb8bc183747bdc8b940bcfabc1f3debbc70b44e3bef319abc6d38e83c303d
+ceba74b3
+expected
+0x1.be00000000000p-7
+-0x1.e800000000000p-25

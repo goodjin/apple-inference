@@ -1,0 +1,578 @@
+// runtime/qwen4exp_kernels_moe.cpp —— G07 MoE 路由 CPU 辅助实现。
+//
+// 与 gguf/scalar/moe_route.py:moe_route 逐运算一致（f64 内部、float32 输出），
+// 见头文件数值口径。
+
+#include "qwen4exp_kernels_moe.hpp"
+
+#include "gemv.hpp"
+#include "profile.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace rt {
+
+namespace {
+
+void routeRow(const float* logits, std::uint32_t n_expert, std::uint32_t top_k,
+              std::uint32_t* expert_ids, float* weights, std::vector<double>& probs,
+              std::vector<std::uint32_t>& order) {
+    probs.resize(n_expert);
+    order.resize(n_expert);
+
+    // 1. max（顺序归约，同 Python max：仅在严格大于时替换）。
+    double max_val = static_cast<double>(logits[0]);
+    for (std::uint32_t i = 1; i < n_expert; ++i) {
+        const double v = static_cast<double>(logits[i]);
+        if (v > max_val) {
+            max_val = v;
+        }
+    }
+
+    // 2. softmax（f64；probs = e * (1 / sum)，与参照相同顺序）。
+    double sum_exp = 0.0;
+    for (std::uint32_t i = 0; i < n_expert; ++i) {
+        const double e = std::exp(static_cast<double>(logits[i]) - max_val);
+        probs[i] = e;
+        sum_exp += e;
+    }
+    const double inv_sum = 1.0 / sum_exp;
+    for (std::uint32_t i = 0; i < n_expert; ++i) {
+        probs[i] = probs[i] * inv_sum;
+        order[i] = i;
+    }
+
+    // 3. top-k：按 (-prob, index) 排序，取前 top_k（并列索引小者优先）。
+    auto cmp = [&probs](std::uint32_t a, std::uint32_t b) {
+        if (probs[a] != probs[b]) {
+            return probs[a] > probs[b];
+        }
+        return a < b;
+    };
+    std::partial_sort(order.begin(), order.begin() + top_k, order.end(), cmp);
+
+    // 4. 重归一：顺序求选中权重和 → clamp 到 2^-14 → 乘逆和。
+    double weights_sum = 0.0;
+    for (std::uint32_t j = 0; j < top_k; ++j) {
+        weights_sum += probs[order[j]];
+    }
+    if (weights_sum < kMoeWeightSumClampMin) {
+        weights_sum = kMoeWeightSumClampMin;
+    }
+    const double inv_w = 1.0 / weights_sum;
+    for (std::uint32_t j = 0; j < top_k; ++j) {
+        expert_ids[j] = order[j];
+        weights[j] = static_cast<float>(probs[order[j]] * inv_w);
+    }
+}
+
+}  // namespace
+
+void moe_route_cpu_row(const float* logits, std::uint32_t n_expert, std::uint32_t top_k,
+                       std::uint32_t* expert_ids, float* weights) {
+    std::vector<double> probs;
+    std::vector<std::uint32_t> order;
+    routeRow(logits, n_expert, top_k, expert_ids, weights, probs, order);
+}
+
+void moe_route_cpu(const float* logits, std::uint32_t tokens, std::uint32_t n_expert,
+                   std::uint32_t top_k, std::uint32_t* expert_ids, float* weights) {
+    std::vector<double> probs;
+    std::vector<std::uint32_t> order;
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        routeRow(logits + static_cast<std::size_t>(t) * n_expert, n_expert, top_k,
+                 expert_ids + static_cast<std::size_t>(t) * top_k,
+                 weights + static_cast<std::size_t>(t) * top_k, probs, order);
+    }
+}
+
+// ===========================================================================
+// G08 内核（MSL 运行期编译 + 调度；解码/累加复用 E05 gemv_q4_k）
+// ===========================================================================
+
+namespace {
+
+// ---- MSL 源码（运行时编译；不用编译期宏，宏会进缓存键） ----
+
+// 通用字节拷贝：dst[dstOff + i] = src[srcOff + i]（i < nbytes）；参数块 24 字节
+// = srcOff(u64) + dstOff(u64) + nbytes(u64)。
+constexpr const char* kMoeCopyKernelMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+ulong moe_load_u64(device const uchar* p, uint off) {
+    ulong v = 0;
+    for (uint i = 0; i < 8u; ++i) {
+        v |= ulong(p[off + i]) << (8u * i);
+    }
+    return v;
+}
+
+kernel void q4_moe_copy_bytes(device const uchar* src [[buffer(0)]],
+                              device uchar* dst [[buffer(1)]],
+                              device const uchar* params [[buffer(2)]],
+                              uint tid [[thread_position_in_grid]]) {
+    const ulong srcOff = moe_load_u64(params, 0);
+    const ulong dstOff = moe_load_u64(params, 8);
+    const ulong nbytes = moe_load_u64(params, 16);
+    if (ulong(tid) >= nbytes) {
+        return;
+    }
+    dst[dstOff + ulong(tid)] = src[srcOff + ulong(tid)];
+}
+)METAL";
+
+// SwiGLU：y[i] = silu(gate[i]) * up[i]，silu(x) = x / (1 + exp(-x))（无 clamp）。
+constexpr const char* kMoeSwigluMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+uint moe_load_u32(device const uchar* p, uint off) {
+    return uint(p[off]) | (uint(p[off + 1]) << 8) | (uint(p[off + 2]) << 16) |
+           (uint(p[off + 3]) << 24);
+}
+
+kernel void q4_moe_swiglu(device const float* gate [[buffer(0)]],
+                          device const float* up [[buffer(1)]],
+                          device float* y [[buffer(2)]],
+                          device const uchar* params [[buffer(3)]],
+                          uint tid [[thread_position_in_grid]]) {
+    const uint total = moe_load_u32(params, 0);
+    if (tid >= total) {
+        return;
+    }
+    const float g = gate[tid];
+    const float s = g / (1.0f + exp(-g));
+    y[tid] = s * up[tid];
+}
+)METAL";
+
+// 共享专家门：sig[t] = sigmoid(Σ_i gate_inp[i] · cur[t*n_embd + i])（无 clamp）。
+constexpr const char* kMoeShexpGateMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+uint moe_load_u32(device const uchar* p, uint off) {
+    return uint(p[off]) | (uint(p[off + 1]) << 8) | (uint(p[off + 2]) << 16) |
+           (uint(p[off + 3]) << 24);
+}
+
+kernel void q4_moe_shexp_gate(device const float* cur [[buffer(0)]],
+                              device const float* gate_inp [[buffer(1)]],
+                              device float* sig [[buffer(2)]],
+                              device const uchar* params [[buffer(3)]],
+                              uint tid [[thread_position_in_grid]]) {
+    const uint n_embd = moe_load_u32(params, 0);
+    const uint tokens = moe_load_u32(params, 4);
+    if (tid >= tokens) {
+        return;
+    }
+    const ulong base = ulong(tid) * ulong(n_embd);
+    float acc = 0.0f;
+    for (uint i = 0; i < n_embd; ++i) {
+        acc += gate_inp[i] * cur[base + ulong(i)];
+    }
+    sig[tid] = 1.0f / (1.0f + exp(-acc));
+}
+)METAL";
+
+// 加权合并 + 共享合并：out = Σ_k down[t,k,j]·weights[t,k] + shared_val[t,j]·sig[t]。
+constexpr const char* kMoeMergeMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+uint moe_load_u32(device const uchar* p, uint off) {
+    return uint(p[off]) | (uint(p[off + 1]) << 8) | (uint(p[off + 2]) << 16) |
+           (uint(p[off + 3]) << 24);
+}
+
+kernel void q4_moe_merge(device const float* down [[buffer(0)]],
+                         device const float* weights [[buffer(1)]],
+                         device const float* shared_val [[buffer(2)]],
+                         device const float* sig [[buffer(3)]],
+                         device float* out [[buffer(4)]],
+                         device const uchar* params [[buffer(5)]],
+                         uint tid [[thread_position_in_grid]]) {
+    const uint n_embd = moe_load_u32(params, 0);
+    const uint n_used = moe_load_u32(params, 4);
+    const uint tokens = moe_load_u32(params, 8);
+    const ulong total = ulong(tokens) * ulong(n_embd);
+    if (ulong(tid) >= total) {
+        return;
+    }
+    const ulong t = ulong(tid) / ulong(n_embd);
+    const ulong j = ulong(tid) % ulong(n_embd);
+    float acc = 0.0f;
+    // 累加顺序 = slot 0→n_used−1（路由顺序，不排序不去重，§10.2-⑲）。
+    for (uint k = 0; k < n_used; ++k) {
+        const ulong idx = (t * ulong(n_used) + ulong(k)) * ulong(n_embd) + j;
+        acc += down[idx] * weights[t * ulong(n_used) + ulong(k)];
+    }
+    const ulong oi = t * ulong(n_embd) + j;
+    out[oi] = acc + shared_val[oi] * sig[t];
+}
+)METAL";
+
+// ---- 公共辅助（与 E04/qsa 同口径） ----
+
+constexpr std::uint32_t kMoeThreads = 256;
+
+Status invalidArgument(std::string_view task, std::string message) {
+    Status st;
+    st.code = Status::Code::InvalidArgument;
+    st.stage = "queue";
+    st.task = std::string(task);
+    st.object = 0;
+    st.message = std::move(message);
+    return st;
+}
+
+KernelArgDesc bufferArg(BufferId id, Access access) {
+    KernelArgDesc arg;
+    arg.kind = KernelArgDesc::Kind::BufferRef;
+    arg.buffer = id;
+    arg.access = access;
+    return arg;
+}
+
+void storeU32(unsigned char* dst, std::size_t off, std::uint32_t v) {
+    dst[off] = static_cast<unsigned char>(v & 0xFFu);
+    dst[off + 1] = static_cast<unsigned char>((v >> 8) & 0xFFu);
+    dst[off + 2] = static_cast<unsigned char>((v >> 16) & 0xFFu);
+    dst[off + 3] = static_cast<unsigned char>((v >> 24) & 0xFFu);
+}
+
+void storeU64(unsigned char* dst, std::size_t off, std::uint64_t v) {
+    for (std::size_t i = 0; i < 8; ++i) {
+        dst[off + i] = static_cast<unsigned char>((v >> (8 * i)) & 0xFFu);
+    }
+}
+
+std::uint32_t ceilDiv(std::uint32_t a, std::uint32_t b) { return (a + b - 1u) / b; }
+
+// H02 pack 开关：QWEN4EXP_H02_PACK=1 开（默认关 = G10 路径零变化，照
+// QWEN4EXP_PROFILE 的取值口径）。每次 mul_mat_id 调用现读环境（每层每 token
+// 只调 3 次，开销可忽略），测试可在同一进程内切换两态对拍。
+bool h02PackEnabled() {
+    const char* v = std::getenv("QWEN4EXP_H02_PACK");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// 提交 + 等真实完成 + 收尾（同 E04 submitAndWait；wait 超时不 forget）。
+Status submitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
+                     const char* kernelName, std::vector<KernelArgDesc> args,
+                     const unsigned char* paramBytes, std::size_t paramLen,
+                     const Dispatch& dispatch, std::string_view task) {
+    Kernel kernel;
+    Status st = cache.get(kernelSource, kernelName, CompileOptions{}, kernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    KernelArgDesc param;
+    param.kind = KernelArgDesc::Kind::ConstBytes;
+    param.buffer = 0;
+    param.access = Access::Read;
+    param.bytes = paramBytes;
+    param.byteLen = static_cast<Bytes>(paramLen);
+    args.push_back(param);
+
+    BatchId batch = 0;
+    st = queues.submit(1, args, kernel, dispatch, batch, task);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    BatchInfo info;
+    st = queues.wait(batch, kMoeWaitTimeoutMs, info);
+    if (st.code == Status::Code::Timeout) {
+        st.task = std::string(task);
+        return st;
+    }
+    queues.forget(batch, task);
+    st.task = std::string(task);
+    return st;
+}
+
+Dispatch linearDispatch(std::uint64_t total) {
+    Dispatch dispatch;
+    const std::uint64_t groups = (total + kMoeThreads - 1u) / kMoeThreads;
+    dispatch.groupsPerGrid[0] = static_cast<std::uint32_t>(groups);
+    dispatch.threadsPerGroup[0] = kMoeThreads;
+    return dispatch;
+}
+
+// 释放一组临时缓冲（逆序），吞掉 release 的错误（只用于收尾）。
+void releaseAll(BufferPool& pool, std::vector<BufferId>& ids, std::string_view task) {
+    for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+        pool.release(*it, task);
+    }
+    ids.clear();
+}
+
+}  // namespace
+
+Status moe_copy_bytes(PipelineCache& cache, QueueSet& queues, BufferId src, BufferId dst,
+                      std::uint64_t srcOffset, std::uint64_t dstOffset, std::uint64_t nbytes,
+                      std::string_view task) {
+    if (src == 0 || dst == 0) {
+        return invalidArgument(task, "moe_copy_bytes: src/dst buffer id must be non-zero");
+    }
+    if (src == dst) {
+        return invalidArgument(task, "moe_copy_bytes: src and dst must be distinct buffers");
+    }
+    if (srcOffset > 0xFFFFFFFFFFFFFFFFull - nbytes ||
+        dstOffset > 0xFFFFFFFFFFFFFFFFull - nbytes) {
+        return invalidArgument(task, "moe_copy_bytes: offset + nbytes overflows uint64");
+    }
+    if (nbytes == 0) {
+        return ok();
+    }
+    if (nbytes > 0xFFFFFFFFull) {
+        return invalidArgument(task, "moe_copy_bytes: nbytes exceeds 2^32-1");
+    }
+    unsigned char bytes[24];
+    storeU64(bytes, 0, srcOffset);
+    storeU64(bytes, 8, dstOffset);
+    storeU64(bytes, 16, nbytes);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(src, Access::Read));
+    args.push_back(bufferArg(dst, Access::ReadWrite));
+    return submitAndWait(cache, queues, kMoeCopyKernelMsl, "q4_moe_copy_bytes", std::move(args),
+                         bytes, sizeof(bytes), linearDispatch(nbytes), task);
+}
+
+Status mul_mat_id_q4_k(PipelineCache& cache, QueueSet& queues, BufferPool& pool, BufferId w,
+                       BufferId x, BufferId y, const std::uint32_t* ids, std::uint32_t in_dim,
+                       std::uint32_t out_dim, std::uint32_t n_expert, std::uint32_t n_used,
+                       std::uint32_t n_tokens, std::uint32_t x_used, std::string_view task) {
+    if (ids == nullptr) {
+        return invalidArgument(task, "mul_mat_id: ids must not be null");
+    }
+    if (in_dim == 0 || in_dim > 8192) {
+        return invalidArgument(task, "mul_mat_id: in_dim must be in [1, 8192]");
+    }
+    if (out_dim == 0 || out_dim > 1048576u) {
+        return invalidArgument(task, "mul_mat_id: out_dim must be in [1, 1048576]");
+    }
+    if (n_expert == 0) {
+        return invalidArgument(task, "mul_mat_id: n_expert must be >= 1");
+    }
+    if (n_used == 0) {
+        return invalidArgument(task, "mul_mat_id: n_used must be >= 1");
+    }
+    if (n_tokens == 0 || n_tokens > 2097152u) {
+        return invalidArgument(task, "mul_mat_id: n_tokens must be in [1, 2097152]");
+    }
+    if (x_used != 1u && x_used != n_used) {
+        return invalidArgument(task, "mul_mat_id: x_used must be 1 or n_used");
+    }
+    if (w == 0 || x == 0 || y == 0) {
+        return invalidArgument(task, "mul_mat_id: w/x/y buffer id must be non-zero");
+    }
+    if (w == x || w == y || x == y) {
+        return invalidArgument(task, "mul_mat_id: w, x and y must be distinct buffers");
+    }
+    // id 合法性（逐个检查，报错带 (t, k) 与 n_expert）。
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        for (std::uint32_t k = 0; k < n_used; ++k) {
+            const std::uint32_t id = ids[static_cast<std::size_t>(t) * n_used + k];
+            if (id >= n_expert) {
+                return invalidArgument(
+                    task, "mul_mat_id: ids[" + std::to_string(t) + "][" + std::to_string(k) +
+                              "] = " + std::to_string(id) + " 越界：专家号必须在 [0, " +
+                              std::to_string(n_expert) + ") 内");
+            }
+        }
+    }
+    // 行步长 / 专家切片字节（Q4_K：块 144 字节 / 256 元素）。
+    const std::uint64_t rowStride =
+        static_cast<std::uint64_t>(ceilDiv(in_dim, 256u)) * 144u;
+    const std::uint64_t sliceBytes = static_cast<std::uint64_t>(out_dim) * rowStride;
+    if (sliceBytes > (1ull << 30)) {
+        return invalidArgument(task, "mul_mat_id: expert slice exceeds 2^30 bytes");
+    }
+    const std::uint64_t xRowBytes = static_cast<std::uint64_t>(in_dim) * sizeof(float);
+    const std::uint64_t yRowBytes = static_cast<std::uint64_t>(out_dim) * sizeof(float);
+    const std::uint64_t xRows = static_cast<std::uint64_t>(n_tokens) * x_used;
+    const std::uint64_t ySlots = static_cast<std::uint64_t>(n_tokens) * n_used;
+    if (xRows * in_dim > 0xFFFFFFFFull || ySlots * out_dim > 0xFFFFFFFFull) {
+        return invalidArgument(task, "mul_mat_id: element count exceeds 2^32-1");
+    }
+
+    // H02 pack（QWEN4EXP_H02_PACK=1，默认关）：专家切片本就是缓冲里按
+    // id×sliceBytes 连续存放的块（布局契约见头文件），开态直接用
+    // gemv_q4_k_offset 从 w 的 id×sliceBytes 处读，省掉 copy_w 的一次拷贝与
+    // 一次同步（也不再借 wSlice 临时缓冲）。copy_x / copy_y 保留：gemv 入口
+    // 没有 x/y 字节偏移参数，x 行与 y 行仍经临时缓冲与 blit 搬运（本次不改
+    // E05 的 x/y 寻址；H05 合批时再按批处理）。关态路径逐句保持 G10 原样。
+    const bool pack = h02PackEnabled();
+    // 临时缓冲：一个专家切片（仅关态）+ 一行输入 + 一行输出（按 (t, k) 反复复用）。
+    std::vector<BufferId> temps;
+    auto allocTemp = [&](std::uint64_t bytes, std::string_view what, BufferId& outId) -> Status {
+        BufferDesc desc;
+        desc.bytes = bytes;
+        desc.access = Access::ReadWrite;
+        void* ptr = nullptr;
+        Bytes outBytes = 0;
+        Status st = pool.allocate(desc, outId, ptr, outBytes, task);
+        if (st.code == Status::Code::Ok) {
+            temps.push_back(outId);
+        } else {
+            st.message = "mul_mat_id: 临时缓冲 " + std::string(what) + " 分配失败：" + st.message;
+        }
+        return st;
+    };
+    BufferId wSlice = 0, xRow = 0, yRow = 0;
+    Status st = ok();
+    if (!pack) st = allocTemp(sliceBytes, "wSlice", wSlice);
+    if (st.code == Status::Code::Ok) st = allocTemp(xRowBytes, "xRow", xRow);
+    if (st.code == Status::Code::Ok) st = allocTemp(yRowBytes, "yRow", yRow);
+    if (st.code != Status::Code::Ok) {
+        releaseAll(pool, temps, task);
+        st.task = std::string(task);
+        return st;
+    }
+
+    // 按 id 循环：关态 = blit 切片 → gemv_q4_k；开态（H02）= 直取偏移切片
+    // （gemv_q4_k_offset）跳过 copy_w（mulmatid.copy_w 作用域随之不出现；
+    // mulmatid.gemv 作用域名两态相同）。之后两态都是 blit 写回 y[t][k]。
+    for (std::uint32_t t = 0; t < n_tokens && st.code == Status::Code::Ok; ++t) {
+        for (std::uint32_t k = 0; k < n_used && st.code == Status::Code::Ok; ++k) {
+            const std::uint32_t id = ids[static_cast<std::size_t>(t) * n_used + k];
+            const std::uint64_t wOff = static_cast<std::uint64_t>(id) * sliceBytes;
+            if (!pack) {
+                RT_PROFILE_SCOPE("mulmatid.copy_w");
+                st = moe_copy_bytes(cache, queues, w, wSlice, wOff, 0, sliceBytes, task);
+            }
+            if (st.code != Status::Code::Ok) break;
+            const std::uint32_t xRowIdx = t * x_used + (x_used == 1u ? 0u : k);
+            const std::uint64_t xOff = static_cast<std::uint64_t>(xRowIdx) * xRowBytes;
+            {
+                RT_PROFILE_SCOPE("mulmatid.copy_x");
+                st = moe_copy_bytes(cache, queues, x, xRow, xOff, 0, xRowBytes, task);
+            }
+            if (st.code != Status::Code::Ok) break;
+            {
+                RT_PROFILE_SCOPE("mulmatid.gemv");
+                if (pack) {
+                    st = gemv_q4_k_offset(cache, queues, w, xRow, yRow, in_dim, out_dim, wOff,
+                                          nullptr, task);
+                } else {
+                    st = gemv_q4_k(cache, queues, wSlice, xRow, yRow, in_dim, out_dim, nullptr,
+                                   task);
+                }
+            }
+            if (st.code != Status::Code::Ok) break;
+            const std::uint64_t yOff =
+                (static_cast<std::uint64_t>(t) * n_used + k) * yRowBytes;
+            {
+                RT_PROFILE_SCOPE("mulmatid.copy_y");
+                st = moe_copy_bytes(cache, queues, yRow, y, 0, yOff, yRowBytes, task);
+            }
+        }
+    }
+    releaseAll(pool, temps, task);
+    st.task = std::string(task);
+    return st;
+}
+
+Status moe_swiglu(PipelineCache& cache, QueueSet& queues, BufferId gate, BufferId up,
+                  BufferId y, std::uint32_t total, std::string_view task) {
+    if (total == 0) {
+        return invalidArgument(task, "moe_swiglu: total must be >= 1");
+    }
+    if (gate == 0 || up == 0 || y == 0) {
+        return invalidArgument(task, "moe_swiglu: gate/up/y buffer id must be non-zero");
+    }
+    if (gate == up || gate == y || up == y) {
+        return invalidArgument(task, "moe_swiglu: gate, up and y must be distinct buffers");
+    }
+    unsigned char bytes[4];
+    storeU32(bytes, 0, total);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(gate, Access::Read));
+    args.push_back(bufferArg(up, Access::Read));
+    args.push_back(bufferArg(y, Access::Write));
+    return submitAndWait(cache, queues, kMoeSwigluMsl, "q4_moe_swiglu", std::move(args), bytes,
+                         sizeof(bytes), linearDispatch(total), task);
+}
+
+Status moe_shexp_gate(PipelineCache& cache, QueueSet& queues, BufferId cur, BufferId gate_inp,
+                      BufferId sig, std::uint32_t n_embd, std::uint32_t tokens,
+                      std::string_view task) {
+    if (n_embd == 0 || n_embd > 8192) {
+        return invalidArgument(task, "moe_shexp_gate: n_embd must be in [1, 8192]");
+    }
+    if (tokens == 0 || tokens > 2097152u) {
+        return invalidArgument(task, "moe_shexp_gate: tokens must be in [1, 2097152]");
+    }
+    if (static_cast<std::uint64_t>(tokens) * n_embd > 0xFFFFFFFFull) {
+        return invalidArgument(task, "moe_shexp_gate: tokens*n_embd exceeds 2^32-1");
+    }
+    if (cur == 0 || gate_inp == 0 || sig == 0) {
+        return invalidArgument(task, "moe_shexp_gate: cur/gate_inp/sig buffer id must be non-zero");
+    }
+    if (cur == gate_inp || cur == sig || gate_inp == sig) {
+        return invalidArgument(task, "moe_shexp_gate: cur, gate_inp and sig must be distinct");
+    }
+    unsigned char bytes[8];
+    storeU32(bytes, 0, n_embd);
+    storeU32(bytes, 4, tokens);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(cur, Access::Read));
+    args.push_back(bufferArg(gate_inp, Access::Read));
+    args.push_back(bufferArg(sig, Access::Write));
+    return submitAndWait(cache, queues, kMoeShexpGateMsl, "q4_moe_shexp_gate", std::move(args),
+                         bytes, sizeof(bytes), linearDispatch(tokens), task);
+}
+
+Status moe_merge(PipelineCache& cache, QueueSet& queues, BufferId down, BufferId weights,
+                 BufferId shared_val, BufferId sig, BufferId out, std::uint32_t n_embd,
+                 std::uint32_t n_used, std::uint32_t tokens, std::string_view task) {
+    if (n_embd == 0 || n_embd > 1048576u) {
+        return invalidArgument(task, "moe_merge: n_embd must be in [1, 1048576]");
+    }
+    if (n_used == 0) {
+        return invalidArgument(task, "moe_merge: n_used must be >= 1");
+    }
+    if (tokens == 0 || tokens > 2097152u) {
+        return invalidArgument(task, "moe_merge: tokens must be in [1, 2097152]");
+    }
+    const std::uint64_t total = static_cast<std::uint64_t>(tokens) * n_embd;
+    const std::uint64_t slots = static_cast<std::uint64_t>(tokens) * n_used;
+    if (total > 0xFFFFFFFFull || slots * n_embd > 0xFFFFFFFFull || slots > 0xFFFFFFFFull) {
+        return invalidArgument(task, "moe_merge: element count exceeds 2^32-1");
+    }
+    if (down == 0 || weights == 0 || shared_val == 0 || sig == 0 || out == 0) {
+        return invalidArgument(task, "moe_merge: buffer id must be non-zero");
+    }
+    if (down == weights || down == shared_val || down == sig || down == out ||
+        weights == shared_val || weights == sig || weights == out || shared_val == sig ||
+        shared_val == out || sig == out) {
+        return invalidArgument(task, "moe_merge: down/weights/shared_val/sig/out must be distinct");
+    }
+    unsigned char bytes[16];
+    storeU32(bytes, 0, n_embd);
+    storeU32(bytes, 4, n_used);
+    storeU32(bytes, 8, tokens);
+    storeU32(bytes, 12, 0);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(down, Access::Read));
+    args.push_back(bufferArg(weights, Access::Read));
+    args.push_back(bufferArg(shared_val, Access::Read));
+    args.push_back(bufferArg(sig, Access::Read));
+    args.push_back(bufferArg(out, Access::Write));
+    return submitAndWait(cache, queues, kMoeMergeMsl, "q4_moe_merge", std::move(args), bytes,
+                         sizeof(bytes), linearDispatch(total), task);
+}
+
+}  // namespace rt

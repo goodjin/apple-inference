@@ -1,0 +1,143 @@
+{
+  "schema": "f06_expectations/1",
+  "generator": "tests/engine/fixtures/gen_f06_expectations.py",
+  "design": "docs/engine/design/F-engine.md v2.3（md5 73edccaf4a5a01973a295e08990e5492；§7.2 / §7.3 / §8.3 / §14）",
+  "norm_weight_convention": {
+    "rule": "归一化权重直接乘存储值，不折叠 1+delta",
+    "evidence": [
+      "llama-debug 的图节点是 MUL(norm-N, blk.N.attn_norm.weight)，没有加 1 这一步",
+      "实测存储值像绝对 gamma：output_norm.weight 均值 5.9（1.94~10.9）、attn_q_norm / attn_k_norm 均值 1.7 且含负值",
+      "本参照 attn_norm-0 的 sum 与 llama-debug 打印值一致（0.434780 对 0.434780）"
+    ]
+  },
+  "generator_dependencies": {
+    "generator_script": {
+      "numpy": "必需：小模型权重 3.03 亿元素 + 128 步贪心，纯 Python 解量化与点积不可承受；numpy 只用于生成器内部的 f32/f64 向量化计算",
+      "repo_packages": [
+        "gguf.view",
+        "gguf.lookup.embd",
+        "tokenizer.vocab"
+      ],
+      "stdlib_only_otherwise": true
+    },
+    "reading_fixtures": {
+      "numpy": "不需要",
+      "needs": "标准库 + pytest（tests/engine/test_f06_expectations.py 只读产物）"
+    },
+    "note": "不重新生成期望数据时（例如只跑 --verify 或只跑 pytest）无需 numpy"
+  },
+  "verify_scope": {
+    "covers": [
+      "重算 CPU 参照并与已落盘 .bin 逐字节比对（哈希/长度/结构）",
+      "CPU 参照 logits 与 llama-debug oracle 的数值交叉核对（argmax 相等 + 冻结容差）",
+      "greedy_128.json 的 128 步 token 序列重算比对"
+    ],
+    "not_covered": [
+      "f32 累加 vs f64 累加的交叉核对（生成时做一次，结果记在 f32_vs_f64 段）"
+    ]
+  },
+  "model_path": "/path/to/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf",
+  "model": {
+    "architecture": "qwen3",
+    "block_count": 28,
+    "embedding_length": 896,
+    "feed_forward_length": 2560,
+    "head_count": 14,
+    "head_count_kv": 2,
+    "head_dim": 64,
+    "rms_eps": 9.999999974752427e-07,
+    "rope_freq_base": 1000000.0,
+    "eos_token_id": 65512,
+    "padding_token_id": 65510,
+    "vocab_size": 65536
+  },
+  "tolerances": {
+    "gpu_vs_cpu_reference": {
+      "atol": 0.0001,
+      "rtol": 0.001,
+      "note": "GPU（f32 累加）对本参照（f64 累加）的判据；量级依据是本卡的 f32-vs-f64 实测（见 f32_vs_f64 段）"
+    },
+    "llama_debug": {
+      "atol": 0.5,
+      "rtol": 0.05,
+      "note": "CPU 参照与 llama-debug 的判据。差距来源：llama.cpp 的 Q4_1 点积把激活量化到 Q8_0（ggml vec_dot_type），每次矩阵乘带 ~1e-3 相对误差，逐层放大后到 ~1e-2；因此本项容差只用于「同一实现族的一致性」，不能用来判 GPU 内核的精度——GPU 内核应与本参照比（见 gpu_vs_cpu_reference）"
+    }
+  },
+  "cases": [
+    {
+      "name": "case_hello",
+      "description": "逐层中间张量（CPU 参照，float32）+ 末位置 logits",
+      "prompt_text": "hello",
+      "json": "case_hello.json",
+      "binary": "case_hello.bin",
+      "tensors": 198,
+      "bytes": 796160,
+      "md5": "d3bcc18fd657daf281507a83ea2046a8",
+      "command": "python tests/engine/fixtures/gen_f06_expectations.py --model /path/to/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf --out-dir <OUT_DIR>",
+      "oracle": {
+        "file": "case_hello_llama_logits.bin",
+        "bytes": 262144,
+        "md5": "39359e72f576e13f6ea34c13b70a5d94",
+        "command": "llama-debug -m /path/to/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf -p 'hello' -n 1 -ngl 0 -t 4 --no-warmup -s 1234 --save-logits --logits-output-dir <dir>",
+        "comparison_cpu_vs_oracle": {
+          "max_abs": 0.13505789089527065,
+          "mean_abs": 0.02655338023690137,
+          "max_rel": 360.93602544076595,
+          "argmax_cpu": 4229,
+          "argmax_oracle": 4229,
+          "argmax_equal": true,
+          "cosine": 0.9999136955907811
+        }
+      }
+    },
+    {
+      "name": "case_capital",
+      "description": "逐层中间张量（CPU 参照，float32）+ 末位置 logits",
+      "prompt_text": "The capital of France is",
+      "json": "case_capital.json",
+      "binary": "case_capital.bin",
+      "tensors": 982,
+      "bytes": 2917888,
+      "md5": "f98d0151e3ad9775e2fb375a59be8ece",
+      "command": "python tests/engine/fixtures/gen_f06_expectations.py --model /path/to/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf --out-dir <OUT_DIR>",
+      "oracle": {
+        "file": "case_capital_llama_logits.bin",
+        "bytes": 262144,
+        "md5": "c9e8f9ce481c084581a7a12e90a70f10",
+        "command": "llama-debug -m /path/to/local-ai/models/mnn-pocket-0.3b-gguf/MNN-Pocket-0.3B-Instruct-Q4_1.gguf -p 'The capital of France is' -n 1 -ngl 0 -t 4 --no-warmup -s 1234 --save-logits --logits-output-dir <dir>",
+        "comparison_cpu_vs_oracle": {
+          "max_abs": 0.3547077121377582,
+          "mean_abs": 0.06280769843229236,
+          "max_rel": 429.3709811351247,
+          "argmax_cpu": 264,
+          "argmax_oracle": 264,
+          "argmax_equal": true,
+          "cosine": 0.9998350813946367
+        }
+      }
+    }
+  ],
+  "greedy": {
+    "file": "greedy_128.json",
+    "bytes": 6961,
+    "md5": "eddd05aeaa81bc04edd272bf80852a45",
+    "steps": 128,
+    "llama_cpp_text_equal": true,
+    "llama_cpp_token_equal": true,
+    "eos_policy": "本参照遇 EOS（65512）不停，固定生成 128 步；llama.cpp 侧默认遇 EOS 会停，对拍时需加 --ignore-eos 才同样跑满 128 步",
+    "token_comparison_method": "把 llama.cpp 生成的原文用仓库 tokenizer 反分词得到 token id 再逐token 比较（不是读 llama 的 id 文件；英文文本反分词幂等）"
+  },
+  "f32_vs_f64": {
+    "case": "hello",
+    "comparison": {
+      "max_abs": 2.7446538588549174e-06,
+      "mean_abs": 2.3266586620419817e-07,
+      "max_rel": 0.0039060781663851365,
+      "argmax_cpu": 4229,
+      "argmax_oracle": 4229,
+      "argmax_equal": true,
+      "cosine": 0.9999999999999926
+    },
+    "note": "同一套算法、同一份权重，只改累加精度（f32 vs f64）。GPU 内核按 f32 累加，因此「GPU vs 本参照」的容差应按这个量级冻结；与 llama-debug 的差距另有来源（llama.cpp 的 Q4_1 点积把激活量化到 Q8_0，见 tolerances.llama_debug 说明）"
+  }
+}

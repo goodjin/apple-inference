@@ -1,0 +1,88 @@
+// runtime/gemm.hpp —— E06 gemm 的产品入口（纯 C++20，不含 ObjC 类型）。
+//
+// 权威设计：docs/engine/design/E-gemm.md（v3.2）。gemm：边读边解量化的多位置矩阵乘
+// y[t][r] = Σ_{i<n} dequant(W[r][i])·x[t][i]（设计 §1.1）。x 是 [tokens][n]
+// 行主序 float32，y 是 [tokens][rows] 行主序 float32，T 个位置共用一份 W。
+//
+// .01 实现 F32 与 BF16 两个入口；.02 追加 Q8_0 与 IQ4_NL 两个入口；.03（本卡）
+// 追加 Q4_K 的声明与实现（设计 §8.1 的文件归属表）。
+//
+// 缓冲由调用方持有：调用方向 BufferPool 借（allocate），入口返回后才 release；
+// 入口返回非 Ok 时输出缓冲内容无意义、不得读（设计 §6.1）。
+#ifndef RT_GEMM_HPP
+#define RT_GEMM_HPP
+
+#include "pipeline.hpp"
+#include "queue.hpp"
+#include "runtime.hpp"
+
+#include <cstdint>
+#include <string_view>
+
+namespace rt {
+
+// 等真实完成的等待上限（设计 §6.1 的 kGemmWaitTimeoutMs）。
+inline constexpr std::uint64_t kGemmWaitTimeoutMs = 60000;
+
+// F32 权重的 gemm（设计 §1.1 / §6.3.1）：y[t][r] = Σ_i W[r][i]·x[t][i]，元素是
+// 行内偏移 4·i 处的 float32，免解码。
+//   - 校验（设计 §5.2，全部 InvalidArgument(stage=queue)）：1 ≤ n ≤ 8192、
+//     1 ≤ rows ≤ 1048576、1 ≤ tokens ≤ 2097152、rows·stride ≤ 2^30（64 位算）、
+//     tokens·n ≤ 2^32−1、tokens·rows ≤ 2^32−1（64 位算）、W / x / y 两两不同。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·n·4（拒收路径不写；与
+//     tokens 无关——T 个位置共用一份 W，设计 §6.1 R11）。
+Status gemm_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// BF16 权重的 gemm（设计 §1.1 / §6.3.2）：元素是行内偏移 2·i 处的 2 字节小端
+// uint16，位模式左移 16 位塞进 float32 高位（转换精确，先转 float32 再算）。
+//   - 校验同 gemm_f32，stride 换成 n·2。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·n·2（拒收路径不写）。
+Status gemm_bf16(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// Q8_0 权重的 gemm（设计 §1.1 / §6.3.3）：块 34 字节 / 32 元素；d = 块内 [0:2]
+// 的小端 fp16（先转 float32），元素 j = 块内 [2+j] 的有符号 int8，值 = d·q。
+//   - 校验同 gemm_f32，stride 换成 ceil(n/32)·34。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（与 tokens 无关）。
+Status gemm_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// IQ4_NL 权重的 gemm（设计 §1.1 / §6.3.4）：块 18 字节 / 32 元素；d = 块内
+// [0:2] 的小端 fp16（先转 float32）；块内 j < 16 取 qs[j] 低 nibble、j ≥ 16 取
+// qs[j−16] 高 nibble；值 = d·LUT[nibble]（LUT 是 MSL 源码里的常量）。
+//   - 校验同 gemm_f32，stride 换成 ceil(n/32)·18。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（与 tokens 无关）。
+Status gemm_iq4_nl(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                   std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                   std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// Q4_K 权重的 gemm（设计 §1.1 / §6.3.5）：块 144 字节 / 256 元素；d = 块内
+// [0:2]、dmin = 块内 [2:4] 的小端 fp16（先转 float32）；块内 [4:16] 的 12 字节
+// scales 解包成 8 个 6 位刻度 sc[0..7] 与 8 个 6 位极小值 m[0..7]；一行 256 个
+// 元素分 4 组（每组 64 个），组内前 32 个用低 nibble（sc[2g]/m[2g]）、后 32 个
+// 用高 nibble（sc[2g+1]/m[2g+1]）；值 = d·sc·q − dmin·m（两步乘法，位置照 E05）。
+//   - 校验同 gemm_f32，stride 换成 ceil(n/256)·144。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（与 tokens 无关）。
+Status gemm_q4_k(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+// Q4_1 权重的 gemm（卡 F03-pre.Q4_1.gemm.01；设计 F-engine.md v2.1 §5.1）：
+// 块 20 字节 / 32 元素；d = 块内 [0:2]、m = 块内 [2:4] 的小端 fp16（先转
+// float32）；块内前 16 个元素取 qs[j] 的低 nibble、后 16 个取 qs[j] 的高
+// nibble；值 = nibble·d + m。累加按元素序（块内 0..15 低、16..31 高）。
+//   - 校验同 gemm_f32，stride 换成 ceil(n/32)·20；额外要求 n 是 32 的整数倍
+//     （Q4_1 的权威解码以整块为前提，非整块按 InvalidArgument(stage=queue)
+//     拒收，在碰 GPU 之前）。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（与 tokens 无关）。
+Status gemm_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x, BufferId y,
+                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                 std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
+
+}  // namespace rt
+
+#endif  // RT_GEMM_HPP

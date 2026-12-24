@@ -1,0 +1,11 @@
+name residual_1
+kernel residual
+n 1
+atol 0x1.1979980000000p-40
+rtol 0x1.0000000000000p-23
+input a
+-0x1.2430bc0000000p-1
+input b
+-0x1.c7958a0000000p-1
+expected
+-0x1.75e3230000000p+0

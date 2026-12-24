@@ -1,0 +1,90 @@
+kernel gemm_q8_0
+mode numeric
+n 32
+rows 2
+tokens 2
+weight_bytes 324
+atol 0x1.15d60e0000000p-12
+rtol 0x1.0000000000000p-23
+input x
+-0x1.a461ba0000000p-3
+0x1.87dd2c0000000p-1
+0x1.13af400000000p+0
+0x1.dd9d3c0000000p-1
+0x1.656bd40000000p+0
+-0x1.de7b2c0000000p+0
+-0x1.1d1ac40000000p-1
+0x1.d2147e0000000p-1
+-0x1.8184000000000p-1
+-0x1.dfe79c0000000p-3
+-0x1.e5244e0000000p+0
+0x1.3fcb480000000p-3
+-0x1.86805c0000000p+0
+-0x1.e4c5480000000p+0
+0x1.7548aa0000000p-1
+0x1.7bacac0000000p-1
+0x1.5afc8c0000000p-1
+-0x1.a608f60000000p+0
+-0x1.30c27c0000000p-1
+0x1.65a6740000000p+0
+-0x1.ea80a20000000p-3
+-0x1.3d96c40000000p-3
+-0x1.49ae520000000p-1
+0x1.0bd2d20000000p-1
+-0x1.dfaa7e0000000p+0
+0x1.8054780000000p-2
+0x1.ade5fe0000000p-1
+-0x1.5573a80000000p-3
+0x1.fdce9a0000000p-2
+-0x1.846c500000000p+0
+0x1.545be60000000p-1
+-0x1.394fd40000000p+0
+0x1.86c7ee0000000p+0
+-0x1.3cd7940000000p+0
+-0x1.d1a2a80000000p-5
+0x1.a0b0ce0000000p+0
+0x1.bca00a0000000p-3
+0x1.a4eab80000000p-5
+0x1.ade3d20000000p+0
+-0x1.fa34f00000000p+0
+0x1.21d81a0000000p+0
+0x1.2f98e80000000p-2
+-0x1.d6db200000000p-1
+-0x1.85f1080000000p-1
+0x1.abc6680000000p-1
+-0x1.ece5ba0000000p+0
+0x1.04b2ae0000000p+0
+0x1.12b54c0000000p+0
+-0x1.cc2fd60000000p-3
+0x1.223c500000000p+0
+0x1.d4ec300000000p+0
+0x1.7edd200000000p+0
+-0x1.035f420000000p+0
+-0x1.a0e73a0000000p+0
+0x1.087cae0000000p+0
+0x1.deea5c0000000p+0
+-0x1.21f13a0000000p-1
+0x1.2031e80000000p+0
+-0x1.4d30a40000000p+0
+-0x1.addc360000000p-5
+-0x1.c6905a0000000p-5
+-0x1.817fce0000000p+0
+0x1.4a8e2c0000000p+0
+-0x1.5553180000000p-2
+weights
+0720afbf3fbcfdbb6542224a1462f69ad8a3ab13432c5a14ebca2322d2b42e8a
+e2fa2024479f6f4b2f3f4dd14017dff25ab1b348d596bfe5937818cc7ee2ebde
+8801b883ffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffff
+expected
+0x1.2b04661455200p+0
+-0x1.01662a4c90000p+1
+0x1.81a97973e6a00p-1
+0x1.8481af455b000p+2

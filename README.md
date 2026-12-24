@@ -1,0 +1,284 @@
+# apple-inference · Apple Silicon 本地推理引擎
+
+面向 Apple Silicon 的本地 GGUF 推理引擎。开发按 A→L 阶段推进；重拆后的云端执行包（阶段划分、卡片、派工与验收口径）见 [v2/](v2/README.md) 与 [v3/](v3/README.md)。
+
+## 公开开发快照说明
+
+这是**开发快照**，不是发布版本：没有版本号，没有发版记录，内容随时会变。
+
+- **无历史**：本快照由一条独立的无父分支导出，只含一次提交的内容，没有上游提交历史。
+- **无模型权重**：仓库里没有任何 GGUF 权重。真模型用例默认跳过，要跑得自己准备模型文件。
+- **无凭据**：仓库里没有账号、令牌、密钥。第三方组件的许可证见 `THIRD_PARTY_NOTICES.md` 与 `third_party/`。
+
+### 路径占位符
+
+开发机上的绝对路径已统一换成占位符 `/path/to/local-ai`，指「你本地的仓库根目录」，按自己的情况改写即可
+（例如 `~/local-ai`）。占位符出现在文档、Python 常量与 C++ 默认值里，只改路径不改逻辑。
+
+### v2 / v3 执行包入口
+
+云端任务重拆的执行包两份都在本快照里：
+
+| 目录 | 入口 | 内容 |
+|---|---|---|
+| `v2/` | [v2/README.md](v2/README.md) | 云端任务重拆 v2：架构、契约、派工、阶段划分与本机验收说明 |
+| `v3/` | [v3/README.md](v3/README.md) | 云端任务重拆 v3：在 v2 基础上的续版，另含模板与契约指纹复算 |
+
+两份包里的卡片按 `v2/tasks/`、`v3/tasks/` 分文件存放，入口 README 里有目录。
+
+原开发仓里的阶段卡与任务说明放在开发仓的上级目录，没有随本快照公开；当前可执行的卡片就是上面这两份包。
+
+### 云端怎么构建、怎么验证
+
+云端是 macOS，可以原生编译：
+
+```sh
+cmake -S . -B .runs/full-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .runs/full-build --parallel 2
+```
+
+云端只跑**点名的有界轻测**（CPU 侧正确性自测，逐条点名，不用「排除若干」的方式圈范围）：
+
+```sh
+ctest --test-dir .runs/full-build --output-on-failure \
+  -R '^(a04_offline_suite|a04_cli_smoke|c01_corpus_pytest|c02_metrics_pytest|c03_adapters_pytest|d01_gguf_pytest|d02_q8_0_pytest|d02_iq4nl_pytest|d02_bf16_pytest|d02_q4_1_pytest|d02_q4k_pytest|d03_tok_pytest|d04_spec_pytest|d05_embd_pytest|d05_ple_pytest|d06_hc_pytest|d06_l2norm_pytest|d06_moe_route_pytest|d06_activation_pytest|d06_softmax_pytest|d06_rmsnorm_pytest|d06_rope_pytest|d06_matmul_pytest|d06_mul_mat_id_pytest|d07_inspect_pytest|f01_ir_selftest|f02_planner_selftest|f03_plan_selftest|f05_kv_selftest)$'
+```
+
+- **名单之外的一律不在云端跑。**
+- **禁止性能测试与压测**：`b04_bandwidth_selftest`、`b05_launch_selftest`、`matbench_selftest`、`runtime_e07_selftest`（计时基准、带宽/提交延迟基准、压力轮次）都不执行。
+- **动态 Metal 与硬件相关的自测只在开发机跑**：`a05_bridge_selftest`、`a05_bridge_bounds_selftest`、`runtime_e04_selftest`、`runtime_e05_selftest`、`runtime_e06_selftest`、`runtime_f04_attention_selftest`、`f06_dense_single_selftest`、`f06_dense_stack_selftest`、`f06_dense_final_selftest`、`f07_greedy_selftest`、`f08_split_selftest`、`qwen4exp_*_selftest`。它们要枚举 Metal 设备、运行时编译 MSL 或做计时，结论一律留本机，云端不下结论。
+- 真模型用例（`d04`、`d05`、`d07` 等）没有模型文件时按门控自动跳过，属正常。
+
+当前状态：
+
+- `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`）、F 阶段前 4 张前置/实现卡（`merge-F-20261222`）、F 阶段第二批 3 张卡（`merge-F-20261222b`：F02.planner.01、F04.attention.01、F03-pre.Q4_1.gemv.01）与第三批 2 张卡（`merge-F-20261222c`：F03.plan.01、F05.kv.01）与第四批 5 张卡（`merge-F-20261222d`：F06.dense.single.01、F06.dense.stack.01、F06.dense.final.01、F07.greedy.01、F08.split.01）；F 阶段正式卡 F01–F08 全部合入 main；2026-12-23 合入 G 阶段首批 3 张卡（`merge-G-20261223`：G00-pre 四块标量参照、G00-tok qwen4 主模型分词器、G01 qwen4exp 层描述表 + spec 导出器 qwen4exp 段）；2026-12-23 合入 G 阶段第二批 4 张卡（`merge-G-20261223b`：G02 residual（HC mix/combine + PLE 注入）、G03 conv（GDN 输入变换 + 短卷积）、G05 index（QSA 池化/打分/top_k）、G07 MoE 路由）；2026-12-24 合入 G 阶段第三批 3 张卡（`merge-G-20261224`：G04 recurrence（GDN 递推 + 门控归一）、G06 sparse（QSA 稀疏注意力 + 因果遮罩）、G08 experts（MoE 专家 + 共享专家 + 合并））；2026-12-24 合入 G 阶段总装卡（`merge-G-20261224b`：G09 hybrid 总装（40 层混合层序 + 输出头 + `a04 generate-qwen4exp`））；2026-12-24 合入 G 阶段收尾卡（`merge-G-20261224c`：G10 replay（新会话/切块/长生成 ≥128 步/取消回滚）与 G09 移入 SSM state 指针缺陷修复）；2026-12-24 合入 H 阶段首卡（`merge-H-20261224`：H01 profile env 门控插桩，`QWEN4EXP_PROFILE=1` 开、默认零开销）；2026-12-24 合入 H 阶段批一三张卡（`merge-H-20261224d`：H02 pack（`QWEN4EXP_H02_PACK`）、H03 HC 五融合候选（`QWEN4EXP_H03_FUSE_*`）、H04 simdgroup 矩阵原语（`QWEN4EXP_H04_SIMDGROUP`），开关默认全关）。
+- `integration` 分支停在 `4eeda27`（A–D 合入后的状态），只用来放非版本化的运行产物与证据（`.runs/`）。D 阶段 2026-12-18 独立验收通过（报告在 `.runs/D-accept/report.md`），门禁已在 main 上重跑全绿。
+- E 阶段 2026-12-18 开始：E01–E07 已合入 main（E07 为 `1d3d6b8`）；没有任何性能结论（E07 是正确性压力，不做计时）。
+- F 阶段（编译器与小模型端到端）2026-12-22 开始：设计稿 `docs/engine/design/F-engine.md`（v2.3，不入 git）已定稿；前 4 张卡（spec.json 导出器、Q4_1 gemm 内核 + CPU 解码辅助、小模型逐层参照期望、IR 图与校验器）、第二批 3 张卡（F02 planner、F04 attention、Q4_1 gemv 内核）、第三批 2 张卡（F03 plan + compile 子命令、F05 KV 会话）与第四批 5 张卡（F06.01/02/03 逐层接通、F07 greedy + generate 入口、F08 切分一致性测试）已合入 main；F 阶段正式卡 F01–F08 全部合入，待 F 阶段收口（真模型端到端验证与优化效果估算）。
+- G 阶段（Qwen4 混合架构，G01–G10）2026-12-23 开始：设计稿 `docs/engine/design/G-engine.md`（v2，不入 git）已定稿；首批 3 张卡（G00-pre 标量参照、G00-tok 分词器、G01 层描述表）已合入 main；第二批 4 张卡（G02、G03、G05、G07）已合入 main；第三批 3 张卡（G04、G06、G08）已合入 main；总装卡 G09（hybrid 总装 + 真模型 16 步 logits 对拍）与收尾卡 G10（replay：新会话/切块/长生成 ≥128 步/取消回滚）已合入 main；**G00–G10 全部合入，G 阶段实现完成，待收口验收**。G10 硬门：token 序列完全一致（不容差近似）。
+- H 阶段（访存与编译优化，H01–H07）2026-12-24 开始：设计稿 `docs/engine/design/H-engine.md`（v1，不入 git）；首卡 H01（profile env 门控插桩 + 基线分项占比）与批一三张卡 H02（pack）、H03（fusion）、H04（tensor）已合入 main；**H05（submit）、H06（grouped）、H07（tune 收口）待做**。H01 插桩是 H02–H06 对照测量的基线口径；H02–H04 开关默认全关，组合态口径见 H 阶段条目。
+
+## 仓库里有什么
+
+### A 阶段（环境与隔离）
+
+- **A04 最小 C++20 目标与离线测试入口**：`src/`（`build_info` 构建身份、`cli_options` 参数解析、`exit_codes` 退出码表、`main`）、`tests/a04_selftest.cpp`、`scripts/run_offline_tests.sh`。
+- **A05 Metal 桥**：`bridge/`（`metal_bridge.mm` 等）——设备枚举与最小 Metal 向量相加；两个自测目标 `a05_bridge_selftest`、`a05_bridge_bounds_selftest`（边界与错误路径）。
+- **A06 资源限额**：`limits/`（`cli`、`collector`、`policy`）——内存/磁盘/交换记录与准入判定，测试在 `tests/test_limits/`。
+
+### B 阶段（参考实现与硬件测量）
+
+三个 Metal 基准工具，均只做实现与短自测，不宣称性能胜负：
+
+- **B04 内存带宽**：`bandwidth/`——大于/小于缓存的读、写、复制，强制消费校验值防空转。
+- **B05 提交/等待延迟**：`launch/`——单次与批量提交、CPU 编码时间与 GPU 时间分列（GPU 硬件事件时间戳），空提交对照；`--measure` 输出逐次原始值 JSON。
+- **B06 真实矩阵形状**：`matbench/`——按目标模型真实矩阵形状测向量/短块/大块计算，GPU 路径无法证明时标 unknown。
+
+### C 阶段（测试平台与基线）
+
+- **C01 合成语料**：`cases/`（中文、代码、JSON、多轮、重复前缀等输入生成），语料测试在 `tests/test_limits/test_cases_corpus.py`。
+- **C02 逐请求指标**：`metrics/`（事件流与首字、吞吐、间隔分位数计算），测试在 `tests/test_metrics/`。
+- **C03 参考引擎适配器**：`adapters/`（llama.cpp CLI 与 Splash 服务器适配器，仅封装本地启动/生成/退出/错误捕捉），测试在 `tests/adapters/`。
+- **C04 逐层导出与对照**：`oracle/`（`compare.py`、`run_export.sh`）。
+- **C05/C06**：基线测量与独立复算审计，运行产物在非版本化目录 `.runs/`（不入版本库）。
+
+### D 阶段（模型导入与 CPU 参照，已合入 main）
+
+Python 参照链，核心包 `gguf/`：
+
+- **D01 只读视图**：`gguf/view.py`——GGUF 头、键值、分片与张量目录的只读解析，截断/重复名/超长字段/偏移溢出均拒绝。
+- **D02 量化类型 CPU 解码**：`gguf/types/`（`q8_0`、`q4_k`、`iq4_nl`、`bf16`、`q4_1`）。
+- **D03 分词器**：`tokenizer/`（字节级 BPE + Qwen2 预分词 + 特殊符号 + 增量反分词），测试在 `tests/test_tokenizer/`。
+- **D04 ModelSpec 绑定**：`gguf/spec.py`——qwen4exp 层结构的必需张量集与逐张量形状绑定，缺层或形状不符执行前报错。
+- **D05 逐行取数**：`gguf/lookup/`（`embd` 输入嵌入、`ple` per_layer_token_embd）。
+- **D06 CPU 数值参照**：`gguf/scalar/`（`activation`、`softmax`、`rmsnorm`、`l2norm`、`rope`、`matmul`、`mul_mat_id`、`moe_route`、`hc`）。
+- **D07 inspect 入口**：`gguf/imports.py`——接到两模型导入链，成功出结构报告，失败出带 `error.stage`/`error.code` 的 JSON 并非零退出。
+
+测试在 `tests/test_gguf/`。
+
+### E 阶段（运行时与基础内核，E01–E07 已合入 main）
+
+- **E01 缓冲池与提交**：`runtime/buffer.hpp`、`runtime/submitter.hpp`、`runtime/device.hpp`（页对齐的缓冲池、配额、在途引用记账、单次提交）。
+- **E02 批次与取消**：`runtime/queue.hpp`（多批登记、等待、取消、失败分类、`forget`、析构 drain）。
+- **E03 编译缓存**：`runtime/pipeline.hpp`（运行时编译 MSL，按源码与选项缓存，编译/命中计数）。
+- **E04 逐点内核**：`runtime/kernels.hpp` + `runtime/kernels.cpp`（rmsnorm、l2norm、rope、silu、swiglu、residual 六个内核的产品入口，MSL 源码内嵌）。
+- **E05 量化矩阵向量乘**：`runtime/gemv.hpp` + `runtime/gemv.cpp`（F32、BF16、Q8_0、IQ4_NL、Q4_K 五种格式边读边解量化的单向量乘入口，MSL 源码内嵌）。
+- **E06 多位置矩阵乘**：`runtime/gemm.hpp` + `runtime/gemm.cpp`（F32、BF16、Q8_0、IQ4_NL、Q4_K 五种格式边读边解量化的多位置矩阵乘入口，一次提交算完 T 个位置，MSL 源码内嵌）。
+- **E07 压力与回收自测**：`runtime/runtime_e07_selftest.cpp`（30 条压力用例：重复提交 100 轮、取消含在途、资源不足与回收记录、gemm 适配；无产品模块改动），逐轮期望文件在 `tests/runtime/e07/`（176 个文件、约 5.5 MB）。
+
+测试在 `runtime/runtime_e0{1,2,3,4,5,6,7}_selftest.cpp`，E04 / E05 / E06 / E07 的期望文件与生成脚本在 `tests/runtime/e04/`、`tests/runtime/e05/`、`tests/runtime/e06/` 与 `tests/runtime/e07/`。
+
+### F 阶段（编译器与小模型端到端，前 14 张卡已合入 main）
+
+设计稿：`docs/engine/design/F-engine.md`（v2.3，不入 git）。
+
+- **F-pre.spec.export.01**：`gguf/spec_export.py`（spec.json 导出器：模型结构、张量清单、tokenizer 与量化参数，供 compile/generate 消费）+ `tests/test_gguf/test_spec_export.py`。
+- **F03-pre.Q4_1.gemm.01**：`runtime/q4_1_cpu.cpp`（CPU 侧 Q4_1 行解码辅助）+ `runtime/runtime_q4_1_selftest.cpp`（Q4_1 gemm 内核自测，32 cases）+ 期望数据在 `tests/runtime/q4_1/`；引擎侧 swiglu 的 2560 元素按 E04 2049 上限分块调用（逐位等价）。
+- **F06-pre.expectations.01**：`tests/engine/fixtures/`（小模型逐层参照期望：CPU 参照 + llama-debug oracle + 128 步贪心）+ `tests/engine/test_f06_expectations.py`（4 passed）。
+- **F01.ir.01**：`compiler/ir.hpp` + `compiler/ir.cpp`（qwen3 计算图 IR 与校验器：环、未定义输入、形状不符，Kahn 拓扑序稳定）+ `tests/compiler/f01_ir_test.cpp`（15 cases）。
+- **F02.planner.01**：`compiler/planner.hpp` + `compiler/planner.cpp`（临时区生存期、对齐槽位分配与着色复用、重叠写入拒绝，O(4096) 对齐）+ `tests/compiler/f02_planner_test.cpp`（11 cases）。
+- **F04.attention.01**：`runtime/attention.hpp` + `runtime/attention.cpp`（MSL 在线 softmax 因果注意力，prefill 与单步 decode 分开，kv_state 为 Session 资源）+ `tests/runtime/f04_attention/`（45 cases + §14.2 rope 退化等价实测）。
+- **F03-pre.Q4_1.gemv.01**：`runtime/runtime_q4_1_gemv_selftest.cpp`（Q4_1 gemv 内核自测 27 cases + 真权重对拍，T=1 与 gemm 逐位交叉核对）+ `tests/runtime/q4_1_gemv/` 期望数据。
+- **F03.plan.01**：`compiler/{json,plan,fingerprint}.{hpp,cpp}`（最小 JSON 解析、版本化 Plan 序列化/校验 + SHA-256、指纹含 spec 与 GGUF 目录 + KV 段、原子发布 .tmp→fsync→rename、spec↔GGUF 一致性校验）+ `src/compile_cmd.{hpp,cpp}`（compile 子命令接入 a04，main.cpp 仅分派 `compile`）+ `tests/compiler/f03_plan_test.cpp`；真模型冒烟由 `F03_PLAN_RUN_REAL=1` 门控。自测 `cases=19 failures=0`（真模型冒烟未开时 SKIP 1 条）。
+- **F05.kv.01**：`engine/kv.{hpp,cpp}`（连续 KV 缓冲 `[2, n_kv_heads, max_ctx, head_dim]` f32、长度检查超限拒收且旧状态不变、会话清空、在途写入时 append/clear 均拒绝）+ `tests/engine/f05_kv_test.cpp`（12 cases，含在途后 clear 被拒）。自测 `cases=12 failures=0`。
+- **F06.dense.single.01**：`engine/dense.{hpp,cpp}`（qwen3 layer 0 单层前向：attn_norm → q/k/v 投影 → q/k per-head norm → rope → 因果注意力（临时 KV 缓冲，不依赖 F05）→ attn_output + residual → ffn_norm → gate/up → 分块 swiglu → down + residual；带容量校验重载，短 input/output 拒收；合成 GGUF 头扫描负例）+ `tests/engine/f06_dense_single_test.cpp`（5 cases，hello/capital 对照 F06-pre 逐层参照）。自测 `cases=5 failures=0`。
+- **F06.dense.stack.01**：`engine::run_layers`（28 层堆叠，每层一个 F05 KvSession；`load_dense_weights`/`release_dense_weights`；`run_layers` 带容量校验重载，28 层入口同样拒收短缓冲）+ `tests/engine/f06_dense_stack_test.cpp`（6 cases：28 层 × 7 张量 + hidden 对照、run_layer0/run_layers 路径交叉核对、因果性与前缀、确定性与 clear）。自测 `cases=6 failures=0`。
+- **F06.dense.final.01**：`engine::run_final`（final RMSNorm + tied `token_embd` 输出头，T=1 走 gemv、T>1 走 gemm，产出 [T, 65536] logits；模型契约新增 `output_norm.weight`）+ `tests/engine/f06_dense_final_test.cpp`（4 cases：final_norm/logits 对照 F06-pre 与 llama-debug oracle、完整维度与输出契约）。自测 `cases=4 failures=0`。
+- **F07.greedy.01**：`engine/greedy.{hpp,cpp}`（argmax 并列取最小 id、eos/length/cancel 停止条件、consumed_ids 与 pending_token 分开、GreedyGenerator + 可注入的纯逻辑循环）+ `src/generate_cmd.{hpp,cpp}`（`a04 generate` 子命令：raw token IDs、JSONL 输出、`--eos-id` 缺省取 spec 的 `tokenizer.eos_id`、SIGINT 取消退出 4）+ `tests/engine/f07_greedy_test.cpp`（7 cases：hello→argmax 4229、capital→264、128 步 V2 对拍）。自测 `cases=7 failures=0`。
+- **F08.split.01**：`tests/engine/f08_split_test.cpp`（切分一致性测试 6 cases：整段/切块/逐步/新会话重算、因果性、逐位置中间状态、取消重跑、确定性、判别力；判据按设计 §9.1 分层——同 dispatch 逐位、跨 dispatch rtol≤4u + atol 且 argmax 不变、因果性逐位严格；不改产品代码）。自测 `cases=6 failures=0`。
+
+### G 阶段（Qwen4 混合架构，G00–G10 已合入 main，G 阶段实现完成，待收口验收）
+
+设计稿：`docs/engine/design/G-engine.md`（v2，不入 git）。
+
+- **G00-pre（`task/G00-pre` @ 647cb03）**：`gguf/scalar/qwen4exp_{gdn,qsa,moe,ple}.py`（Qwen4 混合架构四块 CPU 数值参照：GDN 递推与卷积、QSA 池化/打分/top_k/稀疏注意力、共享专家与 MoE 合并、PLE 哈希与注入，带手算锚点与 llama-debug dump 真值交叉）+ `tests/test_gguf/test_qwen4exp_{gdn,qsa,moe,ple}.py`（新增 68 条）；`pytest tests/test_gguf` 701 passed / 35 skipped。
+- **G00-tok（`task/G00-tok` @ ba90bab）**：`runtime/tokenizer.{hpp,cpp}`（qwen4 主模型分词器：qwen4 预分词 + 字节级 BPE + encode/decode + 特殊 token，eos=248046、pad=248044、无 BOS，口径对齐 llama.cpp）+ `tests/engine/qwen4exp_tok_test.cpp` + `CMakeLists.txt` 追加 `qwen4exp_tok_selftest`。自测 `cases=14 failures=0`。
+- **G01（`task/G01` @ 7f7f216）**：`engine/qwen4exp_plan.{hpp,cpp}`（spec.json 驱动的 qwen4exp 层描述表：层型、张量数、维度查询与负例校验）+ `tests/engine/qwen4exp_plan_test.cpp` + `CMakeLists.txt` 追加 `qwen4exp_plan_selftest` + `gguf/spec_export.py` 末尾追加 qwen4exp 段（仅 `architecture=="qwen4exp"` 时输出，qwen3 导出逐字节不变）+ `tests/test_gguf/test_spec_export.py`。自测 29 通过 / 0 失败 / 0 跳过（真实主模型 spec 门控默认跑）。
+- **G02（`task/G02` @ de55dbe）**：`engine/qwen4exp_hc.{hpp,cpp}` + `engine/qwen4exp_ple.{hpp,cpp}` + `runtime/qwen4exp_kernels_hc.{hpp,cpp}`（HC mix/combine：grouped_rmsnorm、hc_gate_mean、hc_combine、silu_scale；PLE 注入：ple_gate/ple_gated/ple_conv/ple_history/ple_add3，CPU 侧 `ple_context`/`ple_hash_rows`）+ `tests/engine/qwen4exp_{hc,ple}_test.cpp` + `CMakeLists.txt` 追加 `qwen4exp_hc_selftest`、`qwen4exp_ple_selftest` + `tests/test_gguf/test_qwen4exp_real_dump.py`（真 GGUF 切片与 gen-clean.out 真值对拍 3 条，dump 或主模型缺失则 SKIP）。自测 `qwen4exp_hc` 12/12、`qwen4exp_ple` 11/11。
+- **G03（`task/G03` @ 432fd72）**：`engine/qwen4exp_gdn.{hpp,cpp}`（GDN 输入变换：qkv 8192 / z 4096 切分、beta=sigmoid、alpha→softplus×ssm_a gate；`gdn_conv_step` 调度）+ `runtime/qwen4exp_kernels_gdn.{hpp,cpp}`（depthwise 因果短卷积 MSL 内核，同趟滚动历史）+ `tests/engine/qwen4exp_gdn_test.cpp` + `CMakeLists.txt` 追加 `qwen4exp_gdn_selftest`。自测 36/36。
+- **G04（`task/G04` @ 8876cc7）**：`runtime/qwen4exp_kernels_gdn.{hpp,cpp}` 追加 MSL 内核 `gdn_recurrent`（delta-net AR 单 token 路径：q×1/√S_k、state×exp(gate)、d=(v−stateᵀk)×beta、state+=k⊗d、out=Σ(state·q)）+ `engine/qwen4exp_gdn.{hpp,cpp}` 追加 `gdn_prepare_qkv`、`gdn_recurrent_step`、`gdn_norm_gated` + `tests/engine/qwen4exp_gdn_test.cpp`（容差档 C 按 512 步对抗曲线重冻 rtol=2u、atol=7.8e-6）。自测 56/56。
+- **G05（`task/G05` @ d8249dd）**：`engine/qwen4exp_qsa.{hpp,cpp}` + `runtime/qwen4exp_kernels_qsa.{hpp,cpp}`（QSA 块池化 `qsa_pool`、lightning indexer 打分 `qsa_score`、CPU top_k `qsa_top_k_select` 与展开/选择）+ `tests/engine/qwen4exp_qsa_test.cpp` + `CMakeLists.txt` 追加 `qwen4exp_qsa_selftest`。自测 18/18（含 1 条 dump 真值锚点，dump 缺失时 SKIP 记 17+1skip）。
+- **G06（`task/G06` @ 058b40d）**：`runtime/attention.{hpp,cpp}` 追加 `attention_qsa_prefill` / `attention_qsa_decode`（QSA 稀疏注意力 MSL 内核：在线 softmax、可见集合 = top_k 选中 cell ∩ 因果可见、GQA）+ `engine/qwen4exp_qsa.{hpp,cpp}` 追加 `qsa_sparse_attn` / `qsa_sparse_attn_decode` + `tests/runtime/qwen4exp_qsa_attn_test.cpp` + `CMakeLists.txt` 追加 `qwen4exp_qsa_attn_selftest`（并把 `qwen4exp_qsa_selftest` 的 dump 真值锚点默认路径改为仓库根 `.runs/G05/qsa-multitok.out`，`G05_QSA_DUMP` 覆盖保留；该 target 源列表加 `$<TARGET_OBJECTS:runtime_attention>`）。自测 `qwen4exp_qsa_attn` 18/18、`qwen4exp_qsa` 18/18。
+- **G07（`task/G07` @ acd3d1a）**：`engine/qwen4exp_moe.{hpp,cpp}`（路由 logits 走 E05 gemv / E06 gemm + CPU softmax/top-8 选取/重归一 clamp 2^-14）+ `runtime/qwen4exp_kernels_moe.{hpp,cpp}`（CPU 路由辅助）+ `tests/engine/qwen4exp_moe_test.cpp` + `CMakeLists.txt` 追加 `qwen4exp_moe_selftest`。自测 15/15。
+- **G08（`task/G08` @ 05eb4e2）**：`runtime/qwen4exp_kernels_moe.{hpp,cpp}` 追加 `mul_mat_id`（Q4_K 三维专家权重按 id 切片、逐次复用 E05 `gemv_q4_k`）、`moe_swiglu`、`moe_shexp_gate`、`moe_merge` + `engine/qwen4exp_moe.{hpp,cpp}` 追加 `moe_experts`（选中专家 SwiGLU + 共享专家 sigmoid 门 + 按 slot 0..7 累加合并）+ `tests/engine/qwen4exp_moe_test.cpp`（15 → 28 条）。自测 28/28（G07 15 + G08 13）。
+- **G09（`task/G09` @ e155990）**：hybrid 总装（40 层混合层序 + 输出头）。`engine/qwen4exp.{hpp,cpp}`（权重分块加载、层/栈/final 执行、会话状态与 `append`、`generate_qwen4exp`）+ `src/qwen4exp_cmd.{hpp,cpp}`（`a04 generate-qwen4exp --model <dir> [--spec <spec.json>] --prompt <text>|--ids <file|-> --max-tokens N [--eos-id] [--max-ctx] [--out]`，JSONL 输出到 stdout、横幅走 stderr，`QWEN4EXP_TOK_MODEL` 可覆盖分词器 GGUF）+ `src/main.cpp` 分派 + `tests/engine/qwen4exp_test.cpp`（7 条合成 + 5 条真模型，共 12 条）+ `CMakeLists.txt` 追加 `qwen4exp_selftest`。真实主模型 prompt "hello" greedy 16 步与 llama-debug `--save-logits` 逐步 oracle 对拍：16/16 步 argmax 一致、logits max_abs 最差 8.64e-4（档 F 阈值 1e-2）、token 序列与 oracle 完全一致；多 token prompt 真模型对拍 T=2（"hello world"，max_abs 7.65e-4）、T=5（"hello world how are you"，max_abs 5.65e-4）同样 argmax 与 token 序列逐 id 一致。自测 `ran=12 failures=0 skipped=0`（真模型用例真跑，模型或 oracle 证据 `.runs/G09/` 缺失则 SKIP）。**G10 硬门：token 序列完全一致（不容差近似）——G10 长生成对拍除 logits 档 F 容差外，必须保留「生成 token 序列与 oracle 完全一致」作为通过前置；任一步 argmax 不一致即判失败、不继续后续步。**
+- **G10（`task/G10` @ 7e043be）**：replay —— 新会话 / 切块 / 长生成 ≥128 步 / 取消后状态对拍。`engine/qwen4exp.{hpp,cpp}` 追加 `fork_qwen4exp_session`（会话深拷贝）/ `commit_qwen4exp_session`（checkpoint + 逐 token 重放回滚）+ 一行 G09 移入缺陷修复（SSM state 指针奇偶翻转）；`tests/engine/qwen4exp_replay_test.cpp` + `CMakeLists.txt` 追加 `qwen4exp_replay_selftest`（纳入 ctest，58→59 项）。四条默认验收：① 长生成 128 步 token 序列与 `llama-completion` 参考 128/128 完全一致（硬门）；② 切块逐位一致（5 token [2,3]/[1,3,1] vs [5]；20 token [7,6,7] vs [20]）；③ 取消后状态：commit 回滚 replayed=7（k=3→target=10）续跑逐位一致，cancel@64 全量重放 replayed=65 续 64 步逐位一致；④ 双 prompt 16 步对拍（"hello world" 与中文 CJK prompt，token 序列逐 id 一致）。自测 `ran=8 failures=0 skipped=1`（2051 QSA 路径用例默认 SKIP，`G10_RUN_2051=1` 开启，单次前向 ~40 min，硬门 argmax 一致）。
+
+G09 布线注意（摘自各卡 REPORT）：
+
+- G06：QSA 选中集合的顺序是契约（f32 累加顺序敏感），G09 布线不得重排或去重；尾块 cell 读自身 KV、不钳位（真实位置 ≥ tail_start 的 cell 用自己的下标参与注意力；indexer 池化键对未满块的钳位仅在得分侧）。
+- G08：`ffn_{gate,up}_exps` 权重维度口径 `ne=[in, out, n_expert]`（实测 nb=[144, 1152, 589824]），与 E05 `gemv_q4_k` / E06 `gemm_q4_k` 的 [rows=out_dim, cols=in_dim] 行主序逐字节同构，加载后整块传入、按 `id×sliceBytes` 切，无需转置重排；topk 顺序 == MUL_MAT_ID slot 顺序 == 权重与累加顺序（slot 0→7，不排序不去重）。
+
+### H 阶段（访存与编译优化，H01–H04 已合入 main）
+
+- **H01（`task/H01` @ 788d737）**：env 门控 profile 插桩，默认关、零行为变化。新头文件 `runtime/profile.hpp`（`RT_PROFILE_SCOPE("name")` 作用域计时 + `note_submit`/`note_wait` 事件 + `AutoDump` 落盘 JSON）；`runtime/runtime.mm` 在 `QueueSet::submit`/`wait` 记 submit/wait 墙钟与 GPU 时间戳；`engine/qwen4exp*.cpp`、`runtime/qwen4exp_kernels_moe.cpp` 打点 GDN/HC/MoE/索引/注意力/PLE/输出头分项；`src/qwen4exp_cmd.cpp` 阶段作用域 + `cmd.total`。**用法与口径**：`QWEN4EXP_PROFILE=1` 开启，输出 `QWEN4EXP_PROFILE_OUT`（默认 `qwen4exp-profile.json`）；未设时 `Scope` 构造/析构首行即返回、只多一次 `enabled()` 分支（16 步 token 序列 关/开/G09 基线 三方逐 id 一致）。每个分项记 wall/submit/wait/gpu 四个量与提交次数，事件记到当时打开的全体作用域（父含子），顶层分组只用互斥父项、父与子不相加；本 runtime 每个算子 submit 后立即 wait（全程 submits == waits），不把并行时间直接相加。**基线结论**（真实主模型 `--prompt "hello" --max-tokens 128`，N=5 中位数）：decode 每 token 1064.2 ms（范围 1053.3–1241.3），**MoE 专家段 769.0 ms（72.3%）居首**，残差/HC 175.9 ms（16.5%）、稀疏注意力 63.4 ms（6.0%，含 `attn.qsa_loop` 互斥父项）、GDN 43.8 ms（4.1%）、输出头 4.0 ms（0.4%）、PLE 2.0 ms（0.2%）；全局 GPU 时间戳 busy 266.6 ms（25.0%）、wait 中非 GPU 固定开销 750.6 ms（70.5%，平均每次提交 ~144 µs）、submit 编码 39.5 ms（3.7%）；判断为 **dispatch/等待受限，不是带宽受限**（墙钟带宽达成 4.3 GB/s、GPU-only 17.3 GB/s）。张量估算（非实测，与实测分列）：4.625 GB/token（含 `mul_mat_id` 内部拷贝 1.157 GB；权重读 3.273 GB 与 `architecture.md` 一致）、6.752 GFLOP/token。**基线数字表位置**：`.runs/H01/tables.md`（分场景 dec128/pre5/pre64/pre256 分项表与叶表）；完整报告 `.runs/H01/REPORT.md`（含评审修正后的注意力段切分），两者都在非版本化目录 `.runs/`。
+
+- **H02（`task/H02` @ abe30d4）**：pack —— 消除 `mul_mat_id` 的 `copy_w` 重拷。E05 纯追加 `gemv_q4_k_offset`（Q4_K 带 64 位字节偏移的 gemv，既有 `gemv_q4_k` 一行不动）；`mul_mat_id_q4_k` 在 `QWEN4EXP_H02_PACK=1` 时直接按 `id×sliceBytes` 从专家缓冲取切片（不再 `copy_w` 拷切片；`sliceBytes = out_dim×ceil(in_dim/256)×144`，主模型 gate/up 与 down 均 589824），默认关 = G10 路径零变化。开关两态输出**逐位相同**（合成 256 专家 + 真模型 `blk.0.ffn_gate_exps` 实权重 + G10 replay 128 步/16 步 oracle）。**收益**（A/B 配对交替 5 对，10/10 对为负）：dec128 每 token 中位 1562.91 → 805.64 ms（配对差中位 −646.38 ms，−41.4%）；pre64 每 append 中位 48152.58 → 39189.82 ms（−9349.73 ms，−19.4%）；每 token 省 960 次 `copy_w` 同步（submit 5213→4253/token）与 0.566 GB 拷贝读量（读写流量 1.13 GB/token）。观察（如实记录）：开态 `mulmatid.gemv` 段反而变慢（dec128 +44.8 ms/token，切片改为从大权重缓冲冷读），净收益仍为大。新增 `qwen4exp_moe_pack_selftest`（ctest 59→60）：通过 5 / 失败 0 / SKIP 0。报告 `.runs/H02/REPORT.md`、配对表 `.runs/H02/ab-tables.md`。
+- **H03（`task/H03` @ 7ad72a7）**：fusion —— HC 五融合候选，各自独立 env 开关、默认全关 = G10 原路径，逐位等价（合成 16 步 logits 逐位 + 真模型 16 步 token 序列 md5 同 G09 基线）。开关与叶分项收益（dec128 配对中位，N=5 对）：`QWEN4EXP_H03_FUSE_HC`（hc down+inject 一次 `rows=hc_lr+hc` gemm + `hc_split_silu` 分段，−51.7 ms/token、提交 −80/token；开时 `FUSE_GATE` 不生效）｜`QWEN4EXP_H03_FUSE_RESNORM`（`hc_combine_norm` 单核两出口：combine + 下一趟 grouped RMSNorm，层内 40 + 跨层 38 次/token，−11.9 ms/token）｜`QWEN4EXP_H03_FUSE_GATE`（down 投影 + silu 单核，F32/Q8_0/BF16，−13.4 ms/token）｜`QWEN4EXP_H03_FUSE_ROPE_CACHE`（pooled rope 按块位置缓存，−24.0 ms/token、pre64 −0.70 s/append，随上下文增长）｜`QWEN4EXP_H03_FUSE_OUTARGMAX`（输出头最大值融合，**负结果**：净 −0.2 ms/token，噪声带内，不建议启用）。端到端 wall 受同机并行基准污染（测量时 H02/H04 在并行跑），只有 ROPE_CACHE 的 wall 5/5 对为负（中位 −41.9 ms/token）；其余候选以叶分项为准，正式胜负留 H07 静机复测。自测 `qwen4exp_hc_selftest` 19/19、`qwen4exp_selftest` 20/20（含 RESNORM xn 逐层观察 160 次逐位比较），ctest 仍 59 项（新用例进既有目标，不新增 target）。报告 `.runs/H03/REPORT.md`、原始表 `.runs/H03/tables.md`。
+- **H04（`task/H04` @ 1618c9d）**：tensor —— Metal `simdgroup_matrix<float,8,8>` 新内核（9 个新文件：`runtime/gemm_q4_k_simdgroup.*`、`runtime/gemm_q8_0_simdgroup.*`、`runtime/mul_mat_id_q4_k_simdgroup.*`、`runtime/h04_switch.hpp`、`tests/runtime/h04_simdgroup_{selftest,bench}.cpp`），`QWEN4EXP_H04_SIMDGROUP=1` 时分派（`engine/qwen4exp_hc.cpp` 的 `gemm_apply` Q8_0/Q4_K 分支、`engine/qwen4exp_moe.cpp` 的 `mul_mat_id` 与共享专家），默认关 = 现路径。simdgroup 改累加序 → **不逐位**（档 B 容差、argmax 全同；每元素末位舍入差）。**kernel 级 25 组形状 24 组 GPU 变快**（1.99–6.40×；Q4_K 专家切片 1.99–4.14×、Q8_0 形状受限项 2.99–6.40×），**唯一不赚是输出头**（2048×248320，T=1：368→208 GB/s，0.56×，每 token 约 +1.2 ms，负结果，建议 H07 加形状门控）。**端到端**（配对 A/B）：dec128 每 token 墙钟 1073→940 ms（−12.4%，GPU 271→144 ms、−46.8%）；pre64 append 墙钟 46675→41458 ms（−11.2%，GPU −54.2%）；token 序列与 G10 参考 128/128 逐 id 一致。未覆盖：`gdn.in_proj.gemm_qkv`（直调 `rt::gemm_q8_0`，不经 `gemm_apply`）与 HC ffn 侧 BF16 权重。新增 `h04_simdgroup_selftest`（ctest 60→61）：ran=10 failures=0。报告 `.runs/H04/REPORT.md`。
+- **开关组合口径（合并卡 `merge-H-20261224d` 集成发现）**：三卡开关默认全关、互不依赖；`QWEN4EXP_H03_FUSE_HC` 的 `rows=hc_lr+hc` 融合 gemm 与 `hc_split_silu` 分段在 H04 开时正常走 simdgroup 分派。**H03 的逐位验收按候选孤立口径**：`qwen4exp_selftest` 的 `h03_synth_*` 逐位断言期间把 `QWEN4EXP_H04_SIMDGROUP` 钉为 0（保存/恢复）——基线路径走 `gemm_apply`，其内核选择受环境里的 H04 开关影响而 simdgroup 不逐位，属外部变量；`QWEN4EXP_H03_FUSE_GATE` 的融合核 `hc_down_silu_*` 没有 simdgroup 版本，与 H04 同开时与基线只差末位（16 步 token 序列一致）。**组合态语义以 token 序列一致为准**：CLI 16 步四态（全关 / 只开 `H03_FUSE_HC` / 只开 `H04_SIMDGROUP` / 两开）token 序列逐 id 一致（= G09 基线）；两开态 `qwen4exp_hc_selftest` 19/19、`qwen4exp_selftest` 20/20。逐位/容差混合组合的取舍与 bisect 归 H07（同开组合无逐位承诺）。
+
+## 构建与测试
+
+### 构建（A04 起）
+
+工具链（构建时实测，记录在 `.runs/a04_test_run.log`）：
+
+- Apple clang `21.0.0.21000101`
+- CMake `4.4.2`，生成器 Ninja
+- 目标系统 `Darwin`，构建类型 `Release`
+
+命令：
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+```
+
+`src/build_info_config.hpp.in` 里的 `@A04_*@` 占位符由 CMake 在配置时用真实工具链值替换。若替换失败、或占位符残留，`CMakeLists.txt` 直接中止配置，`build_info.cpp` 也会拒绝返回空身份——宁可构建失败，也不产出一份不可核验的身份。
+
+### 一键离线测试（A04 入口）
+
+```sh
+./scripts/run_offline_tests.sh
+```
+
+脚本从零配置、构建、跑离线单测、跑一正一负 CLI 检查，并用 `ctest` 复核仓库声明的测试。全程无联网、无安装、无设备。每条命令和退出码都写进 `.runs/a04_test_run.log`。
+
+每次运行使用一个本次专属的新构建目录（`build/a04-offline-<pid>`），不删固定目录、不 `rm -rf` 固定路径；若该路径已存在且不是本工作区内的真实目录，脚本直接拒绝，避免符号链接被跟随覆盖外部文件。`.runs/` 整个目录为非版本化运行目录，不入版本库，复跑不会弄脏工作区。
+
+### 退出码约定
+
+定义在 `src/exit_codes.h`，CLI 与测试共用同一张表：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 正常 |
+| 2 | 非法用法（未知选项） |
+| 3 | 运行时错误 |
+| 4 | 测试失败 |
+| 5 | 没有跑任何测试（空测不算通过） |
+| 6 | 自测模式无用例 |
+
+一正一负：`a04` 无参 → 退出 0；`a04 --definitely-not-an-option` → 退出 2。两者不同，可区分。
+
+### ctest（C++ 与离线套件）
+
+下面是**开发机上的全量门禁**。云端不要用这条命令，按上面「云端怎么构建、怎么验证」里的点名清单跑。
+
+```sh
+cmake -S . -B .runs/full-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .runs/full-build --parallel 2
+ctest --test-dir .runs/full-build -E matbench --output-on-failure
+```
+
+`-E matbench` 排除 B06 的 GPU 基准自测；其余 61 个用例（A04×2、A05×2、B04、B05、C01/C02/C03 语料/指标/适配器 pytest、D01–D07 各套件、E01–E07 七个运行时自测、F01 IR 自测、Q4_1 gemm 自测、Q4_1 gemv 自测、F02 planner 自测、F04 attention 自测、F03 plan 自测、F05 KV 自测、F06 dense 单层/堆叠/final 自测、F07 greedy 自测、F08 切分一致性自测、G00-tok 分词器自测、G01 层描述表自测、G02 HC 自测、G02 PLE 自测、G03 GDN 自测、G05 QSA 自测、G06 QSA 稀疏注意力自测、G07 MoE 自测、G04 GDN 递推自测、G08 MoE 专家自测、G09 总装自测、G10 replay 自测、H02 pack 自测、H04 simdgroup 自测）应全部通过。合入 H01（profile 插桩，默认关）后为 59 项（插桩不新增测试）；合入 H 阶段批一（H02、H03、H04）后为 61 项（新增 `qwen4exp_moe_pack_selftest`、`h04_simdgroup_selftest`；H03 新用例进既有 `qwen4exp_hc_selftest` / `qwen4exp_selftest`；注册总数 62，`-E matbench` 排除 `matbench_selftest`）。
+
+`runtime_e06_selftest` / `runtime_e07_selftest` 的部分用例走系统临时目录；若 `TMPDIR` 指向不存在的目录，先建目录再跑（`mkdir -p "$TMPDIR"`）。
+
+### Python 测试
+
+本机 PATH 上没有 `python`，一律写全路径 `/path/to/local-ai/envs/qwen3.8/bin/python`：
+
+```sh
+# D 阶段套件（2026-12-21 实测：612 passed, 32 skipped；32 条全是真模型用例，按门控分布：D07 16、D02 5、D04 4、D01 3、D05 4）
+/path/to/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+
+# 2026-12-22 合入 F 前置卡后：默认 633 passed, 35 skipped；
+# F_PRE_SPEC_RUN_REAL=1 时 636 passed, 32 skipped（多出 4 条真模型 spec 导出用例）
+/path/to/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+
+# 2026-12-23 合入 G 阶段首批 3 张卡后：703 passed, 35 skipped
+# 2026-12-23 合入 G 阶段第二批 4 张卡后：706 passed, 35 skipped
+# 2026-12-24 合入 G 阶段第三批 3 张卡（G04、G06、G08）后：706 passed, 35 skipped（不变）
+# 2026-12-24 合入 G 阶段收尾卡 G10（replay）后：706 passed, 35 skipped（不变）
+# 2026-12-24 合入 H 阶段首卡 H01（profile 插桩）后：706 passed, 35 skipped（不变）
+# 2026-12-24 合入 H 阶段批一（H02、H03、H04）后：706 passed, 35 skipped（不变）
+# （缺非版本化 dump 文件 .runs/G00-pre/hello-world.out 时是 702 passed, 36 skipped：
+#   G00-pre 的「两位置 PLE 真值交叉」用例按文件存在与否门控；
+#   缺 .runs/G00-oracle-g4/logs/gen-clean.out（G00-oracle-g4 整图 dump）时，
+#   G02 的真 GGUF 切片/真值对拍 3 条按文件存在与否门控跳过 → 703 passed, 38 skipped；
+#   ctest 的 qwen4exp_qsa_selftest 的 dump 真值锚点默认读仓库根 .runs/G05/qsa-multitok.out，
+#   可用环境变量 G05_QSA_DUMP 覆盖；dump 文件不存在时该用例 SKIP（记 17 通过 + 1 跳过））
+/path/to/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+
+# F06 小模型逐层参照套件（2026-12-22 实测：4 passed）
+/path/to/local-ai/envs/qwen3.8/bin/python -m pytest tests/engine -q -p no:cacheprovider
+
+# C 阶段与 D03 套件（2026-12-21 实测：220 passed, 2 skipped）
+/path/to/local-ai/envs/qwen3.8/bin/python -m pytest tests/adapters tests/test_metrics tests/test_limits tests/test_tokenizer -q
+```
+
+## 真模型用例怎么开
+
+真模型用例默认跳过，按卡设环境变量后才会跑（缺模型文件仍会跳过，不联网、不装、不加载权重之外的东西）：
+
+| 环境变量 | 覆盖内容 |
+|---|---|
+| `D01_RUN_REAL=1` | 真模型只读解析冒烟（主模型三分片 + mtp sidecar） |
+| `D02_RUN_REAL=1` | 各量化类型真模型首块抽查 |
+| `D03_RUN_REAL=1` | 真模型词表只读冒烟 |
+| `D04_RUN_REAL=1` | ModelSpec 真模型绑定 |
+| `D05_RUN_REAL=1` | 输入嵌入 / PLE 逐行取数真模型抽查 |
+| `D07_RUN_REAL=1` | inspect 接真模型导入链 |
+| `G10_RUN_2051=1` | 开启 `qwen4exp_replay_selftest` 的 2051 QSA 路径用例（n_kv>2051，单次前向 ~40 min，默认 SKIP；模型或 `.runs/G09`、`.runs/G10` oracle 证据缺失时真模型用例也 SKIP） |
+
+模型路径写在用例里（`/path/to/local-ai/models/qwen4-35b-a3b-gguf`），示例：
+
+```sh
+D04_RUN_REAL=1 /path/to/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf/test_spec_real.py -q
+```
+
+五个真模型门控全开（D01/D02/D04/D05/D07_RUN_REAL）时 `tests/test_gguf` 为 644 passed, 0 skipped（2026-12-21 实测）。
+
+## 还没有什么
+
+- 服务入口与收口验证——spec.json 导出器、Q4_1 gemm/gemv 内核、逐层参照期望、IR 图与校验器、planner、attention、Plan 与 compile 子命令、KV 会话、F06 逐层接通、`a04 generate` 与 F08 切分一致性测试（F 阶段 14 张卡）与 G 阶段 12 张卡（G00-pre、G00-tok、G01–G10）与 H 阶段首卡 H01（profile 插桩）与 H 阶段批一三张卡（H02 pack、H03 fusion、H04 tensor）已合入；serve 命令、F 阶段收口（真模型端到端验证与优化效果估算）、G 阶段收口验收、H 阶段其余卡（H05 submit、H06 grouped、H07 tune 收口）待做。
+- 性能结论——B 阶段的复测与正式测量欠账等机器空闲；H01 只给了基线分项占比与张量估算（非优化对照）；H02（逐位等价 + 配对 A/B）、H03（叶分项）、H04（档 B 容差 + 配对 A/B）已给出各自对照结论，正式选表、留出集复测与静机复测待 H07 收口。
+
+## 已知局限
+
+- D04 独有张量的转置查不出（形状绑定不校验独有张量的转置）。
+- E05：行尾不整除且跨多块时，「不读越界元素」的守卫没有能判别的用例（单块尾有毒值用例；多块尾只有数值用例，去掉守卫结果不变）。真实张量行长是块大小的整数倍，不受影响。
+- E06：17 条位置可分性用例按设计 §7.3 做了豁免（见 `docs/engine/design/E-gemm.md`）；不做计时与 GPU 性能测量、不做真模型端到端。
+- E07：取消族用例为单批；在途块外发只验同尺寸；析构后 `freeCount` 公开 API 读不到，用例以析构前等价判据断言；期望目录 176 文件约 5.5 MB；自旋窗口对 60 s 等待上限约 3 倍余量（机器极慢时有超时风险）；不做计时与 GPU 性能测量。

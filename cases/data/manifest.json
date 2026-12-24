@@ -1,0 +1,504 @@
+{
+  "card": "C01",
+  "cases": [
+    {
+      "case_id": "C01-zh_short-short-01",
+      "category": "zh_short",
+      "fingerprint_content": "8817a40c0a65748ff3d6c3c5d2f22e5013365d12ba15a517e32025995482402b",
+      "fingerprint_tokens": "5777f2f5ffc33f12b6eedc2efdeb72f1b0ad6524d3e51794d873b0e6307f7d33",
+      "length_tier": "short",
+      "n_chars": 35,
+      "n_tokens": 20,
+      "seed": 905598786
+    },
+    {
+      "case_id": "C01-zh_short-short-02",
+      "category": "zh_short",
+      "fingerprint_content": "80602bbea6a724b7d3e07916ac1c53c166e4c5aa2df65dbc5c960439a3307190",
+      "fingerprint_tokens": "69cc1785a97eb10627d3438a80a0a7b0dccb38299d245113d319c82cb58d0858",
+      "length_tier": "short",
+      "n_chars": 31,
+      "n_tokens": 17,
+      "seed": 2544098705
+    },
+    {
+      "case_id": "C01-zh_short-short-03",
+      "category": "zh_short",
+      "fingerprint_content": "d8b595aaf108b66f2afdc189cf2cb5802a9a8377ec2e34264f833f7b8db674d8",
+      "fingerprint_tokens": "b51d050f263c2e96db7dad7606dd7881be5ff6c826bab06f9dfd2e93233c1d25",
+      "length_tier": "short",
+      "n_chars": 27,
+      "n_tokens": 18,
+      "seed": 1902855136
+    },
+    {
+      "case_id": "C01-zh_short-short-04",
+      "category": "zh_short",
+      "fingerprint_content": "7dac672cd1474632d25ca86ab5ada739f8952ba723d59542d4db6b641ef7a580",
+      "fingerprint_tokens": "94cdd2e9d293d085900758d34c75b77f90261ee4575f11d116daba9df886dba8",
+      "length_tier": "short",
+      "n_chars": 25,
+      "n_tokens": 14,
+      "seed": 3541092407
+    },
+    {
+      "case_id": "C01-zh_short-long-01",
+      "category": "zh_short",
+      "fingerprint_content": "bf8454065da0c4da8b7e76cdaba513e21da9530c7e070c4ffc602ad79f8934de",
+      "fingerprint_tokens": "5dc2236754311a26262843373df32f82b2fa0b37ae0ffa9456a0579e92dd2c65",
+      "length_tier": "long",
+      "n_chars": 107,
+      "n_tokens": 61,
+      "seed": 905598787
+    },
+    {
+      "case_id": "C01-zh_short-long-02",
+      "category": "zh_short",
+      "fingerprint_content": "22f8f929d853035b461eb8996e7439216efc97fdafe8ce14e905b356e3d1ef20",
+      "fingerprint_tokens": "75401e2a0f4e315891a2f49f4ac7873d4a0b1a95a4e469c6cee010cb242ab016",
+      "length_tier": "long",
+      "n_chars": 102,
+      "n_tokens": 53,
+      "seed": 2544098704
+    },
+    {
+      "case_id": "C01-zh_short-long-03",
+      "category": "zh_short",
+      "fingerprint_content": "9beb9edacd4ae7ff708b34aac30cee68a97ce1456e760ffff145a9c4d662f42d",
+      "fingerprint_tokens": "8d8df2e10c1d499eae6c336a1ccd43352b97c9bf797fd45e51f67eee48db5563",
+      "length_tier": "long",
+      "n_chars": 119,
+      "n_tokens": 67,
+      "seed": 1902855137
+    },
+    {
+      "case_id": "C01-zh_short-long-04",
+      "category": "zh_short",
+      "fingerprint_content": "0f05e202295c190ff0c67b62ed5a7ac0864322dd651e0e93aa7f631a238cbe36",
+      "fingerprint_tokens": "0da6f7777aa895f89d822d57cd08d9c5da0466bcf4ccbee15b0b9ebb61792551",
+      "length_tier": "long",
+      "n_chars": 97,
+      "n_tokens": 59,
+      "seed": 3541092406
+    },
+    {
+      "case_id": "C01-zh_long-short-01",
+      "category": "zh_long",
+      "fingerprint_content": "23b7310233d3526852ff4eab170a09e2a6c90869bf1244c74e7d80d7d4da9780",
+      "fingerprint_tokens": "40cdcbc5191db2775dcf50db14a6803b1d09d6f973db324dd759e3b436681152",
+      "length_tier": "short",
+      "n_chars": 84,
+      "n_tokens": 55,
+      "seed": 2190600497
+    },
+    {
+      "case_id": "C01-zh_long-short-02",
+      "category": "zh_long",
+      "fingerprint_content": "479ef88ca6b0d478aa4cf26d3efc4d9ea0577be1551e793958ce7c6476da3f32",
+      "fingerprint_tokens": "74abdb6314d26217a5fa0d8631da07af2b5d2e46cbd47ce79d7fdc93d82a64bc",
+      "length_tier": "short",
+      "n_chars": 104,
+      "n_tokens": 55,
+      "seed": 550003682
+    },
+    {
+      "case_id": "C01-zh_long-short-03",
+      "category": "zh_long",
+      "fingerprint_content": "3af20c805ce47d75837efe6cb83e2f232d8e7d52cbf19c8bbb0e176880bc39bc",
+      "fingerprint_tokens": "93cfc55b06c30183156151ee26cb2e5c5fca8439bdcd97d2238143b1526cacad",
+      "length_tier": "short",
+      "n_chars": 121,
+      "n_tokens": 73,
+      "seed": 3321953683
+    },
+    {
+      "case_id": "C01-zh_long-short-04",
+      "category": "zh_long",
+      "fingerprint_content": "2c4a3439739f7b7eb60a37f62ecad188b1493b764cf3d10c6475dcce43f81080",
+      "fingerprint_tokens": "9f641d7a89777197afbed2553942b29e191821f08959abc6b749dbc55fd937a9",
+      "length_tier": "short",
+      "n_chars": 84,
+      "n_tokens": 46,
+      "seed": 1685812804
+    },
+    {
+      "case_id": "C01-zh_long-long-01",
+      "category": "zh_long",
+      "fingerprint_content": "3eb17e6d3603c6605f0d2a3d5adb96a55f2a34c31ec65695deafbb4d36e94f9c",
+      "fingerprint_tokens": "9f8bd65aac9521748f39adb3a6f6fbaebfd062895149279e378521a6147a8cc0",
+      "length_tier": "long",
+      "n_chars": 167,
+      "n_tokens": 99,
+      "seed": 2190600496
+    },
+    {
+      "case_id": "C01-zh_long-long-02",
+      "category": "zh_long",
+      "fingerprint_content": "ff3234986b6c388597a14d3254951b3a55b721e99f923b311f58ff5031f93ed9",
+      "fingerprint_tokens": "e49b7613854b3accf19b7df86f65deadbd52267a9246b3406aa89dc4eb14d367",
+      "length_tier": "long",
+      "n_chars": 155,
+      "n_tokens": 84,
+      "seed": 550003683
+    },
+    {
+      "case_id": "C01-zh_long-long-03",
+      "category": "zh_long",
+      "fingerprint_content": "afc382131091e18dc702212906b0e00cea134cb415f9c8aec487b602233383b4",
+      "fingerprint_tokens": "825d924457752bf687c09379b1280752d3a45566bc6d07628fdfe117592757e4",
+      "length_tier": "long",
+      "n_chars": 166,
+      "n_tokens": 91,
+      "seed": 3321953682
+    },
+    {
+      "case_id": "C01-zh_long-long-04",
+      "category": "zh_long",
+      "fingerprint_content": "013fd613c99f8cfea4d88bbeed9e203ea4d96dbe416378f5423bba4587a59d04",
+      "fingerprint_tokens": "6306f637002bad2ccdcced2cac299c71a7c07f9edb8f798192465f09758bef52",
+      "length_tier": "long",
+      "n_chars": 138,
+      "n_tokens": 75,
+      "seed": 1685812805
+    },
+    {
+      "case_id": "C01-code-short-01",
+      "category": "code",
+      "fingerprint_content": "1857d3f3b59d6db7664908192f111014376f69b90d817f9fc70b0ac606f7b4fd",
+      "fingerprint_tokens": "58beec3bd721e65c23c93665987ee8666817cca6d0a3fdf0935bc936784c5172",
+      "length_tier": "short",
+      "n_chars": 51,
+      "n_tokens": 19,
+      "seed": 3130473755
+    },
+    {
+      "case_id": "C01-code-short-02",
+      "category": "code",
+      "fingerprint_content": "b2e48e98ff14f8f3e1fc160a636be4f8ebb9939c5f1e48fcc64a005a5313098b",
+      "fingerprint_tokens": "c9b87e16da65171668deb8fe3389b5b3b5c321b8a75caefb4ecde2a42b1e46ef",
+      "length_tier": "short",
+      "n_chars": 38,
+      "n_tokens": 16,
+      "seed": 416200648
+    },
+    {
+      "case_id": "C01-code-short-03",
+      "category": "code",
+      "fingerprint_content": "ba2f3ced170905b987e6ca81ff5046634463c6e40b8261f617369fc119668db5",
+      "fingerprint_tokens": "6b6956bc385dc4432980af056ab5f60d29d8265cd222e688d6113f064766a06e",
+      "length_tier": "short",
+      "n_chars": 68,
+      "n_tokens": 22,
+      "seed": 4261816761
+    },
+    {
+      "case_id": "C01-code-short-04",
+      "category": "code",
+      "fingerprint_content": "afd5caa2917acfce568d91993dac3d532e59bad48822ddb5dda754607d814618",
+      "fingerprint_tokens": "ce98e9a9dcaf9d94c93e20affe7fef3545fed716088782adcaf42355178667f9",
+      "length_tier": "short",
+      "n_chars": 52,
+      "n_tokens": 20,
+      "seed": 1551737454
+    },
+    {
+      "case_id": "C01-code-long-01",
+      "category": "code",
+      "fingerprint_content": "f9d9c52e76e947c6fef65a1090d718b31a0e25d4d26a0a17a92d882a447a5f6f",
+      "fingerprint_tokens": "a88b3686f4ce7bfe3a7f4b06b3de8bd80ed4c29a3df243c9600a554c29544413",
+      "length_tier": "long",
+      "n_chars": 178,
+      "n_tokens": 49,
+      "seed": 3130473754
+    },
+    {
+      "case_id": "C01-code-long-02",
+      "category": "code",
+      "fingerprint_content": "dcc18b37c7fd22e89d2e76df46d88bda49a58be6eb79f7afb9013afc7b1bc922",
+      "fingerprint_tokens": "496638bc441906602bb8a8d986dcffadd670d3b73f20a0f8c279016ba8d956af",
+      "length_tier": "long",
+      "n_chars": 109,
+      "n_tokens": 34,
+      "seed": 416200649
+    },
+    {
+      "case_id": "C01-code-long-03",
+      "category": "code",
+      "fingerprint_content": "80f347b1dd1972aef2a0bbdc7c7eefba7ae0e47dc70d31c873f8040ab903d01b",
+      "fingerprint_tokens": "2d13a0ffa3ece0dc28d145361dcdd2fb71e8cbe31714664b6ade563642876b36",
+      "length_tier": "long",
+      "n_chars": 109,
+      "n_tokens": 34,
+      "seed": 4261816760
+    },
+    {
+      "case_id": "C01-code-long-04",
+      "category": "code",
+      "fingerprint_content": "7938d4fe3a2d0f123eb4fbed4cf113411ff517acce71f72c3266419f94930c82",
+      "fingerprint_tokens": "3068acfba30c9e234b42524c4b6b942ef41fe2bd0c4062a2c219239950468375",
+      "length_tier": "long",
+      "n_chars": 92,
+      "n_tokens": 31,
+      "seed": 1551737455
+    },
+    {
+      "case_id": "C01-json_struct-short-01",
+      "category": "json_struct",
+      "fingerprint_content": "7958a92dcdaa48669e8e1d9152f27868c415fea21beedaa92277befa8b9dbae2",
+      "fingerprint_tokens": "4609cea4b35894b04bd6a89cb9fcaad4cf3222ec33abc8ab553d9562c686b470",
+      "length_tier": "short",
+      "n_chars": 94,
+      "n_tokens": 49,
+      "seed": 2713126902
+    },
+    {
+      "case_id": "C01-json_struct-short-02",
+      "category": "json_struct",
+      "fingerprint_content": "993707d0605d18273ffa17688a7e76b895e4bef67f2f4fdea392484751bfcaa0",
+      "fingerprint_tokens": "8ec98b4ce56059ce4952555b174f31c3e8f6861f9b8bee0201edfc5ca57fbdc3",
+      "length_tier": "short",
+      "n_chars": 93,
+      "n_tokens": 39,
+      "seed": 65965349
+    },
+    {
+      "case_id": "C01-json_struct-short-03",
+      "category": "json_struct",
+      "fingerprint_content": "bbbeb8ee638b11642343877480296f94cd1b18bd45687aec0cd091b1da784f2b",
+      "fingerprint_tokens": "ff2c2af5574a5131922a2fe24575d0e5eb68b69813ba5609fa6a94d2b45f0408",
+      "length_tier": "short",
+      "n_chars": 107,
+      "n_tokens": 55,
+      "seed": 3844477780
+    },
+    {
+      "case_id": "C01-json_struct-short-04",
+      "category": "json_struct",
+      "fingerprint_content": "259d65e7d4f0b137959a606f07b64d93f523802d597047e916be1caa1754fbcd",
+      "fingerprint_tokens": "c102607f485e28eea7d7fbde1dfd7f4cbad30b3171194f49f7ca5c3dd4b42a1b",
+      "length_tier": "short",
+      "n_chars": 42,
+      "n_tokens": 19,
+      "seed": 1197316227
+    },
+    {
+      "case_id": "C01-json_struct-long-01",
+      "category": "json_struct",
+      "fingerprint_content": "8a5ad7a192686778fd43ca059c458c856f5d0864c92095c224b2a432c17b04be",
+      "fingerprint_tokens": "964da792fd58332fa47c7d6a9b8af9a4e7cbbbbc0beee35b0d8e37cecb896b36",
+      "length_tier": "long",
+      "n_chars": 150,
+      "n_tokens": 78,
+      "seed": 2713126903
+    },
+    {
+      "case_id": "C01-json_struct-long-02",
+      "category": "json_struct",
+      "fingerprint_content": "bf163f53af5ea34deb5a413abcee60ee9ead6ede0b42334dcdb78a84de19a9da",
+      "fingerprint_tokens": "73416814db61568f8f123beddf29b18890599037038174a89b18e02648fa6479",
+      "length_tier": "long",
+      "n_chars": 58,
+      "n_tokens": 25,
+      "seed": 65965348
+    },
+    {
+      "case_id": "C01-json_struct-long-03",
+      "category": "json_struct",
+      "fingerprint_content": "bfd0e982a17c607a7a11bf9c6f935213f4fd4af57a1b7a240dd528ffcc3ca816",
+      "fingerprint_tokens": "efb05c4f253d0dca0953b454b9ae97a7f1a1bf2d2311ec81d704067f006811a5",
+      "length_tier": "long",
+      "n_chars": 62,
+      "n_tokens": 36,
+      "seed": 3844477781
+    },
+    {
+      "case_id": "C01-json_struct-long-04",
+      "category": "json_struct",
+      "fingerprint_content": "38a43bc64dde0019c38d9f9af8ddf6417d48b9aaa891df33835e5c74a7dfe733",
+      "fingerprint_tokens": "418811828429bdc7f66f42069d2d51a005ae561d948db4ff2bd287cc8f272edc",
+      "length_tier": "long",
+      "n_chars": 112,
+      "n_tokens": 53,
+      "seed": 1197316226
+    },
+    {
+      "case_id": "C01-multiturn-short-01",
+      "category": "multiturn",
+      "fingerprint_content": "f61e5d87006cf5eb5e84a6f95e0179351381a04a0716caea7617775ebbb6a755",
+      "fingerprint_tokens": "d6a7b4a5e8d5bb3fc182f5e877f66951d758a4f049282278c7c30d962216360f",
+      "length_tier": "short",
+      "n_chars": 94,
+      "n_tokens": 49,
+      "seed": 970915994
+    },
+    {
+      "case_id": "C01-multiturn-short-02",
+      "category": "multiturn",
+      "fingerprint_content": "9ed236ff3344c8dc1480526f68062f4d3cc79d89be405bfde2c1d0a4279df798",
+      "fingerprint_tokens": "8a26a24a553d282295f3e4c837f815a8f034608a2aaedf7abc7fd17273cf6c3d",
+      "length_tier": "short",
+      "n_chars": 89,
+      "n_tokens": 46,
+      "seed": 2609285705
+    },
+    {
+      "case_id": "C01-multiturn-short-03",
+      "category": "multiturn",
+      "fingerprint_content": "8f02f9a8bec472009ab8d87c4908250bcf794f8085fe14300523ed855be9651a",
+      "fingerprint_tokens": "c461c4fcb187e461f0ca69dee28bd7f8b82eb88e95f714c521cc508be1afaf7b",
+      "length_tier": "short",
+      "n_chars": 92,
+      "n_tokens": 49,
+      "seed": 2102268984
+    },
+    {
+      "case_id": "C01-multiturn-short-04",
+      "category": "multiturn",
+      "fingerprint_content": "ae6e03ca558b4e045cdacbbc9007f798fd590bf1408f22ca086b76ed788881a8",
+      "fingerprint_tokens": "be7d4d1aeaa0651f5c72bd834d6b0a90a54a877c9f1016d65a54d570c2f1f635",
+      "length_tier": "short",
+      "n_chars": 94,
+      "n_tokens": 50,
+      "seed": 3744833519
+    },
+    {
+      "case_id": "C01-multiturn-long-01",
+      "category": "multiturn",
+      "fingerprint_content": "fa95f98e71fc8f0e8685f69091bc8c2e4e53d6ea8550ab9ca32aebb6f7c7056e",
+      "fingerprint_tokens": "b2abade4f2749c89bbed92eff687698c6633f1985a5be68b2156e18b39beaae5",
+      "length_tier": "long",
+      "n_chars": 140,
+      "n_tokens": 73,
+      "seed": 970915995
+    },
+    {
+      "case_id": "C01-multiturn-long-02",
+      "category": "multiturn",
+      "fingerprint_content": "5a35117ccba01324683437d34650157ff2aa58a9d0de46dd92096b772a336770",
+      "fingerprint_tokens": "0ce349f52979927270a76b2c7f95b4e533731b4b28f7b1320bc28b211a46ab11",
+      "length_tier": "long",
+      "n_chars": 139,
+      "n_tokens": 76,
+      "seed": 2609285704
+    },
+    {
+      "case_id": "C01-multiturn-long-03",
+      "category": "multiturn",
+      "fingerprint_content": "8e15334e2c904dee14bf3ed00604d704403f00b8de3e533da8b527d19c3ceb4a",
+      "fingerprint_tokens": "56e95d7e99a1c2c109a5af3cb22f7627c944e0fb2ac1d80612108dc700480bc5",
+      "length_tier": "long",
+      "n_chars": 132,
+      "n_tokens": 69,
+      "seed": 2102268985
+    },
+    {
+      "case_id": "C01-multiturn-long-04",
+      "category": "multiturn",
+      "fingerprint_content": "c7dd055294e65d14009a147aac794a4ea3e27d08ed2b2b9909e0f6178c058e50",
+      "fingerprint_tokens": "e0bf981db81c16933008dd0a11c5390dca03245dba786c8ca178c9eb4bafe662",
+      "length_tier": "long",
+      "n_chars": 125,
+      "n_tokens": 64,
+      "seed": 3744833518
+    },
+    {
+      "case_id": "C01-prefix_tail-short-01",
+      "category": "prefix_tail",
+      "fingerprint_content": "347aa1ce0914ccd6b55f13b9f692341016db793295d2725b250e021c87254c42",
+      "fingerprint_tokens": "131b28853f012cb7aee2d1d046a4f7ffaa45bc7d00007d280ce781ee83d813f8",
+      "length_tier": "short",
+      "n_chars": 311,
+      "n_tokens": 178,
+      "seed": 492485087
+    },
+    {
+      "case_id": "C01-prefix_tail-short-02",
+      "category": "prefix_tail",
+      "fingerprint_content": "8dc24fb8b85c26e99d8fa290221bd11b5f19546156048fe837dd08a559f340e7",
+      "fingerprint_tokens": "a924384da66d3e27e566c1df3bfce668611feabf1afc878ac8df834a6d520d39",
+      "length_tier": "short",
+      "n_chars": 315,
+      "n_tokens": 180,
+      "seed": 3204657932
+    },
+    {
+      "case_id": "C01-prefix_tail-short-03",
+      "category": "prefix_tail",
+      "fingerprint_content": "929b38aad95c5b7e00389248935e688169392531249d9f47d0c91d7ab9e3e68f",
+      "fingerprint_tokens": "b035067ed53b6c0f4126ac280f7b4110173dcb6a654b809004ee9367368bc550",
+      "length_tier": "short",
+      "n_chars": 312,
+      "n_tokens": 177,
+      "seed": 1506520445
+    },
+    {
+      "case_id": "C01-prefix_tail-short-04",
+      "category": "prefix_tail",
+      "fingerprint_content": "64db9451a4d3f99071a63f18533febc31369a3579bc394ea39594836a645a06f",
+      "fingerprint_tokens": "4499d605b87db39f4949aa87a69bca6b638b6621dcfd31d44b862b1f5b959c51",
+      "length_tier": "short",
+      "n_chars": 313,
+      "n_tokens": 180,
+      "seed": 4222625450
+    },
+    {
+      "case_id": "C01-prefix_tail-long-01",
+      "category": "prefix_tail",
+      "fingerprint_content": "abcd62a3d8d85a4a5a20300c6ac4f709c017ef8ccb19cda6155de97bdab6b80f",
+      "fingerprint_tokens": "75fdc4a0ddd4407af9f604d4414b46f36877412728d6ea022f356f9ffca28442",
+      "length_tier": "long",
+      "n_chars": 325,
+      "n_tokens": 185,
+      "seed": 492485086
+    },
+    {
+      "case_id": "C01-prefix_tail-long-02",
+      "category": "prefix_tail",
+      "fingerprint_content": "013669e1cd12e81574e4ab3e6c4c619bf6f613376bcff52dcbc9d27632aa3588",
+      "fingerprint_tokens": "42a90058c4027848af4651712a9f3aabb5d32f62baf754d6fd0498ca271936fd",
+      "length_tier": "long",
+      "n_chars": 331,
+      "n_tokens": 189,
+      "seed": 3204657933
+    },
+    {
+      "case_id": "C01-prefix_tail-long-03",
+      "category": "prefix_tail",
+      "fingerprint_content": "ede154a8f9fed41ea71bc3a6e3d5aa0a3b49035c99c7e3529f8e9642b6acc1ba",
+      "fingerprint_tokens": "8f5c8450eec0d7b07d88a108f9a6df5637471bb814c4ff0b9250f03dba719143",
+      "length_tier": "long",
+      "n_chars": 334,
+      "n_tokens": 190,
+      "seed": 1506520444
+    },
+    {
+      "case_id": "C01-prefix_tail-long-04",
+      "category": "prefix_tail",
+      "fingerprint_content": "8746d6a05ac0fa424966dce8131c9b1eb18e4acd230aba453f7662df606d0a1b",
+      "fingerprint_tokens": "a6df28d487822692523a0684a6e32e593130f2146b73808f8c6a203c808e14dc",
+      "length_tier": "long",
+      "n_chars": 330,
+      "n_tokens": 189,
+      "seed": 4222625451
+    }
+  ],
+  "categories": [
+    "zh_short",
+    "zh_long",
+    "code",
+    "json_struct",
+    "multiturn",
+    "prefix_tail"
+  ],
+  "master_seed": 20261216,
+  "n_cases": 48,
+  "n_vocab_expected": 248320,
+  "per_category_count": 4,
+  "tokenizer": {
+    "gguf": "/path/to/local-ai/models/qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+    "load_mode": "vocab_only (no weights loaded, no inference)",
+    "method": "llama-cpp-llama-tokenize",
+    "n_vocab": 248320,
+    "version": "1.1.1 (build 12977, commit 1579b0254)"
+  }
+}

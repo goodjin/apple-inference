@@ -1,0 +1,11 @@
+name swiglu_1
+kernel swiglu
+n 1
+atol 0x1.1979980000000p-40
+rtol 0x1.0c6f7a0000000p-19
+input gate
+0x1.b36a260000000p-1
+input up
+0x1.fcf4600000000p-2
+expected
+0x1.2f42c865e52dap-2

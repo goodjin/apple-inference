@@ -1,0 +1,8 @@
+name rope_neox
+freq_base 0x1.e848000000000p+19
+n_dims_rot 64
+head_dim 64
+atol 0x1.8d8a820000000p-16
+rtol 0x1.0000000000000p-22
+x_file rope_neox_x.bin
+positions 0,1,7,100
