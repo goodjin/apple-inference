@@ -229,6 +229,20 @@ void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights);
 // 归零时 ~Qwen4expPage 把 BufferId 归还给 pool。页内布局：
 //   KV 页      [2, n_kv_heads, page_tokens, head_dim] f32（行跨距 = page_tokens）
 //   indexer 页 [page_tokens, idx_dim] f32（行跨距 = idx_dim）
+//
+// 生命周期契约（N4）：`pool` 是非拥有指针；**BufferPool 必须比所有 Qwen4expPagePtr
+// （含 fork 共享出去的页引用）活得久**——最后一个 shared_ptr 析构时调用
+// pool->release(id)。与现有会话同约定：必须先 release 全部会话（清空其页表/共享
+// 引用）再销毁 BufferPool；若把会话（或其副本）带出 pool 作用域而不释放，析构会
+// 访问已销毁的 pool。J02/J03 消费共享页/回收节点时同样遵守此顺序。
+//
+// COW 成本口径（N3）：写共享页触发 COW 时是**整页拷贝**（KV 页 128 KiB/层 +
+// indexer 页 16 KiB/层 @默认页 32 = 144 KiB/层/页），不是只拷被写的 k 行；新页
+// refs=1 后同页后续写不再拷贝，但下一次从共享态写起（重新 fork/前缀共享）仍付
+// 整页拷贝——投机验证每轮写 k<32 行、若落在共享页上仍付 144 KiB/层。接受理由：
+// 页粒度 32 对齐 QSA r=4 与检查点粒度、单页拷贝 ~144 KiB/层 ≪ 单 token 前向开销
+// （H01 实测 ~0.8 s/token 量级），且不做行级页内碎片记账；若 J07 实测显示小写
+// 高频场景该成本显著，返回设计评估行级 COW / 页内 COW 位图。
 struct Qwen4expPage {
     rt::BufferId id = 0;
     void* cpu = nullptr;
@@ -253,6 +267,13 @@ struct Qwen4expSession {
 
     // J01 页模式（paged==true 时 kv_state/indexer_cache 恒为 0，clear_ranges 不含
     // KV/indexer；页表按页号稀疏存放，缺页惰性分配、页 0 在 open 时分配）。
+    //
+    // 并发口径（N5）：paged 会话与既有会话一样**单写者**——页表 shared_ptr、COW
+    // 替换页表项（writablePage）、clear/release 均无线程安全保证；同一会话不得被
+    // 多线程并发 append/clear/discard/fork。多会话并行由各自独立会话对象承载（页表
+    // 不互写，只共享只读页）。QWEN4EXP_PAGED / QWEN4EXP_PAGE_TOKENS 在每次 open
+    // 读取：应于进程启动（首次 open 前）设定；运行中切换只影响之后 open 的会话，
+    // paged 与非 paged 会话之间 fork/commit 会被拒收（InvalidArgument，分页布局不一致）。
     bool paged = false;
     std::uint32_t page_tokens = 0;
     std::uint64_t kv_page_bytes = 0;   // 每页 KV 缓冲字节数
@@ -350,6 +371,9 @@ void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session);
 // 清空：状态全填 0、position 归 0、tokens_seen 清空（新会话语义）。
 // J01 paged：KV/indexer 页全部释放（共享页只减引用，留给其他引用方），并为每个
 // ATTN 层重建清零的页 0；clear_ranges（SSM/conv/PLE）照旧清零。
+// N1（评审后）：paged clear 事务化——先为全部 ATTN 层分配好新页 0，任一分配失败
+// 则释放已分配的新页并原样返回（页表/clear_ranges/position/txn 都不动，不留
+// 半清空态）；全部成功后一次性提交（释放旧页、装新页、清零并复位）。
 HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& session,
                                     std::string_view task = "g09.hybrid");
 

@@ -1102,6 +1102,145 @@ void testOfflineTxnForkDiscard(Fx& fx, const Qwen4expPlan& plan) {
 }
 
 // ---------------------------------------------------------------------------
+// A6. 离线：paged clear 事务化（评审 N1——分配失败注入：不留半清空态）
+// ---------------------------------------------------------------------------
+
+void testOfflineClearAtomic(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "pages_offline_clear_atomic";
+    EnvGuard g1("QWEN4EXP_PAGED", "1");
+    EnvGuard g2("QWEN4EXP_PAGE_TOKENS", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::vector<int> attns = attnLayers(plan);
+    const auto& hp = plan.hparams();
+    const std::uint32_t hd = static_cast<std::uint32_t>(hp.head_dim);
+    const std::uint32_t nkv = static_cast<std::uint32_t>(hp.n_head_kv);
+    const std::uint32_t idxDim = static_cast<std::uint32_t>(hp.indexer_key_length);
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    auto fail = [&](const std::string& m) {
+        if (ok) {
+            ok = false;
+            why = m;
+        }
+    };
+    Qwen4expSession S;
+    engine::HybridStatus st = engine::open_qwen4exp_session(fx.pool, plan, 256, S);
+    if (!st.ok()) {
+        report(name, false, "open S: " + st.message);
+        return;
+    }
+    // 写 [0,72)（页 0/1/2）并开一个活动分支（Kv|Indexer|Sample）：clear 失败时
+    // 这些状态都必须原样保留。
+    for (int il : attns) {
+        for (std::uint32_t pos = 0; pos < 72 && ok; ++pos) {
+            Qwen4expPagePtr pg;
+            st = engine::qwen4exp_paged_writable_page(fx.pool, plan, S, il, false, pos / 32, &pg);
+            if (!st.ok()) {
+                fail("write kv: " + st.message);
+                break;
+            }
+            auto* kv = static_cast<float*>(pg->cpu);
+            for (std::uint32_t sl = 0; sl < 2 * nkv; ++sl) {
+                kv[(static_cast<std::size_t>(sl) * 32 + pos % 32) * hd] = 0.75f;
+            }
+            st = engine::qwen4exp_paged_writable_page(fx.pool, plan, S, il, true, pos / 32, &pg);
+            if (!st.ok()) {
+                fail("write idx: " + st.message);
+                break;
+            }
+            std::memset(static_cast<float*>(pg->cpu) +
+                            static_cast<std::size_t>(pos % 32) * idxDim,
+                        0x66, static_cast<std::size_t>(idxDim) * sizeof(float));
+        }
+        if (!ok) break;
+    }
+    S.position = 72;
+    S.tokens_seen.assign(72, 4);
+    if (ok) {
+        st = engine::branch_qwen4exp_session(fx.pool, plan, S,
+                                             engine::kQwen4expStateKv |
+                                                 engine::kQwen4expStateIndexer |
+                                                 engine::kQwen4expStateSample);
+        if (!st.ok()) fail("branch: " + st.message);
+    }
+    std::vector<PageSnap> snapBefore;
+    engine::Qwen4expPageStats statsBefore;
+    if (ok) {
+        snapshotPages(S, snapBefore);
+        engine::qwen4exp_session_page_stats(S, &statsBefore);
+        const std::uint64_t liveBefore = fx.pool.stats().liveBytes;
+        const std::uint64_t align = fx.pool.usableAlignment();
+        const std::uint64_t allow = (S.kv_page_bytes + align - 1) / align * align;
+        // 配额只够再分配 1 个 KV 页：clear 预分配第 1 层 kv 成功、第 1 层 idx 失败。
+        fx.pool.setQuotaBytes(liveBefore + allow);
+        st = engine::clear_qwen4exp_session(fx.pool, S);
+        fx.pool.setQuotaBytes(1ull << 60);  // 恢复近无限额
+        if (st.ok()) {
+            fail("配额不足时 clear 应失败（注入点未触发？）");
+        } else {
+            std::string w;
+            engine::Qwen4expPageStats statsAfter;
+            engine::qwen4exp_session_page_stats(S, &statsAfter);
+            if (!pagesEqualSnap(S, snapBefore, w)) {
+                fail("clear 失败后页内容/页表被改: " + w);
+            } else if (statsAfter.kv_pages != statsBefore.kv_pages ||
+                       statsAfter.idx_pages != statsBefore.idx_pages ||
+                       statsAfter.shared_pages != statsBefore.shared_pages ||
+                       statsAfter.live_bytes != statsBefore.live_bytes) {
+                fail("clear 失败后 page_stats 变化");
+            } else if (S.position != 72 || S.tokens_seen.size() != 72) {
+                fail("clear 失败后 position/tokens_seen 未保持原值");
+            } else if (S.txn.mask != (engine::kQwen4expStateKv | engine::kQwen4expStateIndexer |
+                                      engine::kQwen4expStateSample)) {
+                fail("clear 失败后活动分支 txn 被改");
+            } else if (fx.pool.stats().liveBytes != liveBefore) {
+                fail("clear 失败后池 liveBytes 未回到失败前（部分预分配页未归还）: " +
+                     std::to_string(fx.pool.stats().liveBytes) + " vs " +
+                     std::to_string(liveBefore));
+            } else {
+                // 重试 clear（额度恢复）应完整成功。
+                st = engine::clear_qwen4exp_session(fx.pool, S);
+                if (!st.ok()) {
+                    fail("重试 clear 失败: " + st.message);
+                } else {
+                    engine::Qwen4expPageStats ps;
+                    engine::qwen4exp_session_page_stats(S, &ps);
+                    if (S.position != 0 || !S.tokens_seen.empty() || S.txn.mask != 0) {
+                        fail("clear 成功后 position/tokens_seen/txn 未复位");
+                    } else if (ps.kv_pages != attns.size() || ps.idx_pages != attns.size() ||
+                               ps.shared_pages != 0) {
+                        fail("clear 成功后页表应只剩每层页 0");
+                    } else {
+                        std::string w2;
+                        std::vector<PageSnap> snapAfter;
+                        snapshotPages(S, snapAfter);
+                        if (snapAfter.size() != 2 * attns.size()) {
+                            fail("clear 成功后应只有每层页 0（快照条数不符）");
+                        } else {
+                            for (const PageSnap& psn : snapAfter) {
+                                for (std::uint8_t b : psn.bytes) {
+                                    if (b != 0) {
+                                        fail("clear 成功后页 0 未清零");
+                                        break;
+                                    }
+                                }
+                                if (!ok) break;
+                            }
+                        }
+                        (void)w2;
+                    }
+                }
+            }
+        }
+    }
+    engine::release_qwen4exp_session(fx.pool, &S);
+    if (ok && fx.pool.stats().liveBytes != baseLive) fail("释放后池未回到基线");
+    if (ok) info = "配额注入使 clear 预分配第 1 层 idx 失败：返回错误且页/位置/txn/池 live 全保持；恢复额度后重试 clear 完整成功";
+    report(name, ok, why, info);
+}
+
+// ---------------------------------------------------------------------------
 // B. GPU 合成：paged 内核 vs 既有内核逐位
 // ---------------------------------------------------------------------------
 
@@ -2311,7 +2450,8 @@ int main(int argc, char** argv) {
     if (!std::filesystem::is_regular_file(specPath, ec) || ec) {
         for (const char* n : {"pages_env_contract", "pages_offline_cow_refcount",
                               "pages_offline_txn_clear", "pages_offline_memory_ledger",
-                              "pages_offline_txn_fork_discard", "pages_kernel_bitwise",
+                              "pages_offline_txn_fork_discard", "pages_offline_clear_atomic",
+                              "pages_kernel_bitwise",
                               "real_paged_equals_unpaged", "real_paged_state_bitwise",
                               "real_paged_boundary_split", "real_paged_fork_cow",
                               "real_paged_txn_discard_cow", "real_paged_txn_commit"}) {
@@ -2325,7 +2465,8 @@ int main(int argc, char** argv) {
     if (!fx.device.available()) {
         for (const char* n : {"pages_env_contract", "pages_offline_cow_refcount",
                               "pages_offline_txn_clear", "pages_offline_memory_ledger",
-                              "pages_offline_txn_fork_discard", "pages_kernel_bitwise",
+                              "pages_offline_txn_fork_discard", "pages_offline_clear_atomic",
+                              "pages_kernel_bitwise",
                               "real_paged_equals_unpaged", "real_paged_state_bitwise",
                               "real_paged_boundary_split", "real_paged_fork_cow",
                               "real_paged_txn_discard_cow", "real_paged_txn_commit"}) {
@@ -2340,7 +2481,7 @@ int main(int argc, char** argv) {
     if (!pst.ok()) {
         for (const char* n : {"pages_env_contract", "pages_offline_cow_refcount",
                               "pages_offline_txn_clear", "pages_offline_memory_ledger",
-                              "pages_offline_txn_fork_discard"}) {
+                              "pages_offline_txn_fork_discard", "pages_offline_clear_atomic"}) {
             report(n, false, "spec 加载失败: " + pst.message);
         }
     } else {
@@ -2348,6 +2489,7 @@ int main(int argc, char** argv) {
         testOfflineCowRefcount(fx, plan);
         testOfflineTxnClear(fx, plan);
         testOfflineTxnForkDiscard(fx, plan);
+        testOfflineClearAtomic(fx, plan);
         testMemoryLedger(fx, plan);
     }
     testKernelBitwise(fx);

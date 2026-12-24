@@ -1476,25 +1476,42 @@ void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session) {
 
 HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& session,
                                     std::string_view task) {
+    // N1（J01 评审）：paged 会话的 clear 事务化——先为每个 ATTN 层分配好清零的新页 0
+    // （2×层数次分配）；任一次失败 → fresh 析构归还已分配的新页并原样返回，会话
+    // 页表 / clear_ranges（SSM/conv/PLE）/ position / txn 一概不动（不留半清空态）。
+    // 全部成功后才进入「提交阶段」——该阶段不再有可失败操作。
+    struct FreshZeroPages {
+        std::size_t li = 0;
+        Qwen4expPagePtr kv;
+        Qwen4expPagePtr idx;
+    };
+    std::vector<FreshZeroPages> fresh;
+    if (session.paged) {
+        for (std::size_t li = 0; li < session.kv_pages.size(); ++li) {
+            if (session.kv_pages[li].empty()) continue;
+            FreshZeroPages f;
+            f.li = li;
+            HybridStatus st = allocZeroPage(pool, session.kv_page_bytes, &f.kv, task);
+            if (!st.ok()) return st;
+            st = allocZeroPage(pool, session.idx_page_bytes, &f.idx, task);
+            if (!st.ok()) return st;
+            fresh.push_back(std::move(f));
+        }
+    }
+    // ---- 提交阶段（无失败点）----
     for (const auto& r : session.clear_ranges) {
         if (r.ptr != nullptr && r.bytes > 0) std::memset(r.ptr, 0, static_cast<std::size_t>(r.bytes));
     }
     if (session.paged) {
-        // 清空 = 释放全部 KV/indexer 页（引用计数减；共享页留给其他引用方），再为
-        // 每个 ATTN 层重建清零的页 0（与 open 后的新会话状态一致）。
+        // 清空 = 释放全部 KV/indexer 页（引用计数减；共享页留给其他引用方），再装
+        // 上预先分配好的清零页 0（与 open 后的新会话状态一致）。
         for (std::size_t li = 0; li < session.kv_pages.size(); ++li) {
             for (auto& pg : session.kv_pages[li]) pg.reset();
             for (auto& pg : session.idx_pages[li]) pg.reset();
         }
-        for (std::size_t li = 0; li < session.kv_pages.size(); ++li) {
-            if (session.kv_pages[li].empty()) continue;
-            Qwen4expPagePtr pg;
-            HybridStatus st = allocZeroPage(pool, session.kv_page_bytes, &pg, task);
-            if (!st.ok()) return st;
-            session.kv_pages[li][0] = std::move(pg);
-            st = allocZeroPage(pool, session.idx_page_bytes, &pg, task);
-            if (!st.ok()) return st;
-            session.idx_pages[li][0] = std::move(pg);
+        for (auto& f : fresh) {
+            session.kv_pages[f.li][0] = std::move(f.kv);
+            session.idx_pages[f.li][0] = std::move(f.idx);
         }
     }
     {
@@ -1758,6 +1775,12 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                           int il, rt::BufferId cur, rt::BufferId block_out, std::uint32_t tokens,
                           std::uint32_t pos_start, Scratch& sc, std::string_view task) {
     const std::size_t li = static_cast<std::size_t>(il);
+    // N2（J01 评审）：错误出口统一走 finishFail——与 PLE/SSM/FFN 子块同口径：在途
+    // （Timeout/Cancelled）保留本次 Scratch 缓冲不释放，其余错误立即归还。
+    auto finishFail = [&](const HybridStatus& e) -> HybridStatus {
+        sc.finishError(statusInFlight(e));
+        return e;
+    };
     const std::uint32_t q_rows =
         static_cast<std::uint32_t>(2 * g.n_head * g.head_dim);
     const std::uint32_t k_rows = static_cast<std::uint32_t>(g.n_kv_head * g.head_dim);
@@ -1769,19 +1792,19 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     void *qgateP = nullptr, *krawP = nullptr, *vrawP = nullptr, *idxqP = nullptr, *idxkP = nullptr;
     HybridStatus st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * q_rows),
                                "attn.qgate", task, &qgate, &qgateP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * k_rows), "attn.kraw", task,
                   &kraw, &krawP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * v_rows), "attn.vraw", task,
                   &vraw, &vrawP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * idx_q_rows), "attn.idxqraw",
                   task, &idxqraw, &idxqP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.idx_dim), "attn.idxkraw",
                   task, &idxkraw, &idxkP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
 
     auto gemm = [&](WeightDtype dt, rt::BufferId w, rt::BufferId x, rt::BufferId y,
                     std::uint32_t rows) -> HybridStatus {
@@ -1795,28 +1818,28 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         RT_PROFILE_SCOPE("attn.proj.q");
         st = gemm(lw.attn_q_dtype, lw.attn_q, cur, qgate, q_rows);
     }
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     {
         RT_PROFILE_SCOPE("attn.proj.k");
         st = gemm(lw.attn_k_dtype, lw.attn_k, cur, kraw, k_rows);
     }
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     {
         RT_PROFILE_SCOPE("attn.proj.v");
         st = gemm(lw.attn_v_dtype, lw.attn_v, cur, vraw, v_rows);
     }
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     {
         RT_PROFILE_SCOPE("attn.proj.idxq");
         st = gemm(lw.indexer_q_dtype, lw.indexer_q_proj, cur, idxqraw, idx_q_rows);
     }
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     {
         RT_PROFILE_SCOPE("attn.proj.idxk");
         st = gemm(lw.indexer_k_dtype, lw.indexer_k_proj, cur, idxkraw,
                   static_cast<std::uint32_t>(g.idx_dim));
     }
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
 
     // 2) q/gate 拆包（按 head 交错 [q(head_dim) | gate(head_dim)]）
     const std::uint64_t hd_tot = static_cast<std::uint64_t>(g.n_head) * g.head_dim;
@@ -1842,37 +1865,37 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     }
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * hd_tot), "attn.q", task, &qBuf,
                   &qBufP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     copyToBuf(qBufP, qHost.data(), qHost.size() * sizeof(float));
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * hd_tot), "attn.q_normed", task,
                   &qNormed, &qNormedP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * k_rows), "attn.k_normed", task,
                   &kNormed, &kNormedP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * idx_q_rows), "attn.idxq_normed",
                   task, &idxQNormed, &idxQNormedP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     }
 
     auto rms = [&](rt::BufferId x, rt::BufferId y, rt::BufferId normW, std::uint32_t n,
                    std::uint32_t rows, const char* what) -> HybridStatus {
         const rt::Status rs = rt::grouped_rmsnorm(cache, queues, x, y, normW, n, 1, rows,
                                                   static_cast<float>(g.eps), task);
-        if (rs.code != rt::Status::Code::Ok) return runtimeError(rs, what, task);
+        if (rs.code != rt::Status::Code::Ok) return finishFail(runtimeError(rs, what, task));
         return okStatus(task);
     };
     {
         RT_PROFILE_SCOPE("attn.rmsnorm");
         st = rms(qBuf, qNormed, lw.attn_q_norm, static_cast<std::uint32_t>(g.head_dim),
                  tokens * static_cast<std::uint32_t>(g.n_head), "attn.q_norm");
-        if (!st.ok()) return st;
+        if (!st.ok()) return finishFail(st);
         st = rms(kraw, kNormed, lw.attn_k_norm, static_cast<std::uint32_t>(g.head_dim),
                  tokens * static_cast<std::uint32_t>(g.n_kv_head), "attn.k_norm");
-        if (!st.ok()) return st;
+        if (!st.ok()) return finishFail(st);
         st = rms(idxqraw, idxQNormed, lw.indexer_q_norm, static_cast<std::uint32_t>(g.idx_dim),
                  tokens * static_cast<std::uint32_t>(g.idx_h), "attn.idxq_norm");
-        if (!st.ok()) return st;
+        if (!st.ok()) return finishFail(st);
     }
 
     // IMRoPE 旋转维数 = 2·Σsections（主模型 sections=[11,11,10,0] → 64）
@@ -1888,16 +1911,16 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     rt::BufferId ropeA = 0, ropeB = 0;
     void *ropeAP = nullptr, *ropeBP = nullptr;
     st = sc.alloc(floatsBytes(scratchFloats), "attn.rope_a", task, &ropeA, &ropeAP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(scratchFloats), "attn.rope_b", task, &ropeB, &ropeBP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     auto doRope = [&](const float* src, std::uint32_t n_heads, std::uint32_t hd,
                       std::uint32_t pos, float* dst) -> HybridStatus {
         const std::size_t bytes = static_cast<std::size_t>(n_heads) * hd * sizeof(float);
         copyToBuf(ropeAP, src, bytes);
         const rt::RopeParams p = makeRopeParams(g, n_heads, hd, n_dims_rot, pos);
         const rt::Status rs = rt::rope(cache, queues, ropeA, ropeB, p, task);
-        if (rs.code != rt::Status::Code::Ok) return runtimeError(rs, "attn.rope", task);
+        if (rs.code != rt::Status::Code::Ok) return finishFail(runtimeError(rs, "attn.rope", task));
         std::memcpy(dst, ropeBP, bytes);
         return okStatus(task);
     };
@@ -1917,7 +1940,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                                 g.head_dim];
             st = doRope(src, static_cast<std::uint32_t>(chunk),
                         static_cast<std::uint32_t>(g.head_dim), pos_start + t, dst);
-            if (!st.ok()) return st;
+            if (!st.ok()) return finishFail(st);
         }
     }
     }
@@ -1930,7 +1953,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                     static_cast<std::uint32_t>(g.n_kv_head),
                     static_cast<std::uint32_t>(g.head_dim), pos_start + t,
                     &kRope[static_cast<std::size_t>(t) * k_rows]);
-        if (!st.ok()) return st;
+        if (!st.ok()) return finishFail(st);
     }
     }
     // indexer q rope（每 token 一次：idx_h 个头）
@@ -1941,7 +1964,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         st = doRope(static_cast<const float*>(idxQNormedP) + static_cast<std::size_t>(t) * idx_q_rows,
                     static_cast<std::uint32_t>(g.idx_h), static_cast<std::uint32_t>(g.idx_dim),
                     pos_start + t, &idxQRope[static_cast<std::size_t>(t) * idx_q_rows]);
-        if (!st.ok()) return st;
+        if (!st.ok()) return finishFail(st);
     }
     }
 
@@ -1959,7 +1982,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                 if (pidx != lastPage) {
                     st = writablePage(pool, session.idx_pages[li][pidx], session.idx_page_bytes,
                                       task);
-                    if (!st.ok()) return st;
+                    if (!st.ok()) return finishFail(st);
                     lastPage = pidx;
                 }
                 std::memcpy(static_cast<float*>(session.idx_pages[li][pidx]->cpu) +
@@ -1982,18 +2005,18 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                           ? g.compress_ratios[static_cast<std::size_t>(il)]
                           : 0;
     if (ratio <= 0) {
-        return invalidArg("compress_ratios", "ATTN 层 compress_ratio 非法", task);
+        return finishFail(invalidArg("compress_ratios", "ATTN 层 compress_ratio 非法", task));
     }
     rt::BufferId qTok = 0, kTok = 0, vTok = 0, idxQTok = 0;
     void *qTokP = nullptr, *kTokP = nullptr, *vTokP = nullptr, *idxQTokP = nullptr;
     st = sc.alloc(floatsBytes(hd_tot), "attn.q_tok", task, &qTok, &qTokP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(k_rows), "attn.k_tok", task, &kTok, &kTokP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(v_rows), "attn.v_tok", task, &vTok, &vTokP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     st = sc.alloc(floatsBytes(idx_q_rows), "attn.idxq_tok", task, &idxQTok, &idxQTokP);
-    if (!st.ok()) return st;
+    if (!st.ok()) return finishFail(st);
     rt::BufferId pooledBuf = 0, pooledNormBuf = 0, pooledRopeBuf = 0, scoreBuf = 0;
     void *pooledNormP = nullptr, *scoreP = nullptr;
     std::vector<float> gatedHost(static_cast<std::size_t>(tokens * hd_tot));
@@ -2002,7 +2025,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         st = sc.alloc(floatsBytes(3ull * static_cast<std::uint64_t>(g.n_head) *
                                       static_cast<std::uint64_t>(g.head_dim)),
                       "attn.paged_state", task, &pagedState, nullptr);
-        if (!st.ok()) return st;
+        if (!st.ok()) return finishFail(st);
     }
 
     {
@@ -2028,19 +2051,19 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                 RT_PROFILE_SCOPE("attn.qsa.pool");
                 st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
                               "attn.qsa_pooled", task, &pooledBuf, nullptr);
-                if (!st.ok()) return st;
+                if (!st.ok()) return finishFail(st);
                 if (session.paged) {
                     // J01：页化 indexer cache 逐页池化（页大小与 ratio 对齐：每页整块数 = P/ratio）。
                     const std::uint32_t P = session.page_tokens;
                     if ((P % static_cast<std::uint32_t>(ratio)) != 0u) {
-                        return invalidArg("page_tokens", "页大小与 QSA ratio 不对齐", task);
+                        return finishFail(invalidArg("page_tokens", "页大小与 QSA ratio 不对齐", task));
                     }
                     const std::uint32_t blocksPerPage = P / static_cast<std::uint32_t>(ratio);
                     const std::uint32_t pagesNeeded =
                         (n_blocks + blocksPerPage - 1) / blocksPerPage;
                     for (std::uint32_t pg = 0; pg < pagesNeeded; ++pg) {
                         const Qwen4expPagePtr& page = session.idx_pages[li][pg];
-                        if (!page) return invalidArg("idx_pages", "indexer 页缺失", task);
+                        if (!page) return finishFail(invalidArg("idx_pages", "indexer 页缺失", task));
                         const std::uint32_t rows =
                             std::min(P, n_kv - pg * P);
                         const std::uint32_t blocksHere = rows / static_cast<std::uint32_t>(ratio);
@@ -2050,24 +2073,24 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                             static_cast<std::uint32_t>(g.idx_dim),
                             static_cast<std::uint32_t>(ratio), blocksHere, pg * blocksPerPage, task);
                         if (rs.code != rt::Status::Code::Ok) {
-                            return runtimeError(rs, "attn.qsa.pool_paged", task);
+                            return finishFail(runtimeError(rs, "attn.qsa.pool_paged", task));
                         }
                     }
                 } else {
                     QsaStatus qs = engine::qsa_pool(cache, queues, session.indexer_cache[li], pooledBuf,
                                             static_cast<std::uint32_t>(g.idx_dim), n_kv,
                                             static_cast<std::uint32_t>(ratio), task);
-                    if (!qs.ok()) return fromQsa(qs, task);
+                    if (!qs.ok()) return finishFail(fromQsa(qs, task));
                 }
             }
             {
                 RT_PROFILE_SCOPE("attn.qsa.pooled_norm");
                 st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
                               "attn.qsa_pooled_norm", task, &pooledNormBuf, &pooledNormP);
-                if (!st.ok()) return st;
+                if (!st.ok()) return finishFail(st);
                 st = rms(pooledBuf, pooledNormBuf, lw.indexer_k_norm,
                          static_cast<std::uint32_t>(g.idx_dim), n_blocks, "attn.indexer_k_norm");
-                if (!st.ok()) return st;
+                if (!st.ok()) return finishFail(st);
             }
             {
                 RT_PROFILE_SCOPE("attn.qsa.pooled_rope");
@@ -2079,24 +2102,24 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                                 1, static_cast<std::uint32_t>(g.idx_dim),
                                 b * static_cast<std::uint32_t>(ratio),
                                 &pooledRope[static_cast<std::size_t>(b) * g.idx_dim]);
-                    if (!st.ok()) return st;
+                    if (!st.ok()) return finishFail(st);
                 }
                 void* pooledRopeUp = nullptr;
                 st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
                               "attn.qsa_pooled_rope", task, &pooledRopeBuf, &pooledRopeUp);
-                if (!st.ok()) return st;
+                if (!st.ok()) return finishFail(st);
                 copyToBuf(pooledRopeUp, pooledRope.data(), pooledRope.size() * sizeof(float));
             }
             {
                 RT_PROFILE_SCOPE("attn.qsa.score");
                 st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks)), "attn.qsa_score",
                               task, &scoreBuf, &scoreP);
-                if (!st.ok()) return st;
+                if (!st.ok()) return finishFail(st);
                 QsaStatus qs = engine::qsa_score(cache, queues, idxQTok, pooledRopeBuf, scoreBuf,
                                                  1, static_cast<std::uint32_t>(g.idx_h),
                                                  static_cast<std::uint32_t>(g.idx_dim), n_blocks,
                                                  task);
-                if (!qs.ok()) return fromQsa(qs, task);
+                if (!qs.ok()) return finishFail(fromQsa(qs, task));
                 std::memcpy(blockScores.data(), scoreP,
                             static_cast<std::size_t>(n_blocks) * sizeof(float));
             }
@@ -2112,10 +2135,10 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
             QsaStatus qs = qsa_select(blockPtr, n_blocks, n_kv, selected,
                                       static_cast<std::uint32_t>(g.idx_topk),
                                       static_cast<std::uint32_t>(ratio), kQsaTailBias, task);
-            if (!qs.ok()) return fromQsa(qs, task);
+            if (!qs.ok()) return finishFail(fromQsa(qs, task));
             const std::uint32_t topWidth = static_cast<std::uint32_t>(selected.size());
             st = sc.alloc(floatsBytes(topWidth), "attn.topk", task, &topkBuf, &topkP);
-            if (!st.ok()) return st;
+            if (!st.ok()) return finishFail(st);
             std::memcpy(topkP, selected.data(),
                         static_cast<std::size_t>(topWidth) * sizeof(std::uint32_t));
         }
@@ -2126,7 +2149,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         {
             RT_PROFILE_SCOPE("attn.qsa.attn");
             st = sc.alloc(floatsBytes(hd_tot), "attn.out", task, &attnOut, &attnOutP);
-            if (!st.ok()) return st;
+            if (!st.ok()) return finishFail(st);
             // 选中集合顺序 = qsa_top_k 输出顺序，不重排不去重；kq_scale 恒 1/16。
             if (session.paged) {
                 // J01：页化稀疏注意力。写当前 token 的 k/v 行到所在页，再按 top_k
@@ -2136,14 +2159,14 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                 const std::uint32_t kvPageIdx = pos / P;
                 st = writablePage(pool, session.kv_pages[li][kvPageIdx], session.kv_page_bytes,
                                   task);
-                if (!st.ok()) return st;
+                if (!st.ok()) return finishFail(st);
                 // 先把当前 token 的 k/v 写入所在页（页内行 pos % P；跨距 P）。
                 rt::Status wrs = rt::attention_qsa_kv_write_paged(
                     cache, queues, kTok, vTok, session.kv_pages[li][kvPageIdx]->id,
                     static_cast<std::uint32_t>(g.n_kv_head),
                     static_cast<std::uint32_t>(g.head_dim), P, pos % P, task);
                 if (wrs.code != rt::Status::Code::Ok) {
-                    return runtimeError(wrs, "attn.qsa.kv_write_paged", task);
+                    return finishFail(runtimeError(wrs, "attn.qsa.kv_write_paged", task));
                 }
                 // 再按 top_k 原始顺序、把连续落在同一页的项切成段逐段累加（首段
                 // First、末段 Last；段间状态在 pagedState）。
@@ -2153,7 +2176,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                     std::uint32_t j = i + 1;
                     while (j < topWidth && (selected[j] / P) == pgIdx) ++j;
                     const Qwen4expPagePtr& page = session.kv_pages[li][pgIdx];
-                    if (!page) return invalidArg("kv_pages", "KV 页缺失", task);
+                    if (!page) return finishFail(invalidArg("kv_pages", "KV 页缺失", task));
                     std::uint32_t flags = 0;
                     if (i == 0) flags |= rt::kAttentionQsaPagedFirst;
                     if (j == topWidth) flags |= rt::kAttentionQsaPagedLast;
@@ -2164,7 +2187,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                         static_cast<std::uint32_t>(g.head_dim), P, pgIdx * P, pos, i, j - i,
                         topWidth, flags, kQsaAttnScale, task);
                     if (rs.code != rt::Status::Code::Ok) {
-                        return runtimeError(rs, "attn.qsa.attn_paged", task);
+                        return finishFail(runtimeError(rs, "attn.qsa.attn_paged", task));
                     }
                     i = j;
                 }
@@ -2174,7 +2197,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                                                static_cast<std::uint32_t>(g.n_kv_head),
                                                static_cast<std::uint32_t>(g.head_dim),
                                                session.max_ctx, pos, 1, topWidth, kQsaAttnScale, task);
-                if (!qs.ok()) return fromQsa(qs, task);
+                if (!qs.ok()) return finishFail(fromQsa(qs, task));
             }
         }
 
@@ -2199,7 +2222,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         RT_PROFILE_SCOPE("attn.out_gated_cpu");
         st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * hd_tot), "attn.gated", task,
                       &attnGated, &attnGatedP);
-        if (!st.ok()) return st;
+        if (!st.ok()) return finishFail(st);
         copyToBuf(attnGatedP, gatedHost.data(), gatedHost.size() * sizeof(float));
     }
     Qwen4expStatus wo;
@@ -2209,7 +2232,7 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                         static_cast<std::uint32_t>(hd_tot),
                         static_cast<std::uint32_t>(g.n_embd), tokens, task);
     }
-    if (!wo.ok()) return fromHc(wo, task);
+    if (!wo.ok()) return finishFail(fromHc(wo, task));
     return okStatus(task);
 }
 
@@ -2803,6 +2826,12 @@ HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
     if (dst.max_ctx == 0 || dst.n_layer != src.n_layer) {
         return invalidArg("dst", "目标会话未 open 或与源会话不匹配", task);
     }
+    if (src.paged != dst.paged || src.page_tokens != dst.page_tokens) {
+        return invalidArg("dst",
+                          "目标会话的分页布局与源会话不一致（paged/page_tokens 不同；"
+                          "QWEN4EXP_PAGED / QWEN4EXP_PAGE_TOKENS 应在进程启动时设定）",
+                          task);
+    }
     if (!sessionLayoutMatches(src, dst)) {
         return invalidArg("dst", "目标会话缓冲布局与源会话不一致（max_ctx/plan 不同）", task);
     }
@@ -2839,6 +2868,12 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
     }
     if (checkpoint.max_ctx == 0 || checkpoint.n_layer != session.n_layer) {
         return invalidArg("checkpoint", "检查点未 open 或与 session 不匹配", task);
+    }
+    if (checkpoint.paged != session.paged || checkpoint.page_tokens != session.page_tokens) {
+        return invalidArg("checkpoint",
+                          "检查点与 session 的分页布局不一致（paged/page_tokens 不同；"
+                          "QWEN4EXP_PAGED / QWEN4EXP_PAGE_TOKENS 应在进程启动时设定）",
+                          task);
     }
     if (!sessionLayoutMatches(checkpoint, session)) {
         return invalidArg("checkpoint", "检查点缓冲布局与 session 不一致", task);
