@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "model": "Qwen4-35B-A3B-Q4_K_M",
+  "protocol": "H01 口径：QWEN4EXP_PROFILE=1，每 rep 独立进程重载 32.89 GB 权重，配对交替（奇对 A→B、偶对 B→A），N=10 对取中位（V3 正式口径 ≥10 对）；留出集 prompt 固定在本表 holdout；正式数字在独占设备窗口（2026-12-25 01:10–02:05 + 03:22–06:2x 静机，逐 rep load1 中位 ~2.0、无热告警）测得；配对差 95% 区间 = 对配对差有放回重采样 20000 次取中位 2.5/97.5 分位。",
+  "fingerprint": {
+    "spec_md5": "6eb106dd78d9a1f48aed2c8a5f67e14f",
+    "model": "Qwen4-35B-A3B-Q4_K_M",
+    "device": "Apple M5 Max (40 GPU cores), macOS 26.5.2",
+    "built_from": "main 58aa9e8 + task/H07 6525d9c/babcc18 (tune)",
+    "max_ctx": "4096"
+  },
+  "sizes": {
+    "decode_t1": {
+      "tokens": 1,
+      "label": "recommended",
+      "combo": {
+        "H05_BATCH": 1,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 1
+      },
+      "min_tokens": 8,
+      "note": "定稿（ho_dec_en + ho_dec_zh 留出集，各 N=10 对，配对交替）：EN 全关 1174.9 → 推荐 454.5 ms/token，配对差中位 -713.6 ms/token（-60.7%，95% 区间 [-721.0, -706.7]，10/10 对为负）；ZH 全关 1164.4 → 推荐 450.0 ms/token，配对差中位 -715.0 ms/token（-61.4%，区间 [-718.7, -709.1]，10/10）；submits/token 5214 → 1250；wait-GPU/token -77.4%；cmd.total 156.7 → 64.8 s（-58.2%）。组合 = H05_BATCH（隐含 H02 偏移直取）+ H03 HC/RESNORM/ROPE_CACHE。H04 不列入：H04 分支优先于 H05 合批（mulMatIdQ4K），T=1 时 H06 不激活，H04+H05 把 MoE 退回逐 slot 同步派发（见 banned）；GATE 被 HC 吸收；H06 在 T=1 默认关；OUTARGMAX 不赚。"
+    },
+    "prefill_t5": {
+      "tokens": 5,
+      "label": "recommended",
+      "combo": {
+        "H05_BATCH": 1,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 1
+      },
+      "min_tokens": 8,
+      "note": "定稿（ho_pre5_en 留出集，N=10 对）：全关 4084.2 → 推荐 938.9 ms/append，配对差中位 -3147.1 ms（-77.1%，95% 区间 [-3156.4, -3138.9]，10/10）；submits/append 20786 → 1448；GPU busy 673 → 563 ms（-16.2%）；cmd.total 10.09 → 6.97 s（-31.1%，权重加载 ~6 s 占大头）。组合同 decode_t1：H05_BATCH + H03 HC/RESNORM/ROPE_CACHE；H06 在 T=5 默认阈值 8 下不启用；H04 不列入（H04+H05 变慢组合，见 banned）。 ｜ N3 插值缺口：tuneSizeForTokens 按 log2 距离把 T=8–19 归到本档（prefill_t5，组合无 H06），但 T>=8 时 H06 阈值满足、H06 报告 T=14 强制聚组 wall -39.3%（3/3 对为负）/GPU busy -47.3% → T=8–19 默认路径可能次优（未单独测）。覆盖办法：① QWEN4EXP_TUNE_SIZE=prefill_t64（该档含 H06_GROUP：T=8–19 时 H06 激活、H04 作用于非 MoE gemm）；② QWEN4EXP_TUNE_ON=H06_GROUP（在 prefill_t5 组合上补 H06：T=5 时 min_tokens=8 仍不激活、T=8–19 激活）；③ 后续可加 prefill_t8_19 档，或把本档 combo 的 H06_GROUP 设为 1（min_tokens=8 下 T=5 自然关）——本版未改默认组合，如实记为插值缺口。"
+    },
+    "prefill_t64": {
+      "tokens": 64,
+      "label": "recommended",
+      "combo": {
+        "H05_BATCH": 1,
+        "H06_GROUP": 1,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 1,
+        "H04_SIMDGROUP": 1
+      },
+      "min_tokens": 8,
+      "note": "定稿（ho_pre64_en 留出集，N=10 对）：全关 48253.3 → 2923.1 ms/append，配对差中位 -45340.5 ms（-94.0%，95% 区间 [-45551.4, -45271.1]，10/10）；submits/append 258776 → 5728（-97.8%）；GPU busy 7270 → 1690 ms（-76.8%）；cmd.total 54.5 → 9.15 s（-83.2%）。组合 = H05_BATCH + H06_GROUP（T>=8 激活，grouped 优先于 H04，MoE 走聚组）+ H03 HC/RESNORM/ROPE_CACHE + H04_SIMDGROUP（作用于非 MoE gemm）。逐项消融（N=5 对，B=推荐组合去掉该项；推荐 2923.1 ms/append）：rec-H06_GROUP 41712.9（+38789.8 ms，14.3x；H06 关键）、rec-H05_BATCH 41922.8（+38999.7 ms；H05 关键，缺 H05 则 H06 失去布局守卫）、rec-H04_SIMDGROUP 3092.3（+169.2 ms，+5.8%）、rec-H03_FUSE_ROPE_CACHE 3011.9（+88.8 ms，+3.0%）、rec-H03_FUSE_RESNORM 2938.1（+15.0 ms，+0.51%）、rec-H03_FUSE_HC 2930.5（+7.3 ms，+0.25%）→ 六项全为正、无拖后腿项。"
+    },
+    "prefill_t256": {
+      "tokens": 256,
+      "label": "recommended",
+      "combo": {
+        "H05_BATCH": 1,
+        "H06_GROUP": 1,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 1,
+        "H04_SIMDGROUP": 1
+      },
+      "min_tokens": 8,
+      "note": "定稿（ho_pre256_zh 留出集，N=10 对）：全关 205479.1 → 11316.3 ms/append，配对差中位 -194171.3 ms（-94.5%，95% 区间 [-200699.1, -193087.1]，10/10）；submits/append 1093496 → 20008（-98.2%）；GPU busy 32258 → 7363 ms（-77.2%）；cmd.total 211.4 → 17.6 s（-91.8%）。组合同 prefill_t64：H05_BATCH + H06_GROUP + H03 HC/RESNORM/ROPE_CACHE + H04_SIMDGROUP（prefill_t256 的逐项消融未全量配对，见报告 §8；bisect 单跑 rec 24.3 s vs rec-H04 25.1 s 同向）。"
+    }
+  },
+  "banned": [
+    {
+      "name": "H03_FUSE_OUTARGMAX@all",
+      "reason": "H03 报告：净收益约 -0.2 ms/token（0.02%，噪声带内），负结果，不进表。"
+    },
+    {
+      "name": "H06_GROUP+H05_BATCH@decode_t1(强制MIN_TOKENS=1)",
+      "reason": "H06 报告：dec128 强制聚组（H05+H06 对 H05）wall +9.8%、GPU busy +4.2%（1/3 对为负），decode 默认关。H07 bisect 单跑：H05+H06 强制聚组 13.5 s ≈ H05 13.3 s（无额外收益）；H06 单开是空开关（另列一条）。"
+    },
+    {
+      "name": "H06_GROUP+H05_BATCH@prefill_t5(强制MIN_TOKENS=1)",
+      "reason": "H06 报告：T=5 强制聚组（H05+H06 对 H05）wall -16.2% 但仅 2/3 对为负（噪声内）、GPU busy -30.5%（3/3）；默认阈值 8 下不启用。H07 bisect 单跑 H05+H06 10.2 s ≈ H05 10.3 s。"
+    },
+    {
+      "name": "H04_SIMDGROUP+H05_BATCH@T<8(H06未激活)",
+      "reason": "变慢组合：engine/qwen4exp_moe.cpp mulMatIdQ4K 里 H04 分支优先于 H05 合批 → MoE mul_mat_id 退回 H04 逐 slot 同步镜像，丢掉 H05 合批收益。H07 bisect 单跑（静机、前 16 步 token 一致，观测量）：decode_t1 H04+H05 21.0 s vs H05 13.3 s vs 全关 22.2 s；prefill_t64 62.0 s vs 21.1 s vs 72.4 s；prefill_t256 190.2 s vs 49.9 s vs 233.4 s。decode_t1 / prefill_t5 推荐组合因此不含 H04。"
+    },
+    {
+      "name": "H04_SIMDGROUP+输出头形状(T=1,2048x248320)",
+      "reason": "H04 报告：输出头 T=1 368→208 GB/s（0.56x），开关开时约 +1.2 ms/token；H04 无形状门控（H04 报告 §4.1 末段）。prefill T>1 的输出头走 gemm，不受此影响（H04 报告 pre64 86.2→25.8 ms，3.3x）。"
+    },
+    {
+      "name": "H06_GROUP 单开（无 H02/H05）",
+      "reason": "卡层守卫：H02/H05 都关时 H06 不生效（= G10 路径；bisect prefill_t64 H06 单开 71.8 s ≈ 全关 72.4 s）。非变慢，只是空开关；列此避免误以为单开 H06 有收益。"
+    }
+  ],
+  "holdout": {
+    "prompts": [
+      {
+        "id": "ho_dec_en",
+        "size": "decode_t1",
+        "lang": "en",
+        "domain": "general reasoning",
+        "max_tokens": 128,
+        "text": "Why",
+        "note": "decode EN 留出集；N=10 对（N4 补测后）"
+      },
+      {
+        "id": "ho_dec_zh",
+        "size": "decode_t1",
+        "lang": "zh",
+        "domain": "greeting / conversation",
+        "max_tokens": 128,
+        "text": "你好",
+        "note": "decode ZH 留出集（N2/N10）；N=10 对（补测轮）"
+      },
+      {
+        "id": "ho_pre5_en",
+        "size": "prefill_t5",
+        "lang": "en",
+        "domain": "science QA",
+        "max_tokens": 1,
+        "text": "Explain gravity briefly."
+      },
+      {
+        "id": "ho_pre64_en",
+        "size": "prefill_t64",
+        "lang": "en",
+        "domain": "biology / technical",
+        "max_tokens": 1,
+        "text": "The human genome contains roughly three billion base pairs of DNA, yet only about two percent of it codes for proteins. The rest plays important regulatory roles that scientists are still working to understand. Modern sequencing technologies can read an entire genome in a single day, a task that once took over a decade and cost billions of dollars."
+      },
+      {
+        "id": "ho_pre256_zh",
+        "size": "prefill_t256",
+        "lang": "zh",
+        "domain": "culture / essay",
+        "max_tokens": 1,
+        "text": "中国茶文化有着悠久的历史，从唐代的煮茶到宋代的点茶，再到明清时期的泡茶，饮茶方式不断演变。茶叶不仅是一种日常饮品，也承载着礼仪、哲学和审美。古人讲究择水、选器、候汤，认为水质和火候会直接影响茶汤的香气与滋味。如今，绿茶、红茶、乌龙茶、白茶和黑茶各有自己的产地与工艺，人们在快节奏的生活中依然愿意为了一杯好茶停下来，与朋友慢慢交谈。在江南的许多古镇里，清晨的茶馆总是最先亮起灯。老人们围坐在木桌旁，一壶清茶配上几样点心，就能消磨整个上午。茶馆里没有刻意的安静，人们谈论天气、收成、家常和旧闻，声音此起彼伏，却让人感到踏实。对许多离开故乡的人来说，茶馆的味道就是记忆里家乡的味道，是节日里亲戚团聚时的热闹，也是远行前母亲递上的那一杯温水。泡茶的水温也很有讲究：绿茶宜用八十度左右的水，避免烫熟嫩芽；乌龙茶和红茶则需要沸水，才能激发出浓郁的香气。第一次冲泡往往用来温杯和醒茶，第二泡开始才是真正品味的时刻。这一杯清茶，连接着过去与现在的生活时光。"
+      }
+    ],
+    "token_check": "prefill 三档（t5/t64/t256）的留出集 token 一致性另以 16 步对拍（.runs/H07/holdout_tokencheck.py：A=全关 vs B=--tune 推荐组合，--max-tokens 16，compared=16）；计时测量仍按 prompts[].max_tokens=1 只测 prefill append（ms_per_append 取 gen.prefill 段，与 max_tokens 无关）。"
+  }
+}

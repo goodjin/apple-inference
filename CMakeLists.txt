@@ -2134,6 +2134,7 @@ add_test(NAME qwen4exp_qsa_attn_selftest COMMAND qwen4exp_qsa_attn_selftest)
 #   16-step logits comparison vs llama-debug --save-logits; gated on model presence).
 target_sources(a04 PRIVATE
   src/qwen4exp_cmd.cpp
+  engine/qwen4exp_tune.cpp
   engine/qwen4exp.cpp
   engine/qwen4exp_plan.cpp
   engine/qwen4exp_hc.cpp
@@ -2470,3 +2471,27 @@ target_include_directories(h06_grouped_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(h06_grouped_selftest PRIVATE "-framework Metal" "-framework Foundation")
 add_test(NAME h06_grouped_selftest COMMAND h06_grouped_selftest)
+
+# --- H07 tune : 分尺寸候选表 + 留出集复测编排（h07_tune_selftest）-----------------
+# 任务卡 docs/engine/tasks/H.md H07 行；设计稿 H-engine.md v2 §4.1/§4.2/§5.1/§7。
+# engine/qwen4exp_tune.{hpp,cpp} : 候选表加载/保存（engine/qwen4exp_tune_table.json）、
+#   档位解析（decode_t1 / prefill_t5 / prefill_t64 / prefill_t256）、表项级 override
+#   （QWEN4EXP_TUNE_OFF/ON/ALL_OFF/SIZE）、组合写 env（tuneApplyCombo / tuneApplyAllOff）、
+#   前 16 步 token 逐 id 对拍 + 失配自动降级全关（runTunedWithFallback）。
+# src/qwen4exp_cmd.cpp           : `a04 generate-qwen4exp --tune <table.json>
+#   [--tune-ref <jsonl>] [--tune-report <json>]`（编排层；不改各卡开关语义）。
+# h07_tune_selftest             : H07 验收套件（tests/engine/qwen4exp_tune_test.cpp）：
+#   表加载/保存往返与拒收；档位解析；逐项 override；env 应用；16 步对拍；失配自动
+#   降级全关（故障注入）；候选表内容约束（4 档齐全、留出集 ≥5 条覆盖三档、禁用清单非空）。
+add_executable(h07_tune_selftest
+  tests/engine/qwen4exp_tune_test.cpp
+  engine/qwen4exp_tune.cpp)
+target_compile_options(h07_tune_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_include_directories(h07_tune_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(h07_tune_selftest PRIVATE
+  H07_TUNE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/engine/qwen4exp_tune_table.json"
+  H07_SPEC_FILE="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json")
+add_test(NAME h07_tune_selftest COMMAND h07_tune_selftest)
