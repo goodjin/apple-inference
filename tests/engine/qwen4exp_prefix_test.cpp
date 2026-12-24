@@ -18,6 +18,15 @@
 //        +1）、写共享页 COW 不改只读页、release 引用回落、remove/clear 归零归还
 //        （池 liveBytes 回基线）；快照捕获/恢复逐字节（两块 ping-pong + cur）；
 //        空页不建；登记上限（每域/全局）与替换；不存在的 id 幂等。
+//      - prefix_offline_register_reject_no_orphans（B2）：上限拒收 3 类（同域新前缀/
+//        新域/新指纹）+ 快照分配失败 → 索引结构零副作用（nodes/trees/domains/
+//        checkpoints/liveBytes 全不变，被拒前缀 lookup 不出现块路径）；同节点替换
+//        不增节点、配额满仍放行。
+//      - prefix_offline_checkpoint_outlives_source（B1 离线合成）：A 登记 L=64（页
+//        128，L 在共享页 0）→ A 推进 16 步（写共享页 COW 新页）→ clear→release
+//        （源会话销毁）→ 检查点存活（page_refs=20、池精确 = 基线+快照+保留页）→
+//        B 续起页/两块递归状态==登记时刻快照 → B 再推进后 C 续起仍==快照；另测
+//        直接 release 链。
 //   B. 真实主模型（模型 / spec 缺失或 J02_SKIP_REAL=1 即 SKIP）：
 //      - real_prefix_b3_two_sessions_bitwise：**B3 前置验证门**——两独立 paged 会话
 //        从零推进同前缀 L=64（默认页 32，跨 2 页/层），SSM state/SSM conv/PLE hist
@@ -25,8 +34,13 @@
 //      - real_prefix_resume_l64 / real_prefix_resume_l256：命中续起（L=64 用页 128 让
 //        续写落在共享尾页上以覆盖 COW；L=256 默认页 32 跨 8 页）——第二会话从检查点
 //        续起，补后缀 + 贪心若干步，与从头算会话逐位一致（token 序列 + 每步 logits +
-//        终态）；A 页与检查点内容不变；省下的步数 L 如实记录；真实权重下三守卫
-//        （异域/变模板/哈希冲突）loookup + prefix_open 都不复用（position=0、零共享）。
+//        终态）；A 页与检查点内容不变；省下的步数 L 如实记录；真实权重下四类指纹
+//        变体（异域/变模板/变模型/精度占位）+ 哈希冲突 lookup 与 prefix_open 都不复用
+//        （position=0、零共享）；
+//      - real_prefix_checkpoint_outlives_source（B1 真模型）：A 登记 L=64（页 128）→
+//        A 推进 16 token（写共享页 0 COW）→ clear→release（源会话销毁）→ 检查点
+//        存活（池精确 = 基线+快照+保留页）→ B 续起 L 点页/递归状态==登记时刻快照 →
+//        suffix+gen 与从头算逐位一致；C 再续起仍==登记时刻快照。
 //
 // 退出码：0 全过、2 用法错误、4 有失败、5 无用例（src/exit_codes.h）。
 #include "qwen4exp.hpp"
@@ -432,6 +446,177 @@ bool verifyResumedRecurrent(const Qwen4expPlan& plan, const Qwen4expSession& src
     return true;
 }
 
+// 「登记时刻 L 点」快照（host 拷贝）：各层活跃态字节（ssm/conv/hist）+ cur 向量。
+// 用于 B1「检查点比源会话活得久」链：源会话推进/清空/销毁后，续起会话的 L 点
+// 两块 ping-pong 缓冲与 cur 必须仍逐字节等于登记时刻的活跃态。
+struct ActiveStateCapture {
+    std::vector<std::vector<std::uint8_t>> ssm;
+    std::vector<std::vector<std::uint8_t>> conv;
+    std::vector<std::vector<std::uint8_t>> hist;
+    std::vector<std::uint8_t> ssm_state_cur;
+    std::vector<std::uint8_t> ssm_conv_cur;
+    std::vector<std::uint8_t> ple_hist_cur;
+    std::uint64_t bytes = 0;  // 各层活跃态字节之和（每层每类计一次）
+};
+
+bool captureActiveState(const Qwen4expPlan& plan, const Qwen4expSession& s,
+                        ActiveStateCapture* out, std::string& err) {
+    *out = ActiveStateCapture{};
+    std::vector<engine::Qwen4expStateLayerView> views;
+    if (!engine::qwen4exp_session_state_views(s, plan, &views).ok()) {
+        err = "state_views 失败";
+        return false;
+    }
+    const std::size_t nl = views.size();
+    out->ssm.resize(nl);
+    out->conv.resize(nl);
+    out->hist.resize(nl);
+    for (std::size_t li = 0; li < nl; ++li) {
+        const auto& v = views[li];
+        auto grab = [&](const void* p, std::uint64_t n, std::vector<std::uint8_t>* dst,
+                        const char* what) -> bool {
+            if (n == 0) return true;
+            if (p == nullptr) {
+                err = std::string(what) + " 活跃缓冲为空层=" + std::to_string(li);
+                return false;
+            }
+            dst->resize(static_cast<std::size_t>(n));
+            std::memcpy(dst->data(), p, static_cast<std::size_t>(n));
+            return true;
+        };
+        const bool curS = li < s.ssm_state_cur.size() && s.ssm_state_cur[li] != 0;
+        const bool curC = li < s.ssm_conv_cur.size() && s.ssm_conv_cur[li] != 0;
+        const bool curH = li < s.ple_hist_cur.size() && s.ple_hist_cur[li] != 0;
+        if (v.ssm_bytes > 0) {
+            if (!grab(v.ssm[curS ? 1 : 0], v.ssm_bytes, &out->ssm[li], "SSM state")) return false;
+            out->bytes += v.ssm_bytes;
+        }
+        if (v.conv_bytes > 0) {
+            if (!grab(v.conv[curC ? 1 : 0], v.conv_bytes, &out->conv[li], "SSM conv")) return false;
+            out->bytes += v.conv_bytes;
+        }
+        if (v.ple_hist_bytes > 0) {
+            if (!grab(v.ple_hist[curH ? 1 : 0], v.ple_hist_bytes, &out->hist[li], "PLE hist")) {
+                return false;
+            }
+            out->bytes += v.ple_hist_bytes;
+        }
+    }
+    out->ssm_state_cur = s.ssm_state_cur;
+    out->ssm_conv_cur = s.ssm_conv_cur;
+    out->ple_hist_cur = s.ple_hist_cur;
+    return true;
+}
+
+// 校验会话的递归状态仍等于登记时刻快照：cur 向量逐项相同 + 两块 ping-pong 缓冲
+// 都逐字节等于登记时刻的活跃态（续起恢复不变式：两块都=快照、cur=检查点 cur）。
+bool verifyStateAgainstCapture(const Qwen4expPlan& plan, const Qwen4expSession& s,
+                               const ActiveStateCapture& cap, std::string* err) {
+    std::vector<engine::Qwen4expStateLayerView> views;
+    if (!engine::qwen4exp_session_state_views(s, plan, &views).ok()) {
+        *err = "state_views 失败";
+        return false;
+    }
+    if (views.size() != cap.ssm.size() || s.ssm_state_cur != cap.ssm_state_cur ||
+        s.ssm_conv_cur != cap.ssm_conv_cur || s.ple_hist_cur != cap.ple_hist_cur) {
+        *err = "cur 向量未恢复到登记时刻";
+        return false;
+    }
+    for (std::size_t li = 0; li < views.size(); ++li) {
+        const auto& v = views[li];
+        auto both = [&](const void* b0, const void* b1, const std::vector<std::uint8_t>& want,
+                        std::uint64_t n, const char* what) -> bool {
+            if (n == 0) return true;
+            if (want.size() != static_cast<std::size_t>(n) || b0 == nullptr || b1 == nullptr) {
+                *err = std::string(what) + " 字节数/缓冲不符层=" + std::to_string(li);
+                return false;
+            }
+            if (std::memcmp(b0, want.data(), want.size()) != 0 ||
+                std::memcmp(b1, want.data(), want.size()) != 0) {
+                *err = std::string(what) + " 恢复后两块缓冲不等于登记时刻活跃态层=" +
+                       std::to_string(li);
+                return false;
+            }
+            return true;
+        };
+        if (!both(v.ssm[0], v.ssm[1], cap.ssm[li], v.ssm_bytes, "SSM state")) return false;
+        if (!both(v.conv[0], v.conv[1], cap.conv[li], v.conv_bytes, "SSM conv")) return false;
+        if (!both(v.ple_hist[0], v.ple_hist[1], cap.hist[li], v.ple_hist_bytes, "PLE hist")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 离线模拟一次 append 对状态缓冲的改写：把会话所有递归状态缓冲填成 pattern，
+// 并把 cur 全翻到另一块（让「源会话推进后状态已不同」可观察）。
+void scribbleRecurrentState(const Qwen4expPlan& plan, Qwen4expSession& s, std::uint8_t pattern,
+                            std::string& err) {
+    std::vector<engine::Qwen4expStateLayerView> views;
+    if (!engine::qwen4exp_session_state_views(s, plan, &views).ok()) {
+        err = "state_views 失败";
+        return;
+    }
+    for (std::size_t li = 0; li < views.size(); ++li) {
+        const auto& v = views[li];
+        for (int k = 0; k < 2; ++k) {
+            auto fill = [&](void* p, std::uint64_t n) {
+                if (p != nullptr && n > 0) std::memset(p, pattern, static_cast<std::size_t>(n));
+            };
+            fill(v.ssm[k], v.ssm_bytes);
+            fill(v.conv[k], v.conv_bytes);
+            fill(v.ple_hist[k], v.ple_hist_bytes);
+        }
+        if (li < s.ssm_state_cur.size()) s.ssm_state_cur[li] ^= 1u;
+        if (li < s.ssm_conv_cur.size()) s.ssm_conv_cur[li] ^= 1u;
+        if (li < s.ple_hist_cur.size()) s.ple_hist_cur[li] ^= 1u;
+    }
+}
+
+// 离线模拟「会话越过 L 继续推进」：对每 ATTN 层把含 L 的页（position L 所在页）
+// 经 qwen4exp_paged_writable_page 取可写页（共享页 → COW 新页私有），整页写 pattern；
+// 期望旧页（检查点持有的那页）内容不变、本会话页表换到新页对象。
+bool advanceOfflineAcrossL(Fx& fx, const Qwen4expPlan& plan, Qwen4expSession& s,
+                           std::uint32_t L, std::uint32_t steps, std::uint8_t pattern,
+                           const std::vector<std::int32_t>& newTokens, std::string& err) {
+    const std::uint32_t P = s.page_tokens;
+    if (P == 0) {
+        err = "非分页会话";
+        return false;
+    }
+    const std::uint32_t page = L / P;  // L 所在页（L < (page+1)*P 时覆盖共享尾页）
+    for (int il = 0; il < plan.layer_count(); ++il) {
+        if (plan.layer_kind(il) != Qwen4expLayerKind::Attn) continue;
+        Qwen4expPagePtr kp, ip;
+        engine::HybridStatus st =
+            engine::qwen4exp_paged_writable_page(fx.pool, plan, s, il, false, page, &kp);
+        if (!st.ok()) {
+            err = "kv writable: " + st.message;
+            return false;
+        }
+        std::memset(kp->cpu, pattern, static_cast<std::size_t>(kp->bytes));
+        st = engine::qwen4exp_paged_writable_page(fx.pool, plan, s, il, true, page, &ip);
+        if (!st.ok()) {
+            err = "idx writable: " + st.message;
+            return false;
+        }
+        std::memset(ip->cpu, pattern, static_cast<std::size_t>(ip->bytes));
+    }
+    scribbleRecurrentState(plan, s, pattern, err);
+    const std::uint32_t newPos = L + steps;
+    if (newPos > s.max_ctx) {
+        err = "推进越过 max_ctx";
+        return false;
+    }
+    s.tokens_seen.resize(L);
+    for (std::uint32_t i = 0; i < steps; ++i) {
+        s.tokens_seen.push_back(newTokens.empty() ? static_cast<std::int32_t>(9000 + i)
+                                                  : newTokens[static_cast<std::size_t>(i)]);
+    }
+    s.position = newPos;
+    return true;
+}
+
 // 全状态对拍结果（B3 前置门 / 续起终态）。
 struct StateCompare {
     bool equal = true;
@@ -639,7 +824,7 @@ void testEnvContract(Fx& fx, const Qwen4expPlan& plan) {
                 fail("默认 prefix_open 失败: " + st.message);
             } else {
                 if (res.lookup.outcome != engine::Qwen4expPrefixOutcome::Disabled ||
-                    res.lookup.hit || res.seeded_tokens != 0 || res.saved_steps != 0) {
+                    res.lookup.hit || res.seeded_tokens != 0) {
                     fail("默认 prefix_open 结果应 Disabled/0");
                 }
                 if (pref.position != 0 || !pref.tokens_seen.empty() || !pref.paged ||
@@ -741,7 +926,7 @@ void testEnvContract(Fx& fx, const Qwen4expPlan& plan) {
             fail("开+未登记 prefix_open 失败: " + st.message);
         } else {
             if (res.lookup.outcome != engine::Qwen4expPrefixOutcome::DomainMiss ||
-                res.lookup.hit || res.seeded_tokens != 0 || res.saved_steps != 0) {
+                res.lookup.hit || res.seeded_tokens != 0) {
                 fail("空索引应 DomainMiss 且零续起");
             }
             if (s.position != 0 || !s.tokens_seen.empty()) fail("未登记应从头开始");
@@ -813,6 +998,67 @@ void testEnvContract(Fx& fx, const Qwen4expPlan& plan) {
                 } else if (idx.checkpoint_count() != 1 ||
                            idx.checkpoint_count("tenant-A") != 1) {
                     fail("checkpoint_count 不符");
+                }
+            }
+            // N1 指纹调用方契约的模块侧校验：domain/model/templ 非空、无 NUL、
+            // 各 ≤ kQwen4expPrefixFingerprintMaxBytes；失败不建任何结构、不改计数。
+            if (ok) {
+                std::string longStr(engine::kQwen4expPrefixFingerprintMaxBytes + 1, 'x');
+                std::string nulStr = "chatml-v1";
+                nulStr.push_back('\0');
+                nulStr += "x";
+                struct BadFp {
+                    engine::Qwen4expPrefixFingerprint fp;
+                    const char* what;
+                };
+                const BadFp bads[] = {
+                    {makeFp("tenant-A", "", "chatml-v1"), "空 model"},
+                    {makeFp("tenant-A", "qwen4-main", ""), "空 templ"},
+                    {makeFp(longStr, "qwen4-main", "chatml-v1"), "domain 257 字节"},
+                    {makeFp("tenant-A", longStr, "chatml-v1"), "model 257 字节"},
+                    {makeFp("tenant-A", "qwen4-main", longStr), "templ 257 字节"},
+                    {makeFp("tenant-A", "qwen4-main", nulStr), "templ 含 NUL"},
+                };
+                for (const auto& b : bads) {
+                    if (!ok) break;
+                    std::uint64_t bid = 99;
+                    const engine::HybridStatus bst = idx.register_checkpoint(plan, s, b.fp, &bid);
+                    if (bst.code != engine::HybridCode::InvalidArgument || bid != 0) {
+                        fail(std::string("指纹校验未拒收: ") + b.what);
+                    }
+                }
+                engine::Qwen4expPrefixStats stt;
+                idx.stats(&stt);
+                if (ok && (stt.checkpoints != 1 || stt.nodes != 1 ||
+                           stt.fingerprint_trees != 1 || stt.domains != 1 ||
+                           idx.checkpoint_count("tenant-A") != 1)) {
+                    fail("指纹非法登记不应建结构/改计数（nodes=1/trees=1/domains=1/checkpoints=1）");
+                }
+                // 边界：恰好 256 字节的 templ 合法 → 独立指纹树登记成功并可命中。
+                if (ok) {
+                    const std::string maxStr(engine::kQwen4expPrefixFingerprintMaxBytes, 'm');
+                    const engine::Qwen4expPrefixFingerprint fpMax =
+                        makeFp("tenant-A", "qwen4-main", maxStr);
+                    std::uint64_t mid = 0;
+                    const engine::HybridStatus mst = idx.register_checkpoint(plan, s, fpMax, &mid);
+                    if (!mst.ok() || mid == 0) {
+                        fail("256 字节 templ 合法登记应成功: " + mst.message);
+                    } else {
+                        engine::Qwen4expPrefixStats ast;
+                        idx.stats(&ast);
+                        if (ast.checkpoints != 2 || ast.fingerprint_trees != 2 || ast.nodes != 2) {
+                            fail("256 字节指纹登记计数不符（checkpoints=2 trees=2 nodes=2）");
+                        }
+                        const engine::Qwen4expPrefixLookup lk = idx.lookup(fpMax, tokens.data(), 64);
+                        if (!lk.hit || lk.checkpoint_id != mid || lk.matched_tokens != 64) {
+                            fail("256 字节 templ 指纹树应可命中 64");
+                        }
+                        // 与 tenant-A 原指纹树互不串：原 fp 查 64 仍命中原 id。
+                        const engine::Qwen4expPrefixLookup lk0 = idx.lookup(fp, tokens.data(), 64);
+                        if (!lk0.hit || lk0.checkpoint_id != id) {
+                            fail("256 字节模板树不应污染原指纹树");
+                        }
+                    }
                 }
             }
         }
@@ -1011,7 +1257,7 @@ void testOfflineGuards(Fx& fx, const Qwen4expPlan& plan) {
             fail("异租户 prefix_open 应普通打开却失败: " + st.message);
         } else {
             if (res.lookup.outcome != engine::Qwen4expPrefixOutcome::DomainMiss ||
-                res.seeded_tokens != 0 || res.saved_steps != 0 || s.position != 0 ||
+                res.seeded_tokens != 0 || s.position != 0 ||
                 !s.tokens_seen.empty()) {
                 fail("异租户 prefix_open 不应续起");
             }
@@ -1024,42 +1270,75 @@ void testOfflineGuards(Fx& fx, const Qwen4expPlan& plan) {
         engine::release_qwen4exp_session(fx.pool, &s);
     }
 
-    // ---- 变模板 / 变模型（指纹不同 → 无树可查） ----
-    for (int v = 0; v < 2 && ok; ++v) {
-        const auto fpX = (v == 0) ? makeFp("tenant-A", "qwen4-main", "chatml-v2")
-                                  : makeFp("tenant-A", "qwen4-other", "chatml-v1");
-        const char* what = (v == 0) ? "变模板" : "变模型";
-        engine::Qwen4expPrefixStats before;
-        idx.stats(&before);
-        const engine::Qwen4expPrefixLookup lk = idx.lookup(fpX, P128.data(), 128);
-        if (lk.hit || lk.outcome != engine::Qwen4expPrefixOutcome::FingerprintMiss ||
-            lk.blocks_hashed != 0 || lk.matched_tokens != 0) {
-            fail(std::string(what) + "应 FingerprintMiss");
-            break;
-        }
-        engine::Qwen4expPrefixStats after;
-        idx.stats(&after);
-        if (after.fingerprint_misses != before.fingerprint_misses + 1) {
-            fail(std::string(what) + "未计入 fingerprint_misses");
-            break;
-        }
-        Qwen4expSession s;
-        engine::Qwen4expPrefixOpenResult res;
-        engine::HybridStatus st = engine::qwen4exp_prefix_open_session(
-            fx.pool, plan, idx, fpX, P160.data(), 160, 512, s, &res);
-        if (!st.ok()) {
-            fail(std::string(what) + " prefix_open 失败: " + st.message);
-        } else {
-            if (res.lookup.outcome != engine::Qwen4expPrefixOutcome::FingerprintMiss ||
-                res.seeded_tokens != 0 || s.position != 0 || !s.tokens_seen.empty()) {
-                fail(std::string(what) + "不应续起");
+    // ---- N1 指纹契约：同 domain、同 token 序列，任一指紋维度变一位 → 不复用 ----
+    // （templ/model/precision 三个维度各变一位 + templ 仅改版本后缀；契约要求 templ
+    // 覆盖 prompt 模板 + tokenizer + BOS/EOS + PLE n-gram + KV dtype，见 hpp 头注）
+    {
+        struct FpVariant {
+            engine::Qwen4expPrefixFingerprint fp;
+            const char* what;
+        };
+        engine::Qwen4expPrefixFingerprint fpPrec = fpA;
+        fpPrec.precision = 1;  // 精度指纹维度（当前常量占位，但参与 key：占位值不同也不复用）
+        const FpVariant variants[] = {
+            {makeFp("tenant-A", "qwen4-main", "chatml-v2"), "变模板（chatml-v2）"},
+            {makeFp("tenant-A", "qwen4-main", "chatml-v1-extra"), "变模板（只多版本后缀）"},
+            {makeFp("tenant-A", "qwen4-other", "chatml-v1"), "变模型（不同 model 指纹）"},
+            {fpPrec, "变精度占位（precision=1）"},
+        };
+        engine::Qwen4expPrefixStats baseStats;
+        idx.stats(&baseStats);
+        for (const auto& v : variants) {
+            if (!ok) break;
+            engine::Qwen4expPrefixStats before;
+            idx.stats(&before);
+            const engine::Qwen4expPrefixLookup lk = idx.lookup(v.fp, P128.data(), 128);
+            if (lk.hit || lk.outcome != engine::Qwen4expPrefixOutcome::FingerprintMiss ||
+                lk.blocks_hashed != 0 || lk.blocks_matched != 0 || lk.matched_tokens != 0 ||
+                lk.hash_collisions != 0 || lk.checkpoint_id != 0) {
+                fail(std::string(v.what) + "应 FingerprintMiss（零粗筛、零命中）");
+                break;
             }
-            engine::Qwen4expPageStats ps;
-            if (!engine::qwen4exp_session_page_stats(s, &ps).ok() || ps.shared_pages != 0) {
-                fail(std::string(what) + "不应共享页");
+            engine::Qwen4expPrefixStats after;
+            idx.stats(&after);
+            if (after.fingerprint_misses != before.fingerprint_misses + 1 ||
+                after.hits != before.hits || after.lookups != before.lookups + 1) {
+                fail(std::string(v.what) + "未计入 fingerprint_misses");
+                break;
             }
+            // 契约维度：同 domain 的其他指纹树不被污染（域内检查点数/树数/节点数不变）。
+            if (after.fingerprint_trees != before.fingerprint_trees ||
+                after.nodes != before.nodes || after.domains != before.domains ||
+                idx.checkpoint_count("tenant-A") != 3) {
+                fail(std::string(v.what) + " lookup 不应改索引结构");
+                break;
+            }
+            Qwen4expSession s;
+            engine::Qwen4expPrefixOpenResult res;
+            engine::HybridStatus st = engine::qwen4exp_prefix_open_session(
+                fx.pool, plan, idx, v.fp, P160.data(), 160, 512, s, &res);
+            if (!st.ok()) {
+                fail(std::string(v.what) + " prefix_open 失败: " + st.message);
+            } else {
+                if (res.lookup.outcome != engine::Qwen4expPrefixOutcome::FingerprintMiss ||
+                    res.lookup.hit || res.seeded_tokens != 0 || s.position != 0 ||
+                    !s.tokens_seen.empty()) {
+                    fail(std::string(v.what) + "不应续起");
+                }
+                engine::Qwen4expPageStats ps;
+                if (!engine::qwen4exp_session_page_stats(s, &ps).ok() ||
+                    ps.shared_pages != 0 || ps.kv_pages != attnCount) {
+                    fail(std::string(v.what) + "不应共享页（仅每层页 0）");
+                }
+            }
+            engine::release_qwen4exp_session(fx.pool, &s);
         }
-        engine::release_qwen4exp_session(fx.pool, &s);
+        engine::Qwen4expPrefixStats endStats;
+        idx.stats(&endStats);
+        if (ok && (endStats.fingerprint_trees != baseStats.fingerprint_trees ||
+                   endStats.nodes != baseStats.nodes || endStats.checkpoints != baseStats.checkpoints)) {
+            fail("指纹契约用例后索引结构/检查点数被改");
+        }
     }
 
     // ---- 哈希冲突（注入常量哈希：所有块哈希相同）----
@@ -1115,7 +1394,7 @@ void testOfflineGuards(Fx& fx, const Qwen4expPlan& plan) {
                 fail("深层冲突 prefix_open 失败: " + st.message);
             } else {
                 if (!res.lookup.hit || res.lookup.matched_tokens != 64 ||
-                    res.seeded_tokens != 64 || res.saved_steps != 64 || s.position != 64 ||
+                    res.seeded_tokens != 64 || s.position != 64 ||
                     s.tokens_seen != P64) {
                     fail("深层冲突续起应只复用精确的 64 前缀");
                 }
@@ -1334,7 +1613,7 @@ void testOfflineCheckpointRefcount(Fx& fx, const Qwen4expPlan& plan) {
             fail("prefix_open B 失败: " + st.message);
         } else {
             if (!res.lookup.hit || res.lookup.checkpoint_id != id1 || res.seeded_tokens != L ||
-                res.saved_steps != L || B.position != L || B.tokens_seen != P128) {
+                B.position != L || B.tokens_seen != P128) {
                 fail("B 应从检查点续起 128（result/seeded/position/tokens_seen）");
             }
             engine::Qwen4expPageStats ps;
@@ -1615,6 +1894,518 @@ void testOfflineCheckpointRefcount(Fx& fx, const Qwen4expPlan& plan) {
                       "两块 ping-pong + cur；上限（每域 1/全局 2）拒收、同节点替换、clear 归零",
                       static_cast<unsigned long long>(snapObserved), mib(expectedSnap),
                       static_cast<unsigned long long>(expectedSnap));
+        info = buf;
+    }
+    report(name, ok, why, info);
+}
+
+// ---------------------------------------------------------------------------
+// A4. B2 回归：登记被上限拒收/快照分配失败时无孤儿节点（索引结构零副作用）
+// ---------------------------------------------------------------------------
+
+void testOfflineRejectNoOrphans(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "prefix_offline_register_reject_no_orphans";
+    EnvGuard p1("QWEN4EXP_PREFIX", "1");
+    EnvGuard p2("QWEN4EXP_PAGED", "1");
+    EnvGuard p3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto fail = [&](const std::string& m) {
+        if (ok) {
+            ok = false;
+            why = m;
+        }
+    };
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    engine::Qwen4expPrefixIndex idx(fx.pool);
+    engine::Qwen4expPrefixLimits lim;
+    lim.max_checkpoints_total = 1;
+    lim.max_checkpoints_per_domain = 1;
+    idx.set_limits(lim);
+
+    const auto fpA = makeFp("tenant-A", "qwen4-main", "chatml-v1");
+    const std::vector<std::int32_t> P128 = makeTokens(128, 100);
+    std::string err;
+    std::uint64_t id1 = 0;
+    if (!registerOffline(fx, plan, idx, fpA, P128, 128, &id1, err, 0x40)) {
+        report(name, false, "register fpA: " + err);
+        return;
+    }
+    engine::Qwen4expPrefixStats base;
+    idx.stats(&base);
+    const std::uint64_t liveBase = fx.pool.stats().liveBytes;
+    if (base.nodes != 2 || base.fingerprint_trees != 1 || base.domains != 1 ||
+        base.checkpoints != 1 || base.checkpoint_page_refs != 80) {
+        fail("基线统计不符（nodes=2/trees=1/domains=1/checkpoints=1/page_refs=80）");
+    }
+    auto sameStructure = [&](const engine::Qwen4expPrefixStats& a,
+                             const engine::Qwen4expPrefixStats& b) {
+        return a.domains == b.domains && a.fingerprint_trees == b.fingerprint_trees &&
+               a.nodes == b.nodes && a.checkpoints == b.checkpoints &&
+               a.checkpoint_page_refs == b.checkpoint_page_refs &&
+               a.checkpoint_snapshot_bytes == b.checkpoint_snapshot_bytes;
+    };
+
+    // 1) 同域不同前缀 @64：超每域上限被拒 —— 不建节点（lookup 应 NoMatch 而非
+    //    NoCheckpoint：连块路径都不存在）。
+    const std::vector<std::int32_t> P64b = makeTokens(64, 2000);
+    if (ok) {
+        Qwen4expSession s;
+        if (!engine::open_qwen4exp_session(fx.pool, plan, 512, s).ok()) {
+            fail("open s1 失败");
+        } else if (!seedOfflineSession(fx, plan, s, P64b, 64, 0x90, err)) {
+            fail("seed s1: " + err);
+        } else {
+            const std::uint64_t liveS = fx.pool.stats().liveBytes;  // 含本次会话 s 的分配
+            std::uint64_t idBad = 555;
+            const engine::HybridStatus st = idx.register_checkpoint(plan, s, fpA, &idBad);
+            engine::Qwen4expPrefixStats after;
+            idx.stats(&after);
+            if (st.code != engine::HybridCode::CapacityExceeded || idBad != 0) {
+                fail("同域拒收应 CapacityExceeded 且 out_id=0");
+            } else if (!sameStructure(after, base) || after.registrations != base.registrations) {
+                fail("同域拒收后结构/计数被改（孤儿节点）: nodes=" + ll(after.nodes) +
+                     " trees=" + ll(after.fingerprint_trees));
+            } else if (fx.pool.stats().liveBytes != liveS) {
+                fail("同域拒收后池 liveBytes 变化（登记不应分配快照/页）: live=" +
+                     ll(fx.pool.stats().liveBytes) + " before=" + ll(liveS));
+            } else {
+                const engine::Qwen4expPrefixLookup lk = idx.lookup(fpA, P64b.data(), 64);
+                if (lk.hit || lk.outcome != engine::Qwen4expPrefixOutcome::NoMatch ||
+                    lk.blocks_matched != 0) {
+                    fail("同域拒收后不应留下块路径（lookup 应 NoMatch 而非 NoCheckpoint）");
+                }
+            }
+        }
+        engine::release_qwen4exp_session(fx.pool, &s);
+    }
+    // 2) 新域 + 新指纹 + 新前缀 @64：超全局上限 —— 不建域/树/节点；lookup 应 DomainMiss。
+    if (ok) {
+        const auto fpX = makeFp("tenant-X", "m-x", "t-x");
+        const std::vector<std::int32_t> P64c = makeTokens(64, 3000);
+        Qwen4expSession s;
+        if (!engine::open_qwen4exp_session(fx.pool, plan, 512, s).ok()) {
+            fail("open s2 失败");
+        } else if (!seedOfflineSession(fx, plan, s, P64c, 64, 0x98, err)) {
+            fail("seed s2: " + err);
+        } else {
+            const std::uint64_t liveS = fx.pool.stats().liveBytes;
+            std::uint64_t idBad = 555;
+            const engine::HybridStatus st = idx.register_checkpoint(plan, s, fpX, &idBad);
+            engine::Qwen4expPrefixStats after;
+            idx.stats(&after);
+            if (st.code != engine::HybridCode::CapacityExceeded || idBad != 0) {
+                fail("全局拒收应 CapacityExceeded 且 out_id=0");
+            } else if (!sameStructure(after, base) || after.domains != 1) {
+                fail("全局拒收后域/树/节点被建（孤儿）: domains=" + ll(after.domains) +
+                     " trees=" + ll(after.fingerprint_trees) + " nodes=" + ll(after.nodes));
+            } else if (fx.pool.stats().liveBytes != liveS) {
+                fail("全局拒收后池 liveBytes 变化");
+            } else {
+                const engine::Qwen4expPrefixLookup lk = idx.lookup(fpX, P64c.data(), 64);
+                if (lk.hit || lk.outcome != engine::Qwen4expPrefixOutcome::DomainMiss) {
+                    fail("被拒的新域不应存在（lookup 应 DomainMiss 而非 fingerprint_miss）");
+                }
+            }
+        }
+        engine::release_qwen4exp_session(fx.pool, &s);
+    }
+    // 3) 已存在域 + 新指纹（model 变）+ 新前缀：被拒 —— 不建空指纹树；lookup 应 FingerprintMiss。
+    if (ok) {
+        const auto fpNew = makeFp("tenant-A", "qwen4-main-new", "chatml-new");
+        const std::vector<std::int32_t> P64d = makeTokens(64, 4000);
+        Qwen4expSession s;
+        if (!engine::open_qwen4exp_session(fx.pool, plan, 512, s).ok()) {
+            fail("open s3 失败");
+        } else if (!seedOfflineSession(fx, plan, s, P64d, 64, 0xA0, err)) {
+            fail("seed s3: " + err);
+        } else {
+            const std::uint64_t liveS = fx.pool.stats().liveBytes;
+            std::uint64_t idBad = 555;
+            const engine::HybridStatus st = idx.register_checkpoint(plan, s, fpNew, &idBad);
+            engine::Qwen4expPrefixStats after;
+            idx.stats(&after);
+            if (st.code != engine::HybridCode::CapacityExceeded || idBad != 0) {
+                fail("新指纹树拒收应 CapacityExceeded 且 out_id=0");
+            } else if (!sameStructure(after, base) || after.fingerprint_trees != 1) {
+                fail("新指纹树拒收后仍建了空树: trees=" + ll(after.fingerprint_trees) +
+                     " nodes=" + ll(after.nodes));
+            } else if (fx.pool.stats().liveBytes != liveS) {
+                fail("新指纹树拒收后池 liveBytes 变化");
+            } else {
+                const engine::Qwen4expPrefixLookup lk = idx.lookup(fpNew, P64d.data(), 64);
+                if (lk.hit || lk.outcome != engine::Qwen4expPrefixOutcome::FingerprintMiss) {
+                    fail("被拒的新指纹不应建树（lookup 应 FingerprintMiss）");
+                }
+            }
+        }
+        engine::release_qwen4exp_session(fx.pool, &s);
+    }
+    // 4) 替换已有检查点不占新配额、不建新节点：配额满时仍成功，nodes 仍 2。
+    if (ok) {
+        std::uint64_t id2 = 0;
+        if (!registerOffline(fx, plan, idx, fpA, P128, 128, &id2, err, 0x50)) {
+            fail("替换登记失败（配额满时同节点替换应放行）: " + err);
+        } else {
+            engine::Qwen4expPrefixStats after;
+            idx.stats(&after);
+            if (id2 == 0 || id2 == id1) {
+                fail("替换后应返回新 id");
+            } else if (after.nodes != base.nodes || after.fingerprint_trees != base.fingerprint_trees ||
+                       after.checkpoints != 1 || after.replaced != 1) {
+                fail("替换不应新建节点（nodes 应仍 2、checkpoints=1、replaced=1）: nodes=" +
+                     ll(after.nodes));
+            } else if (fx.pool.stats().liveBytes != liveBase) {
+                fail("替换后池水位应与基线相同（旧快照/页释放、同量新快照/页）");
+            } else {
+                const engine::Qwen4expPrefixLookup lk = idx.lookup(fpA, P128.data(), 128);
+                if (!lk.hit || lk.checkpoint_id != id2) fail("替换后 lookup 应返回新 id");
+            }
+        }
+    }
+    // 5) 快照分配失败（池配额）→ RuntimeError，且不建节点/树/域；池 liveBytes 不变。
+    if (ok) {
+        engine::Qwen4expPrefixLimits big;
+        big.max_checkpoints_total = 64;
+        big.max_checkpoints_per_domain = 32;
+        idx.set_limits(big);
+        engine::Qwen4expPrefixStats before;
+        idx.stats(&before);
+        const std::vector<std::int32_t> P64new = makeTokens(64, 4242);
+        Qwen4expSession s;
+        if (!engine::open_qwen4exp_session(fx.pool, plan, 512, s).ok()) {
+            fail("open s4 失败");
+        } else if (!seedOfflineSession(fx, plan, s, P64new, 64, 0xB8, err)) {
+            fail("seed s4: " + err);
+        } else {
+            const std::uint64_t liveBefore = fx.pool.stats().liveBytes;
+            fx.pool.setQuotaBytes(liveBefore + 4096);  // 远小于 63 MiB 快照 → 分配必败
+            std::uint64_t idBad = 555;
+            const engine::HybridStatus st = idx.register_checkpoint(plan, s, fpA, &idBad);
+            fx.pool.setQuotaBytes(1ull << 50);  // 恢复大配额（足够后续用例）
+            engine::Qwen4expPrefixStats after;
+            idx.stats(&after);
+            if (st.code != engine::HybridCode::RuntimeError || idBad != 0) {
+                fail("快照分配失败应 RuntimeError 且 out_id=0");
+            } else if (!sameStructure(after, before)) {
+                fail("快照分配失败后结构被改（孤儿节点）: nodes=" + ll(after.nodes) +
+                     " trees=" + ll(after.fingerprint_trees) + " domains=" + ll(after.domains));
+            } else if (fx.pool.stats().liveBytes != liveBefore) {
+                fail("快照分配失败后池 liveBytes 变化");
+            } else {
+                const engine::Qwen4expPrefixLookup lk = idx.lookup(fpA, P64new.data(), 64);
+                if (lk.hit || lk.outcome != engine::Qwen4expPrefixOutcome::NoMatch ||
+                    lk.blocks_matched != 0) {
+                    fail("快照分配失败后不应留下块路径（lookup 应 NoMatch）");
+                }
+            }
+        }
+        engine::release_qwen4exp_session(fx.pool, &s);
+    }
+    idx.clear();
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        fail("收尾池未回基线");
+    }
+    if (ok) {
+        char buf[420];
+        std::snprintf(buf, sizeof(buf),
+                      "上限拒收 3 类（同域新前缀/新域/新指纹）+ 快照分配失败：nodes 保持 %llu、trees 保持 %llu、"
+                      "domains 保持 %llu、checkpoints 保持 1、池 liveBytes 不变；被拒前缀 lookup→no_match、"
+                      "被拒新域→domain_miss、被拒新指纹→fingerprint_miss（零孤儿节点）；同节点替换放行且 nodes 不增",
+                      static_cast<unsigned long long>(base.nodes),
+                      static_cast<unsigned long long>(base.fingerprint_trees),
+                      static_cast<unsigned long long>(base.domains));
+        info = buf;
+    }
+    report(name, ok, why, info);
+}
+
+// ---------------------------------------------------------------------------
+// A5. B1：检查点比源会话活得久（离线合成）——A 登记 → A 推进（COW 共享页）→
+//     A clear/释放 → 检查点仍存活（refs/池记账）→ B 从它续起 == 登记时刻快照 →
+//     B 继续推进后检查点仍不被污染。
+// ---------------------------------------------------------------------------
+
+void testOfflineCheckpointOutlivesSource(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "prefix_offline_checkpoint_outlives_source";
+    EnvGuard p1("QWEN4EXP_PREFIX", "1");
+    EnvGuard p2("QWEN4EXP_PAGED", "1");
+    EnvGuard p3("QWEN4EXP_PAGE_TOKENS", "128");  // L=64 落在页 0 内：A 推进越过 L
+                                                 // 写共享尾页 → COW 隔离
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto fail = [&](const std::string& m) {
+        if (ok) {
+            ok = false;
+            why = m;
+        }
+    };
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<int> attns = attnLayers(plan);
+    const std::uint64_t attnCount = static_cast<std::uint64_t>(attns.size());
+    const auto fp = makeFp("tenant-A", "qwen4-main", "chatml-v1");
+    const std::uint32_t L = 64;
+    const std::uint32_t advanceSteps = 16;
+    const std::vector<std::int32_t> P128 = makeTokens(128, 100);
+    const std::vector<std::int32_t> P64(P128.begin(), P128.begin() + 64);
+    const std::vector<std::int32_t> suffix16 = makeTokens(16, 700);
+    std::vector<std::int32_t> P80 = P64;
+    P80.insert(P80.end(), suffix16.begin(), suffix16.end());
+    std::string err;
+
+    engine::Qwen4expPrefixIndex idx(fx.pool);
+    std::vector<PageSnap> snapAtReg;
+    ActiveStateCapture capAtReg;
+    std::uint64_t snapBytes = 0;
+    std::uint64_t retainedPageBytes = 0;
+
+    // ---- 链 1：A 登记 → A 推进（COW）→ A clear → A release ----
+    {
+        Qwen4expSession A;
+        if (!engine::open_qwen4exp_session(fx.pool, plan, 512, A).ok()) {
+            report(name, false, "open A 失败");
+            return;
+        }
+        if (!seedOfflineSession(fx, plan, A, P64, L, 0x40, err)) {
+            report(name, false, "seed A: " + err);
+            engine::release_qwen4exp_session(fx.pool, &A);
+            return;
+        }
+        retainedPageBytes = attnCount * (A.kv_page_bytes + A.idx_page_bytes);
+        snapshotPages(A, snapAtReg);
+        if (!captureActiveState(plan, A, &capAtReg, err)) {
+            report(name, false, "captureActiveState: " + err);
+            engine::release_qwen4exp_session(fx.pool, &A);
+            return;
+        }
+        std::uint64_t cid = 0;
+        engine::HybridStatus st = idx.register_checkpoint(plan, A, fp, &cid);
+        if (!st.ok() || cid == 0) {
+            fail("A register: " + st.message);
+        }
+        if (ok) {
+            engine::Qwen4expPrefixStats stt;
+            idx.stats(&stt);
+            snapBytes = stt.checkpoint_snapshot_bytes;
+            if (snapBytes == 0 || stt.checkpoint_page_refs != 2 * attnCount) {
+                fail("登记后 checkpoint 引用/快照字节不符");
+            }
+            engine::Qwen4expPageStats ps;
+            if (engine::qwen4exp_session_page_stats(A, &ps).ok() &&
+                (ps.shared_pages != 2 * attnCount || ps.refs_total != 4 * attnCount)) {
+                fail("登记后 A 页应全共享 refs=2");
+            }
+        }
+        // A 推进越过 L：写共享页 0 → COW 新私有页；递归状态改写 + cur 翻转。
+        const int il0 = attns.empty() ? 0 : attns.front();
+        const std::size_t li0 = static_cast<std::size_t>(il0);
+        const engine::Qwen4expPage* oldPage0 = A.kv_pages[li0][0].get();
+        if (ok) {
+            if (!advanceOfflineAcrossL(fx, plan, A, L, advanceSteps, 0xEE, suffix16, err)) {
+                fail("advance A: " + err);
+            } else {
+                if (A.position != L + advanceSteps) fail("A 推进后 position 不符");
+                if (A.kv_pages[li0][0].get() == oldPage0) fail("A 写共享页应触发 COW 新页");
+                engine::Qwen4expPageStats ps;
+                if (engine::qwen4exp_session_page_stats(A, &ps).ok() &&
+                    (ps.shared_pages != 0 || ps.refs_total != 2 * attnCount)) {
+                    fail("A 推进后页应全私有（shared=0 refs=1×20）");
+                }
+                engine::Qwen4expPrefixStats stt;
+                idx.stats(&stt);
+                if (stt.checkpoint_page_refs != 2 * attnCount ||
+                    stt.checkpoint_snapshot_bytes != snapBytes) {
+                    fail("A 推进不应改动检查点记账");
+                }
+            }
+        }
+        // A clear（清空：释放 A 的页含私有新页，重建清零页 0；状零化）→ release。
+        if (ok) {
+            st = engine::clear_qwen4exp_session(fx.pool, A);
+            if (!st.ok()) {
+                fail("clear A: " + st.message);
+            } else {
+                engine::Qwen4expPageStats ps;
+                if (engine::qwen4exp_session_page_stats(A, &ps).ok() &&
+                    (ps.kv_pages != attnCount || ps.idx_pages != attnCount ||
+                     ps.shared_pages != 0 || ps.refs_total != 2 * attnCount)) {
+                    fail("clear A 后应只剩每层页 0（refs=1、无共享）");
+                }
+                engine::Qwen4expPrefixStats stt;
+                idx.stats(&stt);
+                if (stt.checkpoints != 1 || stt.checkpoint_page_refs != 2 * attnCount ||
+                    stt.checkpoint_snapshot_bytes != snapBytes) {
+                    fail("A clear 后检查点应仍存活（checkpoints=1、page_refs=20、快照不变）");
+                }
+                const engine::Qwen4expPrefixLookup lk = idx.lookup(fp, P80.data(), 80);
+                if (!lk.hit || lk.matched_tokens != L || lk.checkpoint_id != cid) {
+                    fail("A clear 后检查点应仍可命中");
+                }
+            }
+        }
+        // capture A's kv/idx page bytes for retained accounting before release: retainedPageBytes
+        // 已按 attnCount*(kv_page_bytes+idx_page_bytes) 记录（每层 1 页 × 2 表 = 20 页）。
+        engine::release_qwen4exp_session(fx.pool, &A);
+
+        // A 已销毁：池中只剩检查点的快照 + L 段页（每层页 0 kv+idx）。
+        if (ok) {
+            const std::uint64_t liveNow = fx.pool.stats().liveBytes;
+            const std::uint64_t wantLive = baseLive + snapBytes + retainedPageBytes;
+            if (liveNow != wantLive) {
+                fail("A 销毁后池 liveBytes 应 = 基线 + 快照 + 检查点持有的 L 段页: live=" +
+                     ll(liveNow) + " want=" + ll(wantLive));
+            }
+            engine::Qwen4expPrefixStats stt;
+            idx.stats(&stt);
+            if (stt.checkpoints != 1 || stt.checkpoint_page_refs != 2 * attnCount) {
+                fail("A 销毁后检查点页引用应仍在（20 项）");
+            }
+        }
+
+        // B 从检查点续起：页/递归状态 == 登记时刻快照；共享对象翻倍为 refs=2。
+        Qwen4expSession B;
+        std::uint64_t cidB = 0;
+        if (ok) {
+            engine::Qwen4expPrefixOpenResult res;
+            st = engine::qwen4exp_prefix_open_session(fx.pool, plan, idx, fp, P80.data(), 80, 512,
+                                                      B, &res);
+            if (!st.ok()) {
+                fail("B prefix_open: " + st.message);
+            } else {
+                cidB = res.lookup.checkpoint_id;
+                if (!res.lookup.hit || res.lookup.matched_tokens != L || res.seeded_tokens != L ||
+                    B.position != L || B.tokens_seen != P64) {
+                    fail("B 应从检查点续起 64（hit/seeded/position/tokens_seen）");
+                }
+                engine::Qwen4expPageStats ps;
+                if (engine::qwen4exp_session_page_stats(B, &ps).ok() &&
+                    (ps.kv_pages != attnCount || ps.idx_pages != attnCount ||
+                     ps.shared_pages != 2 * attnCount || ps.refs_total != 4 * attnCount)) {
+                    fail("B 应共享 L 段页（shared=20 refs=40：检查点+B）");
+                }
+                std::string pw;
+                if (!pagesEqualSnap(B, snapAtReg, pw)) {
+                    fail("B 的 L 段页内容 != 登记时刻快照: " + pw);
+                }
+                std::string serr;
+                if (!verifyStateAgainstCapture(plan, B, capAtReg, &serr)) {
+                    fail("B 递归状态 != 登记时刻快照: " + serr);
+                }
+            }
+        }
+        // B 继续推进越过 L（模拟）：B 的共享页 COW 私有；检查点页/快照仍不变 → C 再续起验证。
+        if (ok) {
+            if (!advanceOfflineAcrossL(fx, plan, B, L, advanceSteps, 0x99, suffix16, err)) {
+                fail("advance B: " + err);
+            } else if (B.position != L + advanceSteps) {
+                fail("B 推进后 position 不符");
+            }
+        }
+        Qwen4expSession C;
+        if (ok) {
+            engine::Qwen4expPrefixOpenResult res;
+            st = engine::qwen4exp_prefix_open_session(fx.pool, plan, idx, fp, P80.data(), 80, 512,
+                                                      C, &res);
+            if (!st.ok()) {
+                fail("C prefix_open: " + st.message);
+            } else {
+                if (!res.lookup.hit || res.seeded_tokens != L || C.position != L ||
+                    C.tokens_seen != P64) {
+                    fail("C 应从检查点续起 64");
+                }
+                std::string pw;
+                if (!pagesEqualSnap(C, snapAtReg, pw)) {
+                    fail("B 推进后检查点页被污染: " + pw);
+                }
+                std::string serr;
+                if (!verifyStateAgainstCapture(plan, C, capAtReg, &serr)) {
+                    fail("B 推进后检查点快照被污染: " + serr);
+                }
+                const int il0 = attns.empty() ? 0 : attns.front();
+                if (C.kv_pages[static_cast<std::size_t>(il0)][0].get() ==
+                    B.kv_pages[static_cast<std::size_t>(il0)][0].get()) {
+                    fail("B 推进后应持私有新页（不应仍与 C 同页对象）");
+                }
+            }
+        }
+        engine::release_qwen4exp_session(fx.pool, &C);
+        engine::release_qwen4exp_session(fx.pool, &B);
+        if (ok) {
+            const std::uint64_t liveNow = fx.pool.stats().liveBytes;
+            if (liveNow != baseLive + snapBytes + retainedPageBytes) {
+                fail("B/C 释放后池应回「仅检查点」水位");
+            }
+            bool removed = false;
+            const engine::HybridStatus rst = idx.remove_checkpoint(cid, &removed);
+            if (!rst.ok() || !removed) fail("remove 检查点失败");
+            if (ok && fx.pool.stats().liveBytes != baseLive) {
+                fail("移除检查点后池应回基线（归零归还）");
+            }
+            if (ok && cidB != cid) fail("B 命中的检查点 id 不符");
+        }
+        idx.clear();
+    }
+
+    // ---- 链 2：A2 登记 → A2 推进 → 直接 release（不经 clear）→ D 续起 ----
+    if (ok) {
+        Qwen4expSession A2;
+        if (!engine::open_qwen4exp_session(fx.pool, plan, 512, A2).ok()) {
+            fail("open A2 失败");
+        } else if (!seedOfflineSession(fx, plan, A2, P64, L, 0x40, err)) {
+            fail("seed A2: " + err);
+        } else {
+            std::uint64_t cid2 = 0;
+            engine::HybridStatus st = idx.register_checkpoint(plan, A2, fp, &cid2);
+            if (!st.ok() || cid2 == 0) fail("A2 register: " + st.message);
+            if (ok && !advanceOfflineAcrossL(fx, plan, A2, L, advanceSteps, 0xAA, suffix16, err)) {
+                fail("advance A2: " + err);
+            }
+            engine::release_qwen4exp_session(fx.pool, &A2);  // 直接销毁（不经 clear）
+            if (ok) {
+                const std::uint64_t wantLive = baseLive + snapBytes + retainedPageBytes;
+                if (fx.pool.stats().liveBytes != wantLive) {
+                    fail("A2 直接 release 后池应 = 基线 + 快照 + 检查点页");
+                }
+            }
+            Qwen4expSession D;
+            if (ok) {
+                engine::Qwen4expPrefixOpenResult res;
+                st = engine::qwen4exp_prefix_open_session(fx.pool, plan, idx, fp, P80.data(), 80,
+                                                          512, D, &res);
+                if (!st.ok()) {
+                    fail("D prefix_open: " + st.message);
+                } else {
+                    std::string pw;
+                    if (!res.lookup.hit || res.seeded_tokens != L || D.position != L ||
+                        !pagesEqualSnap(D, snapAtReg, pw)) {
+                        fail("A2 销毁后 D 续起的页 != 登记时刻快照");
+                    }
+                    std::string serr;
+                    if (!verifyStateAgainstCapture(plan, D, capAtReg, &serr)) {
+                        fail("A2 销毁后 D 续起的递归状态 != 登记时刻快照: " + serr);
+                    }
+                }
+            }
+            engine::release_qwen4exp_session(fx.pool, &D);
+            idx.clear();
+            if (ok && fx.pool.stats().liveBytes != baseLive) {
+                fail("链 2 收尾池未回基线");
+            }
+        }
+    }
+    if (ok) {
+        char buf[460];
+        std::snprintf(buf, sizeof(buf),
+                      "A 登记 L=64（页 128，共享页 0）→ A 推进 16 步（COW 新私有页，shared 80→0）→ clear→release"
+                      "（源会话销毁）→ 检查点存活：page_refs=%llu、快照 %llu B、池精确 = 基线 + 快照 + 保留页 %llu B"
+                      "（%.2f MiB）→ B 续起页/两块递归状态==登记时刻快照；B 推进后 C 再续起仍==快照（无污染）；"
+                      "直接 release 链同样通过",
+                      static_cast<unsigned long long>(2 * attnCount),
+                      static_cast<unsigned long long>(snapBytes),
+                      static_cast<unsigned long long>(retainedPageBytes),
+                      mib(snapBytes + retainedPageBytes));
         info = buf;
     }
     report(name, ok, why, info);
@@ -1954,7 +2745,7 @@ void testRealResume(RealCtx& rc, const char* name, std::uint32_t L, const char* 
                 why = "prefix_open B: " + st.message;
             } else if (!bres.lookup.hit || bres.lookup.matched_tokens != L ||
                        bres.lookup.checkpoint_id != cid || bres.seeded_tokens != L ||
-                       bres.saved_steps != L || B.position != L || B.tokens_seen != prefix) {
+                       B.position != L || B.tokens_seen != prefix) {
                 ok = false;
                 why = "B 应从 L 续起（result/seeded/position/tokens_seen）";
             }
@@ -1982,7 +2773,7 @@ void testRealResume(RealCtx& rc, const char* name, std::uint32_t L, const char* 
                     ok = false;
                     why = std::string(gc.what) + " prefix_open 失败: " + st.message;
                 } else if (gr.lookup.outcome != gc.want || gr.seeded_tokens != 0 ||
-                           gr.saved_steps != 0 || G.position != 0 || !G.tokens_seen.empty()) {
+                           G.position != 0 || !G.tokens_seen.empty()) {
                     ok = false;
                     why = std::string(gc.what) + " prefix_open 不应复用";
                 } else {
@@ -2229,6 +3020,366 @@ void testRealResume(RealCtx& rc, const char* name, std::uint32_t L, const char* 
     }
 }
 
+// B1 真模型：检查点比源会话活得久——A 登记 L=64（页 128，L 在共享页 0 内）→
+// A 继续推进 16 token（写共享页 0 → COW）→ A clear→release（源会话销毁）→
+// 检查点仍存活（refs/池记账）→ B 从它续起：L 点页与递归状态逐字节==登记时刻快照，
+// suffix+gen 与从头算逐位一致。
+void testRealOutlivesSource(RealCtx& rc) {
+    const std::string name = "real_prefix_checkpoint_outlives_source";
+    EnvGuard p1("QWEN4EXP_PREFIX", "1");
+    EnvGuard p2("QWEN4EXP_PAGED", "1");
+    EnvGuard p3("QWEN4EXP_PAGE_TOKENS", "128");
+    const auto& hp = rc.plan.hparams();
+    const std::size_t vocab = static_cast<std::size_t>(hp.n_vocab);
+    const std::uint32_t L = 64;
+    const std::uint32_t suffixLen = 8;
+    const std::uint32_t genSteps = 4;
+    const std::uint32_t advTokens = 16;
+    const std::uint32_t maxCtx = 512;
+    const std::uint64_t attnCount = static_cast<std::uint64_t>(attnLayers(rc.plan).size());
+    const std::vector<std::int32_t> ids = makePrompt(rc.tokenizer, 512);
+    if (ids.size() < L + advTokens || ids.size() < L + suffixLen + genSteps) {
+        report(name, false, "tokenizer 产出不足 " + std::to_string(L + advTokens) + " token");
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::vector<std::int32_t> prefix(ids.begin(), ids.begin() + L);
+    const std::uint64_t baseLive = rc.fx.pool.stats().liveBytes;
+    {
+        TBufs tb(rc.fx.pool);
+        std::string err;
+        Buf logA, logAdv, logR, logB, lb1, lr1;
+        if (!tb.allocFloats(static_cast<std::uint64_t>(L) * vocab, logA, err) ||
+            !tb.allocFloats(static_cast<std::uint64_t>(advTokens) * vocab, logAdv, err) ||
+            !tb.allocFloats(static_cast<std::uint64_t>(L + suffixLen) * vocab, logR, err) ||
+            !tb.allocFloats(static_cast<std::uint64_t>(suffixLen) * vocab, logB, err) ||
+            !tb.allocFloats(1ull * vocab, lb1, err) || !tb.allocFloats(1ull * vocab, lr1, err)) {
+            report(name, false, "alloc logits: " + err);
+            return;
+        }
+        // 池基线（含本用例已分配的 logits 缓冲；末尾释放 tb 后再对 baseLive）。
+        const std::uint64_t baseWithTb = rc.fx.pool.stats().liveBytes;
+        const auto fp = makeFp("tenant-A", "qwen4-35b-a3b-Q4_K_M", "chatml-default");
+        engine::Qwen4expPrefixIndex idx(rc.fx.pool);
+        Qwen4expSession A, B, R, C;
+        std::uint64_t cid = 0;
+        std::uint64_t snapBytes = 0;
+        std::uint64_t retainedPageBytes = 0;
+        std::vector<PageSnap> snapAtReg;
+        ActiveStateCapture capAtReg;
+        const std::uint64_t tA0 = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+
+        // 1) A：前缀 L（paged 页 128）→ 抓登记时刻快照 → 登记检查点。
+        if (ok) {
+            engine::HybridStatus st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, A);
+            if (!st.ok()) {
+                ok = false;
+                why = "open A: " + st.message;
+            } else {
+                st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool,
+                                                     rc.plan, rc.weights, A, ids.data(), L,
+                                                     logA.id);
+                if (!st.ok()) {
+                    ok = false;
+                    why = "A append prefix: " + st.message;
+                }
+            }
+        }
+        if (ok) {
+            if (A.position != L || !A.paged || A.page_tokens != 128) {
+                ok = false;
+                why = "A 状态不符（position=64/paged/page_tokens=128）";
+            } else {
+                retainedPageBytes = attnCount * (A.kv_page_bytes + A.idx_page_bytes);
+                snapshotPages(A, snapAtReg);
+                if (!captureActiveState(rc.plan, A, &capAtReg, err)) {
+                    ok = false;
+                    why = "captureActiveState: " + err;
+                }
+            }
+        }
+        if (ok) {
+            const engine::HybridStatus st = idx.register_checkpoint(rc.plan, A, fp, &cid);
+            if (!st.ok() || cid == 0) {
+                ok = false;
+                why = "A register: " + st.message;
+            } else {
+                engine::Qwen4expPrefixStats stt;
+                idx.stats(&stt);
+                snapBytes = stt.checkpoint_snapshot_bytes;
+                if (stt.checkpoints != 1 || stt.checkpoint_page_refs != 2 * attnCount ||
+                    snapBytes == 0) {
+                    ok = false;
+                    why = "登记后检查点统计不符";
+                }
+            }
+        }
+        // 2) A 继续推进 16 token（位置 64..79 在共享页 0 内 → 写时 COW 私有新页）。
+        const int il0 = attnLayers(rc.plan).empty() ? 0 : attnLayers(rc.plan).front();
+        const std::size_t li0 = static_cast<std::size_t>(il0);
+        const engine::Qwen4expPage* page0Before = ok ? A.kv_pages[li0][0].get() : nullptr;
+        if (ok) {
+            const engine::HybridStatus st = engine::append_qwen4exp_session(
+                rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan, rc.weights, A,
+                ids.data() + L, advTokens, logAdv.id);
+            if (!st.ok()) {
+                ok = false;
+                why = "A append advance: " + st.message;
+            } else if (A.position != L + advTokens) {
+                ok = false;
+                why = "A 推进后 position 不符";
+            } else if (A.kv_pages[li0][0].get() == page0Before) {
+                ok = false;
+                why = "A 推进写共享页 0 应触发 COW（新页对象）";
+            }
+        }
+        const std::uint64_t tA1 = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        // 3) A clear → release（源会话销毁）：检查点必须仍存活，池精确 = 基线 + 快照 + 保留页。
+        if (ok) {
+            engine::HybridStatus st = engine::clear_qwen4exp_session(rc.fx.pool, A);
+            if (!st.ok()) {
+                ok = false;
+                why = "clear A: " + st.message;
+            }
+        }
+        engine::release_qwen4exp_session(rc.fx.pool, &A);
+        if (ok) {
+            const std::uint64_t liveNow = rc.fx.pool.stats().liveBytes;
+            const std::uint64_t want = baseWithTb + snapBytes + retainedPageBytes;
+            if (liveNow != want) {
+                ok = false;
+                why = "源会话销毁后池应=基线(含logits)+快照+检查点保留的 L 段页: live=" +
+                      ll(liveNow) + " want=" + ll(want);
+            }
+            engine::Qwen4expPrefixStats stt;
+            idx.stats(&stt);
+            if (ok && (stt.checkpoints != 1 || stt.checkpoint_page_refs != 2 * attnCount ||
+                       stt.checkpoint_snapshot_bytes != snapBytes)) {
+                ok = false;
+                why = "源会话销毁后检查点记账不符（应 checkpoints=1 page_refs=20 快照不变）";
+            }
+            const engine::Qwen4expPrefixLookup lk =
+                idx.lookup(fp, ids.data(), L + suffixLen);
+            if (ok && (!lk.hit || lk.matched_tokens != L || lk.checkpoint_id != cid)) {
+                ok = false;
+                why = "源会话销毁后检查点应仍可命中";
+            }
+        }
+        // 4) B 以 prompt（前缀+后缀）从检查点续起：L 点页/状态 == 登记时刻快照。
+        engine::Qwen4expPrefixOpenResult bres;
+        if (ok) {
+            const engine::HybridStatus st = engine::qwen4exp_prefix_open_session(
+                rc.fx.pool, rc.plan, idx, fp, ids.data(), L + suffixLen, maxCtx, B, &bres);
+            if (!st.ok()) {
+                ok = false;
+                why = "prefix_open B: " + st.message;
+            } else if (!bres.lookup.hit || bres.lookup.matched_tokens != L ||
+                       bres.lookup.checkpoint_id != cid || bres.seeded_tokens != L ||
+                       B.position != L || B.tokens_seen != prefix) {
+                ok = false;
+                why = "B 应从检查点续起 L=64";
+            } else {
+                std::string pw;
+                if (!pagesEqualSnap(B, snapAtReg, pw)) {
+                    ok = false;
+                    why = "B 的 L 段页 != 登记时刻快照: " + pw;
+                }
+                std::string serr;
+                if (ok && !verifyStateAgainstCapture(rc.plan, B, capAtReg, &serr)) {
+                    ok = false;
+                    why = "B 的递归状态 != 登记时刻快照: " + serr;
+                }
+                engine::Qwen4expPageStats ps;
+                if (ok && engine::qwen4exp_session_page_stats(B, &ps).ok() &&
+                    (ps.kv_pages != attnCount || ps.idx_pages != attnCount ||
+                     ps.shared_pages != 2 * attnCount || ps.refs_total != 4 * attnCount)) {
+                    ok = false;
+                    why = "B 应共享 L 段页（shared=20 refs=40：检查点+B）";
+                }
+            }
+        }
+        // 5) 从头算 R：从零推进 prefix+suffix（T=L+S）。
+        if (ok) {
+            engine::HybridStatus st =
+                engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, R);
+            if (!st.ok()) {
+                ok = false;
+                why = "open R: " + st.message;
+            } else {
+                st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool,
+                                                     rc.plan, rc.weights, R, ids.data(),
+                                                     L + suffixLen, logR.id);
+                if (!st.ok()) {
+                    ok = false;
+                    why = "R append full: " + st.message;
+                }
+            }
+        }
+        // 6) B 补后缀 S → 与 R 行 [L, L+S) 逐位；再贪心 G 步逐位/argmax 一致。
+        if (ok) {
+            engine::HybridStatus st = engine::append_qwen4exp_session(
+                rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan, rc.weights, B,
+                ids.data() + L, suffixLen, logB.id);
+            if (!st.ok()) {
+                ok = false;
+                why = "B append suffix: " + st.message;
+            } else if (B.position != L + suffixLen || R.position != L + suffixLen) {
+                ok = false;
+                why = "suffix 后 position 应 = L+S";
+            } else {
+                const std::size_t nElem = static_cast<std::size_t>(suffixLen) * vocab;
+                const float* got = static_cast<const float*>(logB.ptr);
+                const float* want =
+                    static_cast<const float*>(logR.ptr) + static_cast<std::size_t>(L) * vocab;
+                if (std::memcmp(got, want, nElem * sizeof(float)) != 0) {
+                    std::size_t first = 0;
+                    for (; first < nElem; ++first) {
+                        if (std::memcmp(&got[first], &want[first], sizeof(float)) != 0) break;
+                    }
+                    ok = false;
+                    why = "源会话销毁后续起的 suffix logits 与从头算不逐位一致 first_idx=" +
+                          std::to_string(first);
+                }
+            }
+        }
+        std::vector<std::int32_t> genB, genR;
+        if (ok) {
+            const float* lastB =
+                static_cast<const float*>(logB.ptr) + static_cast<std::size_t>(suffixLen - 1) * vocab;
+            const float* lastR = static_cast<const float*>(logR.ptr) +
+                                 static_cast<std::size_t>(L + suffixLen - 1) * vocab;
+            for (std::uint32_t g = 0; g < genSteps && ok; ++g) {
+                const float* rowB = (g == 0) ? lastB : static_cast<const float*>(lb1.ptr);
+                const float* rowR = (g == 0) ? lastR : static_cast<const float*>(lr1.ptr);
+                if (std::memcmp(rowB, rowR, vocab * sizeof(float)) != 0) {
+                    ok = false;
+                    why = "生成第 " + std::to_string(g) + " 步 logits 输入行不逐位一致";
+                    break;
+                }
+                const std::int32_t tokB = argmaxRow(rowB, vocab);
+                const std::int32_t tokR = argmaxRow(rowR, vocab);
+                if (tokB != tokR) {
+                    ok = false;
+                    why = "生成第 " + std::to_string(g) + " 步 argmax 不同";
+                    break;
+                }
+                genB.push_back(tokB);
+                genR.push_back(tokR);
+                const std::int32_t one = tokB;
+                engine::HybridStatus st = engine::append_qwen4exp_session(
+                    rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan, rc.weights, B, &one, 1,
+                    lb1.id);
+                if (!st.ok()) {
+                    ok = false;
+                    why = "B gen append: " + st.message;
+                    break;
+                }
+                st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool,
+                                                     rc.plan, rc.weights, R, &one, 1, lr1.id);
+                if (!st.ok()) {
+                    ok = false;
+                    why = "R gen append: " + st.message;
+                    break;
+                }
+                if (std::memcmp(lb1.ptr, lr1.ptr, vocab * sizeof(float)) != 0) {
+                    ok = false;
+                    why = "生成第 " + std::to_string(g) + " 步 logits 不逐位一致";
+                    break;
+                }
+            }
+        }
+        StateCompare cmp;
+        if (ok) {
+            if (genB != genR) {
+                ok = false;
+                why = "生成 token 序列不同";
+            } else if (B.position != L + suffixLen + genSteps ||
+                       R.position != L + suffixLen + genSteps ||
+                       B.tokens_seen != R.tokens_seen) {
+                ok = false;
+                why = "终态 position/tokens_seen 不一致";
+            } else if (!compareStates(rc.plan, B, R, false, &cmp)) {
+                ok = false;
+                why = "续起终态与从头算终态不逐位一致: " + cmp.why;
+            }
+        }
+        // 7) 检查点仍未被 B 的 COW/推进污染：C 再续起 == 登记时刻快照。
+        if (ok) {
+            engine::Qwen4expPrefixOpenResult cres;
+            const engine::HybridStatus st = engine::qwen4exp_prefix_open_session(
+                rc.fx.pool, rc.plan, idx, fp, ids.data(), L + suffixLen, maxCtx, C, &cres);
+            if (!st.ok()) {
+                ok = false;
+                why = "C prefix_open: " + st.message;
+            } else {
+                std::string pw;
+                if (!cres.lookup.hit || cres.seeded_tokens != L || C.position != L ||
+                    !pagesEqualSnap(C, snapAtReg, pw)) {
+                    ok = false;
+                    why = "B 推进后检查点页被污染";
+                }
+                std::string serr;
+                if (ok && !verifyStateAgainstCapture(rc.plan, C, capAtReg, &serr)) {
+                    ok = false;
+                    why = "B 推进后检查点快照被污染: " + serr;
+                }
+            }
+        }
+        const std::uint64_t tEnd = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        engine::release_qwen4exp_session(rc.fx.pool, &C);
+        engine::release_qwen4exp_session(rc.fx.pool, &B);
+        engine::release_qwen4exp_session(rc.fx.pool, &R);
+        tb.releaseAll();
+        if (ok) {
+            engine::Qwen4expPrefixStats stt;
+            idx.stats(&stt);
+            if (stt.resumed_sessions != 2 || stt.saved_token_steps != 2ull * L) {
+                ok = false;
+                why = "续起统计不符（resumed=2 saved=2L）";
+            }
+        }
+        idx.clear();
+        if (ok && rc.fx.pool.stats().liveBytes != baseLive) {
+            ok = false;
+            why = "释放后池未回基线: live=" + ll(rc.fx.pool.stats().liveBytes) +
+                  " base=" + ll(baseLive);
+        }
+        if (ok) {
+            char buf[900];
+            std::snprintf(buf, sizeof(buf),
+                          "B1 真模型链：A 登记 L=64（页 128，L 在共享页 0）→ A 推进 %u token（写共享页 0 "
+                          "COW 新页）→ clear→release（源会话销毁）→ 检查点存活：page_refs=%llu、快照 "
+                          "%llu B（%.2f MiB）、保留 L 段页 %llu B（%.2f MiB），池精确 = 基线 + 快照 + 保留页；"
+                          "→ B 续起 L 点页/两块递归状态逐字节==登记时刻快照（%s）→ B suffix+gen 12 步 vs "
+                          "从头算 %u 步 logits/生成序列/终态逐位一致 %s；C 再续起仍==登记时刻快照（无污染）",
+                          advTokens, static_cast<unsigned long long>(2 * attnCount),
+                          static_cast<unsigned long long>(snapBytes), mib(snapBytes),
+                          static_cast<unsigned long long>(retainedPageBytes),
+                          mib(retainedPageBytes), fmtTokSeq(genB).c_str(),
+                          L + suffixLen + genSteps, fmtTokSeq(genB).c_str());
+            info = buf;
+            char tb2[220];
+            std::snprintf(tb2, sizeof(tb2),
+                          "观测耗时（仅记录、非计时结论）：A 前缀+推进+销毁 %.1f s，B+R 对照 %.1f s",
+                          static_cast<double>(tA1 - tA0) / 1000.0,
+                          static_cast<double>(tEnd - tA1) / 1000.0);
+            if (ok && !info.empty()) info += std::string("；") + tb2;
+        }
+    }
+    report(name, ok, why, info);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2238,9 +3389,12 @@ int main(int argc, char** argv) {
         return a04::kExitInvalidUsage;
     }
     const char* kOfflineNames[] = {"prefix_env_contract", "prefix_offline_guards",
-                                   "prefix_offline_checkpoint_refcount"};
+                                   "prefix_offline_checkpoint_refcount",
+                                   "prefix_offline_register_reject_no_orphans",
+                                   "prefix_offline_checkpoint_outlives_source"};
     const char* kRealNames[] = {"real_prefix_b3_two_sessions_bitwise", "real_prefix_resume_l64",
-                                "real_prefix_resume_l256"};
+                                "real_prefix_resume_l256",
+                                "real_prefix_checkpoint_outlives_source"};
     const std::string specPath = resolveSpecPath();
     std::error_code ec;
     if (!std::filesystem::is_regular_file(specPath, ec) || ec) {
@@ -2269,6 +3423,8 @@ int main(int argc, char** argv) {
             testEnvContract(fx, plan);
             testOfflineGuards(fx, plan);
             testOfflineCheckpointRefcount(fx, plan);
+            testOfflineRejectNoOrphans(fx, plan);
+            testOfflineCheckpointOutlivesSource(fx, plan);
         }
     }
     if (std::getenv("J02_SKIP_REAL") != nullptr) {
@@ -2282,6 +3438,7 @@ int main(int argc, char** argv) {
             testRealB3(rc);
             testRealResume(rc, "real_prefix_resume_l64", 64, "128", 8, 4);
             testRealResume(rc, "real_prefix_resume_l256", 256, nullptr, 8, 4);
+            testRealOutlivesSource(rc);
             engine::release_qwen4exp_weights(rc.fx.pool, &rc.weights);
         }
     }

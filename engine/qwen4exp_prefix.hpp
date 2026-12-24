@@ -50,8 +50,10 @@
 //
 // 隐私红线：检查点只在同域内共享；索引按 domain 分区，跨域检索不可能。
 // 检查点内存（v2 B4）：Qwen4expPrefixLimits 给全局/每域检查点数上限，超限注册返回
-//   CapacityExceeded；无引用回收与节点驱逐留给 J03（在本模块的 register/remove/
-//   clear 登记接口上挂接——本卡只做登记接口，不自动驱逐）。
+//   CapacityExceeded（= 本次不登记、非错误；调用方照常全量算，等价未命中）；无引用
+//   回收与节点驱逐留给 J03（在本模块的 register/remove/clear 登记接口上挂接——本卡
+//   只做登记接口，不自动驱逐）。注意：上限只约束「检查点数」，不约束 trie 节点数
+//   ——节点数随登记过的不同前缀块数增长（被拒收的登记不建节点，见 B2 原子性）。
 //
 // 生命周期契约（同 J01 N4）：BufferPool 必须比索引及其全部检查点活得久；索引析构
 //   时释放全部检查点快照缓冲、并归还检查点持有的页引用（refs 减、归零由
@@ -74,14 +76,40 @@ namespace engine {
 inline constexpr std::uint32_t kQwen4expPrefixBlockTokens = 64;
 
 // 前缀 key 的指纹部分（设计 §3.1）：隔离域 + 模型指纹 + 模板指纹 + 精度指纹。
-// 任一不同 → 不复用。domain 必须非空（索引按域分区的分区键）；model / templ 由
-// 调用方按其模型/模板口径给出（本模块只做等值匹配，不解释内容）。
+// 任一不同 → 不复用（不同分区/不同树，lookup 返回 domain_miss/fingerprint_miss）。
+//
+// 调用方契约（N1，硬性前置——模块只做等值匹配 + 非空/长度校验，不解释内容；
+// 本契约由服务层/J06 落实并自检）：
+//   1) `domain`：隔离域 = 租户/服务实例标识。**不同租户必须给不同的 domain**；
+//      同一租户内不同请求共用同一 domain。domain 是索引分区键（跨域查找不可能）。
+//   2) `model`：模型指纹，必须覆盖所有会改变数值的模型侧要素——ModelSpec 架构
+//      （层数/层型/hparams：n_embd、head_dim、n_head、n_head_kv、indexer 维度、
+//      SSM v_heads/head_dim、PLE 维度等）+ 权重张量表哈希（tensor 名/shape/dtype
+//      与权重分片内容指纹，含量化类型）。换了模型、权重、量化类型都必须不同。
+//   3) `templ`：模板指纹，必须覆盖所有会改变输入 token 序列或位置语义的要素——
+//      prompt 模板（chatml/角色标记/系统提示拼接规则）+ tokenizer（词表/合并规则
+//      与版本）+ BOS/EOS 规则（是否加、加什么、位置）+ PLE n-gram 配置（kernel/
+//      ngram/dilation）——以及会改变状态数值的精度相关配置：KV/indexer 的
+//      dtype/precision（当前 f32 单一精度，未来 KV 量化必须纳入，见 precision）。
+//      模板、tokenizer 配置、BOS/EOS 规则、PLE n-gram 配置、KV dtype 任一变化 →
+//      templ 必须不同；任一项拿不准时宁可多并入一个版本串，不得漏。
+//   4) `precision`：精度指纹。当前 f32 单一精度下为**常量占位**（不参与实际区分，
+//      设计 §3.1 N3）；一旦引入 KV/indexer 量化或其他数值精度档，必须把精度档
+//      编码进该字段（或并入 templ），跨精度绝不复用。
+//   5) 各字段必须是稳定、确定性的字符串（同配置每次调用相同；不得含 NUL；UTF-8
+//      或 ASCII；非空；长度 ≤ kQwen4expPrefixFingerprintMaxBytes）。register 对
+//      domain/model/templ 三项做「非空 + 长度上限 + 无 NUL」校验，违反 → InvalidArgument；
+//      lookup 不校验（不存在的分区/树自然返回 domain_miss/fingerprint_miss）。
+//   6) 上述任一要素遗漏都会让两棵本应分开的树合并而静默复用错误状态；因此 J06
+//      命中核对的「指纹 -> 树」对照用例必须覆盖每类要素各变一位 → fingerprint_miss。
 struct Qwen4expPrefixFingerprint {
     std::string domain;           // 隔离域（租户/服务实例 ID）——硬隔离，索引按域分区
     std::string model;            // 模型指纹（ModelSpec 架构 + tensor 表哈希）
     std::string templ;            // 模板指纹（tokenizer 模板 + BOS/EOS + PLE n-gram 配置哈希）
     std::uint64_t precision = 0;  // 精度指纹：常量占位（当前 f32 单一精度，不参与区分）
 };
+// 指纹字符串字段（domain/model/templ）各自的字节长度上限（register 校验；N1）。
+inline constexpr std::size_t kQwen4expPrefixFingerprintMaxBytes = 256;
 
 // 块哈希函数：prev = 前缀上一块的块哈希（首块为 0），tokens/count = 本块 64 token；
 // 返回 64 bit 块哈希链值。默认实现 qwen4exp_prefix_default_hash（FNV-1a 64 + 雪崩
@@ -102,8 +130,6 @@ enum class Qwen4expPrefixOutcome : std::uint8_t {
     NoCheckpoint,     // 有块精确匹配但沿途没有挂检查点（前缀长于已登记检查点）
     HashCollision,    // 块哈希桶命中但逐 token 不符（哈希冲突：不进入该子树，不误命中）
 };
-const char* to_string(Qwen4expPrefixOutcome outcome);
-
 // 查找结果。命中时 hit=true、outcome=Hit、matched_tokens=L、checkpoint_id>0；
 // blocks_matched = 逐 token 精确匹配的块数；blocks_hashed = 计算过的粗筛哈希数；
 // hash_collisions = 粗筛命中但逐 token 不符的块数（即便最终在更短 L 命中也会计数）。
@@ -147,10 +173,11 @@ struct Qwen4expPrefixStats {
 };
 
 // 命中续起会话的观测结果（由 qwen4exp_prefix_open_session 写出）。
+// seeded_tokens 即「从检查点续起的 token 数 = L」：调用方只需从 L 起算剩余 token，
+// 省下的 prefill 前向步数 = seeded_tokens（观测量；不再单列重复字段）。
 struct Qwen4expPrefixOpenResult {
     Qwen4expPrefixLookup lookup;         // 查找结论（关闭态 outcome=Disabled；未命中带原因）
     std::uint32_t seeded_tokens = 0;     // 从检查点续起的 token 数（= L；未命中/关闭 0）
-    std::uint32_t saved_steps = 0;       // 省下的前向步数观测量（= seeded_tokens）
 };
 
 // ---------------------------------------------------------------------------
@@ -174,10 +201,16 @@ public:
     // 在 fp 对应的树下登记 L 点检查点，返回 id（>0，out_id 必填）。同一前缀节点
     // 已有检查点时替换为新检查点（旧快照/页引用释放，replaced 计数 +1）。
     // 前置：QWEN4EXP_PREFIX 开；session 为分页会话且无活动 txn 分支；out_id 非空；
-    // fp.domain 非空；position ∈ [64, max_ctx] 且为 64 的倍数；tokens_seen.size() ==
-    // position；会话状态缓冲布局与 plan 匹配。超上限 → CapacityExceeded；分配失败 →
-    // RuntimeError（不留下半登记检查点）。成功时检查点持有：页引用 +1（只读共享）、
-    // 快照缓冲 1 块（SSM state + SSM conv + PLE hist 活跃态）。
+    // fp.domain / fp.model / fp.templ 非空、无 NUL、各 ≤ kQwen4expPrefixFingerprintMaxBytes
+    // （参见 Qwen4expPrefixFingerprint 调用方契约）；position ∈ [64, max_ctx] 且为
+    // 64 的倍数；tokens_seen.size() == position；会话状态缓冲布局与 plan 匹配。
+    // 失败原子性（B2）：任一校验失败 / 上限拒收 / 快照分配失败都在创建任何 trie 结构
+    // 之前返回——不建域、不建树、不建节点、不改任何计数（无孤儿节点），索引与池
+    // 保持调用前状态；out_id 保持 0。
+    // 超上限 → CapacityExceeded（语义：**本次不登记、非错误**——调用方照常全量算
+    // 并继续，等价于未命中；J03 接管驱逐后再有机会登记）。分配失败 → RuntimeError。
+    // 成功时检查点持有：页引用 +1（只读共享）、快照缓冲 1 块（SSM state + SSM conv
+    // + PLE hist 活跃态）。
     HybridStatus register_checkpoint(const Qwen4expPlan& plan, const Qwen4expSession& session,
                                      const Qwen4expPrefixFingerprint& fp, std::uint64_t* out_id,
                                      std::string_view task = "j02.prefix");
@@ -185,6 +218,10 @@ public:
     // 查找同域最长精确前缀（逐 token 精确比对决定命中；哈希只做粗筛）。
     // 返回 outcome/hit/matched_tokens/checkpoint_id 与粗筛计数。QWEN4EXP_PREFIX 关
     // 或 env 非法 → outcome=Disabled（不报错，不计入 lookups 统计）。
+    // 计数口径（N6）：若在更短 L 命中后继续下行时更深块出现哈希冲突，结果仍为
+    // Hit（matched_tokens=更短 L、outcome=Hit），但本次 hash_collisions 与
+    // stats.hash_collision_misses 仍会 +1（冲突不一定等于未命中；观测命中安全度
+    // 请同时看 outcome 与 hash_collisions/trees 的 blocks 总数）。
     Qwen4expPrefixLookup lookup(const Qwen4expPrefixFingerprint& fp,
                                 const std::int32_t* prompt_ids, std::uint32_t prompt_tokens);
 
@@ -226,8 +263,8 @@ private:
 //     命中 L → open 会话（要求分页：QWEN4EXP_PAGED=1；否则释放后 InvalidArgument）
 //     → 套用检查点（页表共享 L 段页 refs+1；SSM/conv/PLE 快照拷入两块 ping-pong
 //     缓冲；position=L、tokens_seen=prompt_ids[0,L)）。调用方随后 append
-//     prompt_ids[L, prompt_tokens) 等剩余 token。result 给出 lookup / seeded_tokens=L /
-//     saved_steps=L。
+//     prompt_ids[L, prompt_tokens) 等剩余 token。result 给出 lookup / seeded_tokens=L
+//     （省下的 prefill 前向步数观测量 = seeded_tokens）。
 //     未命中（异域/变模板/哈希冲突/无检查点）→ 普通 open（position=0，全量算），
 //     result.lookup 给出未命中原因，seeded_tokens=0。
 // 任一步失败：out 保持 released（不泄漏）。

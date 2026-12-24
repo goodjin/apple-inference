@@ -82,6 +82,29 @@ HybridStatus parsePrefixEnv(bool* outEnabled, std::string_view task) {
     return okStatus(task);
 }
 
+// N1：指纹字段调用方契约的模块侧最小校验——domain/model/templ 非空、无 NUL、
+// 各 ≤ kQwen4expPrefixFingerprintMaxBytes。lookup 不调用（不存在即 miss）。
+HybridStatus validateFingerprint(const Qwen4expPrefixFingerprint& fp, std::string_view task) {
+    auto check = [&](const std::string& v, const char* name) -> HybridStatus {
+        if (v.empty()) return invalidArg(name, std::string(name) + " 不能为空", task);
+        if (v.size() > kQwen4expPrefixFingerprintMaxBytes) {
+            return invalidArg(name,
+                              std::string(name) + " 超过长度上限 " +
+                                  std::to_string(kQwen4expPrefixFingerprintMaxBytes) + " 字节",
+                              task);
+        }
+        if (v.find('\0') != std::string::npos) {
+            return invalidArg(name, std::string(name) + " 不能含 NUL 字节", task);
+        }
+        return okStatus(task);
+    };
+    HybridStatus st = check(fp.domain, "domain");
+    if (!st.ok()) return st;
+    st = check(fp.model, "model");
+    if (!st.ok()) return st;
+    return check(fp.templ, "templ");
+}
+
 }  // namespace
 
 std::uint64_t qwen4exp_prefix_default_hash(std::uint64_t prev, const std::int32_t* tokens,
@@ -104,19 +127,6 @@ std::uint64_t qwen4exp_prefix_default_hash(std::uint64_t prev, const std::int32_
     h *= 0xc4ceb9fe1a85ec53ull;
     h ^= h >> 33;
     return h;
-}
-
-const char* to_string(Qwen4expPrefixOutcome outcome) {
-    switch (outcome) {
-        case Qwen4expPrefixOutcome::Disabled: return "disabled";
-        case Qwen4expPrefixOutcome::Hit: return "hit";
-        case Qwen4expPrefixOutcome::DomainMiss: return "domain_miss";
-        case Qwen4expPrefixOutcome::FingerprintMiss: return "fingerprint_miss";
-        case Qwen4expPrefixOutcome::NoMatch: return "no_match";
-        case Qwen4expPrefixOutcome::NoCheckpoint: return "no_checkpoint";
-        case Qwen4expPrefixOutcome::HashCollision: return "hash_collision";
-    }
-    return "unknown";
 }
 
 // ---------------------------------------------------------------------------
@@ -202,18 +212,14 @@ struct Qwen4expPrefixIndex::Impl {
         checkpoints.clear();
     }
 
-    std::uint64_t computeHash(std::uint64_t prev, const std::int32_t* tokens,
-                              std::uint32_t count) const {
-        return hash_fn(prev, tokens, count, hash_ctx);
-    }
-
     // 沿给定 token 序列 [0, len)（len 为 64 的倍数）找到/建立块路径，返回末端节点。
     Node* ensurePath(Root& root, const std::int32_t* tokens, std::uint32_t len) {
         Node* cur = &root.root;
         std::uint64_t prev = 0;
         for (std::uint32_t pos = 0; pos + kQwen4expPrefixBlockTokens <= len;
              pos += kQwen4expPrefixBlockTokens) {
-            const std::uint64_t h = computeHash(prev, tokens + pos, kQwen4expPrefixBlockTokens);
+            const std::uint64_t h =
+                hash_fn(prev, tokens + pos, kQwen4expPrefixBlockTokens, hash_ctx);
             auto it = cur->children.find(h);
             Node* match = nullptr;
             if (it != cur->children.end()) {
@@ -234,6 +240,33 @@ struct Qwen4expPrefixIndex::Impl {
                 cur->children[h].push_back(std::move(node));
                 ++nodes;
             }
+            cur = match;
+            prev = h;
+        }
+        return cur;
+    }
+
+    // 非修改探测：沿 token 序列 [0, len) 走已存在的块路径（哈希 + 逐 token 精确比对），
+    // 路径不存在返回 nullptr。供 register 在任何结构创建之前判定「替换 or 新建」与配额。
+    const Node* findPath(const Root& root, const std::int32_t* tokens, std::uint32_t len) const {
+        const Node* cur = &root.root;
+        std::uint64_t prev = 0;
+        for (std::uint32_t pos = 0; pos + kQwen4expPrefixBlockTokens <= len;
+             pos += kQwen4expPrefixBlockTokens) {
+            const std::uint64_t h =
+                hash_fn(prev, tokens + pos, kQwen4expPrefixBlockTokens, hash_ctx);
+            auto it = cur->children.find(h);
+            if (it == cur->children.end()) return nullptr;
+            const Node* match = nullptr;
+            for (const auto& up : it->second) {
+                if (up->tokens.size() == kQwen4expPrefixBlockTokens &&
+                    std::memcmp(up->tokens.data(), tokens + pos,
+                                kQwen4expPrefixBlockTokens * sizeof(std::int32_t)) == 0) {
+                    match = up.get();
+                    break;
+                }
+            }
+            if (match == nullptr) return nullptr;
             cur = match;
             prev = h;
         }
@@ -306,7 +339,10 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
             return invalidArg("QWEN4EXP_PREFIX", "前缀功能未启用（QWEN4EXP_PREFIX=0）", task);
         }
     }
-    if (fp.domain.empty()) return invalidArg("domain", "domain（隔离域）不能为空", task);
+    {
+        HybridStatus fst = validateFingerprint(fp, task);
+        if (!fst.ok()) return fst;
+    }
     if (session.max_ctx == 0 || session.n_layer != plan.layer_count()) {
         return invalidArg("session", "会话未 open 或与 plan 不匹配", task);
     }
@@ -336,26 +372,39 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
         return invalidArg("session", "状态视图层数与 plan 不匹配", task);
     }
     Impl& im = *impl_;
-    Impl::Domain& dom = im.domains[fp.domain];
-    auto& treePtr = dom.trees[Impl::FingerprintKey{fp.model, fp.templ, fp.precision}];
-    if (!treePtr) treePtr = std::make_unique<Impl::Root>();
-    Impl::Root& root = *treePtr;
-    Impl::Node* node = im.ensurePath(root, session.tokens_seen.data(), L);
+    const Impl::FingerprintKey key{fp.model, fp.templ, fp.precision};
+    const std::int32_t* prefixTokens = session.tokens_seen.data();
 
-    const bool replacing = (node->checkpoint_id != 0);
+    // B2：配额检查先于任何结构创建——先在**不改索引**的前提下探测目标节点是否已存在
+    // （已存在且挂有检查点 = 替换，不占新配额），再检查全局/每域上限；超限直接
+    // CapacityExceeded 返回，不建域、不建树、不建节点（无孤儿节点）。
+    const Impl::Node* existing = nullptr;
+    std::uint32_t domainCount = 0;
+    {
+        auto dit = im.domains.find(fp.domain);
+        if (dit != im.domains.end()) {
+            domainCount = dit->second.checkpoint_count;
+            auto tit = dit->second.trees.find(key);
+            if (tit != dit->second.trees.end()) {
+                existing = im.findPath(*tit->second, prefixTokens, L);
+            }
+        }
+    }
+    const bool replacing = (existing != nullptr && existing->checkpoint_id != 0 &&
+                            im.checkpoints.count(existing->checkpoint_id) != 0);
     if (!replacing) {
         if (im.checkpoints.size() >= im.limits.max_checkpoints_total) {
             return capacity("checkpoints",
                             "检查点总数已达上限 max_checkpoints_total=" +
                                 std::to_string(im.limits.max_checkpoints_total) +
-                                "（驱逐由 J03 接管）",
+                                "（驱逐由 J03 接管；本次不登记、非错误）",
                             task);
         }
-        if (dom.checkpoint_count >= im.limits.max_checkpoints_per_domain) {
+        if (domainCount >= im.limits.max_checkpoints_per_domain) {
             return capacity("checkpoints",
                             "域 " + fp.domain + " 检查点数已达上限 max_checkpoints_per_domain=" +
                                 std::to_string(im.limits.max_checkpoints_per_domain) +
-                                "（驱逐由 J03 接管）",
+                                "（驱逐由 J03 接管；本次不登记、非错误）",
                             task);
         }
     }
@@ -421,7 +470,7 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
         }
     }
 
-    // 3) 构造检查点（无失败点）。
+    // 3) 构造检查点对象（还差挂载节点指针；无失败点）。
     auto cp = std::make_unique<Impl::Checkpoint>();
     const std::uint64_t id = ++im.next_id;
     cp->id = id;
@@ -430,7 +479,6 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
     cp->page_tokens = session.page_tokens;
     cp->n_layer = nl;
     cp->domain = fp.domain;
-    cp->node = node;
     cp->tokens = session.tokens_seen;
     cp->kv_pages = session.kv_pages;  // shared_ptr 拷贝：refs +1，不拷贝页内容
     cp->idx_pages = session.idx_pages;
@@ -444,7 +492,13 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
     cp->ssm_conv_cur = session.ssm_conv_cur;
     cp->ple_hist_cur = session.ple_hist_cur;
 
-    // 4) 替换旧检查点（同节点）或挂新检查点。
+    // 4) 到这里已无拒收/分配失败点：才建立域/树/节点路径并挂接（替换或新增）。
+    //    （若上面的配额或快照分配失败，均已提前返回——索引结构零变化。）
+    Impl::Domain& dom = im.domains[fp.domain];
+    auto& treePtr = dom.trees[key];
+    if (!treePtr) treePtr = std::make_unique<Impl::Root>();
+    Impl::Node* node = im.ensurePath(*treePtr, prefixTokens, L);
+    cp->node = node;
     if (replacing) {
         auto old = im.checkpoints.find(node->checkpoint_id);
         if (old != im.checkpoints.end()) {
@@ -453,9 +507,8 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
             im.checkpoints.erase(old);
             ++im.counters.replaced;
         }
-    } else {
-        ++dom.checkpoint_count;
     }
+    if (!replacing) ++dom.checkpoint_count;
     node->checkpoint_id = id;
     im.checkpoints[id] = std::move(cp);
     ++im.counters.registrations;
@@ -497,7 +550,7 @@ Qwen4expPrefixLookup Qwen4expPrefixIndex::lookup(const Qwen4expPrefixFingerprint
     for (std::uint32_t pos = 0; pos + kQwen4expPrefixBlockTokens <= prompt_tokens;
          pos += kQwen4expPrefixBlockTokens) {
         const std::uint64_t h =
-            im.computeHash(prev, prompt_ids + pos, kQwen4expPrefixBlockTokens);
+            im.hash_fn(prev, prompt_ids + pos, kQwen4expPrefixBlockTokens, im.hash_ctx);
         ++res.blocks_hashed;
         auto it = cur->children.find(h);
         if (it == cur->children.end()) break;
@@ -727,10 +780,7 @@ HybridStatus qwen4exp_prefix_open_session(rt::BufferPool& pool, const Qwen4expPl
     }
     ++index.impl_->counters.resumed_sessions;
     index.impl_->counters.saved_token_steps += lk.matched_tokens;
-    if (result != nullptr) {
-        result->seeded_tokens = lk.matched_tokens;
-        result->saved_steps = lk.matched_tokens;
-    }
+    if (result != nullptr) result->seeded_tokens = lk.matched_tokens;
     return okStatus(task);
 }
 
