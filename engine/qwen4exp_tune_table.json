@@ -2,6 +2,13 @@
   "version": 1,
   "model": "Qwen4-35B-A3B-Q4_K_M",
   "protocol": "H01 口径：QWEN4EXP_PROFILE=1，每 rep 独立进程重载 32.89 GB 权重，配对交替（奇对 A→B、偶对 B→A），N>=5 对取中位；留出集 prompt 固定在本表 holdout；正式数字在独占设备窗口（2026-12-25 01:10–02:05 静机，load1 中位 1.6–2.2，无热告警）测得；配对差 95% 区间 = 对配对差有放回重采样 20000 次取中位 2.5/97.5 分位。",
+  "fingerprint": {
+    "spec_md5": "6eb106dd78d9a1f48aed2c8a5f67e14f",
+    "model": "Qwen4-35B-A3B-Q4_K_M",
+    "device": "Apple M5 Max (40 GPU cores), macOS 26.5.2",
+    "built_from": "main 58aa9e8 + task/H07 6525d9c/babcc18 (tune)",
+    "max_ctx": "4096"
+  },
   "sizes": {
     "decode_t1": {
       "tokens": 1,
@@ -25,7 +32,7 @@
         "H03_FUSE_ROPE_CACHE": 1
       },
       "min_tokens": 8,
-      "note": "定稿（ho_pre5_en 留出集，N=5 对）：全关 4077.0 → 推荐 936.7 ms/append，配对差中位 -3140.9 ms（-77.0%，95% 区间 [-3150.4, -3137.8]，5/5）；submits/append 20786 → 1448；GPU busy 674 → 562 ms（-16.6%）；cmd.total 9.97 → 6.82 s（-31.5%，权重加载 ~6 s 占大头）。组合同 decode_t1：H05_BATCH + H03 HC/RESNORM/ROPE_CACHE；H06 在 T=5 默认阈值 8 下不启用；H04 不列入（H04+H05 变慢组合，见 banned）。"
+      "note": "定稿（ho_pre5_en 留出集，N=5 对）：全关 4077.0 → 推荐 936.7 ms/append，配对差中位 -3140.9 ms（-77.0%，95% 区间 [-3150.4, -3137.8]，5/5）；submits/append 20786 → 1448；GPU busy 674 → 562 ms（-16.6%）；cmd.total 9.97 → 6.82 s（-31.5%，权重加载 ~6 s 占大头）。组合同 decode_t1：H05_BATCH + H03 HC/RESNORM/ROPE_CACHE；H06 在 T=5 默认阈值 8 下不启用；H04 不列入（H04+H05 变慢组合，见 banned）。 ｜ N3 插值缺口：tuneSizeForTokens 按 log2 距离把 T=8–19 归到本档（prefill_t5，组合无 H06），但 T>=8 时 H06 阈值满足、H06 报告 T=14 强制聚组 wall -39.3%（3/3 对为负）/GPU busy -47.3% → T=8–19 默认路径可能次优（未单独测）。覆盖办法：① QWEN4EXP_TUNE_SIZE=prefill_t64（该档含 H06_GROUP：T=8–19 时 H06 激活、H04 作用于非 MoE gemm）；② QWEN4EXP_TUNE_ON=H06_GROUP（在 prefill_t5 组合上补 H06：T=5 时 min_tokens=8 仍不激活、T=8–19 激活）；③ 后续可加 prefill_t8_19 档，或把本档 combo 的 H06_GROUP 设为 1（min_tokens=8 下 T=5 自然关）——本版未改默认组合，如实记为插值缺口。"
     },
     "prefill_t64": {
       "tokens": 64,
@@ -62,12 +69,12 @@
       "reason": "H03 报告：净收益约 -0.2 ms/token（0.02%，噪声带内），负结果，不进表。"
     },
     {
-      "name": "H06_GROUP@decode_t1(强制MIN_TOKENS=1)",
-      "reason": "H06 报告：dec128 强制聚组 wall +9.8%、GPU busy +4.2%（1/3 对为负），decode 默认关。（H07 bisect 单跑 T=1 强制聚组 13.3 s ≈ H05 13.3 s，仅观测量，不改变默认关。）"
+      "name": "H06_GROUP+H05_BATCH@decode_t1(强制MIN_TOKENS=1)",
+      "reason": "H06 报告：dec128 强制聚组（H05+H06 对 H05）wall +9.8%、GPU busy +4.2%（1/3 对为负），decode 默认关。H07 bisect 单跑：H05+H06 强制聚组 13.5 s ≈ H05 13.3 s（无额外收益）；H06 单开是空开关（另列一条）。"
     },
     {
-      "name": "H06_GROUP@prefill_t5(强制MIN_TOKENS=1)",
-      "reason": "H06 报告：T=5 强制聚组 wall -16.2% 但仅 2/3 对为负（噪声内），默认阈值 8 下不启用。"
+      "name": "H06_GROUP+H05_BATCH@prefill_t5(强制MIN_TOKENS=1)",
+      "reason": "H06 报告：T=5 强制聚组（H05+H06 对 H05）wall -16.2% 但仅 2/3 对为负（噪声内）、GPU busy -30.5%（3/3）；默认阈值 8 下不启用。H07 bisect 单跑 H05+H06 10.2 s ≈ H05 10.3 s。"
     },
     {
       "name": "H04_SIMDGROUP+H05_BATCH@T<8(H06未激活)",
@@ -90,7 +97,8 @@
         "lang": "en",
         "domain": "general reasoning",
         "max_tokens": 128,
-        "text": "Why"
+        "text": "Why",
+        "note": "decode EN 留出集；N=10 对（N4 补测后）"
       },
       {
         "id": "ho_dec_zh",
@@ -98,7 +106,8 @@
         "lang": "zh",
         "domain": "greeting / conversation",
         "max_tokens": 128,
-        "text": "你好"
+        "text": "你好",
+        "note": "decode ZH 留出集（N2/N10）；N=10 对（补测轮）"
       },
       {
         "id": "ho_pre5_en",
@@ -124,6 +133,7 @@
         "max_tokens": 1,
         "text": "中国茶文化有着悠久的历史，从唐代的煮茶到宋代的点茶，再到明清时期的泡茶，饮茶方式不断演变。茶叶不仅是一种日常饮品，也承载着礼仪、哲学和审美。古人讲究择水、选器、候汤，认为水质和火候会直接影响茶汤的香气与滋味。如今，绿茶、红茶、乌龙茶、白茶和黑茶各有自己的产地与工艺，人们在快节奏的生活中依然愿意为了一杯好茶停下来，与朋友慢慢交谈。在江南的许多古镇里，清晨的茶馆总是最先亮起灯。老人们围坐在木桌旁，一壶清茶配上几样点心，就能消磨整个上午。茶馆里没有刻意的安静，人们谈论天气、收成、家常和旧闻，声音此起彼伏，却让人感到踏实。对许多离开故乡的人来说，茶馆的味道就是记忆里家乡的味道，是节日里亲戚团聚时的热闹，也是远行前母亲递上的那一杯温水。泡茶的水温也很有讲究：绿茶宜用八十度左右的水，避免烫熟嫩芽；乌龙茶和红茶则需要沸水，才能激发出浓郁的香气。第一次冲泡往往用来温杯和醒茶，第二泡开始才是真正品味的时刻。这一杯清茶，连接着过去与现在的生活时光。"
       }
-    ]
+    ],
+    "token_check": "prefill 三档（t5/t64/t256）的留出集 token 一致性另以 16 步对拍（.runs/H07/holdout_tokencheck.py：A=全关 vs B=--tune 推荐组合，--max-tokens 16，compared=16）；计时测量仍按 prompts[].max_tokens=1 只测 prefill append（ms_per_append 取 gen.prefill 段，与 max_tokens 无关）。"
   }
 }

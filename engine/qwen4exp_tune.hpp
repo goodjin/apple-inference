@@ -10,6 +10,9 @@
 //
 // 候选表文件（仓库内数据文件 engine/qwen4exp_tune_table.json）：
 //   - version / model / protocol
+//   - fingerprint: {spec_md5, model, device, built_from}（N8：模型/环境指纹；
+//     `--tune` 加载时比对 spec_md5，不符 → stderr 警告 + 强制全关（G10 路径）；
+//     表里不记 spec_md5 时不做指纹校验）
 //   - sizes: 4 个档位键 decode_t1 / prefill_t5 / prefill_t64 / prefill_t256；
 //     每档 {tokens, label, combo:{开关名:0|1}, min_tokens, note}
 //   - banned: 禁用清单 [{name, reason}]（变慢/无收益组合，数字依据）
@@ -110,17 +113,32 @@ struct TuneBanned {
     std::string reason;
 };
 
+// N8：表头指纹（模型/环境变化时避免静默沿用旧推荐）。spec_md5 为空 = 不校验。
+struct TuneFingerprint {
+    std::string specMd5;    // 导出 spec.json（.runs/G01/qwen4-main.spec.json）的 MD5（小写十六进制）
+    std::string model;
+    std::string device;
+    std::string builtFrom;
+    std::string maxCtx;
+};
+
 struct TuneTable {
     int version = 1;
     std::string model;
     std::string protocol;
+    TuneFingerprint fingerprint;
     std::array<TuneEntry, kTuneSizeCount> entries{};
     std::vector<TuneHoldoutPrompt> holdout;
     std::vector<TuneBanned> banned;
 };
 
+// 文件 MD5（小写十六进制 32 字符）；打不开/读失败返回 false 并写 error。
+bool tuneFileMd5(const std::string& path, std::string* hexOut, std::string* error);
+// 指纹校验：表未记 spec_md5 → 不校验（true）；记了 → 必须与 actualSpecMd5 逐字符相等。
+bool tuneFingerprintMatches(const TuneTable& table, const std::string& actualSpecMd5);
+
 // 加载/保存候选表。解析严格：未知开关名、combo 值非 0/1、未知档位键、缺 tokens、
-// 非整数版本等一律拒收并写 error（out 保持不变）。
+// 非整数版本、fingerprint 字段非字符串等一律拒收并写 error（out 保持不变）。
 bool parseTuneTable(const std::string& json, TuneTable& out, std::string* error);
 bool loadTuneTable(const std::string& path, TuneTable& out, std::string* error);
 std::string tuneTableToJson(const TuneTable& table);

@@ -136,6 +136,10 @@ void test_table_load() {
             why = std::string("推荐档位组合不应全关: ") + engine::tuneSizeKey(static_cast<engine::TuneSize>(i));
         }
     }
+    if (why.empty() && (t.fingerprint.specMd5.size() != 32 ||
+                        t.fingerprint.specMd5.find_first_not_of("0123456789abcdef") != std::string::npos)) {
+        why = "fingerprint.spec_md5 缺失或非 32 位十六进制";
+    }
     if (why.empty() && t.banned.empty()) why = "禁用清单为空";
     if (why.empty() && t.holdout.size() < 5) why = "留出集少于 5 条";
     bool hasDecode = false, hasT64 = false, hasT256 = false, hasT5 = false;
@@ -215,6 +219,13 @@ void test_table_roundtrip() {
                             t.holdout.size() != t2.holdout.size())) {
             why = "往返后 banned/holdout 条数不同";
         }
+        if (why.empty() && (t.fingerprint.specMd5 != t2.fingerprint.specMd5 ||
+                            t.fingerprint.model != t2.fingerprint.model ||
+                            t.fingerprint.device != t2.fingerprint.device ||
+                            t.fingerprint.builtFrom != t2.fingerprint.builtFrom ||
+                            t.fingerprint.maxCtx != t2.fingerprint.maxCtx)) {
+            why = "往返后 fingerprint 不同";
+        }
         for (std::size_t i = 0; i < t.holdout.size() && why.empty(); ++i) {
             if (t.holdout[i].id != t2.holdout[i].id || t.holdout[i].text != t2.holdout[i].text ||
                 t.holdout[i].size != t2.holdout[i].size ||
@@ -269,6 +280,13 @@ void test_table_reject() {
          "{\"version\":1,\"sizes\":{},\"holdout\":{\"prompts\":[{\"id\":\"p\",\"size\":\"decode_t1\"}]}}"},
         {"duplicate_key",
          "{\"version\":1,\"version\":1,\"sizes\":{}}"},
+        {"fingerprint_not_object", "{\"version\":1,\"fingerprint\":[],\"sizes\":{}}"},
+        {"fingerprint_bad_md5",
+         "{\"version\":1,\"fingerprint\":{\"spec_md5\":\"xyz\"},\"sizes\":{}}"},
+        {"fingerprint_short_md5",
+         "{\"version\":1,\"fingerprint\":{\"spec_md5\":\"abc\"},\"sizes\":{}}"},
+        {"fingerprint_non_string",
+         "{\"version\":1,\"fingerprint\":{\"spec_md5\":123},\"sizes\":{}}"},
     };
     std::string why;
     {
@@ -762,7 +780,89 @@ void test_fallback_fault_injection() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. 基线 ref token 文件读取
+// 9. 指纹（N8）：MD5 已知向量 / 文件 MD5 / 表指纹比对 / 不符 → 全关
+// ---------------------------------------------------------------------------
+void test_fingerprint() {
+    std::string why;
+    auto expectMd5 = [&](const std::string& content, const char* expect, const char* tag) {
+        if (!why.empty()) return;
+        const std::string f = tempPath(tag);
+        writeText(f, content);
+        std::string hex, err;
+        if (!engine::tuneFileMd5(f, &hex, &err)) {
+            why = std::string(tag) + " tuneFileMd5 失败: " + err;
+        } else if (hex != expect) {
+            why = std::string(tag) + " MD5 不对: got " + hex + " want " + expect;
+        }
+        std::remove(f.c_str());
+    };
+    expectMd5("", "d41d8cd98f00b204e9800998ecf8427e", "md5_empty");
+    expectMd5("abc", "900150983cd24fb0d6963f7d28e17f72", "md5_abc");
+    expectMd5("The quick brown fox jumps over the lazy dog",
+              "9e107d9d372bb6826bd81d3542a419d6", "md5_fox");
+    {
+        std::string big;
+        big.reserve(100000);
+        for (int i = 0; i < 6250; ++i) big += "0123456789abcdef";
+        expectMd5(big, "c9f2f7db06f1915bbf035eba63660b92", "md5_big100k");
+    }
+    if (why.empty()) {
+        std::string hex, err;
+        if (engine::tuneFileMd5(tempPath("missing_md5.bin"), &hex, &err)) why = "不存在的文件 MD5 未拒收";
+    }
+    // 表指纹：加载仓库表 → 与 .runs spec 文件比对（文件在时）；不符 → 走 allOff 覆盖 = 全关
+    if (why.empty()) {
+        engine::TuneTable t;
+        std::string err;
+        if (!engine::loadTuneTable(kTablePath, t, &err)) {
+            why = "加载表失败: " + err;
+        } else {
+            const std::string spec = H07_SPEC_FILE;
+            std::ifstream probe(spec, std::ios::binary);
+            if (probe) {
+                std::string actual;
+                if (!engine::tuneFileMd5(spec, &actual, &err)) {
+                    why = "spec MD5 失败: " + err;
+                } else if (!engine::tuneFingerprintMatches(t, actual)) {
+                    why = "表 fingerprint.spec_md5 与 .runs/G01 spec 不符";
+                }
+            }
+            // 匹配：大小写不敏感；不符：false
+            engine::TuneTable t2;
+            t2.fingerprint.specMd5 = "900150983cd24fb0d6963f7d28e17f72";
+            if (why.empty() && !engine::tuneFingerprintMatches(t2, "900150983CD24FB0D6963F7D28E17F72")) {
+                why = "指纹比对应大小写不敏感";
+            }
+            if (why.empty() && engine::tuneFingerprintMatches(t2, "00000000000000000000000000000000")) {
+                why = "指纹不符应返回 false";
+            }
+            engine::TuneTable t3;  // 未记指纹 → 不校验
+            if (why.empty() && !engine::tuneFingerprintMatches(t3, "anything")) {
+                why = "无指纹表应视为通过";
+            }
+            // 不符 → 强制全关（CLI 语义：ov.allOff = true → 生效组合全关）
+            if (why.empty()) {
+                engine::TuneEntry entry = t.entries[static_cast<int>(engine::TuneSize::PrefillT64)];
+                engine::TuneOverride ov;
+                std::string oerr;
+                if (!engine::parseTuneOverrideText("", "", "", "", &ov, &oerr)) {
+                    why = "空 override 解析失败: " + oerr;
+                } else {
+                    if (!engine::tuneFingerprintMatches(t, "00000000000000000000000000000000")) {
+                        ov.allOff = true;
+                    }
+                    std::uint32_t mt = 0;
+                    const auto c = engine::tuneEffectiveCombo(entry, ov, &mt);
+                    if (!engine::tuneComboIsAllOff(c)) why = "指纹不符应强制全关";
+                }
+            }
+        }
+    }
+    report("h07_fingerprint", why.empty(), why);
+}
+
+// ---------------------------------------------------------------------------
+// 10. 基线 ref token 文件读取
 // ---------------------------------------------------------------------------
 void test_ref_loader() {
     std::string why;
@@ -809,6 +909,7 @@ int main() {
     test_env_apply();
     test_tokens_compare();
     test_fallback_fault_injection();
+    test_fingerprint();
     test_ref_loader();
     std::printf("[h07_tune_selftest] ran=%d failures=%d\n", g_ran, g_failures);
     if (g_ran == 0) return a04::kExitNoTestsRun;

@@ -295,6 +295,7 @@ int generateMain(int argc, char** argv) {
     std::vector<std::int32_t> tuneRef;
     std::string tuneSizeKeyStr;
     std::string tuneLabel;
+    bool tuneFingerprintOk = true;
     if (tuneMode) {
         std::string terr;
         if (!engine::loadTuneTable(tunePath, tuneTable, &terr)) {
@@ -315,6 +316,26 @@ int generateMain(int argc, char** argv) {
             return a04::kExitInvalidUsage;
         }
         tuneLabel = tuneEntry.label;
+        // N8：模型/环境指纹——表头记了 fingerprint.spec_md5 时与当前 --spec 文件 MD5 比对；
+        // 不符（或读失败）→ stderr 警告 + 强制全关（G10 路径，不采用表的推荐组合）。
+        if (!tuneTable.fingerprint.specMd5.empty()) {
+            std::string actualMd5;
+            std::string ferr;
+            if (!engine::tuneFileMd5(specPath, &actualMd5, &ferr)) {
+                tuneFingerprintOk = false;
+                ov.allOff = true;
+                std::fprintf(stderr,
+                             "a04 generate-qwen4exp: 警告: 候选表指纹校验读 spec 失败（%s）→ 强制全关（G10 路径）\n",
+                             ferr.c_str());
+            } else if (!engine::tuneFingerprintMatches(tuneTable, actualMd5)) {
+                tuneFingerprintOk = false;
+                ov.allOff = true;
+                std::fprintf(stderr,
+                             "a04 generate-qwen4exp: 警告: 候选表 fingerprint.spec_md5=%s 与当前 spec(%s) 不符 → "
+                             "强制全关（G10 路径）\n",
+                             tuneTable.fingerprint.specMd5.c_str(), actualMd5.c_str());
+            }
+        }
         tuneCombo = engine::tuneEffectiveCombo(tuneEntry, ov, &tuneMinTokens);
         if (!tuneRefPath.empty() &&
             !engine::loadTuneRefTokens(tuneRefPath, &tuneRef, &terr)) {
@@ -434,6 +455,7 @@ int generateMain(int argc, char** argv) {
             rf << "  \"combo\": \"" << engine::tuneComboName(tuneCombo) << "\",\n";
             rf << "  \"combo_env\": \"" << engine::tuneComboEnvString(tuneCombo) << "\",\n";
             rf << "  \"min_tokens\": " << tuneMinTokens << ",\n";
+            rf << "  \"fingerprint_ok\": " << (tuneFingerprintOk ? "true" : "false") << ",\n";
             rf << "  \"fallback\": " << (outcome.fallback ? "true" : "false") << ",\n";
             rf << "  \"from_baseline_run\": " << (outcome.fromBaselineRun ? "true" : "false")
                << ",\n";

@@ -408,6 +408,126 @@ bool parseSwitchList(const std::string& text, TuneCombo* out, const char* envNam
     return true;
 }
 
+// ---- MD5（RFC 1321；N8 指纹用，纯标准库）----
+struct Md5Ctx {
+    std::uint32_t a = 0x67452301u;
+    std::uint32_t b = 0xefcdab89u;
+    std::uint32_t c = 0x98badcfeu;
+    std::uint32_t d = 0x10325476u;
+    std::uint64_t len = 0;
+    unsigned char buf[64] = {0};
+    std::size_t buflen = 0;
+};
+
+std::uint32_t rotl32(std::uint32_t x, int c) { return (x << c) | (x >> (32 - c)); }
+
+void md5Block(Md5Ctx& ctx, const unsigned char* p) {
+    static const std::uint32_t k[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu, 0x4787c62au,
+        0xa8304613u, 0xfd469501u, 0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+        0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u, 0xf61e2562u, 0xc040b340u,
+        0x265e5a51u, 0xe9b6c7aau, 0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu, 0xa9e3e905u, 0xfcefa3f8u,
+        0x676f02d9u, 0x8d2a4c8au, 0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+        0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u, 0x289b7ec6u, 0xeaa127fau,
+        0xd4ef3085u, 0x04881d05u, 0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u,
+        0xffeff47du, 0x85845dd1u, 0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u};
+    static const int s[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+                              5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
+                              4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                              6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+    std::uint32_t m[16];
+    for (int i = 0; i < 16; ++i) {
+        m[i] = static_cast<std::uint32_t>(p[i * 4]) |
+               (static_cast<std::uint32_t>(p[i * 4 + 1]) << 8) |
+               (static_cast<std::uint32_t>(p[i * 4 + 2]) << 16) |
+               (static_cast<std::uint32_t>(p[i * 4 + 3]) << 24);
+    }
+    std::uint32_t A = ctx.a, B = ctx.b, C = ctx.c, D = ctx.d;
+    for (int i = 0; i < 64; ++i) {
+        std::uint32_t f = 0;
+        int g = 0;
+        if (i < 16) {
+            f = (B & C) | (~B & D);
+            g = i;
+        } else if (i < 32) {
+            f = (D & B) | (~D & C);
+            g = (5 * i + 1) % 16;
+        } else if (i < 48) {
+            f = B ^ C ^ D;
+            g = (3 * i + 5) % 16;
+        } else {
+            f = C ^ (B | ~D);
+            g = (7 * i) % 16;
+        }
+        f = f + A + k[i] + m[g];
+        A = D;
+        D = C;
+        C = B;
+        B = B + rotl32(f, s[i]);
+    }
+    ctx.a += A;
+    ctx.b += B;
+    ctx.c += C;
+    ctx.d += D;
+}
+
+void md5Update(Md5Ctx& ctx, const unsigned char* data, std::size_t n) {
+    ctx.len += n;
+    std::size_t i = 0;
+    if (ctx.buflen > 0) {
+        while (i < n && ctx.buflen < 64) ctx.buf[ctx.buflen++] = data[i++];
+        if (ctx.buflen == 64) {
+            md5Block(ctx, ctx.buf);
+            ctx.buflen = 0;
+        }
+    }
+    while (i + 64 <= n) {
+        md5Block(ctx, data + i);
+        i += 64;
+    }
+    while (i < n) ctx.buf[ctx.buflen++] = data[i++];
+}
+
+std::string md5Finish(Md5Ctx& ctx) {
+    const std::uint64_t bits = ctx.len * 8;
+    unsigned char pad[72];
+    std::size_t padLen = 0;
+    pad[padLen++] = 0x80;
+    while ((ctx.len + padLen) % 64 != 56) pad[padLen++] = 0;
+    for (int i = 0; i < 8; ++i) pad[padLen++] = static_cast<unsigned char>((bits >> (8 * i)) & 0xFF);
+    md5Update(ctx, pad, padLen);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    const std::uint32_t words[4] = {ctx.a, ctx.b, ctx.c, ctx.d};
+    for (std::uint32_t v : words) {
+        for (int i = 0; i < 4; ++i) {
+            const unsigned char byte = static_cast<unsigned char>((v >> (8 * i)) & 0xFF);
+            out.push_back(hex[byte >> 4]);
+            out.push_back(hex[byte & 0xF]);
+        }
+    }
+    return out;
+}
+
+std::string toLowerAscii(std::string v) {
+    for (char& c : v) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return v;
+}
+
+bool isHex32(const std::string& v) {
+    if (v.size() != 32) return false;
+    for (char c : v) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 const char* tuneSwitchName(TuneSwitch sw) {
@@ -537,6 +657,33 @@ std::string tuneComboEnvString(const TuneCombo& combo) {
     return out;
 }
 
+bool tuneFileMd5(const std::string& path, std::string* hexOut, std::string* error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        if (error != nullptr) *error = "文件打不开: " + path;
+        return false;
+    }
+    Md5Ctx ctx;
+    char buf[65536];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        const std::streamsize got = in.gcount();
+        if (got > 0) md5Update(ctx, reinterpret_cast<const unsigned char*>(buf),
+                               static_cast<std::size_t>(got));
+    }
+    if (in.bad()) {
+        if (error != nullptr) *error = "文件读取失败: " + path;
+        return false;
+    }
+    if (hexOut != nullptr) *hexOut = md5Finish(ctx);
+    return true;
+}
+
+bool tuneFingerprintMatches(const TuneTable& table, const std::string& actualSpecMd5) {
+    if (table.fingerprint.specMd5.empty()) return true;  // 表未记指纹 → 不校验
+    return toLowerAscii(actualSpecMd5) == table.fingerprint.specMd5;
+}
+
 bool parseTuneTable(const std::string& json, TuneTable& out, std::string* error) {
     auto fail = [&](const std::string& msg) {
         if (error != nullptr) *error = msg;
@@ -564,6 +711,29 @@ bool parseTuneTable(const std::string& json, TuneTable& out, std::string* error)
     }
     if (const JsonValue* v = root.find("protocol")) {
         if (!parseStringField(*v, &t.protocol, "protocol", error)) return false;
+    }
+    if (const JsonValue* fv = root.find("fingerprint")) {
+        if (fv->type != JsonValue::Type::Object) return fail("fingerprint 应为对象");
+        auto str = [&](const char* key, std::string* dst) -> bool {
+            const JsonValue* x = fv->find(key);
+            if (x == nullptr) return true;
+            if (x->type != JsonValue::Type::String) {
+                return fail(std::string("fingerprint.") + key + " 应为字符串");
+            }
+            *dst = x->str;
+            return true;
+        };
+        if (!str("spec_md5", &t.fingerprint.specMd5)) return false;
+        if (!str("model", &t.fingerprint.model)) return false;
+        if (!str("device", &t.fingerprint.device)) return false;
+        if (!str("built_from", &t.fingerprint.builtFrom)) return false;
+        if (!str("max_ctx", &t.fingerprint.maxCtx)) return false;
+        if (!t.fingerprint.specMd5.empty()) {
+            if (!isHex32(t.fingerprint.specMd5)) {
+                return fail("fingerprint.spec_md5 应为 32 位十六进制（或空串=不校验）");
+            }
+            t.fingerprint.specMd5 = toLowerAscii(t.fingerprint.specMd5);
+        }
     }
     {
         const JsonValue* sizes = root.find("sizes");
@@ -713,6 +883,17 @@ std::string tuneTableToJson(const TuneTable& table) {
     jsonEscape(o, table.model);
     o += ",\n  \"protocol\": ";
     jsonEscape(o, table.protocol);
+    o += ",\n  \"fingerprint\": {\"spec_md5\": ";
+    jsonEscape(o, table.fingerprint.specMd5);
+    o += ", \"model\": ";
+    jsonEscape(o, table.fingerprint.model);
+    o += ", \"device\": ";
+    jsonEscape(o, table.fingerprint.device);
+    o += ", \"built_from\": ";
+    jsonEscape(o, table.fingerprint.builtFrom);
+    o += ", \"max_ctx\": ";
+    jsonEscape(o, table.fingerprint.maxCtx);
+    o += "}";
     o += ",\n  \"sizes\": {\n";
     bool firstSize = true;
     for (int i = 0; i < kTuneSizeCount; ++i) {

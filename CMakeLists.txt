@@ -2492,5 +2492,6 @@ target_include_directories(h07_tune_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/engine
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(h07_tune_selftest PRIVATE
-  H07_TUNE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/engine/qwen4exp_tune_table.json")
+  H07_TUNE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/engine/qwen4exp_tune_table.json"
+  H07_SPEC_FILE="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json")
 add_test(NAME h07_tune_selftest COMMAND h07_tune_selftest)
