@@ -5,17 +5,25 @@
 // engine/qwen4exp.cpp 的 qwen4exp_run_block（一次 append 调用，内部 submitAndWait
 // 同步）；数值语义与 generate_qwen4exp 直通路径逐位一致（同一 appendCore）。
 //
-// 每 job 的状态机（与 generate_qwen4exp 的循环逐点对应）：
+// 每 job 的状态机（与 generate_qwen4exp 的直通循环逐点对应）：
 //   1) 预填块：run_block(PrefillChunk, prompt_ids, prompt_tokens) → 末行 logits 预测
 //      位置 prompt_tokens 的 token。
-//   2) 块后处理（每块跑完都做）：取消检查（cancel_requested 或 should_cancel）→
-//      若取消：finish "cancelled"（本块 logits 不消费、不再输出）；
+//   2) 块后处理（每块跑完都做，顺序与直通循环的「循环顶」一致）：取消检查
+//      （cancel_requested 或 should_cancel）→ 若取消：finish "cancelled"（本块
+//      logits 不消费、不再输出；块内 append 已写入的状态不回退）；
 //      若 tokens.size() >= max_tokens（max_tokens==0 的空循环口径）：finish "length"；
 //      否则消费本块 logits 末行：collect_logits 时存 step_logits → argmax →
 //      eos → finish "eos"；否则 push token → 达 max_tokens → finish "length"；
 //      否则 pending_token = tok、phase 转 decode、回就绪队列尾。
 //   3) decode 块：run_block(DecodeStep, &pending_token, 1) → 同上块后处理。
-// 取消标记在「出队后、跑块前」也查一次：已入队未跑的块直接跳过（不进块日志）。
+//
+// 取消口径（找茬 B1 修复后，与直通 generate 同序）：取消只在「块跑完、消费 logits
+// 之前」查一次（= 直通循环顶 should_cancel 的检查点：上一块 append 之后、消费本步
+// logits 之前）。**不做「出队后跑块前」的取消跳过**——那样会少 append 一个已输出
+// token（position/tokens_seen 比直通少 1）。因此取消置位时若会话在就绪队列等待，
+// 它的下一块照常执行（只把上一个已输出 token 追加进状态、不产出新输出），随后在
+// 消费该块 logits 前停：可见输出不增，会话终态（position = prompt + 已输出数、
+// tokens_seen = prompt + 已输出 token）与直通路径在同一检查点取消时逐位一致。
 #include "qwen4exp_scheduler.hpp"
 
 #include <atomic>
@@ -179,11 +187,8 @@ struct Qwen4expScheduler::Impl {
     bool stepImpl(std::string_view task, bool* failed, HybridStatus* failStatus) {
         Job* job = pickNext();
         if (job == nullptr) return false;
-        // 出队后、跑块前：取消标记已置位（在就绪队列等待期间被取消）→ 不跑块直接停。
-        if (job->cancel_requested.load(std::memory_order_acquire)) {
-            finishCancelled(job);
-            return true;
-        }
+        // 取消检查只在块后处理里做（与直通 generate 的循环顶同序）：出队后、跑块前
+        // 不查取消标记——否则会少 append 一个已输出 token，与直通终态不一致（找茬 B1）。
         const bool prefill = !job->prefilled;
         const Qwen4expBlockKind kind =
             prefill ? Qwen4expBlockKind::PrefillChunk : Qwen4expBlockKind::DecodeStep;
@@ -202,7 +207,8 @@ struct Qwen4expScheduler::Impl {
         }
         ++job->blocks_run;
         block_log.push_back(Qwen4expSchedBlockLog{job->id, kind, n});
-        // 块跑完即停：在途块不中断（上面已同步跑完），此后不再为该会话跑块/产出 token。
+        // 块跑完即停（取消检查点 = 直通 generate 循环顶）：在途块不中断（上面已同步
+        // 跑完，块内 append 的状态不回退），本块 logits 不消费、不再产出 token。
         if (job->cancel_requested.load(std::memory_order_acquire) ||
             (job->should_cancel && job->should_cancel())) {
             finishCancelled(job);
@@ -303,6 +309,8 @@ bool Qwen4expScheduler::request_cancel(Qwen4expSchedJobId id) {
     std::lock_guard<std::mutex> lock(impl_->jobs_mutex);
     Impl::Job* job = impl_->findJobLocked(id);
     if (job == nullptr) return false;
+    // 终态 job（Done/Cancelled/Failed）不可再取消 → false（契约：J05 不要用返回值
+    // 判断「是否已取消」，终态后调用恒 false）。
     if (job->state.load(std::memory_order_acquire) != Qwen4expSchedState::Queued) return false;
     job->cancel_requested.store(true, std::memory_order_release);
     return true;
@@ -324,7 +332,8 @@ HybridStatus Qwen4expScheduler::run(std::string_view task) {
     HybridStatus failStatus = okStatus(task);
     while (impl_->stepImpl(task, &failed, &failStatus)) {
         if (failed) {
-            // 继续把其余就绪会话跑完（取消/失败不影响同批其他序列），最后返回首个失败。
+            // 继续把其余就绪会话跑完（失败不影响同批其他序列），最后返回本次 run 的
+            // 第一个失败；drain 阶段后续失败只记在各自 job_status（run 不返回它们）。
             while (impl_->stepImpl(task, nullptr, nullptr)) {
             }
             return failStatus;

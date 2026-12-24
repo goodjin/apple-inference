@@ -18,19 +18,28 @@
 //        step_logits 与「独占串行跑（直通 generate）」逐位一致；块次序严格交替
 //        A P / B P / A D / B D / ...；会话终态 position/tokens_seen 一致；
 //      - sched_synth_cancel_isolation：取消 A 时同批 B 的块序列与结果不受扰动（B 与
-//        串行逐位一致、块序列与无取消对照一致）；A 的块在取消后不再出现；A 的 job
-//        记录可清理（prune 归还 Scratch、id 失效）、会话状态一致且可 clear 重用；
+//        串行逐位一致、块序列与无取消对照一致）；A 的块在取消后不再产出 token；A 的
+//        job 记录可清理（prune 归还 Scratch、id 失效）、会话状态一致且可 clear 重用；
 //        should_cancel 路径 = 块跑完即停（位置已推进、本块 logits 不消费）；
-//      - sched_synth_three_session_fairness：三会话压力（长/中/短混合）块次序公平
-//        （无饿死：任一会话相邻两块之间至多 N-1 个其他会话块；无连续霸占）；
-//        各自结果与串行逐位一致；weight != 1 拒收（J04b 钩子）；
+//        request_cancel 的终态与「直通 generate 在同一检查点取消」逐位一致（B1）；
+//      - sched_synth_cancel_two_state_parity：取消两态一致性——同一请求、同一取消
+//        时点（should_cancel 第 N 次调用命中，N=1..5），SCHEDULER=0 与 =1 的可见输出
+//        （tokens/step_logits/finish/cancelled）+ 会话终态（position/tokens_seen）
+//        逐位一致；
+//      - sched_synth_three_session_fairness：三会话 FIFO 轮转骨架快照断言（A/B/C
+//        长/中/短混合 16 块：相邻两块之间至多 N-1 个其他会话块、活跃期无同会话连续
+//        块、短请求先完成）；**只是 J04a 骨架的快照断言，不是 §5.3 的排队时长排序
+//        与 TTFT 硬指标（留 J04b/J04c）**；各自结果与串行逐位一致；weight != 1 拒收；
 //      - sched_synth_env_switch：QWEN4EXP_SCHEDULER=1 时 generate_qwen4exp 走调度器
 //        （单 job）与 =0 直通路径逐位一致（length / eos / cancel / collect_logits=false /
 //        max_tokens=0）；非法 env 值拒收；
 //      - sched_synth_threaded_cancel：另一线程在块执行中置取消（原子标记）——在途块
-//        跑完即停、A 输出为串行结果的前缀且会话状态一致、B 不受扰；
+//        跑完即停、A 输出为串行结果的前缀且会话终态满足 position == prompt + 已输出数、
+//        tokens_seen == prompt + 已输出 token，B 不受扰；
 //      - sched_synth_failure_isolation：A 的块失败（超 max_ctx）→ job Failed + run 传播
-//        CapacityExceeded；B 照常完成且与串行逐位一致。
+//        CapacityExceeded；B 照常完成且与串行逐位一致；
+//      - sched_synth_multi_failure_drain：两个 job 失败 + 一个成功——run 返回首个失败、
+//        其余照常跑完（drain），两个失败 job 各自 status 保留 CapacityExceeded。
 //   C. 真实主模型（模型 / spec 缺失或 J04_SKIP_REAL=1 即 SKIP）：
 //      - real_two_sessions_alternating：真模型两会话交替块执行 vs 各自串行逐位
 //        （token 序列 + step_logits memcmp==0）；
@@ -911,29 +920,25 @@ bool resultsEqual(const engine::Qwen4expGenerateResult& a,
     return true;
 }
 
-// 取消后的会话状态一致性（块边界取消的两种合法落点）：
-//   - 块后取消（取消标记/should_cancel 在该块跑完后生效）：position == prompt + 已输出数
-//     （本块 logits 不消费）；
-//   - 出队取消（就绪队列等待时被取消、下一块不跑）：position == prompt + 已输出数 - 1
-//     （最后一个已输出 token 还没被下一块追加进状态；已输出 0 个时 position == prompt 或 0）。
-// tokens_seen 恒与 position 对齐，且其中追加的已输出 token 与结果逐位相同。
+// 取消后的会话终态一致性（与直通 generate 的取消口径同序，找茬 B1 修复后）：
+// 取消只在「块跑完、消费 logits 之前」生效，块内 append 的已输出 token 保留、
+// 不回退；因此任何取消落点都满足：
+//   position == prompt + 已输出数；tokens_seen == prompt + 已输出 token 序列。
+// （直通路径同一检查点取消：position = prompt + 已输出数、tokens_seen = prompt + 已输出。）
 bool cancelStateConsistent(const Qwen4expSession& s, std::uint32_t promptTokens,
                            const std::vector<std::int32_t>& emitted, std::string& why) {
     const std::uint32_t k = static_cast<std::uint32_t>(emitted.size());
-    const bool afterBlock = s.position == promptTokens + k;
-    const bool atPop = s.position == promptTokens + (k == 0 ? 0u : k - 1);
-    if (!afterBlock && !atPop) {
-        why = "position=" + std::to_string(s.position) + " 与 prompt=" +
-              std::to_string(promptTokens) + " + 已输出 " + std::to_string(k) + " 不符";
+    if (s.position != promptTokens + k) {
+        why = "position=" + std::to_string(s.position) + " 应 = prompt(" +
+              std::to_string(promptTokens) + ") + 已输出(" + std::to_string(k) + ")";
         return false;
     }
     if (s.tokens_seen.size() != s.position) {
         why = "tokens_seen 大小与 position 不对齐";
         return false;
     }
-    const std::uint32_t appended = s.position - promptTokens;
-    for (std::uint32_t i = 0; i < appended; ++i) {
-        if (i >= k || s.tokens_seen[promptTokens + i] != emitted[i]) {
+    for (std::uint32_t i = 0; i < k; ++i) {
+        if (s.tokens_seen[promptTokens + i] != emitted[i]) {
             why = "tokens_seen 里追加的已输出 token 与结果不符（下标 " + std::to_string(i) + "）";
             return false;
         }
@@ -1395,6 +1400,22 @@ void testCancelIsolation(Fx& fx) {
     if (ok && !directRun(fx, sm, pA, eos, maxTok, true, refA, &posRefA, &seenRefA, {}, why)) ok = false;
     if (ok && !directRun(fx, sm, pB, eos, maxTok, true, refB, &posRefB, &seenRefB, {}, why)) ok = false;
 
+    // 直通取消参照（找茬 B1 口径）：同一请求，should_cancel 在第 3 次调用命中
+    // （= 调度器 A 在第 2 块后置取消、第 3 块跑完后停所对应的同一检查点）。
+    engine::Qwen4expGenerateResult refAcancel;
+    std::uint32_t posRefAcancel = 0;
+    std::vector<std::int32_t> seenRefAcancel;
+    if (ok) {
+        int calls = 0;
+        if (!directRun(fx, sm, pA, eos, maxTok, true, refAcancel, &posRefAcancel,
+                       &seenRefAcancel, [&calls]() { return ++calls >= 3; }, why)) {
+            ok = false;
+        } else if (!refAcancel.cancelled || refAcancel.tokens.size() != 2) {
+            ok = false;
+            why = "直通取消参照应 cancelled 且已输出 2 token";
+        }
+    }
+
     // 对照：A/B 都不取消时 B 的块序列（用于「取消 A 不扰动 B 的块序列」比较）。
     std::vector<std::pair<int, std::uint32_t>> bSeqControl;
     if (ok) {
@@ -1431,7 +1452,10 @@ void testCancelIsolation(Fx& fx) {
         why = "对照 B 块数应为 5（1 预填 + 4 decode）";
     }
 
-    // (a) 出队取消：A 跑完 2 块（预填 + 1 decode）后在就绪队列等待时置取消标记。
+    // (a) 取消在队列等待时置位：A 跑完 2 块（预填 + 1 decode）后 request_cancel。
+    //     B1 修复后口径：取消只在「块跑完、消费 logits 之前」查（与直通循环顶同序），
+    //     A 的下一块（decode：把已输出 token 追加进状态）照常跑完，随后在消费该块
+    //     logits 前停 → 可见输出不增（仍 2 token），终态与直通在同一检查点取消一致。
     Qwen4expSession sA, sB;
     if (ok && !openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
     if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
@@ -1492,9 +1516,10 @@ void testCancelIsolation(Fx& fx) {
                    stB != engine::Qwen4expSchedState::Done) {
             ok = false;
             why = "状态应为 A=Cancelled、B=Done";
-        } else if (bA != 2 || bB != 5) {
+        } else if (bA != 3 || bB != 5) {
             ok = false;
-            why = "块数应为 A=2、B=5（实际 A=" + std::to_string(bA) + " B=" + std::to_string(bB) + "）";
+            why = "块数应为 A=3（预填 + 2 decode；第 3 块跑完后在消费 logits 前停）、B=5（实际 A=" +
+                  std::to_string(bA) + " B=" + std::to_string(bB) + "）";
         } else if (!rA->cancelled || rA->finish_reason != "cancelled") {
             ok = false;
             why = "A 结果应标记 cancelled/finish_reason=cancelled";
@@ -1515,6 +1540,15 @@ void testCancelIsolation(Fx& fx) {
                                           why)) {
             ok = false;
             why = "A 会话状态不一致: " + why;
+        } else if (!resultsEqual(*rA, refAcancel, why)) {
+            ok = false;
+            why = "request_cancel 的 A 结果与直通同一检查点取消不一致: " + why;
+        } else if (sA.position != posRefAcancel || sA.tokens_seen != seenRefAcancel) {
+            ok = false;
+            why = "request_cancel 的 A 终态与直通同一检查点取消不一致（position=" +
+                  std::to_string(sA.position) + "/" + std::to_string(posRefAcancel) +
+                  " tokens_seen=" + std::to_string(sA.tokens_seen.size()) + "/" +
+                  std::to_string(seenRefAcancel.size()) + "）";
         } else if (!resultsEqual(*rB, refB, why)) {
             ok = false;
             why = "取消 A 后 B 与独占串行不逐位: " + why;
@@ -1522,7 +1556,8 @@ void testCancelIsolation(Fx& fx) {
             ok = false;
             why = "取消 A 后 B 终态 position/tokens_seen 与串行不同";
         } else {
-            // 块日志：A 只在取消前出现（2 条）；B 5 条；B 的块序列与无取消对照完全一致。
+            // 块日志：A 3 条（预填、decode、取消后收尾的 decode：第 3 条之后停、不再有
+            // 新块）；B 5 条；B 的块序列与无取消对照完全一致。
             const auto& log = sched.block_log();
             int nA = 0;
             std::vector<std::pair<int, std::uint32_t>> bSeq;
@@ -1535,10 +1570,11 @@ void testCancelIsolation(Fx& fx) {
                     bSeq.emplace_back(static_cast<int>(log[i].kind), log[i].tokens);
                 }
             }
-            if (log.size() != 7 || nA != 2 || lastA != 2) {
+            if (log.size() != 8 || nA != 3 || lastA != 4) {
                 ok = false;
-                why = "块日志应为 7 条、A 仅 2 条且都在取消前（实际 " +
-                      std::to_string(log.size()) + " 条 / A " + std::to_string(nA) + " 条）";
+                why = "块日志应为 8 条、A 3 条且第 3 条（收尾 decode）在取消置位后（实际 " +
+                      std::to_string(log.size()) + " 条 / A " + std::to_string(nA) + " 条 / lastA=" +
+                      std::to_string(lastA) + "）";
             } else if (bSeq != bSeqControl) {
                 ok = false;
                 why = "取消 A 扰动了 B 的块序列（与无取消对照不同）";
@@ -1642,11 +1678,13 @@ void testCancelIsolation(Fx& fx) {
                     ok = false;
                     why = "should_cancel 调用次数应为 2（每块后一次）";
                 } else {
-                    info = "取消 A（2 块后）→ A tokens 为串行前缀 2 个、position=prompt+2-1=" +
-                           std::to_string(pA.size() + 1) + "（出队取消：最后一个已输出 token "
-                           "未追加）；job 可 prune（Scratch 归还）/clear 重用后跑满（position=" +
-                           std::to_string(sA.position) + "）；B 5 块结果与串行逐位一致、块序列"
-                           "与无取消对照相同；should_cancel 第 2 块后停（块已跑完）";
+                    info = "取消 A（第 2 块后置位）→ 第 3 块跑完（append 已输出 token）后在消费 "
+                           "logits 前停：tokens=串行前缀 2 个、position=" +
+                           std::to_string(pA.size() + 2) + "（= prompt 2 + 已输出 2）、tokens_seen "
+                           "对齐；与直通 should_cancel 第 3 次命中逐位一致（结果+终态）；job 可 "
+                           "prune（Scratch 归还）/clear 重用后跑满（position=" +
+                           std::to_string(sA.position) + "）；B 5 块结果与串行逐位一致、块序列与"
+                           "无取消对照相同；should_cancel 第 2 块后停";
                 }
                 sched2.prune(id);
             }
@@ -1841,10 +1879,11 @@ void testThreeSessionFairness(Fx& fx) {
                     why = "短请求 B 未先于长请求 A 完成（lastB=" + std::to_string(lastB) +
                           " lastA=" + std::to_string(lastA) + "）";
                 } else {
-                    info = "A(8 块)/B(3 块)/C(5 块) 共 16 块；最大连续等待 " +
-                           std::to_string(maxWait) + " 块（≤ N-1=2）；活跃期无同会话连续块"
-                           "（收尾段 maxRun=" + std::to_string(maxRun) + "）；"
-                           "B 在块 " + std::to_string(lastB) + " 完成、A 在块 " +
+                    info = "J04a 骨架快照（3 会话 FIFO 轮转，非 §5.3 排队时长排序/TTFT "
+                           "硬指标，留 J04b/J04c）：A(8 块)/B(3 块)/C(5 块) 共 16 块；相邻两块"
+                           "之间至多 N-1=2 个其他会话块（实测 " + std::to_string(maxWait) +
+                           "）；活跃期无同会话连续块（收尾段 maxRun=" + std::to_string(maxRun) +
+                           "）；B 在块 " + std::to_string(lastB) + " 完成、A 在块 " +
                            std::to_string(lastA) + "；三方结果与串行逐位一致";
                 }
             }
@@ -2258,6 +2297,212 @@ void testFailureIsolation(Fx& fx) {
 }
 
 // ---------------------------------------------------------------------------
+// B8. 取消两态一致性（找茬 B1 修复验收）：同一请求、同一取消时点，
+//     QWEN4EXP_SCHEDULER=0（直通）与 =1（调度器单 job）的可见输出 + 会话终态逐位一致
+// ---------------------------------------------------------------------------
+
+void testCancelTwoStateParity(Fx& fx) {
+    const std::string name = "sched_synth_cancel_two_state_parity";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> prompt = {1, 2, 3};
+    const std::int32_t eosNever = 999999;
+    const std::uint32_t maxTok = 4;
+    int cases = 0;
+    // 取消时点 = should_cancel 第 N 次调用命中（N=1..5；N=5 时 max_tokens=4 下不会被
+    // 调用到 → 不取消，跑满 length）。
+    for (int n = 1; n <= 5 && ok; ++n) {
+        engine::Qwen4expGenerateResult r0, r1;
+        std::uint32_t pos0 = 0, pos1 = 0;
+        std::vector<std::int32_t> seen0, seen1;
+        int c0 = 0, c1 = 0;
+        const bool ok0 = generateOnce(fx, sm, "0", prompt, eosNever, maxTok, true,
+                                      [&c0, n]() { return ++c0 >= n; }, r0, &pos0, &seen0, nullptr);
+        const bool ok1 = generateOnce(fx, sm, "1", prompt, eosNever, maxTok, true,
+                                      [&c1, n]() { return ++c1 >= n; }, r1, &pos1, &seen1, nullptr);
+        if (!ok0 || !ok1) {
+            ok = false;
+            why = "N=" + std::to_string(n) + " 两态 generate 失败";
+            break;
+        }
+        if (!resultsEqual(r0, r1, why)) {
+            ok = false;
+            why = "N=" + std::to_string(n) + " 可见输出两态不一致: " + why;
+            break;
+        }
+        if (pos0 != pos1 || seen0 != seen1) {
+            ok = false;
+            why = "N=" + std::to_string(n) + " 会话终态两态不一致（position " +
+                  std::to_string(pos0) + "/" + std::to_string(pos1) + "；tokens_seen " +
+                  std::to_string(seen0.size()) + "/" + std::to_string(seen1.size()) + "）";
+            break;
+        }
+        if (c0 != c1) {
+            ok = false;
+            why = "N=" + std::to_string(n) + " should_cancel 调用次数两态不同（" +
+                  std::to_string(c0) + "/" + std::to_string(c1) + "）";
+            break;
+        }
+        // 期望形状：N<=4 → cancelled、输出 N-1 个 token、position = prompt + (N-1)
+        // （本块 append 之后才到检查点）；N=5 → 未取消、跑满 max_tokens=4 → length、
+        // position = prompt + 3（最后一个 emitted token 不追加，与直通同口径）。
+        const std::size_t wantTokens =
+            (n <= 4) ? static_cast<std::size_t>(n - 1) : static_cast<std::size_t>(maxTok);
+        const std::uint32_t wantPos =
+            static_cast<std::uint32_t>(prompt.size()) +
+            ((n <= 4) ? static_cast<std::uint32_t>(wantTokens)
+                      : static_cast<std::uint32_t>(wantTokens - 1));
+        const char* wantFinish = (n <= 4) ? "cancelled" : "length";
+        if (r0.tokens.size() != wantTokens || r0.finish_reason != wantFinish ||
+            r0.cancelled != (n <= 4) || pos0 != wantPos) {
+            ok = false;
+            why = "N=" + std::to_string(n) + " 取消形状不符（tokens=" +
+                  std::to_string(r0.tokens.size()) + " finish=" + r0.finish_reason +
+                  " pos=" + std::to_string(pos0) + " 期望 tokens=" + std::to_string(wantTokens) +
+                  " pos=" + std::to_string(wantPos) + "）";
+            break;
+        }
+        ++cases;
+    }
+    if (ok) {
+        info = "should_cancel 第 N 次命中（N=1..5）" + std::to_string(cases) +
+               " 组：SCHEDULER=0 与 =1 的 tokens/step_logits/finish/cancelled + 终态 "
+               "position/tokens_seen 逐位一致、should_cancel 调用次数相同（N=1..4 输出 "
+               "N-1 token + cancelled；N=5 跑满 length 4 token）";
+    }
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
+// B9. 多失败 drain（评审 N1）：两个 job 失败 + 一个成功——run 返回首个失败，
+//     其余照常跑完，两个失败 job 各自保留自己的 status
+// ---------------------------------------------------------------------------
+
+void testMultiFailureDrain(Fx& fx) {
+    const std::string name = "sched_synth_multi_failure_drain";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> pA = {1, 2};  // ctx 4 → 第 4 块失败（pos 4+1>4）
+    const std::vector<std::int32_t> pB = {5, 6};  // ctx 64 → 跑满 5 token
+    const std::vector<std::int32_t> pC = {7, 8};  // ctx 3 → 第 3 块失败（pos 3+1>3）
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 5;
+
+    engine::Qwen4expGenerateResult refB;
+    std::uint32_t posRefB = 0;
+    std::vector<std::int32_t> seenRefB;
+    if (ok && !directRun(fx, sm, pB, eos, maxTok, true, refB, &posRefB, &seenRefB, {}, why)) ok = false;
+
+    Qwen4expSession sA, sB, sC;
+    if (ok && !openSess(fx, sm.plan, 4, sA, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, 3, sC, why)) ok = false;
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    engine::Qwen4expSchedJobId idA = 0, idB = 0, idC = 0;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), static_cast<std::uint32_t>(pA.size()),
+                                               eos, maxTok, true, &idA);
+        if (st.ok())
+            st = sched.submit(sB, pB.data(), static_cast<std::uint32_t>(pB.size()), eos, maxTok,
+                              true, &idB);
+        if (st.ok())
+            st = sched.submit(sC, pC.data(), static_cast<std::uint32_t>(pC.size()), eos, maxTok,
+                              true, &idC);
+        if (!st.ok()) { ok = false; why = "submit: " + st.message; }
+    }
+    if (ok) {
+        engine::HybridStatus rs = sched.run();
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        const auto* rC = sched.job_result(idC);
+        const auto* jsA = sched.job_status(idA);
+        const auto* jsC = sched.job_status(idC);
+        engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stC = engine::Qwen4expSchedState::Queued;
+        sched.job_state(idA, &stA);
+        sched.job_state(idB, &stB);
+        sched.job_state(idC, &stC);
+        std::uint64_t blkA = 0, blkB = 0, blkC = 0;
+        sched.job_blocks_run(idA, &blkA);
+        sched.job_blocks_run(idB, &blkB);
+        sched.job_blocks_run(idC, &blkC);
+        if (rs.code != engine::HybridCode::CapacityExceeded) {
+            ok = false;
+            why = "run 应返回首个失败 A 的 CapacityExceeded（实际 " +
+                  std::string(engine::to_string(rs.code)) + "）";
+        } else if (rA == nullptr || rB == nullptr || rC == nullptr || jsA == nullptr ||
+                   jsC == nullptr) {
+            ok = false;
+            why = "job 查询失败";
+        } else if (stA != engine::Qwen4expSchedState::Failed || stB != engine::Qwen4expSchedState::Done ||
+                   stC != engine::Qwen4expSchedState::Failed) {
+            ok = false;
+            why = "状态应为 A=Failed、B=Done、C=Failed";
+        } else if (jsA->code != engine::HybridCode::CapacityExceeded ||
+                   jsC->code != engine::HybridCode::CapacityExceeded) {
+            ok = false;
+            why = "A/C 的 job_status 应各自保留 CapacityExceeded";
+        } else if (blkA != 3 || blkB != 5 || blkC != 2) {
+            ok = false;
+            why = "块数应为 A=3、B=5、C=2（实际 " + std::to_string(blkA) + "/" +
+                  std::to_string(blkB) + "/" + std::to_string(blkC) + "）";
+        } else if (rA->tokens.size() != 3 || sA.position != 4 || sA.tokens_seen.size() != 4 ||
+                   rC->tokens.size() != 2 || sC.position != 3 || sC.tokens_seen.size() != 3) {
+            ok = false;
+            why = "失败 job 的已输出 token / position / tokens_seen 不符（A tokens=" +
+                  std::to_string(rA->tokens.size()) + " pos=" + std::to_string(sA.position) +
+                  "；C tokens=" + std::to_string(rC->tokens.size()) + " pos=" +
+                  std::to_string(sC.position) + "）";
+        } else if (!resultsEqual(*rB, refB, why) || sB.position != posRefB ||
+                   sB.tokens_seen != seenRefB) {
+            ok = false;
+            why = "多失败 drain 扰动了成功的 B: " + why;
+        } else if (!sched.prune(idA) || !sched.prune(idB) || !sched.prune(idC)) {
+            ok = false;
+            why = "Failed/Done 的 job 都应可 prune";
+        } else {
+            info = "A(ctx4)/C(ctx3) 两个 job 先后 CapacityExceeded → 各自 Failed + job_status 保留；"
+                   "run 返回首个失败（A 的 CapacityExceeded）；drain 中 B 照常跑满 5 块与串行"
+                   "逐位一致（C 在 drain 中的失败只记在 C 的 job_status）";
+        }
+    }
+    sched.prune(idA);
+    sched.prune(idB);
+    sched.prune(idC);
+    engine::release_qwen4exp_session(fx.pool, &sA);
+    engine::release_qwen4exp_session(fx.pool, &sB);
+    engine::release_qwen4exp_session(fx.pool, &sC);
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
 // C. 真实主模型（门控）
 // ---------------------------------------------------------------------------
 
@@ -2571,19 +2816,22 @@ int main() {
         if (!fx.device.available()) {
             for (const char* n :
                  {"sched_block_step_api", "sched_synth_two_sessions_alternating",
-                  "sched_synth_cancel_isolation", "sched_synth_three_session_fairness",
-                  "sched_synth_env_switch", "sched_synth_threaded_cancel",
-                  "sched_synth_failure_isolation"}) {
+                  "sched_synth_cancel_isolation", "sched_synth_cancel_two_state_parity",
+                  "sched_synth_three_session_fairness", "sched_synth_env_switch",
+                  "sched_synth_threaded_cancel", "sched_synth_failure_isolation",
+                  "sched_synth_multi_failure_drain"}) {
                 skip(n, "设备不可用");
             }
         } else {
             testBlockStepApi(fx);
             testTwoSessionsAlternating(fx);
             testCancelIsolation(fx);
+            testCancelTwoStateParity(fx);
             testThreeSessionFairness(fx);
             testEnvSwitchGenerate(fx);
             testThreadedCancel(fx);
             testFailureIsolation(fx);
+            testMultiFailureDrain(fx);
         }
     }
     if (std::getenv("J04_SKIP_REAL") != nullptr) {

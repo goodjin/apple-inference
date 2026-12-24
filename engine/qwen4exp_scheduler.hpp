@@ -18,9 +18,14 @@
 // submitAndWait 同步）；块与块之间回到调度循环，就绪队列按轮转选下一个会话。
 // 不是内核级并行——GPU 仍串行执行每会话的块。
 //
-// 取消：会话级取消标记（request_cancel 原子置位，线程安全）——正在执行的块跑完
-// 即停（不中断在途批次、不碰其他会话的块）；已入队未跑的块不再执行；已输出 token
-// 保留、不再输出（contracts §Result「取消后不再输出」）。
+// 取消：会话级取消标记（request_cancel 原子置位，线程安全）——在块边界生效，且
+// 只在「块跑完、消费 logits 之前」查（与直通 generate 的循环顶同序：上一块 append
+// 之后、消费本步 logits 之前）。正在执行的块跑完（不中断在途批次、不碰其他会话的
+// 块）；若取消置位时会话在就绪队列等待，它的下一块照常执行（只把上一个已输出
+// token 追加进状态、不产出新输出），随后在消费该块 logits 前停。可见输出不增；
+// 会话终态 position = prompt + 已输出数、tokens_seen = prompt + 已输出 token，与
+// 直通路径在同一检查点取消时逐位一致；已输出 token 保留、不再输出（contracts
+// §Result「取消后不再输出」）。
 //
 // 开关 QWEN4EXP_SCHEDULER（默认 0）：
 //   0/false/off/未设：generate_qwen4exp 走现单会话直通路径（零变化）；
@@ -80,7 +85,10 @@ class Qwen4expScheduler {
     Qwen4expScheduler& operator=(const Qwen4expScheduler&) = delete;
 
     // 提交一个会话请求（入就绪队列尾）。session 由调用方持有、须在 job 结束前存活
-    // （调度器不拥有会话）；须已 open 且 position==0（与 generate_qwen4exp 同口径）。
+    // （调度器不拥有会话；prune 后仍需调用方 clear/release）；须已 open 且
+    // position==0（与 generate_qwen4exp 同口径）。
+    // 线程：submit 只允许在调度线程调用（ready 就绪队列无锁；J05 须知：HTTP 线程
+    // 要入队需经 J05 自己的线程安全请求队列/加锁，或推动 J04 给调度器加锁）。
     // 预填块 = 整段 prompt（一次 append，T=prompt_tokens；分块留 J04c）。
     // 每个 job 由调度器创建一个块执行器（会话级 Scratch，容量 = prompt_tokens）。
     // should_cancel 可选（与 generate_qwen4exp 同口径：每块完成后、消费该块 logits
@@ -94,9 +102,14 @@ class Qwen4expScheduler {
                         std::uint32_t weight = 1, std::string_view task = "j04.scheduler");
 
     // 取消（线程安全，原子置位）：被取消会话当前块跑完即停——正在执行的块不中断
-    // （照 submitAndWait 同步语义跑完），已入队未跑的块不再执行；不碰其他会话的块与
-    // 批次；已输出 token 保留、不再输出。job 不存在或已结束（Done/Cancelled/Failed）
-    // → false；活动 job 上重复置位幂等（仍返回 true）。
+    // （照 submitAndWait 同步语义跑完，块内 append 已写入的状态不回退）；取消检查点
+    // = 块后处理「消费 logits 之前」（与直通 generate 循环顶 should_cancel 同序）：
+    // 取消置位时若 job 在就绪队列等待，其下一块出队后照常执行（只把上一个已输出
+    // token 追加进状态、不产出新输出），随后停；本块 logits 不消费、不再输出；不碰
+    // 其他会话的块与批次；已输出 token 保留。终态可见输出 + 会话终态与直通路径在
+    // 同一检查点取消时逐位一致。job 不存在或已结束（Done/Cancelled/Failed）→ false
+    // （终态后恒 false 是契约，不要用返回值判断「是否已取消」）；活动 job 上重复
+    // 置位幂等（仍返回 true）。
     bool request_cancel(Qwen4expSchedJobId id);
     bool cancel_requested(Qwen4expSchedJobId id) const;
 
@@ -105,9 +118,13 @@ class Qwen4expScheduler {
     // 队列空 → false。
     bool step(std::string_view task = "j04.scheduler");
     // 驱动到就绪队列空；返回本次 run 中第一个失败 job 的错误（无失败 → Ok）。
+    // 失败后仍把其余就绪会话跑完（失败不影响同批）；drain 阶段的后续失败只记在各自
+    // job_status（run 只返回第一个）。纯阻塞循环、无等待/唤醒原语（J05 须知，见报告）。
     HybridStatus run(std::string_view task = "j04.scheduler");
 
-    // 观测/查询（job 不存在返回 false / nullptr）。
+    // 观测/查询（job 不存在返回 false / nullptr）。非线程安全：须在调度线程/run 返回
+    // 后调用（J05 须知：SSE 线程要读进度需由调度线程给快照或另加锁；block_log 的
+    // vector 扩容期间并发读是 UB）。
     bool job_state(Qwen4expSchedJobId id, Qwen4expSchedState* out) const;
     const Qwen4expGenerateResult* job_result(Qwen4expSchedJobId id) const;
     const HybridStatus* job_status(Qwen4expSchedJobId id) const;
@@ -118,6 +135,8 @@ class Qwen4expScheduler {
     // 清理已结束（Done/Cancelled/Failed）的 job：释放其块执行器（会话级 Scratch 归还池）
     // 并删除记录（id 失效、不可再查询/取消）。活动 job（Queued）→ false（不清理）；
     // 不存在 → false。
+    // **prune 不回收会话**：会话状态缓冲（KV/SSM/conv/PLE 等）仍由调用方 clear/release
+    // （J05 须知：请求结束 → prune(job) + 释放会话，否则会话状态不归还池）。
     bool prune(Qwen4expSchedJobId id);
 
     Qwen4expSchedPolicy policy() const;
