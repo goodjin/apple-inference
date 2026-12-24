@@ -365,6 +365,33 @@ HybridStatus qwen4exp_session_page_stats(const Qwen4expSession& session,
                                          Qwen4expPageStats* out,
                                          std::string_view task = "j01.pages");
 
+// J02 prefix 挂接：会话逐层状态缓冲的 CPU 视图（供 engine/qwen4exp_prefix.* 捕获/
+// 恢复混合状态检查点的 SSM/conv/PLE 快照与全状态对拍；既有路径不调用、零变化）。
+// 按 open_qwen4exp_session 的分配顺序解析；布局与 plan 不符 → InvalidArgument。
+//   - ATTN 层：非分页时 kv/idx 给出整块视图；分页时为 nullptr（KV/indexer 走页表
+//     共享，见 session.kv_pages/idx_pages）。
+//   - SSM 层：conv[0/1] = ssm_conv_a/b，ssm[0/1] = ssm_state_a/b（active = cur 指向
+//     的那块，见 session.ssm_conv_cur / ssm_state_cur）。
+//   - PLE 层：ple_hist[0/1] = ple_hist_a/b（active 见 session.ple_hist_cur）。
+// 单写者口径同会话：视图指针在会话状态被改写前有效。
+struct Qwen4expStateLayerView {
+    bool attn = false;
+    bool ple = false;
+    void* kv = nullptr;              // 非分页 ATTN 整块 KV（paged 为 nullptr）
+    std::uint64_t kv_bytes = 0;
+    void* idx = nullptr;             // 非分页 ATTN 整块 indexer（paged 为 nullptr）
+    std::uint64_t idx_bytes = 0;
+    void* conv[2] = {nullptr, nullptr};      // SSM conv 历史 a/b
+    std::uint64_t conv_bytes = 0;
+    void* ssm[2] = {nullptr, nullptr};       // SSM state a/b
+    std::uint64_t ssm_bytes = 0;
+    void* ple_hist[2] = {nullptr, nullptr};  // PLE conv 历史 a/b
+    std::uint64_t ple_hist_bytes = 0;
+};
+HybridStatus qwen4exp_session_state_views(const Qwen4expSession& session, const Qwen4expPlan& plan,
+                                          std::vector<Qwen4expStateLayerView>* out,
+                                          std::string_view task = "j02.prefix");
+
 // 释放全部状态缓冲。
 void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session);
 

@@ -3097,6 +3097,41 @@ void releaseSnap(rt::BufferPool& pool, rt::BufferId* id, void** ptr, std::uint64
 
 }  // namespace
 
+// J02 prefix 挂接：把 collectLayerStateViews 的布局解析暴露给前缀模块（检查点快照
+// 捕获/恢复与全状态对拍）。既有路径不调用；这里是前缀模块与会话状态布局的唯一边界。
+HybridStatus qwen4exp_session_state_views(const Qwen4expSession& session, const Qwen4expPlan& plan,
+                                          std::vector<Qwen4expStateLayerView>* out,
+                                          std::string_view task) {
+    if (out == nullptr) return invalidArg("out", "out 不能为空", task);
+    out->clear();
+    std::vector<LayerStateView> views;
+    if (!collectLayerStateViews(session, plan, views)) {
+        return invalidArg("session", "会话状态缓冲布局与 plan 不匹配", task);
+    }
+    out->resize(views.size());
+    for (std::size_t li = 0; li < views.size(); ++li) {
+        const LayerStateView& v = views[li];
+        Qwen4expStateLayerView& d = (*out)[li];
+        const Qwen4expLayerKind kind = plan.layer_kind(static_cast<int>(li));
+        d.attn = (kind == Qwen4expLayerKind::Attn);
+        d.ple = (kind == Qwen4expLayerKind::Ple);
+        d.kv = v.kv;
+        d.kv_bytes = v.kvBytes;
+        d.idx = v.idx;
+        d.idx_bytes = v.idxBytes;
+        d.conv[0] = v.convA;
+        d.conv[1] = v.convB;
+        d.conv_bytes = v.convBytes;
+        d.ssm[0] = v.stateA;
+        d.ssm[1] = v.stateB;
+        d.ssm_bytes = v.stateBytes;
+        d.ple_hist[0] = v.histA;
+        d.ple_hist[1] = v.histB;
+        d.ple_hist_bytes = v.histBytes;
+    }
+    return okStatus(task);
+}
+
 HybridStatus branch_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                      Qwen4expSession& session, std::uint32_t branch_mask,
                                      std::string_view task) {
