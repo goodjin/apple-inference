@@ -800,10 +800,8 @@ struct MtpDraftSource::Impl {
     rt::QueueSet* queues = nullptr;
     rt::BufferPool* pool = nullptr;
     bool loaded = false;
-    bool session_open = false;
     std::vector<rt::BufferId> owned;
     Qwen4expWeights mtp_weights;  // layers[0] 填 blk.40 的 24 张量
-    Qwen4expSession session;
     // nextn 头权重
     rt::BufferId eh_proj = 0;
     WeightDtype eh_proj_dtype = WeightDtype::F32;
@@ -824,8 +822,12 @@ struct MtpDraftSource::Impl {
     std::uint32_t token_embd_row_bytes = 0;
     // 几何
     int n_embd = 0, hc = 0, hc_lr = 0, hc_dim = 0;
-    int n_vocab = 0;
+    int n_head = 0, n_kv_head = 0, head_dim = 0, value_length = 0;
+    int n_vocab = 0, idx_dim = 0;
     double eps = 0.0;
+    // 已 attach 会话的预测槽：BufferId → MtpNextnPred*
+    std::vector<std::pair<std::int32_t, MtpNextnPred*>> preds;
+    std::uint64_t nextn_fail = 0;
 };
 
 namespace {
@@ -848,6 +850,40 @@ bool readTensorData(const std::string& path, const MtpSidecarInfo& info,
     return true;
 }
 
+struct MtpScratch {
+    rt::BufferPool* pool = nullptr;
+    std::vector<rt::BufferId> ids;
+    ~MtpScratch() {
+        if (pool != nullptr) {
+            for (rt::BufferId id : ids) {
+                if (id != 0) pool->release(id, "i04.mtp.scratch");
+            }
+        }
+    }
+    bool alloc(rt::BufferPool& p, std::uint64_t bytes, rt::BufferId* outId, void** outPtr) {
+        rt::BufferDesc desc;
+        desc.bytes = bytes;
+        desc.access = rt::Access::ReadWrite;
+        rt::BufferId id = 0;
+        void* ptr = nullptr;
+        rt::Bytes outBytes = 0;
+        const rt::Status st = p.allocate(desc, id, ptr, outBytes, "i04.mtp.scratch");
+        if (st.code != rt::Status::Code::Ok) return false;
+        pool = &p;
+        ids.push_back(id);
+        *outId = id;
+        if (outPtr) *outPtr = ptr;
+        return true;
+    }
+};
+
+bool thunkRun(void* ctx, rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+              Qwen4expSession& session, rt::BufferId res_hc, const std::int32_t* token_ids,
+              std::uint32_t tokens, std::uint32_t pos_start) {
+    return static_cast<MtpDraftSource*>(ctx)->run_nextn(cache, queues, pool, session, res_hc,
+                                                        token_ids, tokens, pos_start);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -865,10 +901,6 @@ bool mtp_draft_config_valid(const MtpDraftConfig& cfg, std::string* reason) {
             *reason = "max_block 必须为 " + std::to_string(kMtpMaxBlock) + "（v1 单位置，实为 " +
                       std::to_string(cfg.max_block) + "）";
         }
-        return false;
-    }
-    if (cfg.max_ctx == 0 || cfg.max_ctx > (1u << 24)) {
-        if (reason) *reason = "max_ctx 越界（合法区间 [1, 2^24]）";
         return false;
     }
     if (cfg.sidecar_path.empty()) {
@@ -895,10 +927,6 @@ void MtpDraftSource::bind_runtime(rt::PipelineCache& cache, rt::QueueSet& queues
 void MtpDraftSource::release() {
     Impl& im = *impl_;
     if (im.pool != nullptr) {
-        if (im.session_open) {
-            release_qwen4exp_session(*im.pool, &im.session);
-            im.session_open = false;
-        }
         for (rt::BufferId id : im.owned) {
             if (id != 0) im.pool->release(id, "i04.mtp");
         }
@@ -910,8 +938,8 @@ void MtpDraftSource::release() {
     im.enorm_host = nullptr;
     im.enorm_host_storage.clear();
     im.token_embd_bytes.clear();
+    im.preds.clear();
     im.loaded = false;
-    im.session_open = false;
 }
 
 bool MtpDraftSource::load(std::string* err) {
@@ -960,7 +988,6 @@ bool MtpDraftSource::load(std::string* err) {
         if (outPtr) *outPtr = ptr;
         return true;
     };
-    // 上传一个张量：Q4_0 走 convert（to_q41 / to_q4k）或原样；其它原样。
     enum class Conv { Raw, Q40ToQ41, Q40ToQ4K };
     auto uploadTensor = [&](const std::string& name, Conv conv, WeightDtype* dtOut,
                             rt::BufferId* outId, void** outPtr) -> bool {
@@ -1001,7 +1028,6 @@ bool MtpDraftSource::load(std::string* err) {
         if (dtOut) *dtOut = dt;
         return true;
     };
-    // 融合张量 hc_*_down_inject [hc_dim, hc_lr+hc] 按输出行切成 down / inject。
     auto uploadSplitDownInject = [&](const std::string& name, WeightDtype* dtOut,
                                      rt::BufferId* downId, rt::BufferId* injId) -> bool {
         const MtpSidecarInfo::Tensor* t = find(name);
@@ -1055,7 +1081,12 @@ bool MtpDraftSource::load(std::string* err) {
     im.hc = info.hc;
     im.hc_lr = info.hc_lr;
     im.hc_dim = info.hc * info.n_embd;
+    im.n_head = info.n_head;
+    im.n_kv_head = info.n_head_kv;
+    im.head_dim = info.head_dim;
+    im.value_length = info.value_length;
     im.n_vocab = info.n_vocab;
+    im.idx_dim = info.idx_dim;
     im.eps = info.rms_eps;
 
     // ---- token_embd（CPU 行解码；Q4_0 原始字节或 F32）----
@@ -1074,29 +1105,27 @@ bool MtpDraftSource::load(std::string* err) {
             return fail("token_embd dtype 只支持 Q4_0/F32");
         }
     }
-    // ---- nextn 头权重 ----
-    if (!uploadTensor("blk." + std::to_string(info.mtp_layer_index) + ".nextn.eh_proj.weight",
-                      Conv::Q40ToQ41, &im.eh_proj_dtype, &im.eh_proj, nullptr)) {
+    const std::string p = "blk." + std::to_string(info.mtp_layer_index) + ".";
+    if (!uploadTensor(p + "nextn.eh_proj.weight", Conv::Q40ToQ41, &im.eh_proj_dtype, &im.eh_proj,
+                      nullptr)) {
         return false;
     }
-    if (!uploadTensor("blk." + std::to_string(info.mtp_layer_index) + ".nextn.enorm.weight",
-                      Conv::Raw, nullptr, &im.enorm, nullptr)) {
+    if (!uploadTensor(p + "nextn.enorm.weight", Conv::Raw, nullptr, &im.enorm, nullptr)) {
         return false;
     }
-    if (!uploadTensor("blk." + std::to_string(info.mtp_layer_index) + ".nextn.hnorm.weight",
-                      Conv::Raw, nullptr, &im.hnorm, nullptr)) {
+    if (!uploadTensor(p + "nextn.hnorm.weight", Conv::Raw, nullptr, &im.hnorm, nullptr)) {
         return false;
     }
-    if (!uploadTensor("blk." + std::to_string(info.mtp_layer_index) + ".nextn.hc_head_norm.weight",
-                      Conv::Raw, nullptr, &im.hc_head_norm, nullptr)) {
+    if (!uploadTensor(p + "nextn.hc_head_norm.weight", Conv::Raw, nullptr, &im.hc_head_norm,
+                      nullptr)) {
         return false;
     }
-    if (!uploadTensor("blk." + std::to_string(info.mtp_layer_index) + ".nextn.hc_head_down.weight",
-                      Conv::Q40ToQ41, &im.hc_head_down_dtype, &im.hc_head_down, nullptr)) {
+    if (!uploadTensor(p + "nextn.hc_head_down.weight", Conv::Q40ToQ41, &im.hc_head_down_dtype,
+                      &im.hc_head_down, nullptr)) {
         return false;
     }
-    if (!uploadTensor("blk." + std::to_string(info.mtp_layer_index) + ".nextn.hc_head_up.weight",
-                      Conv::Q40ToQ41, &im.hc_head_up_dtype, &im.hc_head_up, nullptr)) {
+    if (!uploadTensor(p + "nextn.hc_head_up.weight", Conv::Q40ToQ41, &im.hc_head_up_dtype,
+                      &im.hc_head_up, nullptr)) {
         return false;
     }
     if (!uploadTensor("output.weight", Conv::Q40ToQ41, &im.output_dtype, &im.output, nullptr)) {
@@ -1105,7 +1134,6 @@ bool MtpDraftSource::load(std::string* err) {
     // ---- blk.40 层权重（Qwen4expWeights.layers[0]）----
     im.mtp_weights.layers.resize(1);
     Qwen4expLayerWeights& lw = im.mtp_weights.layers[0];
-    const std::string p = "blk." + std::to_string(info.mtp_layer_index) + ".";
     auto up = [&](const std::string& suffix, Conv conv, WeightDtype* dt, rt::BufferId* id) -> bool {
         return uploadTensor(p + suffix, conv, dt, id, nullptr);
     };
@@ -1136,7 +1164,9 @@ bool MtpDraftSource::load(std::string* err) {
     if (!up("attn_q.weight", Conv::Q40ToQ41, &lw.attn_q_dtype, &lw.attn_q)) return false;
     if (!up("attn_k.weight", Conv::Q40ToQ41, &lw.attn_k_dtype, &lw.attn_k)) return false;
     if (!up("attn_v.weight", Conv::Q40ToQ41, &lw.attn_v_dtype, &lw.attn_v)) return false;
-    if (!up("attn_output.weight", Conv::Q40ToQ41, &lw.attn_output_dtype, &lw.attn_output)) return false;
+    if (!up("attn_output.weight", Conv::Q40ToQ41, &lw.attn_output_dtype, &lw.attn_output)) {
+        return false;
+    }
     if (!up("attn_q_norm.weight", Conv::Raw, nullptr, &lw.attn_q_norm)) return false;
     if (!up("attn_k_norm.weight", Conv::Raw, nullptr, &lw.attn_k_norm)) return false;
     if (!up("indexer.q_proj.weight", Conv::Q40ToQ41, &lw.indexer_q_dtype, &lw.indexer_q_proj)) {
@@ -1147,25 +1177,118 @@ bool MtpDraftSource::load(std::string* err) {
     }
     if (!up("indexer.q_norm.weight", Conv::Raw, nullptr, &lw.indexer_q_norm)) return false;
     if (!up("indexer.k_norm.weight", Conv::Raw, nullptr, &lw.indexer_k_norm)) return false;
-    // enorm host 指针（F32）：e_norm 在 CPU 算，读 enorm 的 F32 值到主机。
+    // enorm host（F32）：e_norm 在 CPU 算。
     {
-        const MtpSidecarInfo::Tensor* t =
-            find("blk." + std::to_string(info.mtp_layer_index) + ".nextn.enorm.weight");
+        const MtpSidecarInfo::Tensor* t = find(p + "nextn.enorm.weight");
         if (t == nullptr || t->dtype != "F32") return fail("nextn.enorm 必须 F32");
         std::vector<std::uint8_t> raw;
         if (!readTensorData(path, info, *t, &raw, err)) return false;
         im.enorm_host_storage.assign(raw.begin(), raw.end());
         im.enorm_host = reinterpret_cast<const float*>(im.enorm_host_storage.data());
     }
-    // ---- 私有 session ----
-    const HybridStatus os = open_qwen4exp_session(pool, plan, cfg_.max_ctx, im.session, "i04.mtp");
-    if (!os.ok()) return fail("私有 session 打开失败: " + os.message);
-    im.session_open = true;
     plan_ = std::move(plan);
     info_ = info;
     im.loaded = true;
     return true;
 }
+
+bool MtpDraftSource::attach_session(rt::BufferPool& pool, Qwen4expSession& session,
+                                    std::string* err) {
+    Impl& im = *impl_;
+    auto fail = [&](const std::string& m) {
+        if (err) *err = m;
+        return false;
+    };
+    if (!im.loaded) return fail("未 load 侧车");
+    if (session.max_ctx == 0) return fail("会话未 open");
+    if (session.nextn_kv == 0) {
+        struct Slot {
+            rt::BufferId* id;
+            void** ptr;
+            std::uint64_t bytes;
+        };
+        const std::uint64_t kvBytes = 2ull * static_cast<std::uint64_t>(im.n_kv_head) *
+                                      session.max_ctx * static_cast<std::uint64_t>(im.head_dim) *
+                                      sizeof(float);
+        const std::uint64_t idxBytes = static_cast<std::uint64_t>(session.max_ctx) *
+                                       static_cast<std::uint64_t>(im.idx_dim) * sizeof(float);
+        const std::uint64_t pendBytes =
+            static_cast<std::uint64_t>(im.hc_dim) * sizeof(float);
+        const std::uint64_t predBytes = sizeof(MtpNextnPred);
+        Slot slots[4] = {{&session.nextn_kv, &session.nextn_kv_cpu, kvBytes},
+                         {&session.nextn_indexer, &session.nextn_indexer_cpu, idxBytes},
+                         {&session.nextn_pending_h, &session.nextn_pending_h_cpu, pendBytes},
+                         {&session.nextn_pred, &session.nextn_pred_cpu, predBytes}};
+        for (Slot& sl : slots) {
+            rt::BufferDesc desc;
+            desc.bytes = sl.bytes;
+            desc.access = rt::Access::ReadWrite;
+            rt::BufferId id = 0;
+            void* ptr = nullptr;
+            rt::Bytes outBytes = 0;
+            const rt::Status st = pool.allocate(desc, id, ptr, outBytes, "i04.mtp.attach");
+            if (st.code != rt::Status::Code::Ok) {
+                // 回滚已分配槽
+                for (Slot& back : slots) {
+                    if (back.id != nullptr && *back.id != 0) {
+                        pool.release(*back.id, "i04.mtp.attach");
+                        *back.id = 0;
+                        *back.ptr = nullptr;
+                    }
+                }
+                return fail("nextn 槽分配失败: " + st.message);
+            }
+            std::memset(ptr, 0, static_cast<std::size_t>(outBytes));
+            *sl.id = id;
+            *sl.ptr = ptr;
+            session.clear_ranges.push_back({ptr, outBytes});
+        }
+    }
+    if (session.nextn_pred_cpu == nullptr || session.nextn_pred == 0) {
+        return fail("会话 nextn 槽不完整");
+    }
+    const std::int32_t pid = static_cast<std::int32_t>(session.nextn_pred);
+    for (const auto& e : im.preds) {
+        if (e.first == pid) return true;
+    }
+    im.preds.emplace_back(pid, static_cast<MtpNextnPred*>(session.nextn_pred_cpu));
+    return true;
+}
+
+Qwen4expNextnHook MtpDraftSource::hook() {
+    Qwen4expNextnHook h;
+    h.ctx = this;
+    h.run = &thunkRun;
+    return h;
+}
+
+std::int32_t MtpDraftSource::prediction_buffer(const Qwen4expSession& session) {
+    return static_cast<std::int32_t>(session.nextn_pred);
+}
+
+bool MtpDraftSource::nextn_state_zero(const Qwen4expSession& session) const {
+    const Impl& im = *impl_;
+    if (session.nextn_kv == 0) return true;
+    auto allZero = [](const void* p, std::uint64_t bytes) -> bool {
+        if (p == nullptr) return true;
+        const std::uint8_t* b = static_cast<const std::uint8_t*>(p);
+        for (std::uint64_t i = 0; i < bytes; ++i) {
+            if (b[i] != 0) return false;
+        }
+        return true;
+    };
+    const std::uint64_t kvBytes = 2ull * static_cast<std::uint64_t>(im.n_kv_head) *
+                                  session.max_ctx * static_cast<std::uint64_t>(im.head_dim) *
+                                  sizeof(float);
+    const std::uint64_t idxBytes = static_cast<std::uint64_t>(session.max_ctx) *
+                                   static_cast<std::uint64_t>(im.idx_dim) * sizeof(float);
+    return allZero(session.nextn_kv_cpu, kvBytes) &&
+           allZero(session.nextn_indexer_cpu, idxBytes) &&
+           allZero(session.nextn_pending_h_cpu, static_cast<std::uint64_t>(im.hc_dim) * sizeof(float)) &&
+           allZero(session.nextn_pred_cpu, sizeof(MtpNextnPred));
+}
+
+std::uint64_t MtpDraftSource::nextn_fail_count() const { return impl_->nextn_fail; }
 
 std::string MtpDraftSource::name() const { return "mtp"; }
 
@@ -1176,49 +1299,232 @@ bool MtpDraftSource::available() const {
            (!cfg_.require_env || mtp_draft_env_enabled());
 }
 
-bool MtpDraftSource::private_state_clear() const {
-    const Impl& im = *impl_;
-    if (!im.session_open) return true;
-    for (const auto& r : im.session.clear_ranges) {
-        if (r.ptr == nullptr || r.bytes == 0) continue;
-        const std::uint8_t* p = static_cast<const std::uint8_t*>(r.ptr);
-        for (std::uint64_t i = 0; i < r.bytes; ++i) {
-            if (p[i] != 0) return false;
+bool MtpDraftSource::run_nextn(rt::PipelineCache& cache, rt::QueueSet& queues,
+                               rt::BufferPool& pool, Qwen4expSession& session,
+                               rt::BufferId res_hc, const std::int32_t* token_ids,
+                               std::uint32_t tokens, std::uint32_t pos_start) {
+    Impl& im = *impl_;
+    if (!available() || session.nextn_kv == 0 || session.nextn_kv_cpu == nullptr ||
+        session.nextn_indexer_cpu == nullptr || session.nextn_pending_h == 0 ||
+        session.nextn_pred_cpu == nullptr || token_ids == nullptr || res_hc == 0 || tokens == 0 ||
+        static_cast<std::uint64_t>(pos_start) + tokens > session.max_ctx) {
+        ++im.nextn_fail;
+        return false;
+    }
+    MtpNextnPred* pred = static_cast<MtpNextnPred*>(session.nextn_pred_cpu);
+    pred->valid = 0;
+    for (std::uint32_t i = 0; i < tokens; ++i) {
+        if (token_ids[i] < 0 || token_ids[i] >= im.n_vocab) {
+            ++im.nextn_fail;
+            return false;
         }
     }
-    return true;
-}
+    const std::uint32_t T = tokens;
+    const std::uint32_t ne = static_cast<std::uint32_t>(im.n_embd);
+    const std::uint32_t hc = static_cast<std::uint32_t>(im.hc);
+    const std::uint32_t hcDim = static_cast<std::uint32_t>(im.hc_dim);
+    const std::uint32_t vocab = static_cast<std::uint32_t>(im.n_vocab);
+    const float eps = static_cast<float>(im.eps);
+    const std::uint64_t rows = static_cast<std::uint64_t>(T) * hc;
 
-namespace {
-
-struct MtpScratch {
-    rt::BufferPool* pool = nullptr;
-    std::vector<rt::BufferId> ids;
-    ~MtpScratch() {
-        if (pool != nullptr) {
-            for (rt::BufferId id : ids) {
-                if (id != 0) pool->release(id, "i04.mtp.scratch");
+    MtpScratch sc;
+    rt::BufferId hIn = 0, hNorm = 0, concat = 0, inpL = 0, resOut = 0, xLast = 0, mixed = 0,
+                 logits = 0;
+    void *hInP = nullptr, *hNormP = nullptr, *concatP = nullptr, *inpLP = nullptr,
+         *resOutP = nullptr, *xLastP = nullptr, *mixedP = nullptr, *logitsP = nullptr;
+    const std::uint64_t hcBytes = static_cast<std::uint64_t>(T) * hcDim * sizeof(float);
+    const std::uint64_t concatBytes = static_cast<std::uint64_t>(T) * hc * (2u * ne) * sizeof(float);
+    if (!sc.alloc(pool, hcBytes, &hIn, &hInP) || !sc.alloc(pool, hcBytes, &hNorm, &hNormP) ||
+        !sc.alloc(pool, concatBytes, &concat, &concatP) || !sc.alloc(pool, hcBytes, &inpL, &inpLP) ||
+        !sc.alloc(pool, hcBytes, &resOut, &resOutP) ||
+        !sc.alloc(pool, static_cast<std::uint64_t>(hcDim) * sizeof(float), &xLast, &xLastP) ||
+        !sc.alloc(pool, static_cast<std::uint64_t>(ne) * sizeof(float), &mixed, &mixedP) ||
+        !sc.alloc(pool, static_cast<std::uint64_t>(vocab) * sizeof(float), &logits, &logitsP)) {
+        ++im.nextn_fail;
+        return false;
+    }
+    // 1) hidden 输入 [T, hc, n_embd]：位置首 = pending_h；批内后续 = res_hc 右移一位。
+    {
+        rt::Status cs = rt::moe_copy_bytes(cache, queues, session.nextn_pending_h, hIn, 0, 0,
+                                           static_cast<std::uint64_t>(hcDim) * sizeof(float),
+                                           "i04.mtp");
+        if (cs.code != rt::Status::Code::Ok) {
+            ++im.nextn_fail;
+            return false;
+        }
+        if (T > 1) {
+            cs = rt::moe_copy_bytes(cache, queues, res_hc, hIn, 0,
+                                    static_cast<std::uint64_t>(hcDim) * sizeof(float),
+                                    static_cast<std::uint64_t>(T - 1) * hcDim * sizeof(float),
+                                    "i04.mtp");
+            if (cs.code != rt::Status::Code::Ok) {
+                ++im.nextn_fail;
+                return false;
+            }
+        }
+        // 更新 pending_h = 本批末位 trunk res_hc（下一次 append 的右移输入）。
+        cs = rt::moe_copy_bytes(cache, queues, res_hc, session.nextn_pending_h,
+                                static_cast<std::uint64_t>(T - 1) * hcDim * sizeof(float), 0,
+                                static_cast<std::uint64_t>(hcDim) * sizeof(float), "i04.mtp");
+        if (cs.code != rt::Status::Code::Ok) {
+            ++im.nextn_fail;
+            return false;
+        }
+    }
+    // 2) h_norm = grouped RMSNorm（每流 2048 独立 + 每流 gamma hnorm[8192]）
+    {
+        const rt::Status rs = rt::grouped_rmsnorm(cache, queues, hIn, hNorm, im.hnorm, ne, hc,
+                                                  static_cast<std::uint32_t>(rows), eps, "i04.mtp");
+        if (rs.code != rt::Status::Code::Ok) {
+            ++im.nextn_fail;
+            return false;
+        }
+    }
+    // 3) e_norm（CPU）+ concat（每流 [e_norm; h_norm_c]）
+    {
+        const float* hNormHost = static_cast<const float*>(hNormP);
+        float* concatHost = static_cast<float*>(concatP);
+        std::vector<float> emb(static_cast<std::size_t>(ne));
+        std::vector<float> en(static_cast<std::size_t>(T) * ne);
+        for (std::uint32_t j = 0; j < T; ++j) {
+            const std::int32_t tok = token_ids[j];
+            const std::uint8_t* row =
+                im.token_embd_bytes.data() + static_cast<std::size_t>(tok) * im.token_embd_row_bytes;
+            if (im.token_embd_q40) {
+                decodeQ40Row(row, ne, emb.data());
+            } else {
+                std::memcpy(emb.data(), row, static_cast<std::size_t>(ne) * sizeof(float));
+            }
+            double ss = 0.0;
+            for (std::uint32_t i = 0; i < ne; ++i) ss += static_cast<double>(emb[i]) * emb[i];
+            const float scale =
+                static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(ne) +
+                                                   static_cast<double>(eps)));
+            float* dst = en.data() + static_cast<std::size_t>(j) * ne;
+            for (std::uint32_t i = 0; i < ne; ++i) dst[i] = emb[i] * scale * im.enorm_host[i];
+        }
+        for (std::uint32_t j = 0; j < T; ++j) {
+            const float* e = en.data() + static_cast<std::size_t>(j) * ne;
+            for (std::uint32_t c = 0; c < hc; ++c) {
+                const std::size_t rowIdx = static_cast<std::size_t>(j) * hc + c;
+                float* dst = concatHost + rowIdx * (2u * ne);
+                std::memcpy(dst, e, static_cast<std::size_t>(ne) * sizeof(float));
+                std::memcpy(dst + ne, hNormHost + rowIdx * ne,
+                            static_cast<std::size_t>(ne) * sizeof(float));
             }
         }
     }
-    bool alloc(rt::BufferPool& p, std::uint64_t bytes, rt::BufferId* outId, void** outPtr) {
-        rt::BufferDesc desc;
-        desc.bytes = bytes;
-        desc.access = rt::Access::ReadWrite;
-        rt::BufferId id = 0;
-        void* ptr = nullptr;
-        rt::Bytes outBytes = 0;
-        const rt::Status st = p.allocate(desc, id, ptr, outBytes, "i04.mtp.scratch");
-        if (st.code != rt::Status::Code::Ok) return false;
-        pool = &p;
-        ids.push_back(id);
-        *outId = id;
-        if (outPtr) *outPtr = ptr;
-        return true;
+    // 4) inpL = eh_proj(concat)
+    {
+        const Qwen4expStatus gs = gemm_apply(im.eh_proj_dtype, cache, queues, im.eh_proj, concat,
+                                             inpL, 2u * ne, ne, static_cast<std::uint32_t>(rows),
+                                             "i04.mtp");
+        if (!gs.ok()) {
+            ++im.nextn_fail;
+            return false;
+        }
     }
-};
-
-}  // namespace
+    // 5) blk.40：复用 run_qwen4exp_layer 的 ATTN 路径（KV/indexer 用会话的 nextn_* 槽）。
+    {
+        Qwen4expSession view;
+        view.max_ctx = session.max_ctx;
+        view.n_layer = 1;
+        view.position = pos_start;
+        view.kv_state = {session.nextn_kv};
+        view.indexer_cache = {session.nextn_indexer};
+        view.indexer_cache_cpu = {session.nextn_indexer_cpu};
+        const HybridStatus ls = run_qwen4exp_layer(cache, queues, pool, plan_, im.mtp_weights, 0,
+                                                   view, inpL, resOut, nullptr, T, pos_start,
+                                                   "i04.mtp");
+        if (!ls.ok()) {
+            ++im.nextn_fail;
+            return false;
+        }
+    }
+    // 6) hc_head：末位行 → hc_mix（w_inject=0）→ mixed [n_embd]
+    {
+        const rt::Status cs = rt::moe_copy_bytes(
+            cache, queues, resOut, xLast,
+            static_cast<std::uint64_t>(T - 1) * hcDim * sizeof(float), 0,
+            static_cast<std::uint64_t>(hcDim) * sizeof(float), "i04.mtp");
+        if (cs.code != rt::Status::Code::Ok) {
+            ++im.nextn_fail;
+            return false;
+        }
+        HcMixParams mp;
+        mp.n_embd = ne;
+        mp.hc = hc;
+        mp.hc_lr = static_cast<std::uint32_t>(im.hc_lr);
+        mp.tokens = 1;
+        mp.eps = eps;
+        HcMixWeights mw;
+        mw.w_norm = im.hc_head_norm;
+        mw.w_down = im.hc_head_down;
+        mw.w_up = im.hc_head_up;
+        mw.w_inject = 0;
+        mw.down_dtype = im.hc_head_down_dtype;
+        mw.up_dtype = im.hc_head_up_dtype;
+        const Qwen4expStatus hs = hc_mix(cache, queues, pool, mp, xLast, mw, mixed, 0, nullptr,
+                                         "i04.mtp");
+        if (!hs.ok()) {
+            ++im.nextn_fail;
+            return false;
+        }
+    }
+    // 7) output gemv → logits [vocab]
+    {
+        const Qwen4expStatus gs = gemm_apply(im.output_dtype, cache, queues, im.output, mixed,
+                                             logits, ne, vocab, 1, "i04.mtp");
+        if (!gs.ok()) {
+            ++im.nextn_fail;
+            return false;
+        }
+    }
+    // 8) argmax + softmax p_max → 写会话预测槽（position = pos_start + T）
+    const float* lg = static_cast<const float*>(logitsP);
+    std::int32_t best = 0;
+    float bestV = lg[0];
+    for (std::uint32_t i = 1; i < vocab; ++i) {
+        if (lg[i] > bestV) {
+            bestV = lg[i];
+            best = static_cast<std::int32_t>(i);
+        }
+    }
+    double sum = 0.0;
+    for (std::uint32_t i = 0; i < vocab; ++i) sum += std::exp(static_cast<double>(lg[i] - bestV));
+    const float pmax = static_cast<float>(1.0 / sum);
+    if (debug_ != nullptr) {
+        MtpDebugDump& d = *debug_;
+        d.pos_start = pos_start;
+        d.tokens = T;
+        d.h_input.assign(static_cast<const float*>(hInP),
+                         static_cast<const float*>(hInP) + static_cast<std::size_t>(T) * hcDim);
+        d.h_norm.assign(static_cast<const float*>(hNormP),
+                        static_cast<const float*>(hNormP) + static_cast<std::size_t>(T) * hcDim);
+        d.e_norm.resize(static_cast<std::size_t>(T) * ne);
+        for (std::uint32_t j = 0; j < T; ++j) {
+            std::memcpy(&d.e_norm[static_cast<std::size_t>(j) * ne],
+                        static_cast<const float*>(concatP) +
+                            (static_cast<std::size_t>(j) * hc) * (2u * ne),
+                        static_cast<std::size_t>(ne) * sizeof(float));
+        }
+        d.concat.assign(static_cast<const float*>(concatP),
+                        static_cast<const float*>(concatP) +
+                            static_cast<std::size_t>(T) * hc * (2u * ne));
+        d.inp_l.assign(static_cast<const float*>(inpLP),
+                       static_cast<const float*>(inpLP) + static_cast<std::size_t>(T) * hcDim);
+        d.res_hc.assign(static_cast<const float*>(resOutP),
+                        static_cast<const float*>(resOutP) + static_cast<std::size_t>(T) * hcDim);
+        d.mixed.assign(static_cast<const float*>(mixedP),
+                       static_cast<const float*>(mixedP) + ne);
+        d.logits.assign(lg, lg + vocab);
+    }
+    pred->position = pos_start + T;
+    pred->token = best;
+    pred->confidence = pmax;
+    pred->valid = 1;
+    return true;
+}
 
 DraftBlock MtpDraftSource::draft(const PromptState& st, const Qwen4expPlan& plan,
                                  std::string_view task) {
@@ -1228,11 +1534,16 @@ DraftBlock MtpDraftSource::draft(const PromptState& st, const Qwen4expPlan& plan
     const std::uint32_t P = st.position;
     if (P == 0) return DraftBlock{};
     if (st.tokens_seen.size() != static_cast<std::size_t>(P)) return DraftBlock{};
-    if (P > cfg_.max_ctx) return DraftBlock{};
-    for (std::int32_t tok : st.tokens_seen) {
-        if (tok < 0 || tok >= im.n_vocab) return DraftBlock{};
+    if (st.last_hidden_ptr == 0) return DraftBlock{};
+    const MtpNextnPred* pred = nullptr;
+    for (const auto& e : im.preds) {
+        if (e.first == st.last_hidden_ptr) {
+            pred = e.second;
+            break;
+        }
     }
-    if (P >= 2 && st.last_hidden_ptr == 0) return DraftBlock{};
+    if (pred == nullptr || pred->valid != 1 || pred->position != P) return DraftBlock{};
+    if (pred->token < 0 || pred->token >= im.n_vocab) return DraftBlock{};
     // 主模型 plan 几何必须与侧车一致（防错配）。
     {
         const Qwen4expHparams& hp = plan.hparams();
@@ -1251,194 +1562,9 @@ DraftBlock MtpDraftSource::draft(const PromptState& st, const Qwen4expPlan& plan
             return DraftBlock{};
         }
     }
-    rt::PipelineCache& cache = *im.cache;
-    rt::QueueSet& queues = *im.queues;
-    rt::BufferPool& pool = *im.pool;
-    const std::uint32_t ne = static_cast<std::uint32_t>(im.n_embd);
-    const std::uint32_t hc = static_cast<std::uint32_t>(im.hc);
-    const std::uint32_t hcDim = static_cast<std::uint32_t>(im.hc_dim);
-    const std::uint32_t vocab = static_cast<std::uint32_t>(im.n_vocab);
-    const float eps = static_cast<float>(im.eps);
-    const std::uint64_t rows = static_cast<std::uint64_t>(P) * hc;  // P*hc 行（每行 n_embd）
-
-    // 一次一清：开始前清私有 KV/indexer（全零、position=0）。
-    if (!clear_qwen4exp_session(pool, im.session, "i04.mtp").ok()) return DraftBlock{};
-    auto clearOnExit = [&]() {
-        (void)clear_qwen4exp_session(pool, im.session, "i04.mtp");
-    };
-
-    MtpScratch sc;
-    rt::BufferId hIn = 0, hNorm = 0, concat = 0, inpL = 0, resOut = 0, xLast = 0, mixed = 0,
-                 logits = 0;
-    void *hInP = nullptr, *hNormP = nullptr, *concatP = nullptr, *inpLP = nullptr,
-         *resOutP = nullptr, *xLastP = nullptr, *mixedP = nullptr, *logitsP = nullptr;
-    const std::uint64_t hcBytes = static_cast<std::uint64_t>(P) * hcDim * sizeof(float);
-    const std::uint64_t concatBytes = static_cast<std::uint64_t>(P) * hc * (2u * ne) * sizeof(float);
-    if (!sc.alloc(pool, hcBytes, &hIn, &hInP) || !sc.alloc(pool, hcBytes, &hNorm, &hNormP) ||
-        !sc.alloc(pool, concatBytes, &concat, &concatP) || !sc.alloc(pool, hcBytes, &inpL, &inpLP) ||
-        !sc.alloc(pool, hcBytes, &resOut, &resOutP) ||
-        !sc.alloc(pool, static_cast<std::uint64_t>(hcDim) * sizeof(float), &xLast, &xLastP) ||
-        !sc.alloc(pool, static_cast<std::uint64_t>(ne) * sizeof(float), &mixed, &mixedP) ||
-        !sc.alloc(pool, static_cast<std::uint64_t>(vocab) * sizeof(float), &logits, &logitsP)) {
-        clearOnExit();
-        return DraftBlock{};
-    }
-    // 1) hidden 输入 [P, hc, n_embd]：位置 0 全零；位置 j≥1 = trunk res_hc 行 h_{j-1}。
-    std::memset(hInP, 0, static_cast<std::size_t>(hcBytes));
-    if (P >= 2) {
-        const rt::Status cs = rt::moe_copy_bytes(
-            cache, queues, static_cast<rt::BufferId>(st.last_hidden_ptr), hIn, 0,
-            static_cast<std::uint64_t>(hcDim) * sizeof(float),
-            static_cast<std::uint64_t>(P - 1) * hcDim * sizeof(float), "i04.mtp");
-        if (cs.code != rt::Status::Code::Ok) {
-            clearOnExit();
-            return DraftBlock{};
-        }
-    }
-    // 2) h_norm = grouped RMSNorm（每流 2048 独立 + 每流 gamma hnorm[8192]）
-    {
-        const rt::Status rs = rt::grouped_rmsnorm(cache, queues, hIn, hNorm, im.hnorm, ne, hc,
-                                                  static_cast<std::uint32_t>(rows), eps, "i04.mtp");
-        if (rs.code != rt::Status::Code::Ok) {
-            clearOnExit();
-            return DraftBlock{};
-        }
-    }
-    // 3) e_norm（CPU）：tok_embd[t_j] → RMSNorm(enorm) → 每流重复；拼 concat 每流 [e_norm; h_norm_c]。
-    {
-        const float* hNormHost = static_cast<const float*>(hNormP);
-        float* concatHost = static_cast<float*>(concatP);
-        std::vector<float> emb(static_cast<std::size_t>(ne));
-        std::vector<float> enorm(static_cast<std::size_t>(ne));
-        std::vector<float> en(static_cast<std::size_t>(P) * ne);
-        for (std::uint32_t j = 0; j < P; ++j) {
-            const std::int32_t tok = st.tokens_seen[j];
-            const std::uint8_t* row =
-                im.token_embd_bytes.data() + static_cast<std::size_t>(tok) * im.token_embd_row_bytes;
-            if (im.token_embd_q40) {
-                decodeQ40Row(row, ne, emb.data());
-            } else {
-                std::memcpy(emb.data(), row, static_cast<std::size_t>(ne) * sizeof(float));
-            }
-            double ss = 0.0;
-            for (std::uint32_t i = 0; i < ne; ++i) ss += static_cast<double>(emb[i]) * emb[i];
-            const float scale =
-                static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(ne) +
-                                                   static_cast<double>(eps)));
-            float* dst = en.data() + static_cast<std::size_t>(j) * ne;
-            for (std::uint32_t i = 0; i < ne; ++i) dst[i] = emb[i] * scale * im.enorm_host[i];
-        }
-        for (std::uint32_t j = 0; j < P; ++j) {
-            const float* e = en.data() + static_cast<std::size_t>(j) * ne;
-            for (std::uint32_t c = 0; c < hc; ++c) {
-                const std::size_t rowIdx = static_cast<std::size_t>(j) * hc + c;
-                float* dst = concatHost + rowIdx * (2u * ne);
-                std::memcpy(dst, e, static_cast<std::size_t>(ne) * sizeof(float));
-                std::memcpy(dst + ne, hNormHost + rowIdx * ne,
-                            static_cast<std::size_t>(ne) * sizeof(float));
-            }
-        }
-    }
-    // 4) inpL = eh_proj(concat)：[P*hc, 2*n_embd] × [2*n_embd, n_embd]
-    {
-        const Qwen4expStatus gs = gemm_apply(im.eh_proj_dtype, cache, queues, im.eh_proj, concat,
-                                             inpL, 2u * ne, ne, static_cast<std::uint32_t>(rows),
-                                             "i04.mtp");
-        if (!gs.ok()) {
-            clearOnExit();
-            return DraftBlock{};
-        }
-    }
-    // 5) blk.40：复用 run_qwen4exp_layer 的 ATTN 路径（私有 session：KV/indexer 归本源）。
-    {
-        const HybridStatus ls = run_qwen4exp_layer(cache, queues, pool, plan_, im.mtp_weights, 0,
-                                                   im.session, inpL, resOut, nullptr, P, 0,
-                                                   "i04.mtp");
-        if (!ls.ok()) {
-            clearOnExit();
-            return DraftBlock{};
-        }
-    }
-    // 6) hc_head：末位行 [hc, n_embd] → hc_mix（w_inject=0）→ mixed [n_embd]
-    {
-        const rt::Status cs = rt::moe_copy_bytes(
-            cache, queues, resOut, xLast, static_cast<std::uint64_t>(P - 1) * hcDim * sizeof(float),
-            0, static_cast<std::uint64_t>(hcDim) * sizeof(float), "i04.mtp");
-        if (cs.code != rt::Status::Code::Ok) {
-            clearOnExit();
-            return DraftBlock{};
-        }
-        HcMixParams mp;
-        mp.n_embd = ne;
-        mp.hc = hc;
-        mp.hc_lr = static_cast<std::uint32_t>(im.hc_lr);
-        mp.tokens = 1;
-        mp.eps = eps;
-        HcMixWeights mw;
-        mw.w_norm = im.hc_head_norm;
-        mw.w_down = im.hc_head_down;
-        mw.w_up = im.hc_head_up;
-        mw.w_inject = 0;
-        mw.down_dtype = im.hc_head_down_dtype;
-        mw.up_dtype = im.hc_head_up_dtype;
-        const Qwen4expStatus hs = hc_mix(cache, queues, pool, mp, xLast, mw, mixed, 0, nullptr,
-                                         "i04.mtp");
-        if (!hs.ok()) {
-            clearOnExit();
-            return DraftBlock{};
-        }
-    }
-    // 7) output gemv → logits [vocab]
-    {
-        const Qwen4expStatus gs = gemm_apply(im.output_dtype, cache, queues, im.output, mixed,
-                                             logits, ne, vocab, 1, "i04.mtp");
-        if (!gs.ok()) {
-            clearOnExit();
-            return DraftBlock{};
-        }
-    }
-    // 8) argmax + softmax p_max（CPU）
-    const float* lg = static_cast<const float*>(logitsP);
-    std::int32_t best = 0;
-    float bestV = lg[0];
-    for (std::uint32_t i = 1; i < vocab; ++i) {
-        if (lg[i] > bestV) {
-            bestV = lg[i];
-            best = static_cast<std::int32_t>(i);
-        }
-    }
-    double sum = 0.0;
-    for (std::uint32_t i = 0; i < vocab; ++i) sum += std::exp(static_cast<double>(lg[i] - bestV));
-    const float pmax = static_cast<float>(1.0 / sum);
-    if (debug_ != nullptr) {
-        MtpDebugDump& d = *debug_;
-        d.position = P;
-        d.h_input.assign(static_cast<const float*>(hInP),
-                         static_cast<const float*>(hInP) + static_cast<std::size_t>(P) * hcDim);
-        d.h_norm.assign(static_cast<const float*>(hNormP),
-                        static_cast<const float*>(hNormP) + static_cast<std::size_t>(P) * hcDim);
-        d.e_norm.resize(static_cast<std::size_t>(P) * ne);
-        for (std::uint32_t j = 0; j < P; ++j) {
-            std::memcpy(&d.e_norm[static_cast<std::size_t>(j) * ne],
-                        static_cast<const float*>(concatP) +
-                            (static_cast<std::size_t>(j) * hc) * (2u * ne),
-                        static_cast<std::size_t>(ne) * sizeof(float));
-        }
-        d.concat.assign(static_cast<const float*>(concatP),
-                        static_cast<const float*>(concatP) +
-                            static_cast<std::size_t>(P) * hc * (2u * ne));
-        d.inp_l.assign(static_cast<const float*>(inpLP),
-                       static_cast<const float*>(inpLP) + static_cast<std::size_t>(P) * hcDim);
-        d.res_hc.assign(static_cast<const float*>(resOutP),
-                        static_cast<const float*>(resOutP) + static_cast<std::size_t>(P) * hcDim);
-        d.mixed.assign(static_cast<const float*>(mixedP),
-                       static_cast<const float*>(mixedP) + ne);
-        d.logits.assign(lg, lg + vocab);
-    }
-    clearOnExit();
     DraftBlock out;
-    out.tokens.push_back(best);
-    out.confidence.push_back(pmax);
+    out.tokens.push_back(pred->token);
+    out.confidence.push_back(pred->confidence);
     out.source = name();
     out.block_len = 1;
     return out;
@@ -1447,8 +1573,13 @@ DraftBlock MtpDraftSource::draft(const PromptState& st, const Qwen4expPlan& plan
 bool MtpDraftSource::debug_run_blk40(const float* inp_l_host, std::uint32_t P,
                                      std::vector<float>* res_hc_host) {
     Impl& im = *impl_;
-    if (!im.loaded || inp_l_host == nullptr || res_hc_host == nullptr || P == 0) return false;
+    if (!im.loaded || inp_l_host == nullptr || res_hc_host == nullptr || P == 0 ||
+        im.pool == nullptr) {
+        return false;
+    }
     rt::BufferPool& pool = *im.pool;
+    Qwen4expSession tmp;
+    if (!open_qwen4exp_session(pool, plan_, P, tmp, "i04.mtp.dbg").ok()) return false;
     const std::uint32_t hcDim = static_cast<std::uint32_t>(im.hc_dim);
     const std::uint64_t bytes = static_cast<std::uint64_t>(P) * hcDim * sizeof(float);
     rt::BufferDesc desc;
@@ -1457,30 +1588,26 @@ bool MtpDraftSource::debug_run_blk40(const float* inp_l_host, std::uint32_t P,
     rt::BufferId inId = 0, outId = 0;
     void *inP = nullptr, *outP = nullptr;
     rt::Bytes outBytes = 0;
-    if (pool.allocate(desc, inId, inP, outBytes, "i04.mtp.dbg").code != rt::Status::Code::Ok) {
-        return false;
-    }
-    if (pool.allocate(desc, outId, outP, outBytes, "i04.mtp.dbg").code != rt::Status::Code::Ok) {
+    bool ok = false;
+    if (pool.allocate(desc, inId, inP, outBytes, "i04.mtp.dbg").code == rt::Status::Code::Ok) {
+        if (pool.allocate(desc, outId, outP, outBytes, "i04.mtp.dbg").code ==
+            rt::Status::Code::Ok) {
+            std::memcpy(inP, inp_l_host, static_cast<std::size_t>(bytes));
+            const HybridStatus ls = run_qwen4exp_layer(*im.cache, *im.queues, pool, plan_,
+                                                       im.mtp_weights, 0, tmp, inId, outId,
+                                                       nullptr, P, 0, "i04.mtp.dbg");
+            if (ls.ok()) {
+                res_hc_host->assign(
+                    static_cast<const float*>(outP),
+                    static_cast<const float*>(outP) + static_cast<std::size_t>(P) * hcDim);
+                ok = true;
+            }
+            pool.release(outId, "i04.mtp.dbg");
+        }
         pool.release(inId, "i04.mtp.dbg");
-        return false;
     }
-    std::memcpy(inP, inp_l_host, static_cast<std::size_t>(bytes));
-    if (!clear_qwen4exp_session(pool, im.session, "i04.mtp.dbg").ok()) {
-        pool.release(inId, "i04.mtp.dbg");
-        pool.release(outId, "i04.mtp.dbg");
-        return false;
-    }
-    const HybridStatus ls = run_qwen4exp_layer(*im.cache, *im.queues, pool, plan_, im.mtp_weights,
-                                               0, im.session, inId, outId, nullptr, P, 0,
-                                               "i04.mtp.dbg");
-    if (ls.ok()) {
-        res_hc_host->assign(static_cast<const float*>(outP),
-                            static_cast<const float*>(outP) + static_cast<std::size_t>(P) * hcDim);
-    }
-    (void)clear_qwen4exp_session(pool, im.session, "i04.mtp.dbg");
-    pool.release(inId, "i04.mtp.dbg");
-    pool.release(outId, "i04.mtp.dbg");
-    return ls.ok();
+    release_qwen4exp_session(pool, &tmp);
+    return ok;
 }
 
 }  // namespace engine

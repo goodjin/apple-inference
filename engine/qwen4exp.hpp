@@ -247,12 +247,37 @@ struct Qwen4expSession {
     // 已消费 token 历史（PLE n-gram 前驱窗口，位置 0..position-1）
     std::vector<std::int32_t> tokens_seen;
 
+    // ---- I04 内联 nextn（MTP blk.40）状态槽（可选；未 attach 时全 0，不参与主路径数值）----
+    // 由 MtpDraftSource::attach_session 分配并挂进 clear_ranges（clear/fork/commit 全量
+    // 字节拷贝自动覆盖），release_qwen4exp_session 归还。
+    rt::BufferId nextn_kv = 0;            // [2, n_kv_head, max_ctx, head_dim] f32（blk.40 的 KV 槽）
+    void* nextn_kv_cpu = nullptr;
+    rt::BufferId nextn_indexer = 0;       // [max_ctx, idx_dim] f32（blk.40 的 indexer cache 槽）
+    void* nextn_indexer_cpu = nullptr;
+    rt::BufferId nextn_pending_h = 0;     // [hc, n_embd] f32：上次前向末位 trunk res_hc（右移一位的 pending h）
+    void* nextn_pending_h_cpu = nullptr;
+    rt::BufferId nextn_pred = 0;          // 预测缓存（布局见 qwen4exp_draft_mtp.hpp）
+    void* nextn_pred_cpu = nullptr;
+
     // 清空用：全部状态缓冲的 (cpuPtr, bytes)（Shared 存储，CPU 直写 0）。
     struct ClearRange {
         void* ptr = nullptr;
         std::uint64_t bytes = 0;
     };
     std::vector<ClearRange> clear_ranges;
+};
+
+// I04 内联 nextn 钩子（可选；默认 nullptr = 不跑 nextn，主路径零变化）：
+//   append_qwen4exp_session 在 trunk 40 层与 run_qwen4exp_final 跑完后，把本批末层输出
+//   res_hc [T, hc, n_embd] 与本批 token/pos_start 交给 run()：钩子负责跑 blk.40
+//   （复用 run_qwen4exp_layer ATTN 路径，用会话的 nextn_* 槽）与 nextn 头，把「下一位置」
+//   的预测写进会话的 nextn_pred 槽。run() 的返回值被忽略（nextn 失败不影响主路径数值与
+//   成功性；预测槽保持无效 → 草稿源返回空块）。钩子不修改 res_hc/主会话主路径状态。
+struct Qwen4expNextnHook {
+    void* ctx = nullptr;
+    bool (*run)(void* ctx, rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                Qwen4expSession& session, rt::BufferId res_hc, const std::int32_t* token_ids,
+                std::uint32_t tokens, std::uint32_t pos_start) = nullptr;
 };
 
 // 会话初始化：分配 KV/indexer/SSM/PLE 状态缓冲并清零。max_ctx ∈ [1, 2^24]。
@@ -295,7 +320,8 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      const Qwen4expSession& checkpoint, std::uint32_t target,
                                      std::uint32_t* out_replayed_steps = nullptr,
                                      rt::BufferId next_logits = 0,
-                                     std::string_view task = "g10.replay");
+                                     std::string_view task = "g10.replay",
+                                     const Qwen4expNextnHook* nextn = nullptr);
 
 // ---------------------------------------------------------------------------
 // 逐层 / 逐栈 / 输出头
@@ -378,7 +404,8 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      Qwen4expSession& session, const std::int32_t* token_ids,
                                      std::uint32_t tokens, rt::BufferId logits_out,
                                      std::string_view task = "g09.hybrid",
-                                     const Qwen4expLayerExport& export_spec = {});
+                                     const Qwen4expLayerExport& export_spec = {},
+                                     const Qwen4expNextnHook* nextn = nullptr);
 
 // greedy 生成结果（jsonl 输出所需的每步信息）。
 struct Qwen4expGenerateResult {

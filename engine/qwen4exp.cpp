@@ -1298,6 +1298,26 @@ void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session) {
     relVec(session->ssm_state_b);
     relVec(session->ple_hist_a);
     relVec(session->ple_hist_b);
+    if (session->nextn_kv != 0) {
+        pool.release(session->nextn_kv, "g09.hybrid.session");
+        session->nextn_kv = 0;
+    }
+    if (session->nextn_indexer != 0) {
+        pool.release(session->nextn_indexer, "g09.hybrid.session");
+        session->nextn_indexer = 0;
+    }
+    if (session->nextn_pending_h != 0) {
+        pool.release(session->nextn_pending_h, "g09.hybrid.session");
+        session->nextn_pending_h = 0;
+    }
+    if (session->nextn_pred != 0) {
+        pool.release(session->nextn_pred, "g09.hybrid.session");
+        session->nextn_pred = 0;
+    }
+    session->nextn_kv_cpu = nullptr;
+    session->nextn_indexer_cpu = nullptr;
+    session->nextn_pending_h_cpu = nullptr;
+    session->nextn_pred_cpu = nullptr;
     session->indexer_cache_cpu.assign(session->indexer_cache_cpu.size(), nullptr);
     session->clear_ranges.clear();
     session->position = 0;
@@ -2358,7 +2378,8 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      const Qwen4expWeights& weights, Qwen4expSession& session,
                                      const std::int32_t* token_ids, std::uint32_t tokens,
                                      rt::BufferId logits_out, std::string_view task,
-                                     const Qwen4expLayerExport& export_spec) {
+                                     const Qwen4expLayerExport& export_spec,
+                                     const Qwen4expNextnHook* nextn) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (token_ids == nullptr) return invalidArg("token_ids", "token_ids 不能为空", task);
@@ -2398,6 +2419,12 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
     }
     st = run_qwen4exp_final(cache, queues, pool, plan, weights, a, logits_out, tokens, task);
     if (!st.ok()) return st;
+    // I04 内联 nextn：trunk 前向跑完后顺带跑 blk.40 + nextn 头（可选钩子；失败不影响主路径，
+    // 预测槽保持无效 → 草稿源返回空块）。res_hc = 本批末层输出（a）。
+    if (nextn != nullptr && nextn->run != nullptr) {
+        (void)nextn->run(nextn->ctx, cache, queues, pool, session, a, token_ids, tokens,
+                         posStart);
+    }
     session.position = posStart + tokens;
     session.tokens_seen.insert(session.tokens_seen.end(), token_ids, token_ids + tokens);
     return okStatus(task);
@@ -2552,7 +2579,7 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      const Qwen4expWeights& weights, Qwen4expSession& session,
                                      const Qwen4expSession& checkpoint, std::uint32_t target,
                                      std::uint32_t* out_replayed_steps, rt::BufferId next_logits,
-                                     std::string_view task) {
+                                     std::string_view task, const Qwen4expNextnHook* nextn) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (out_replayed_steps != nullptr) *out_replayed_steps = 0;
@@ -2595,7 +2622,7 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
         const rt::BufferId dst = (last && next_logits != 0) ? next_logits : scratchLogits;
         const std::int32_t one = replayTokens[i];
         st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, &one, 1, dst,
-                                     task);
+                                     task, Qwen4expLayerExport{}, nextn);
         if (!st.ok()) return st;
     }
 
