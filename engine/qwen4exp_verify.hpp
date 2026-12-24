@@ -87,6 +87,9 @@ struct VerifyOptions {
     // I06 采样模式（mode == VerifyMode::Sampling）必填：持有各策略实例与随机源的
     // 采样管线（verify_draft 用它构造 p_t 并消费随机数）。Greedy 模式不读。
     SamplingPipeline* pipeline = nullptr;
+    // I-int 联调胶水（可选；默认 nullptr = 现行为零变化；验证判定逻辑不读它们）：
+    const Qwen4expNextnHook* nextn = nullptr;           // 传给批量 append 与 commit 重放（I04 MTP）
+    const Qwen4expLayerExport* batch_export = nullptr;  // 传给批量 append（I05 DFlash 特征导出）
 };
 
 struct VerifyResult {
@@ -227,6 +230,36 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// I-int 联调胶水（可选；默认 nullptr = 现行为零变化）
+// ---------------------------------------------------------------------------
+// 草稿源与 generate 循环之间的接入点（三源：lookup 不需要胶水；MTP 内联 nextn 需要
+// attach + 每次 append/commit 带钩子 + PromptState.last_hidden_ptr = 预测槽；DFlash 需要
+// 中间层导出 + 上下文特征喂入 + 每轮 anchor）。驱动（engine/qwen4exp_int.cpp 的
+// generate_qwen4exp_spec_integrated）构造并填充本结构，循环在固定位置回调；全部回调
+// 为空 = 与 I02 原循环逐位相同（QWEN4EXP_SPEC 关态更不触碰）。
+struct Qwen4expSpecGlue {
+    void* ctx = nullptr;
+    // MTP：attach 会话（prefill 前对主会话、checkpoint open 后对 checkpoint；fork/commit
+    // 要求两边 clear_ranges 布局一致）。nullptr = 不需要。
+    bool (*attach_session)(void* ctx, rt::BufferPool& pool, Qwen4expSession& session,
+                           std::string* err) = nullptr;
+    // MTP：传给每次 append_qwen4exp_session / commit_qwen4exp_session 的 nextn 钩子。
+    const Qwen4expNextnHook* hook = nullptr;
+    // MTP：PromptState.last_hidden_ptr 取值（= MtpDraftSource::prediction_buffer(session)）。
+    std::int32_t (*prompt_hidden_ptr)(void* ctx, const Qwen4expSession& session) = nullptr;
+    // DFlash：要导出的中间层（空 = 不导出）。非空且 feed_features 非空时：prefill、
+    // 验证批量 append、纠正单步 append 都带 Qwen4expLayerExport（outs_host 指向循环内
+    // 分配的 [rows, n_embd] 主机数组），随后把 [tokens, layers*n_embd] 的 concat 特征
+    // 回调 feed_features（层序 = export_layers）。
+    std::vector<std::uint32_t> export_layers;
+    bool (*feed_features)(void* ctx, const float* concat, std::uint32_t tokens,
+                          std::uint32_t pos_start, std::string* err) = nullptr;
+    // DFlash：每次 draft() 之前回调（设置 anchor = 主模型对当前位置的 argmax）。
+    bool (*before_draft)(void* ctx, const Qwen4expSession& session, const float* last_logits,
+                         std::uint32_t vocab, std::string* err) = nullptr;
+};
+
+// ---------------------------------------------------------------------------
 // generate_qwen4exp_spec：投机贪心生成循环（开关 QWEN4EXP_SPEC）
 // ---------------------------------------------------------------------------
 // 开关（engine::qwen4exp_spec_enabled()，env QWEN4EXP_SPEC，默认 0）：
@@ -254,6 +287,8 @@ struct Qwen4expSpecConfig {
     // QWEN4EXP_SAMPLING 关（默认）时这两个字段不被读取，贪心路径零变化。
     const SamplingConfig* sampling = nullptr;
     std::uint64_t sampling_seed = 0;
+    // I-int 联调胶水（可选；默认 nullptr = 现行为零变化；仅 SPEC 开且无采样时生效）。
+    const Qwen4expSpecGlue* glue = nullptr;
 };
 
 struct Qwen4expSpecRound {

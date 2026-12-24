@@ -3065,6 +3065,12 @@ namespace {
 
 // 会话状态缓冲的逐层 CPU 视图（按 open_qwen4exp_session 的分配顺序解析
 // clear_ranges；布局与 plan 不符时返回 false）。
+// I-int 集成（I01 × I04）：MtpDraftSource::attach_session 在 open 之后向 clear_ranges
+// **尾随追加** nextn 槽（nextn_kv / nextn_indexer / nextn_pending_h / nextn_pred）。
+// 逐层状态视图只消费前「层数对应」的范围，尾随附加范围不参与逐状态 branch/accept/
+// discard 的快照与清零（它们由 fork/commit 的整块 clear_ranges 拷贝恢复；discard 后
+// nextn 预测槽 position 失配 → 草稿源空块退回单步、nextn KV 超出 position 的行在
+// 被读到之前先被覆盖写入，主路径数值不受影响）。
 struct LayerStateView {
     void* kv = nullptr;
     std::uint64_t kvBytes = 0;
@@ -3114,7 +3120,8 @@ bool collectLayerStateViews(const Qwen4expSession& s, const Qwen4expPlan& plan,
             }
         }
     }
-    return r == s.clear_ranges.size();
+    // 允许尾随附加范围（见上：I04 attach 的 nextn 槽）；逐层范围本身必须恰好消费完。
+    return r <= s.clear_ranges.size();
 }
 
 // 清零位置 [posBegin, posEnd) 的行：每行 sliceDim 个 float，每个 slice 连续

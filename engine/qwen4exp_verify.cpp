@@ -111,6 +111,45 @@ HybridStatus leaseBuffer(rt::BufferPool* pool, std::uint64_t bytes, const char* 
     return okStatus(task);
 }
 
+// I-int 联调胶水：中间层导出主机缓冲（每层 [rows, n_embd] f32）+ concat 打包
+// （concat 布局 [tokens, layers_n*n_embd]，层序 = export_layers）。
+struct ExportHost {
+    std::uint32_t layers_n = 0;
+    std::uint32_t n_embd = 0;
+    std::uint32_t rows = 0;
+    std::vector<float> storage;
+    std::vector<float*> ptrs;
+    std::vector<std::uint32_t> layers;
+    std::vector<float> concat;
+    Qwen4expLayerExport spec;
+    void setup(const std::vector<std::uint32_t>& ls, std::uint32_t nembd, std::uint32_t nrows) {
+        layers = ls;
+        layers_n = static_cast<std::uint32_t>(ls.size());
+        n_embd = nembd;
+        rows = nrows;
+        storage.assign(static_cast<std::size_t>(layers_n) * rows * n_embd, 0.0f);
+        ptrs.resize(layers_n);
+        for (std::uint32_t i = 0; i < layers_n; ++i) {
+            ptrs[i] = storage.data() + static_cast<std::size_t>(i) * rows * n_embd;
+        }
+        spec = Qwen4expLayerExport{};
+        spec.layers = layers.data();
+        spec.outs_host = ptrs.data();
+        spec.count = layers_n;
+    }
+    const float* pack(std::uint32_t tokens) {
+        concat.resize(static_cast<std::size_t>(tokens) * layers_n * n_embd);
+        for (std::uint32_t t = 0; t < tokens; ++t) {
+            for (std::uint32_t l = 0; l < layers_n; ++l) {
+                std::memcpy(concat.data() + (static_cast<std::size_t>(t) * layers_n + l) * n_embd,
+                            ptrs[l] + static_cast<std::size_t>(t) * n_embd,
+                            static_cast<std::size_t>(n_embd) * sizeof(float));
+            }
+        }
+        return concat.data();
+    }
+};
+
 std::int32_t wrongTokenOf(std::int32_t t, std::uint32_t vocab) {
     if (vocab <= 1) return t;
     const std::int64_t base = static_cast<std::int64_t>(vocab);
@@ -235,7 +274,10 @@ HybridStatus verifyDraftSampling(rt::PipelineCache& cache, rt::QueueSet& queues,
 
     // 3) 因果块一次批量前向：T=k append。
     st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, draft.tokens.data(),
-                                 static_cast<std::uint32_t>(k), batch.id, task);
+                                 static_cast<std::uint32_t>(k), batch.id, task,
+                                 options.batch_export != nullptr ? *options.batch_export
+                                                                 : Qwen4expLayerExport{},
+                                 options.nextn);
     if (!st.ok()) {
         (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
         return st;
@@ -294,7 +336,7 @@ HybridStatus verifyDraftSampling(rt::PipelineCache& cache, rt::QueueSet& queues,
     const std::uint32_t target = p + advance;
     std::uint32_t replayed = 0;
     st = commit_qwen4exp_session(cache, queues, pool, plan, weights, session, checkpoint, target,
-                                 &replayed, advance > 0 ? next.id : 0, task);
+                                 &replayed, advance > 0 ? next.id : 0, task, options.nextn);
     if (!st.ok()) return st;
     out.replayed = replayed;
     out.committed = true;
@@ -515,7 +557,10 @@ HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
 
     // 3) 因果块一次批量前向：T=k append。
     st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, draft.tokens.data(),
-                                 static_cast<std::uint32_t>(k), batch.id, task);
+                                 static_cast<std::uint32_t>(k), batch.id, task,
+                                 options.batch_export != nullptr ? *options.batch_export
+                                                                 : Qwen4expLayerExport{},
+                                 options.nextn);
     if (!st.ok()) {
         // 失败时尽力回到分支点（append 失败不推进 position；已写行的清理以 discard 为准）。
         (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
@@ -580,7 +625,7 @@ HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     const std::uint32_t target = p + advance;
     std::uint32_t replayed = 0;
     st = commit_qwen4exp_session(cache, queues, pool, plan, weights, session, checkpoint, target,
-                                 &replayed, advance > 0 ? next.id : 0, task);
+                                 &replayed, advance > 0 ? next.id : 0, task, options.nextn);
     if (!st.ok()) return st;
     out.replayed = replayed;
     out.committed = true;
@@ -659,6 +704,27 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
     out.prompt_tokens = prompt_tokens;
     out.prompt_ids.assign(prompt_ids, prompt_ids + prompt_tokens);
 
+    // I-int 联调胶水（可选；glue == nullptr 时以下全部不生效，与 I02 原循环逐位相同）。
+    const Qwen4expSpecGlue* glue = config.glue;
+    std::string glueErr;
+    auto glueFail = [&](const char* what) {
+        return invalidArg("glue", std::string(what) + " 失败: " + glueErr, task);
+    };
+    if (glue != nullptr && glue->attach_session != nullptr) {
+        if (!glue->attach_session(glue->ctx, pool, session, &glueErr)) {
+            return glueFail("attach_session(session)");
+        }
+    }
+    const bool wantExport =
+        (glue != nullptr && !glue->export_layers.empty() && glue->feed_features != nullptr);
+    ExportHost prefillExport;
+    Qwen4expLayerExport prefillSpec{};
+    if (wantExport) {
+        prefillExport.setup(glue->export_layers, static_cast<std::uint32_t>(hp.n_embd),
+                            prompt_tokens);
+        prefillSpec = prefillExport.spec;
+    }
+
     // prefill（G10 同款）：T=prompt_tokens 一次 append，last_logits = 末行。
     BufLease prefill;
     HybridStatus st = leaseBuffer(&pool,
@@ -666,8 +732,16 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
                                   "i02.prefill_logits", task, prefill);
     if (!st.ok()) return st;
     st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, prompt_ids,
-                                 prompt_tokens, prefill.id, task);
+                                 prompt_tokens, prefill.id, task, prefillSpec,
+                                 glue != nullptr ? glue->hook : nullptr);
     if (!st.ok()) return st;
+    if (wantExport) {
+        const float* concat = prefillExport.pack(prompt_tokens);
+        if (!glue->feed_features(glue->ctx, concat, prompt_tokens, 0, &glueErr)) {
+            return glueFail("feed_features(prefill)");
+        }
+        prefillExport = ExportHost{};
+    }
     std::vector<float> last_logits(vocab);
     std::memcpy(last_logits.data(),
                 static_cast<const float*>(prefill.ptr) +
@@ -692,6 +766,10 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
     std::uint32_t cap = (config.max_block_cap == 0) ? kQwen4expSpecMaxBlock : config.max_block_cap;
     cap = std::min(cap, kQwen4expSpecMaxBlock);
     cap = std::min(cap, kQwen4expVerifyMaxBlock);
+    ExportHost batchExport;  // 验证批量 append 的中间层导出缓冲（每层 [cap, n_embd]）
+    if (wantExport) {
+        batchExport.setup(glue->export_layers, static_cast<std::uint32_t>(hp.n_embd), cap);
+    }
 
     std::uint32_t generated = 0;
     std::uint64_t roundCount = 0;
@@ -716,7 +794,15 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
 
         DraftBlock draft;
         if (kReq >= 1) {
-            const PromptState ps{session.tokens_seen, 0, session.position};
+            if (glue != nullptr && glue->before_draft != nullptr) {
+                if (!glue->before_draft(glue->ctx, session, last_logits.data(), vocab, &glueErr)) {
+                    return glueFail("before_draft");
+                }
+            }
+            const std::int32_t hiddenPtr = (glue != nullptr && glue->prompt_hidden_ptr != nullptr)
+                                               ? glue->prompt_hidden_ptr(glue->ctx, session)
+                                               : 0;
+            const PromptState ps{session.tokens_seen, hiddenPtr, session.position};
             draft = source->draft(ps, plan, task);
             ++out.stats.draft_calls;
         }
@@ -733,6 +819,11 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
             if (checkpoint.max_ctx == 0) {
                 st = open_qwen4exp_session(pool, plan, session.max_ctx, checkpoint, task);
                 if (!st.ok()) return st;
+                if (glue != nullptr && glue->attach_session != nullptr) {
+                    if (!glue->attach_session(glue->ctx, pool, checkpoint, &glueErr)) {
+                        return glueFail("attach_session(checkpoint)");
+                    }
+                }
             }
             st = fork_qwen4exp_session(pool, plan, session, checkpoint, task);
             if (!st.ok()) return st;
@@ -743,6 +834,8 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         vo.collect_draft_logits =
             config.collect_draft_logits || (config.collect_step_logits && draft.tokens.size() > 1);
         vo.collect_bonus_logits = true;
+        vo.nextn = (glue != nullptr) ? glue->hook : nullptr;
+        vo.batch_export = wantExport ? &batchExport.spec : nullptr;
         VerifyResult vr;
         const double vT0 = nowSec();
         st = verify_draft(cache, queues, pool, plan, weights, session, checkpoint, draft,
@@ -752,6 +845,13 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         out.stats.verify_ops += 1;
         out.stats.verify_wall_sec += vSec;
         out.stats.replay_steps += vr.replayed;
+        if (wantExport && vr.accepted > 0) {
+            // 验证批量 append 导出的行 0..accepted-1 = 位置 p..p+accepted-1 的中间层特征。
+            const float* concat = batchExport.pack(vr.accepted);
+            if (!glue->feed_features(glue->ctx, concat, vr.accepted, p, &glueErr)) {
+                return glueFail("feed_features(accepted)");
+            }
+        }
         ++roundCount;
         auto recordRound = [&](const Qwen4expSpecRound& r) {
             if (config.collect_rounds) out.rounds.push_back(r);
@@ -819,9 +919,22 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         }
         // 消费纠正 token：T=1 append，拿位置 p+s+1 的 logits 作为下一轮 last_logits。
         const std::int32_t c = vr.bonus_token;
+        ExportHost corrExport;
+        Qwen4expLayerExport corrSpec{};
+        if (wantExport) {
+            corrExport.setup(glue->export_layers, static_cast<std::uint32_t>(hp.n_embd), 1);
+            corrSpec = corrExport.spec;
+        }
         st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, &c, 1, rowOut.id,
-                                     task);
+                                     task, corrSpec, glue != nullptr ? glue->hook : nullptr);
         if (!st.ok()) return st;
+        if (wantExport) {
+            // 纠正 token 在位置 p+s 的特征（上下文特征补到 p+s，与 position=p+s+1 对齐）。
+            const float* concat = corrExport.pack(1);
+            if (!glue->feed_features(glue->ctx, concat, 1, p + s, &glueErr)) {
+                return glueFail("feed_features(correction)");
+            }
+        }
         std::memcpy(last_logits.data(), rowOut.ptr,
                     static_cast<std::size_t>(vocab) * sizeof(float));
         rec.position_after = session.position;

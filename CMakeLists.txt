@@ -2780,3 +2780,67 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_sampling_test.cpp")
     I06_MODEL_DIR_DEFAULT="${I06_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_sampling_selftest COMMAND qwen4exp_sampling_selftest)
 endif()
+
+# --- I-int : 六 I 分支集成 + 草稿源×验证器胶水 + 闭环对拍（联调卡）------------
+# 集成分支 task/I-int：I01 事务 → I02 验证器 → I03 lookup → I04 mtp → I05 dflash →
+# I06 sampling 的合并预演；本卡新增驱动层 engine/qwen4exp_int.{hpp,cpp}（env 显式选源
+# QWEN4EXP_DRAFT_SOURCE=lookup|mtp|dflash + 胶水 attach/hook/层导出/特征/anchor）与
+# 闭环自测 tests/engine/qwen4exp_int_test.cpp（合成栈三源闭环 + 开关矩阵 + 真模型
+# 对拍与 N4 硬门）。qwen4exp_int_selftest [all|synth|real]。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_iint_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_iint_home "$ENV{USERPROFILE}")
+endif()
+set(IINT_MODEL_DIR_DEFAULT
+  "${_qwen4exp_iint_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env IINT_MODEL_DIR overrides")
+set(IINT_DFLASH_DIR_DEFAULT
+  "${_qwen4exp_iint_home}/local-ai/models/qwen4-35b-a3b-dflash2"
+  CACHE PATH "Default Qwen4-35B-A3B DFlash2 draft-model directory; env IINT_DFLASH_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_int_test.cpp")
+  add_executable(qwen4exp_int_selftest
+    tests/engine/qwen4exp_int_test.cpp
+    engine/qwen4exp_int.cpp
+    engine/qwen4exp_verify.cpp
+    engine/qwen4exp_sampling.cpp
+    engine/qwen4exp_draft_lookup.cpp
+    engine/qwen4exp_draft_mtp.cpp
+    engine/qwen4exp_draft_dflash.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    compiler/json.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_int_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+  target_link_libraries(qwen4exp_int_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_int_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_int_selftest PRIVATE
+    IINT_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    IINT_MODEL_DIR_DEFAULT="${IINT_MODEL_DIR_DEFAULT}"
+    IINT_DFLASH_DIR_DEFAULT="${IINT_DFLASH_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_int_selftest COMMAND qwen4exp_int_selftest)
+endif()
