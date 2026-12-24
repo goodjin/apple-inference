@@ -22,6 +22,7 @@
 #include "runtime.hpp"
 #include "queue.hpp"
 #include "pipeline.hpp"
+#include "profile.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1030,6 +1031,9 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
                         const Kernel& kernel, const Dispatch& dispatch, BatchId& out,
                         std::string_view task) {
     out = 0;
+    // H01 插桩（默认关）：本次 submit 的墙钟；只记成功提交（返回 Ok 的路径）。
+    const bool profOn = profile::enabled();
+    const std::int64_t profT0 = profOn ? profile::now_ns() : 0;
 
     // 设备检查（§10.2 用例 8）：优先于队列层其它校验。createQueue / wait /
     // batchInfo / cancel 不做设备校验（§1.0：设备只在提交路径判）。
@@ -1111,6 +1115,7 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
     if (deferredHook && deferredObserver) {
         deferredObserver(out, deferredCompletion);
     }
+    if (profOn) profile::note_submit(profile::now_ns() - profT0);
     return ok();
 }
 
@@ -1166,6 +1171,9 @@ void QueueSet::snapshotLocked(const BatchRecord& record, BatchInfo& out) {
 
 Status QueueSet::wait(BatchId id, std::uint64_t timeoutMs, BatchInfo& out) {
     out = BatchInfo{};
+    // H01 插桩（默认关）：wait 墙钟 + 完成回调里的 GPU 时间戳。
+    const bool profOn = profile::enabled();
+    const std::int64_t profT0 = profOn ? profile::now_ns() : 0;
     std::unique_lock<std::mutex> lock(queueMutex_);
     const auto it = batches_.find(id);
     if (it == batches_.end()) {
@@ -1176,6 +1184,7 @@ Status QueueSet::wait(BatchId id, std::uint64_t timeoutMs, BatchInfo& out) {
     const bool done = queueCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
                                         [&record] { return record->finished; });
     snapshotLocked(*record, out);
+    if (profOn) profile::note_wait(profile::now_ns() - profT0, out.gpuStart, out.gpuEnd);
     if (!done) {
         // 超时：Timeout（retryable=true 由 retryable() 推出）+ 当前快照。
         return makeStatus(Status::Code::Timeout, kStageQueue, "", id,

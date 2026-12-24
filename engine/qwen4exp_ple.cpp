@@ -9,6 +9,7 @@
 // rt::ple_gated，卷积与历史滚动走 rt::ple_conv / rt::ple_conv_history，
 // 三路相加走 rt::ple_add3。公式不在本文件重写。
 #include "qwen4exp_ple.hpp"
+#include "profile.hpp"
 
 #include "qwen4exp_kernels_hc.hpp"
 
@@ -372,22 +373,26 @@ Qwen4expStatus ple_inject(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
 
     // ---- ① key = ple_key · ple_emb；value = ple_value · ple_emb（:1211-1212）----
     {
+        RT_PROFILE_SCOPE("ple.inject.gemm_key");
         Qwen4expStatus st = gemm_apply(weights.key_dtype, cache, queues, weights.key, ple_emb, key,
                                        params.ple_dim, hc_dim, params.tokens, task);
         if (!st.ok()) return st;
     }
     {
+        RT_PROFILE_SCOPE("ple.inject.gemm_value");
         Qwen4expStatus st = gemm_apply(weights.value_dtype, cache, queues, weights.value, ple_emb,
                                        value, params.ple_dim, params.n_embd, params.tokens, task);
         if (!st.ok()) return st;
     }
     // ---- ② grouped RMSNorm：key（norm_key）与 query=hidden（norm_query）（:1218-1223）----
     {
+        RT_PROFILE_SCOPE("ple.inject.rmsnorm_key");
         const rt::Status st = rt::grouped_rmsnorm(cache, queues, key, keyNorm, weights.norm_key,
                                                   params.n_embd, params.hc, rows, params.eps, task);
         if (st.code != rt::Status::Code::Ok) return runtimeError(st, "grouped_rmsnorm", task);
     }
     {
+        RT_PROFILE_SCOPE("ple.inject.rmsnorm_query");
         const rt::Status st = rt::grouped_rmsnorm(cache, queues, hidden, queryNorm,
                                                   weights.norm_query, params.n_embd, params.hc,
                                                   rows, params.eps, task);
@@ -395,18 +400,21 @@ Qwen4expStatus ple_inject(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     }
     // ---- ③ signed-sqrt 门（:1225-1233）----
     {
+        RT_PROFILE_SCOPE("ple.inject.gate");
         const rt::Status st = rt::ple_gate(cache, queues, keyNorm, queryNorm, gate,
                                            params.n_embd, params.hc, params.tokens, task);
         if (st.code != rt::Status::Code::Ok) return runtimeError(st, "ple_gate", task);
     }
     // ---- ④ gated = value × gate（广播到流）（:1236-1241）----
     {
+        RT_PROFILE_SCOPE("ple.inject.gated");
         const rt::Status st = rt::ple_gated(cache, queues, value, gate, gated, params.n_embd,
                                             params.hc, params.tokens, task);
         if (st.code != rt::Status::Code::Ok) return runtimeError(st, "ple_gated", task);
     }
     // ---- ⑤ 卷积归一：grouped RMSNorm(gated, norm_conv)（:1243-1248）----
     {
+        RT_PROFILE_SCOPE("ple.inject.rmsnorm_conv");
         const rt::Status st = rt::grouped_rmsnorm(cache, queues, gated, normalized,
                                                   weights.norm_conv, params.n_embd, params.hc,
                                                   rows, params.eps, task);
@@ -414,12 +422,14 @@ Qwen4expStatus ple_inject(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     }
     // ---- ⑥ depthwise 因果膨胀卷积 + silu（:1250-1289）与历史滚动 ----
     {
+        RT_PROFILE_SCOPE("ple.inject.conv");
         const rt::Status st = rt::ple_conv(cache, queues, normalized, conv_hist_in, weights.conv1d,
                                            convOut, ch, params.tokens, params.kernel_size,
                                            params.dilation, weights.conv_bf16, task);
         if (st.code != rt::Status::Code::Ok) return runtimeError(st, "ple_conv", task);
     }
     {
+        RT_PROFILE_SCOPE("ple.inject.conv_history");
         const rt::Status st = rt::ple_conv_history(cache, queues, conv_hist_in, normalized,
                                                    conv_hist_out, ch, params.tokens,
                                                    params.hist_len, task);
@@ -427,6 +437,7 @@ Qwen4expStatus ple_inject(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     }
     // ---- ⑦ 三路相加：out = hidden + (gated + conv_out)（:1294）----
     {
+        RT_PROFILE_SCOPE("ple.inject.add3");
         const rt::Status st = rt::ple_add3(cache, queues, hidden, gated, convOut, out_hidden,
                                            params.tokens * hc_dim, task);
         if (st.code != rt::Status::Code::Ok) return runtimeError(st, "ple_add3", task);

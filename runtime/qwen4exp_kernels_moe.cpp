@@ -6,6 +6,7 @@
 #include "qwen4exp_kernels_moe.hpp"
 
 #include "gemv.hpp"
+#include "profile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -429,17 +430,29 @@ Status mul_mat_id_q4_k(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
         for (std::uint32_t k = 0; k < n_used && st.code == Status::Code::Ok; ++k) {
             const std::uint32_t id = ids[static_cast<std::size_t>(t) * n_used + k];
             const std::uint64_t wOff = static_cast<std::uint64_t>(id) * sliceBytes;
-            st = moe_copy_bytes(cache, queues, w, wSlice, wOff, 0, sliceBytes, task);
+            {
+                RT_PROFILE_SCOPE("mulmatid.copy_w");
+                st = moe_copy_bytes(cache, queues, w, wSlice, wOff, 0, sliceBytes, task);
+            }
             if (st.code != Status::Code::Ok) break;
             const std::uint32_t xRowIdx = t * x_used + (x_used == 1u ? 0u : k);
             const std::uint64_t xOff = static_cast<std::uint64_t>(xRowIdx) * xRowBytes;
-            st = moe_copy_bytes(cache, queues, x, xRow, xOff, 0, xRowBytes, task);
+            {
+                RT_PROFILE_SCOPE("mulmatid.copy_x");
+                st = moe_copy_bytes(cache, queues, x, xRow, xOff, 0, xRowBytes, task);
+            }
             if (st.code != Status::Code::Ok) break;
-            st = gemv_q4_k(cache, queues, wSlice, xRow, yRow, in_dim, out_dim, nullptr, task);
+            {
+                RT_PROFILE_SCOPE("mulmatid.gemv");
+                st = gemv_q4_k(cache, queues, wSlice, xRow, yRow, in_dim, out_dim, nullptr, task);
+            }
             if (st.code != Status::Code::Ok) break;
             const std::uint64_t yOff =
                 (static_cast<std::uint64_t>(t) * n_used + k) * yRowBytes;
-            st = moe_copy_bytes(cache, queues, yRow, y, 0, yOff, yRowBytes, task);
+            {
+                RT_PROFILE_SCOPE("mulmatid.copy_y");
+                st = moe_copy_bytes(cache, queues, yRow, y, 0, yOff, yRowBytes, task);
+            }
         }
     }
     releaseAll(pool, temps, task);

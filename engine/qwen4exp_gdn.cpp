@@ -17,6 +17,7 @@
 #include "qwen4exp_kernels_gdn.hpp"
 
 #include "gemm.hpp"
+#include "profile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -266,28 +267,37 @@ GdnStatus gdn_input_project(rt::PipelineCache& cache, rt::QueueSet& queues,
     st = alloc(t64 * dims.n_v_heads, gate_id, gate_host);
     if (!st.ok()) return st;
 
-    st = runGemm(qkv_weight_type, cache, queues, w_qkv_gate, x, qkvz_id,
-                 dims.n_embd, rows, dims.tokens, task,
-                 "gdn_input_project: gemm(attn_qkv_gate)");
+    {
+        RT_PROFILE_SCOPE("gdn.in_proj.gemm_qkv");
+        st = runGemm(qkv_weight_type, cache, queues, w_qkv_gate, x, qkvz_id,
+                     dims.n_embd, rows, dims.tokens, task,
+                     "gdn_input_project: gemm(attn_qkv_gate)");
+    }
     if (!st.ok()) {
         releaseAll(pool, held, task);
         return st;
     }
-    st = runGemm(beta_alpha_weight_type, cache, queues, w_beta_alpha, x, ba_id,
-                 dims.n_embd, ba_rows, dims.tokens, task,
-                 "gdn_input_project: gemm(ssm_beta_alpha)");
+    {
+        RT_PROFILE_SCOPE("gdn.in_proj.gemm_ba");
+        st = runGemm(beta_alpha_weight_type, cache, queues, w_beta_alpha, x, ba_id,
+                     dims.n_embd, ba_rows, dims.tokens, task,
+                     "gdn_input_project: gemm(ssm_beta_alpha)");
+    }
     if (!st.ok()) {
         releaseAll(pool, held, task);
         return st;
     }
 
     // gemm 已真实完成，Shared 缓冲主机可读：主机侧切分 + beta/gate。
-    gdn_split_qkvz(qkvz_host, dims.tokens, qkv_dim, z_dim, qkv_host, z_host);
-    gdn_beta_gate(ba_host, ssm_dt, ssm_a, dims.tokens, dims.n_v_heads, beta_host, gate_host);
+    {
+        RT_PROFILE_SCOPE("gdn.in_proj.cpu_split");
+        gdn_split_qkvz(qkvz_host, dims.tokens, qkv_dim, z_dim, qkv_host, z_host);
+        gdn_beta_gate(ba_host, ssm_dt, ssm_a, dims.tokens, dims.n_v_heads, beta_host, gate_host);
 
-    // 释放两个临时缓冲；四个输出交回调用方。
-    (void)pool.release(qkvz_id, task);
-    (void)pool.release(ba_id, task);
+        // 释放两个临时缓冲；四个输出交回调用方。
+        (void)pool.release(qkvz_id, task);
+        (void)pool.release(ba_id, task);
+    }
 
     out.qkv = qkv_id;
     out.qkv_host = qkv_host;
