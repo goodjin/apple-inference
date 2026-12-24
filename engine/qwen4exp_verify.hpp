@@ -45,6 +45,18 @@
 
 namespace engine {
 
+// I06 采样（纯追加）：verify_draft 的两种模式。
+//   Greedy   ：I02 现验收的贪心契约（argmax 对拍；默认，行为与 I02 逐位不变）。
+//   Sampling ：I06 采样验证——逐位按耦合拒绝校正接受/拒绝（q_d = δ_草稿 token，
+//              口径见 qwen4exp_sampling.hpp 文件头 3)）；拒绝位从 max(p_t−q_d,0)
+//              重采样（= p_t 条件于 != 草稿 token）；状态推进/commit 与贪心同口径。
+// 设计：I-engine.md v3.1 §4.4。
+enum class VerifyMode : std::uint8_t { Greedy = 0, Sampling = 1 };
+
+// I06 采样参数/管线（定义在 qwen4exp_sampling.hpp；本头只前向声明，避免头循环）。
+struct SamplingConfig;
+class SamplingPipeline;
+
 // 验证器单次接受的草稿块长度上限（设计 §2.1-5：k 建议 2–8；超出的草稿块拒收）。
 inline constexpr std::uint32_t kQwen4expVerifyMaxBlock = 8;
 
@@ -72,13 +84,30 @@ struct VerifyOptions {
     bool collect_draft_logits = false;
     // 拷贝纠正/bonus 位置的 logits（默认开：结果里始终给 bonus_logits）。
     bool collect_bonus_logits = true;
+    // I06 采样模式（mode == VerifyMode::Sampling）必填：持有各策略实例与随机源的
+    // 采样管线（verify_draft 用它构造 p_t 并消费随机数）。Greedy 模式不读。
+    SamplingPipeline* pipeline = nullptr;
 };
 
 struct VerifyResult {
+    // ---- I06 采样纯追加字段（Greedy 模式保持默认值，I02 契约不变）----
+    VerifyMode mode = VerifyMode::Greedy;      // 本次验证所用模式
+    std::vector<std::int32_t> accepted_token;  // Sampling：实际接受的草稿 token（长度 == accepted，
+                                               //   = draft.tokens[0..accepted)）；Greedy 留空
+    std::uint32_t sampling_fallbacks = 0;      // Sampling：本次验证中回退贪心 argmax 的位置数
+                                               //   （分布退化/数值不稳；观测量）
+    // ---- I02 字段（语义按 mode 分述）----
     std::uint32_t draft_len = 0;       // 实际验证的草稿前缀长度 k（非法 id 截断后）
-    std::uint32_t accepted = 0;        // 接受位数 s ∈ [0, k]（eos 截断后）
-    std::uint32_t first_mismatch = 0;  // 首个 argmax != D[i] 的位置 m ∈ [0, k]
-    std::int32_t bonus_token = 0;      // 位置 p+s 的主模型 argmax：s<k 纠正 token；s==k bonus
+    std::uint32_t accepted = 0;        // 接受位数 s ∈ [0, k]（Greedy：argmax 相等位数；
+                                       //   Sampling：概率接受位数 = 实际接受的草稿 token 数）
+    std::uint32_t first_mismatch = 0;  // Greedy：首个 argmax != D[i] 的位置 m ∈ [0, k]；
+                                       //   Sampling：首个拒绝/首个 eos 的位置（全接受 = k）
+    std::int32_t bonus_token = 0;      // Greedy：位置 p+s 的主模型 argmax：s<k 纠正 token；
+                                       //   s==k bonus。Sampling：位置 p+s 的采样 token
+                                       //   （s<k 拒绝位从 p_t 条件于 != 草稿 token 重采样；
+                                       //   s==k bonus 从 p_t 采样；eos 截断时 = eos）。
+                                       //   Sampling 的 budget_stop 轮不采样 bonus：置 -1、
+                                       //   bonus_logits 留空（不消费随机数，保持与逐步采样对齐）
     std::vector<float> bonus_logits;   // 位置 p+s 的精确 logits（collect_bonus_logits 时；
                                        //   budget_stop 时取验证批量行，仅作观测量、调用方不产出）
     bool eos_at_bonus = false;         // bonus_token == eos_id
@@ -120,11 +149,37 @@ struct VerifyResult {
 //   - 候选合法性（找茬 N6）：`draft.tokens` 可能含 eos 或越界 id（`<0` / `>=vocab`）：
 //     越界 id 无法送进嵌入表 → 验证器在首个越界位截断合法前缀并视作该位不匹配；
 //     非法 id 永不进入 `bonus_token`/输出。eos 由 `options.eos_id` 统一处理（见上）。
+// I02 原签名（Greedy 默认路径，一字不改）：
 HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
                           const Qwen4expPlan& plan, const Qwen4expWeights& weights,
                           Qwen4expSession& session, const Qwen4expSession& checkpoint,
                           const DraftBlock& draft, const float* last_logits, VerifyResult& out,
                           const VerifyOptions& options = {}, std::string_view task = "i02.verify");
+
+// I06 采样扩展（纯追加重载，设计 §4.4「verify_draft 加 mode 参数（默认 Greedy）」）：
+//   mode == Greedy  ：与上面的原签名逐位同一实现。
+//   mode == Sampling：需要 options.pipeline 非空（采样管线持有各策略实例与随机源）。
+//     - 逐位 i=0..k-1：p_t[i] = pipeline 从位置 p+i 的 logits（i==0 取 last_logits，
+//       i>=1 取验证批量行 i-1）构造的分布（温度→top-k→top-p→softmax）；
+//       耦合步：抽 1 个 u，y = inverseCdf(p_t[i], u)；y == draft.tokens[i] → 接受；
+//       y != draft.tokens[i] → 拒绝（accepted = i，bonus_token = y）；
+//       eos_id >= 0 且 y == eos_id → 在该位置停止（accepted = i，bonus_token = eos，
+//       eos_at_bonus = true，不产出 eos）；分布退化 → 回退贪心 argmax（不消费随机数，
+//       sampling_fallbacks++）。
+//     - 全部 k 位接受且未到预算边界：bonus 从位置 p+k 的精确 logits（commit 重放末步）
+//       采样（1 个 u）；budget_stop 轮不采样 bonus、不消费随机数（bonus_token = -1）。
+//     - 拒绝/eos 位：bonus_logits = 位置 p+s 的精确 logits（s==0 取 last_logits，否则
+//       commit 重放末步）；bonus_token 与批量行采样结果一致（T=k 批量行 == T=1 逐步行，
+//       I02 §5 已证逐位一致）。
+//     - accepted_token = 已接受草稿 token；状态推进（commit 滚动重放到 p+accepted，
+//       budget_stop 时 p+emit_budget-1）与贪心同口径；空块/首位非法 → 单步采样
+//       （bonus_token = 从 last_logits 采样的 token，committed=false）。
+HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                          const Qwen4expPlan& plan, const Qwen4expWeights& weights,
+                          Qwen4expSession& session, const Qwen4expSession& checkpoint,
+                          const DraftBlock& draft, const float* last_logits, VerifyResult& out,
+                          VerifyMode mode, const VerifyOptions& options = {},
+                          std::string_view task = "i02.verify");
 
 // ---------------------------------------------------------------------------
 // ScriptedDraftSource：确定性测试草稿源（实现共享头 DraftSource 接口）
@@ -182,6 +237,9 @@ private:
 //             token 取下一步 logits }。草稿源为空/不可用/空块 → 该轮退回单步
 //             （verify_draft 空块路径 == G10 单步，token 与 logits 逐位一致）。
 //   取消（should_cancel）与 eos / max_tokens 停止条件与 G10 同口径。
+//   I06：QWEN4EXP_SPEC=1 且 QWEN4EXP_SAMPLING=1 时委托 generate_qwen4exp_spec_sampling
+//   （采样投机循环，见 qwen4exp_sampling.hpp）；QWEN4EXP_SAMPLING 未设/其他 → 本贪心
+//   循环逐位不变（零变化）。QWEN4EXP_SPEC=0 → 仍直接委托 G10 greedy。
 struct Qwen4expSpecConfig {
     std::uint32_t block_len = 4;                         // 请求草稿块长 k
     std::uint32_t max_block_cap = kQwen4expSpecMaxBlock; // 有效 k 上限
@@ -190,6 +248,12 @@ struct Qwen4expSpecConfig {
     // out.stats 仍完整累计（rounds/verify_ops/replay_steps 等不受影响）。
     bool collect_rounds = true;
     bool collect_draft_logits = false; // 额外保留每轮验证批量 logits 行
+    // I06 采样（纯追加；仅 QWEN4EXP_SPEC=1 且 QWEN4EXP_SAMPLING=1 时生效）：
+    //   sampling == nullptr → 默认 SamplingConfig{}（温度 1.0，top-k/top-p 关）；
+    //   sampling_seed → 随机源种子（同 seed 同策略逐位可复现）。
+    // QWEN4EXP_SAMPLING 关（默认）时这两个字段不被读取，贪心路径零变化。
+    const SamplingConfig* sampling = nullptr;
+    std::uint64_t sampling_seed = 0;
 };
 
 struct Qwen4expSpecRound {
@@ -233,6 +297,9 @@ struct Qwen4expSpecResult {
     Qwen4expSpecStats stats;
     bool cancelled = false;
     bool spec_active = false;              // false = 开关关，走 G10 路径
+    // I06 采样观测量（纯追加；贪心路径恒为 0）：
+    std::uint64_t sampling_draws = 0;      // 随机源累计抽取次数（每个产出/停止位置 1 次）
+    std::uint64_t sampling_fallbacks = 0;  // 分布退化回退贪心 argmax 的位置数
 };
 
 HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queues,
