@@ -125,6 +125,25 @@ enum class H03Switch : int {
 bool h03_enabled(H03Switch sw);
 void h03_set_switch(H03Switch sw, int value);
 
+// H03 测试观察钩子（纵深对拍用；默认空、零开销）：
+//   MixAttnXn / MixFfnXn  — hc_mix 实际使用的 xn（[T, hc*n_embd] f32；未融合时是
+//                           rmsnorm 输出，融合时是上游 hc_combine_norm 写出的 prenorm）；
+//   CombineAttnXn / CombineFfnXn — hc_combine_norm 写出的 xn。
+// 合成栈用例逐层对拍「融合的 combine_norm 输出 == 逐层算的 prenorm 输入」。
+// h03_observer_arm 给下一次 hc_mix 的 xn 报告设 (layer, kind)；hc_mix 的 prenorm
+// 路径（或层侧显式报告点）由调用方用 h03_observer_report 报告。
+enum class H03ObsKind : int {
+    MixAttnXn = 0,
+    MixFfnXn = 1,
+    CombineAttnXn = 2,
+    CombineFfnXn = 3,
+};
+using H03Observer = void (*)(void* ctx, int layer, H03ObsKind kind, const float* data,
+                             std::uint32_t count);
+void h03_set_observer(H03Observer observer, void* ctx);
+void h03_observer_arm(int layer, H03ObsKind kind);
+void h03_observer_report(int layer, H03ObsKind kind, const float* data, std::uint32_t count);
+
 // HC mix 参数（§5.2 签名草案的几何部分）。
 struct HcMixParams {
     std::uint32_t n_embd = 0;  // 嵌入维（主模型 2048）

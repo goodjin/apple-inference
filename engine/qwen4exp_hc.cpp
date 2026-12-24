@@ -66,7 +66,7 @@ struct TempAlloc {
     }
 
     Qwen4expStatus allocFloats(std::uint64_t count, rt::BufferId* outId, const char* object,
-                               std::string_view task) {
+                               std::string_view task, void** outPtr = nullptr) {
         if (count == 0) {
             return invalidArg(object, "内部缓冲元素数为 0", task);
         }
@@ -82,6 +82,7 @@ struct TempAlloc {
         }
         ids.push_back(id);
         *outId = id;
+        if (outPtr != nullptr) *outPtr = pointer;
         return okStatus(task);
     }
 };
@@ -132,6 +133,49 @@ bool h03_enabled(H03Switch sw) {
 void h03_set_switch(H03Switch sw, int value) {
     const int i = static_cast<int>(sw);
     if (i >= 0 && i < 5) h03FlagState().v[i] = value < 0 ? -1 : (value != 0 ? 1 : 0);
+}
+
+// ---- H03 测试观察钩子（默认空 = 零开销）----
+namespace {
+struct H03ObserverState {
+    H03Observer observer = nullptr;
+    void* ctx = nullptr;
+    int armLayer = -1;
+    H03ObsKind armKind = H03ObsKind::MixAttnXn;
+};
+H03ObserverState& h03ObserverState() {
+    static H03ObserverState s;
+    return s;
+}
+void h03ReportArmed(const float* data, std::uint32_t count) {
+    H03ObserverState& st = h03ObserverState();
+    const int layer = st.armLayer;
+    const H03ObsKind kind = st.armKind;
+    st.armLayer = -1;
+    if (st.observer != nullptr && layer >= 0 && data != nullptr) {
+        st.observer(st.ctx, layer, kind, data, count);
+    }
+}
+}  // namespace
+
+void h03_set_observer(H03Observer observer, void* ctx) {
+    H03ObserverState& st = h03ObserverState();
+    st.observer = observer;
+    st.ctx = ctx;
+    st.armLayer = -1;
+}
+
+void h03_observer_arm(int layer, H03ObsKind kind) {
+    H03ObserverState& st = h03ObserverState();
+    st.armLayer = layer;
+    st.armKind = kind;
+}
+
+void h03_observer_report(int layer, H03ObsKind kind, const float* data, std::uint32_t count) {
+    H03ObserverState& st = h03ObserverState();
+    if (st.observer != nullptr && data != nullptr) {
+        st.observer(st.ctx, layer, kind, data, count);
+    }
 }
 
 Qwen4expStatus gemm_apply(WeightDtype dtype, rt::PipelineCache& cache, rt::QueueSet& queues,
@@ -284,10 +328,12 @@ Qwen4expStatus hc_mix(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     TempAlloc temps;
     temps.pool = &pool;
     rt::BufferId xn = traceNorm;
+    void* xnPtr = nullptr;
     if (prenorm) {
         xn = params.prenorm_xn;
     } else if (xn == 0) {
-        Qwen4expStatus st = temps.allocFloats(mulU64(params.tokens, hc_dim), &xn, "xn", task);
+        Qwen4expStatus st =
+            temps.allocFloats(mulU64(params.tokens, hc_dim), &xn, "xn", task, &xnPtr);
         if (!st.ok()) return st;
     }
     rt::BufferId gate = traceGate;
@@ -312,6 +358,10 @@ Qwen4expStatus hc_mix(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
         if (st.code != rt::Status::Code::Ok) {
             return runtimeError(st, "grouped_rmsnorm", task);
         }
+        // 测试观察钩子：报告本调用实际使用的 xn（rmsnorm 输出；trace 缓冲无主机指针时跳过）。
+        h03ReportArmed(static_cast<const float*>(xnPtr), params.tokens * hc_dim);
+    } else {
+        h03ObserverState().armLayer = -1;  // prenorm 路径由层侧显式报告
     }
     // ---- ② lo = silu(w_down · xn × 1/hc)（:285-286）----
     // ①H03 FUSE_HC：down 与 inject 一次 rows=hc_lr+hc gemm，再分段拆（前 hc_lr 列 silu、

@@ -1990,7 +1990,8 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
                                  rt::BufferId res_hc_out, const std::int32_t* token_ids,
                                  std::uint32_t tokens, std::uint32_t pos_start,
                                  rt::BufferId prenormAttnXn, rt::BufferId outNextXn,
-                                 rt::BufferId nextAttnNorm, std::string_view task) {
+                                 rt::BufferId nextAttnNorm, const void* prenormAttnHost,
+                                 void* outNextXnHost, std::string_view task) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (il < 0 || il >= plan.layer_count()) {
@@ -2176,13 +2177,22 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
         (void)what;
         return okStatus(task);
     };
+    const std::uint32_t hcDimTotal = tokens * static_cast<std::uint32_t>(g.hc_dim);
+    // H03 观察钩子（默认空）：报告 attn/ffn 侧 hc_mix 实际消费的 xn。
+    //   未融合（或本层 attn 无 prenorm，如层 0 / PLE 层）：hc_mix 内部 rmsnorm 后报告；
+    //   融合 prenorm：层侧用 prenormAttnHost / xnFfnHost 显式报告。
     {
         RT_PROFILE_SCOPE("layer.hc_mix_attn");
+        h03_observer_arm(il, H03ObsKind::MixAttnXn);
         st = mix(hcIn, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, lw.hc_attn_inject,
                  lw.hc_attn_down_inject_fused, lw.hc_attn_down_dtype, lw.hc_attn_up_dtype,
                  lw.hc_attn_inject_dtype, cur, injectAttn, prenormAttnXn, "attn");
     }
     if (!st.ok()) return st;
+    if (prenormAttnXn != 0) {
+        h03_observer_report(il, H03ObsKind::MixAttnXn, static_cast<const float*>(prenormAttnHost),
+                            hcDimTotal);
+    }
 
     // 3) attn / linear 子块
     rt::BufferId blockOut = 0;
@@ -2210,10 +2220,11 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     cp.tokens = tokens;
     const bool fuseNorm = h03_enabled(H03Switch::FuseResnorm);
     rt::BufferId xnFfn = 0;
+    void* xnFfnHost = nullptr;
     if (fuseNorm) {
         // H03 ②：attn 侧 combine 与 ffn 侧 mix 的 grouped rmsnorm 合成一个 kernel。
         st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.hc_dim), "hc.xn_ffn",
-                      task, &xnFfn, nullptr);
+                      task, &xnFfn, &xnFfnHost);
         if (!st.ok()) return st;
     }
     Qwen4expStatus cs;
@@ -2227,6 +2238,10 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
         sc.finishError(statusInFlight(fromHc(cs, task)));
         return fromHc(cs, task);
     }
+    if (fuseNorm && xnFfn != 0) {
+        h03_observer_report(il, H03ObsKind::CombineAttnXn, static_cast<const float*>(xnFfnHost),
+                            hcDimTotal);
+    }
 
     // 5) ffn 侧 HC mix（独立的 ffn 侧权重）
     rt::BufferId cur2 = 0, injectFfn = 0;
@@ -2238,11 +2253,16 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (!st.ok()) return st;
     {
         RT_PROFILE_SCOPE("layer.hc_mix_ffn");
+        h03_observer_arm(il, H03ObsKind::MixFfnXn);
         st = mix(res2, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, lw.hc_ffn_inject,
                  lw.hc_ffn_down_inject_fused, lw.hc_ffn_down_dtype, lw.hc_ffn_up_dtype,
                  lw.hc_ffn_inject_dtype, cur2, injectFfn, xnFfn, "ffn");
     }
     if (!st.ok()) return st;
+    if (xnFfn != 0) {
+        h03_observer_report(il, H03ObsKind::MixFfnXn, static_cast<const float*>(xnFfnHost),
+                            hcDimTotal);
+    }
 
     // 6) MoE（路由 + 选中专家 + 共享专家 + 合并）
     rt::BufferId ffnOut = 0;
@@ -2270,6 +2290,10 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
         sc.finishError(statusInFlight(fromHc(cs, task)));
         return fromHc(cs, task);
     }
+    if (fuseNorm && outNextXn != 0 && nextAttnNorm != 0) {
+        h03_observer_report(il, H03ObsKind::CombineFfnXn,
+                            static_cast<const float*>(outNextXnHost), hcDimTotal);
+    }
     return okStatus(task);
 }
 
@@ -2281,7 +2305,7 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 std::uint32_t tokens, std::uint32_t pos_start,
                                 std::string_view task) {
     return runLayerImpl(cache, queues, pool, plan, weights, il, session, res_hc, res_hc_out,
-                        token_ids, tokens, pos_start, 0, 0, 0, task);
+                        token_ids, tokens, pos_start, 0, 0, 0, nullptr, nullptr, task);
 }
 
 // 完整层栈内部实现（run_qwen4exp_stack 与 append 共用；H03 ② 的跨层融合在此接线：
@@ -2305,7 +2329,8 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
     }
     if (hp.block_count == 1) {
         return runLayerImpl(cache, queues, pool, plan, weights, 0, session, res_hc_in,
-                            res_hc_out, token_ids, tokens, pos_start, 0, 0, 0, task);
+                            res_hc_out, token_ids, tokens, pos_start, 0, 0, 0, nullptr, nullptr,
+                            task);
     }
     const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
     Scratch sc(pool);
@@ -2315,10 +2340,12 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
     st = sc.alloc(bytes, "stack.b", task, &tmpB, nullptr);
     if (!st.ok()) return st;
     rt::BufferId xnA = 0, xnB = 0;
+    void* xnAP = nullptr;
+    void* xnBP = nullptr;
     if (fuseNorm) {
-        st = sc.alloc(bytes, "stack.xn_a", task, &xnA, nullptr);
+        st = sc.alloc(bytes, "stack.xn_a", task, &xnA, &xnAP);
         if (!st.ok()) return st;
-        st = sc.alloc(bytes, "stack.xn_b", task, &xnB, nullptr);
+        st = sc.alloc(bytes, "stack.xn_b", task, &xnB, &xnBP);
         if (!st.ok()) return st;
     }
     rt::BufferId in = res_hc_in;
@@ -2333,12 +2360,17 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
         const bool fuseNext =
             fuseNorm && !last && plan.layer_kind(il + 1) != Qwen4expLayerKind::Ple;
         rt::BufferId outXn = 0, nextNorm = 0;
+        void* outXnHost = nullptr;
         if (fuseNext) {
             outXn = xnNext;
             nextNorm = weights.layers[static_cast<std::size_t>(il + 1)].hc_attn_norm;
+            outXnHost = (xnNext == xnA) ? xnAP : xnBP;
         }
+        const rt::BufferId prenorm = (fuseNorm && il > 0) ? xnPrev : 0;
+        const void* prenormHost =
+            (prenorm == 0) ? nullptr : ((prenorm == xnA) ? xnAP : xnBP);
         st = runLayerImpl(cache, queues, pool, plan, weights, il, session, in, dst, token_ids,
-                          tokens, pos_start, (fuseNorm && il > 0) ? xnPrev : 0, outXn, nextNorm,
+                          tokens, pos_start, prenorm, outXn, nextNorm, prenormHost, outXnHost,
                           task);
         if (!st.ok()) {
             sc.finishError(statusInFlight(st));

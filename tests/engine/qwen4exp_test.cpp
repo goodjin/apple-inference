@@ -2518,6 +2518,26 @@ void testRealModel() {
 //   - FUSE_OUTARGMAX：generate（collect_logits=false）token 序列与基线一致
 //     （prompt T=1 走融合、T=2 走 logits 预填 + 融合解码）。
 // ===========================================================================
+// H03 纵深对拍：xn 观察器（逐层记录 hc_mix 实际使用的 xn 与 hc_combine_norm 写出的 xn）。
+struct H03XnCapture {
+    struct Rec {
+        int layer = 0;
+        engine::H03ObsKind kind = engine::H03ObsKind::MixAttnXn;
+        std::vector<float> data;
+    };
+    std::vector<Rec> recs;
+};
+
+void h03XnObserver(void* ctx, int layer, engine::H03ObsKind kind, const float* data,
+                   std::uint32_t count) {
+    H03XnCapture* cap = static_cast<H03XnCapture*>(ctx);
+    H03XnCapture::Rec r;
+    r.layer = layer;
+    r.kind = kind;
+    r.data.assign(data, data + count);
+    cap->recs.push_back(std::move(r));
+}
+
 void testH03Synth() {
     Fx fx;
     if (!fx.device.available()) {
@@ -2635,6 +2655,159 @@ void testH03Synth() {
                 : "";
         report(c.name, cok, cwhy, info);
         resetSwitches();
+    }
+
+    // ---- H03 ② 纵深：RESNORM 逐层 xn 中间量对拍（评审③-1）----
+    //   关态：hc_mix 内部 grouped_rmsnorm 得到的 xn（= 逐层算的 prenorm 输入）；
+    //   开态：hc_combine_norm 写出的 xn（CombineAttnXn / CombineFfnXn）+ hc_mix 实际消费的 xn
+    //         （MixAttnXn / MixFfnXn）。断言（逐 step、逐层、逐元素逐位）：
+    //     ① 开态 Mix xn == 关态 Mix xn（同层同侧）；
+    //     ② 开态 CombineAttnXn(il) == 关态 MixFfnXn(il)（融合输出 == 逐层算的 ffn prenorm）；
+    //     ③ 开态 CombineFfnXn(il) == 开态 MixAttnXn(il+1) == 关态 MixAttnXn(il+1)；
+    //     ④ 开态 CombineAttnXn(il) == 开态 MixFfnXn(il)（融合输出 == 消费的 prenorm）。
+    {
+        auto filter = [](const H03XnCapture& cap, engine::H03ObsKind kind, int layer) {
+            std::vector<const H03XnCapture::Rec*> out;
+            for (const auto& r : cap.recs) {
+                if (r.kind == kind && (layer < 0 || r.layer == layer)) out.push_back(&r);
+            }
+            return out;
+        };
+        auto bitwiseSame = [](const std::vector<float>& a, const std::vector<float>& b,
+                              std::string* why) -> bool {
+            if (a.size() != b.size()) {
+                *why = "长度不同 " + std::to_string(a.size()) + " vs " + std::to_string(b.size());
+                return false;
+            }
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                    *why = "idx=" + std::to_string(i) + " got=" + std::to_string(a[i]) +
+                           " want=" + std::to_string(b[i]);
+                    return false;
+                }
+            }
+            return true;
+        };
+        std::string xwhy;
+        bool xok = runRows(1, baseRows, xwhy);  // 关态基线（开关全 0）仍成立
+        if (!xok) xwhy = "baseline: " + xwhy;
+        H03XnCapture offCap;
+        if (xok) {
+            resetSwitches();
+            engine::h03_set_observer(&h03XnObserver, &offCap);
+            std::vector<float> rows;
+            xok = runRows(1, rows, xwhy);
+            engine::h03_set_observer(nullptr, nullptr);
+            if (xok) xok = rowsBitwiseEqual(rows, baseRows, xwhy);
+        }
+        H03XnCapture onCap;
+        if (xok) {
+            resetSwitches();
+            engine::h03_set_switch(engine::H03Switch::FuseResnorm, 1);
+            engine::h03_set_observer(&h03XnObserver, &onCap);
+            std::vector<float> rows;
+            xok = runRows(1, rows, xwhy);
+            engine::h03_set_observer(nullptr, nullptr);
+            resetSwitches();
+            if (xok) xok = rowsBitwiseEqual(rows, baseRows, xwhy);
+        }
+        std::size_t checked = 0;
+        int combFfnCount = 0;
+        if (xok) {
+            const int layers = static_cast<int>(hp.block_count);
+            for (int kind = 0; kind < 2; ++kind) {
+                const engine::H03ObsKind k = kind == 0 ? engine::H03ObsKind::MixAttnXn
+                                                       : engine::H03ObsKind::MixFfnXn;
+                for (int il = 0; il < layers && xok; ++il) {
+                    auto a = filter(offCap, k, il);
+                    auto b = filter(onCap, k, il);
+                    if (a.size() != b.size() || a.empty()) {
+                        xok = false;
+                        xwhy = "层 " + std::to_string(il) + " kind " + std::to_string(kind) +
+                               " 记录数不同 off=" + std::to_string(a.size()) +
+                               " on=" + std::to_string(b.size());
+                        break;
+                    }
+                    if (a.size() != N) {
+                        xok = false;
+                        xwhy = "层 " + std::to_string(il) + " kind " + std::to_string(kind) +
+                               " 每步记录数不符 n=" + std::to_string(a.size());
+                        break;
+                    }
+                    for (std::size_t i = 0; i < a.size() && xok; ++i) {
+                        xok = bitwiseSame(b[i]->data, a[i]->data, &xwhy);
+                        if (!xok) xwhy = "Mix xn 开/关不同 layer=" + std::to_string(il) +
+                                         " kind=" + std::to_string(kind) + " step=" +
+                                         std::to_string(i) + ": " + xwhy;
+                        ++checked;
+                    }
+                }
+            }
+        }
+        if (xok) {
+            const int layers = static_cast<int>(hp.block_count);
+            for (int il = 0; il < layers && xok; ++il) {
+                auto combAttn = filter(onCap, engine::H03ObsKind::CombineAttnXn, il);
+                auto onFfn = filter(onCap, engine::H03ObsKind::MixFfnXn, il);
+                auto offFfn = filter(offCap, engine::H03ObsKind::MixFfnXn, il);
+                if (combAttn.size() != N || onFfn.size() != N || offFfn.size() != N) {
+                    xok = false;
+                    xwhy = "CombineAttnXn 记录数不符 layer=" + std::to_string(il);
+                    break;
+                }
+                for (std::size_t i = 0; i < N && xok; ++i) {
+                    xok = bitwiseSame(combAttn[i]->data, onFfn[i]->data, &xwhy);
+                    if (!xok) xwhy = "CombineAttn != on MixFfn layer=" + std::to_string(il) +
+                                     " step=" + std::to_string(i) + ": " + xwhy;
+                    if (xok) xok = bitwiseSame(combAttn[i]->data, offFfn[i]->data, &xwhy);
+                    if (!xok) xwhy = "CombineAttn != off MixFfn(逐层算的 prenorm) layer=" +
+                                     std::to_string(il) + " step=" + std::to_string(i) + ": " +
+                                     xwhy;
+                    ++checked;
+                }
+            }
+        }
+        if (xok) {
+            const int layers = static_cast<int>(hp.block_count);
+            for (int il = 0; il + 1 < layers && xok; ++il) {
+                auto combFfn = filter(onCap, engine::H03ObsKind::CombineFfnXn, il);
+                // 跨层融合只在下一层不是 PLE 层时接线（PLE 层的 attn mix 输入是 pleOut）。
+                const bool expectFused =
+                    sm.plan.layer_kind(il + 1) != engine::Qwen4expLayerKind::Ple;
+                if (!expectFused) {
+                    if (!combFfn.empty()) {
+                        xok = false;
+                        xwhy = "下一层是 PLE 层却出现 CombineFfnXn layer=" + std::to_string(il);
+                    }
+                    continue;
+                }
+                auto onNextAttn = filter(onCap, engine::H03ObsKind::MixAttnXn, il + 1);
+                auto offNextAttn = filter(offCap, engine::H03ObsKind::MixAttnXn, il + 1);
+                if (combFfn.size() != N || onNextAttn.size() != N || offNextAttn.size() != N) {
+                    xok = false;
+                    xwhy = "CombineFfnXn / 下层 MixAttnXn 记录数不符 layer=" + std::to_string(il);
+                    break;
+                }
+                for (std::size_t i = 0; i < N && xok; ++i) {
+                    xok = bitwiseSame(combFfn[i]->data, onNextAttn[i]->data, &xwhy);
+                    if (!xok) xwhy = "CombineFfn != 下层 on MixAttn layer=" + std::to_string(il) +
+                                     " step=" + std::to_string(i) + ": " + xwhy;
+                    if (xok) xok = bitwiseSame(combFfn[i]->data, offNextAttn[i]->data, &xwhy);
+                    if (!xok) xwhy = "CombineFfn != 下层 off MixAttn(逐层算的 prenorm) layer=" +
+                                     std::to_string(il) + " step=" + std::to_string(i) + ": " +
+                                     xwhy;
+                    ++checked;
+                    ++combFfnCount;
+                }
+            }
+        }
+        const std::string xinfo =
+            xok ? ("逐层 xn 逐位一致：checked=" + std::to_string(checked) +
+                   " 次比较（CombineFfn 跨层 " + std::to_string(combFfnCount) +
+                   " 步；off 记录 " + std::to_string(offCap.recs.size()) + " 条 / on " +
+                   std::to_string(onCap.recs.size()) + " 条）")
+                : "";
+        report("h03_synth_resnorm_xn_layers", xok, xwhy, xinfo);
     }
 
     // ---- H03 ⑤：输出头 argmax 融合（generate，collect_logits=false）----
