@@ -37,6 +37,7 @@
 #include "pipeline.hpp"
 #include "q4_1_cpu.hpp"
 #include "qwen4exp_kernels_hc.hpp"
+#include "qwen4exp_kernels_moe.hpp"
 #include "h05_switch.hpp"
 #include "profile.hpp"
 #include "queue.hpp"
@@ -851,8 +852,11 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
             return fail(specError(t->name, "output dtype 只支持 Q8_0/F32（实为 " + t->dtype + "）",
                                   task));
         }
-        HybridStatus st = uploadSimple(lc, t, &w.output, task);
+        void* outPtr = nullptr;
+        HybridStatus st = uploadSimple(lc, t, &w.output, task, &outPtr);
         if (!st.ok()) return fail(st);
+        w.output_host = static_cast<const std::uint8_t*>(outPtr);
+        w.output_row_bytes = static_cast<std::uint32_t>(t->nbytes / hp.n_vocab);
         w.output_dtype = dt;
         totalBytes += t->nbytes;
     }
@@ -1193,6 +1197,8 @@ void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights) {
     }
     weights->layers.clear();
     weights->token_embd_host = nullptr;
+    weights->output_host = nullptr;
+    weights->output_row_bytes = 0;
     weights->total_weight_bytes = 0;
 }
 
@@ -1333,6 +1339,26 @@ void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session) {
     relVec(session->ssm_state_b);
     relVec(session->ple_hist_a);
     relVec(session->ple_hist_b);
+    if (session->nextn_kv != 0) {
+        pool.release(session->nextn_kv, "g09.hybrid.session");
+        session->nextn_kv = 0;
+    }
+    if (session->nextn_indexer != 0) {
+        pool.release(session->nextn_indexer, "g09.hybrid.session");
+        session->nextn_indexer = 0;
+    }
+    if (session->nextn_pending_h != 0) {
+        pool.release(session->nextn_pending_h, "g09.hybrid.session");
+        session->nextn_pending_h = 0;
+    }
+    if (session->nextn_pred != 0) {
+        pool.release(session->nextn_pred, "g09.hybrid.session");
+        session->nextn_pred = 0;
+    }
+    session->nextn_kv_cpu = nullptr;
+    session->nextn_indexer_cpu = nullptr;
+    session->nextn_pending_h_cpu = nullptr;
+    session->nextn_pred_cpu = nullptr;
     relVec(session->h03_pooled_rope);
     session->h03_pooled_rope_cpu.assign(session->h03_pooled_rope_cpu.size(), nullptr);
     std::fill(session->h03_pooled_rope_blocks.begin(), session->h03_pooled_rope_blocks.end(), 0);
@@ -2078,11 +2104,48 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
                                  std::uint32_t tokens, std::uint32_t pos_start,
                                  rt::BufferId prenormAttnXn, rt::BufferId outNextXn,
                                  rt::BufferId nextAttnNorm, const void* prenormAttnHost,
-                                 void* outNextXnHost, std::string_view task) {
+                                 void* outNextXnHost, std::string_view task,
+                                 const Qwen4expLayerExport& export_spec) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (il < 0 || il >= plan.layer_count()) {
         return invalidArg("il", "层号越界", task);
+    }
+    if (export_spec.count > 0) {
+        if (export_spec.layers == nullptr ||
+            (export_spec.outs_host == nullptr && export_spec.outs == nullptr &&
+             export_spec.raw_outs == nullptr)) {
+            return invalidArg("export", "export_layers / 导出目标全为空", task);
+        }
+        for (std::uint32_t ei = 0; ei < export_spec.count; ++ei) {
+            if (export_spec.layers[ei] >= static_cast<std::uint32_t>(plan.layer_count())) {
+                return invalidArg("export_layers", "导出层号越界", task);
+            }
+            if (export_spec.outs_host != nullptr && export_spec.outs_host[ei] == nullptr) {
+                return invalidArg("export_outs_host", "导出主机数组为空", task);
+            }
+            if (export_spec.outs != nullptr) {
+                if (export_spec.outs[ei] == 0) {
+                    return invalidArg("export_outs", "导出缓冲为 0", task);
+                }
+                if (export_spec.outs[ei] == res_hc || export_spec.outs[ei] == res_hc_out) {
+                    return invalidArg("export_outs", "导出缓冲与残差流缓冲别名", task);
+                }
+            }
+            if (export_spec.raw_outs != nullptr) {
+                if (export_spec.raw_outs[ei] == 0) {
+                    return invalidArg("export_raw_outs", "导出缓冲为 0", task);
+                }
+                if (export_spec.raw_outs[ei] == res_hc || export_spec.raw_outs[ei] == res_hc_out) {
+                    return invalidArg("export_raw_outs", "导出缓冲与残差流缓冲别名", task);
+                }
+            }
+        }
+        if (export_spec.outs != nullptr &&
+            (weights.output_hc_norm == 0 || weights.output_hc_down == 0 ||
+             weights.output_hc_up == 0)) {
+            return invalidArg("export", "output hc_mix 权重未加载", task);
+        }
     }
     if (weights.layers.size() != static_cast<std::size_t>(plan.layer_count())) {
         return invalidArg("weights", "权重层数与 plan 不符（未 load 或尺寸不符）", task);
@@ -2227,8 +2290,9 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
 
     // 2) attn 侧 HC mix
     rt::BufferId cur = 0, injectAttn = 0;
+    void* curP = nullptr;
     HybridStatus st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.n_embd),
-                               "hc.cur", task, &cur, nullptr);
+                               "hc.cur", task, &cur, &curP);
     if (!st.ok()) return st;
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.hc), "hc.inject_attn", task,
                   &injectAttn, nullptr);
@@ -2279,6 +2343,18 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (prenormAttnXn != 0) {
         h03_observer_report(il, H03ObsKind::MixAttnXn, static_cast<const float*>(prenormAttnHost),
                             hcDimTotal);
+    }
+
+    // I05 中间层 hidden 导出（旁路读取，零副作用）：命中导出层时把本层 attention 的
+    // 输入读（attn 侧 HC mix 的 mixed [T, n_embd]，即 sglang qwen4_exp 在 DFlash2
+    // target capture 点拿到的单流 hidden）拷进调用方主机数组。不改 cur / 层间接力。
+    if (export_spec.count > 0 && export_spec.outs_host != nullptr) {
+        for (std::uint32_t ei = 0; ei < export_spec.count; ++ei) {
+            if (export_spec.layers[ei] != static_cast<std::uint32_t>(il)) continue;
+            RT_PROFILE_SCOPE("layer.export_copy");
+            std::memcpy(export_spec.outs_host[ei], curP,
+                        static_cast<std::size_t>(tokens) * g.n_embd * sizeof(float));
+        }
     }
 
     // 3) attn / linear 子块
@@ -2381,6 +2457,52 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
         h03_observer_report(il, H03ObsKind::CombineFfnXn,
                             static_cast<const float*>(outNextXnHost), hcDimTotal);
     }
+
+    // 8) 中间层导出（旁路读取，零副作用）：命中导出层时
+    //    - raw_outs[i]：res_hc_out [T, hc, n_embd] 原样拷出（I04 MTP 8192 宽 hidden 路）；
+    //    - outs[i]：res_hc_out 经 output hc_mix（w_inject=0）归约为 mixed [T, n_embd]。
+    //    不参与层间接力、不改 res_hc_out。
+    if (export_spec.count > 0 &&
+        (export_spec.outs != nullptr || export_spec.raw_outs != nullptr)) {
+        for (std::uint32_t ei = 0; ei < export_spec.count; ++ei) {
+            if (export_spec.layers[ei] != static_cast<std::uint32_t>(il)) continue;
+            if (export_spec.raw_outs != nullptr) {
+                RT_PROFILE_SCOPE("layer.export_raw");
+                const rt::Status rs = rt::moe_copy_bytes(
+                    cache, queues, res_hc_out, export_spec.raw_outs[ei], 0, 0,
+                    static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float), task);
+                if (rs.code != rt::Status::Code::Ok) {
+                    sc.finishError(statusInFlight(runtimeError(rs, "export_raw_outs", task)));
+                    return runtimeError(rs, "export_raw_outs", task);
+                }
+            }
+            if (export_spec.outs != nullptr) {
+                HcMixParams xmp;
+                xmp.n_embd = static_cast<std::uint32_t>(g.n_embd);
+                xmp.hc = static_cast<std::uint32_t>(g.hc);
+                xmp.hc_lr = static_cast<std::uint32_t>(g.hc_lr);
+                xmp.tokens = tokens;
+                xmp.eps = static_cast<float>(g.eps);
+                HcMixWeights xmw;
+                xmw.w_norm = weights.output_hc_norm;
+                xmw.w_down = weights.output_hc_down;
+                xmw.w_up = weights.output_hc_up;
+                xmw.w_inject = 0;
+                xmw.down_dtype = weights.output_hc_down_dtype;
+                xmw.up_dtype = weights.output_hc_up_dtype;
+                Qwen4expStatus xs;
+                {
+                    RT_PROFILE_SCOPE("layer.export_mix");
+                    xs = hc_mix(cache, queues, pool, xmp, res_hc_out, xmw, export_spec.outs[ei],
+                                0, nullptr, task);
+                }
+                if (!xs.ok()) {
+                    sc.finishError(statusInFlight(fromHc(xs, task)));
+                    return fromHc(xs, task);
+                }
+            }
+        }
+    }
     return okStatus(task);
 }
 
@@ -2390,9 +2512,10 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 Qwen4expSession& session, rt::BufferId res_hc,
                                 rt::BufferId res_hc_out, const std::int32_t* token_ids,
                                 std::uint32_t tokens, std::uint32_t pos_start,
-                                std::string_view task) {
+                                std::string_view task, const Qwen4expLayerExport& export_spec) {
     return runLayerImpl(cache, queues, pool, plan, weights, il, session, res_hc, res_hc_out,
-                        token_ids, tokens, pos_start, 0, 0, 0, nullptr, nullptr, task);
+                        token_ids, tokens, pos_start, 0, 0, 0, nullptr, nullptr, task,
+                        export_spec);
 }
 
 // 完整层栈内部实现（run_qwen4exp_stack 与 append 共用；H03 ② 的跨层融合在此接线：
@@ -2402,7 +2525,8 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
                                   const Qwen4expWeights& weights, Qwen4expSession& session,
                                   rt::BufferId res_hc_in, rt::BufferId res_hc_out,
                                   const std::int32_t* token_ids, std::uint32_t tokens,
-                                  std::uint32_t pos_start, std::string_view task) {
+                                  std::uint32_t pos_start, std::string_view task,
+                                  const Qwen4expLayerExport& export_spec) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (hp.block_count <= 0) return invalidArg("block_count", "层数非法", task);
@@ -2417,7 +2541,7 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
     if (hp.block_count == 1) {
         return runLayerImpl(cache, queues, pool, plan, weights, 0, session, res_hc_in,
                             res_hc_out, token_ids, tokens, pos_start, 0, 0, 0, nullptr, nullptr,
-                            task);
+                            task, export_spec);
     }
     const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
     Scratch sc(pool);
@@ -2458,7 +2582,7 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
             (prenorm == 0) ? nullptr : ((prenorm == xnA) ? xnAP : xnBP);
         st = runLayerImpl(cache, queues, pool, plan, weights, il, session, in, dst, token_ids,
                           tokens, pos_start, prenorm, outXn, nextNorm, prenormHost, outXnHost,
-                          task);
+                          task, export_spec);
         if (!st.ok()) {
             sc.finishError(statusInFlight(st));
             return st;
@@ -2480,9 +2604,10 @@ HybridStatus run_qwen4exp_stack(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 const Qwen4expWeights& weights, Qwen4expSession& session,
                                 rt::BufferId res_hc_in, rt::BufferId res_hc_out,
                                 const std::int32_t* token_ids, std::uint32_t tokens,
-                                std::uint32_t pos_start, std::string_view task) {
+                                std::uint32_t pos_start, std::string_view task,
+                                const Qwen4expLayerExport& export_spec) {
     return runLayerChain(cache, queues, pool, plan, weights, session, res_hc_in, res_hc_out,
-                         token_ids, tokens, pos_start, task);
+                         token_ids, tokens, pos_start, task, export_spec);
 }
 
 // 输出头内部实现：argmaxHost == nullptr 时走原 logits 路径（gemm 写 [T, vocab]）；
@@ -2606,7 +2731,8 @@ static HybridStatus appendImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
                                const Qwen4expWeights& weights, Qwen4expSession& session,
                                const std::int32_t* token_ids, std::uint32_t tokens,
                                rt::BufferId logits_out, std::int32_t* argmaxHost,
-                               std::string_view task) {
+                               std::string_view task, const Qwen4expLayerExport& export_spec,
+                               const Qwen4expNextnHook* nextn) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (token_ids == nullptr) return invalidArg("token_ids", "token_ids 不能为空", task);
@@ -2638,11 +2764,17 @@ static HybridStatus appendImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     }
 
     st = runLayerChain(cache, queues, pool, plan, weights, session, resA, resB, token_ids,
-                       tokens, posStart, task);
+                       tokens, posStart, task, export_spec);
     if (!st.ok()) return st;
     st = runFinalStage(cache, queues, pool, plan, weights, resB, logits_out, argmaxHost, tokens,
                        task);
     if (!st.ok()) return st;
+    // I04 内联 nextn：trunk 前向跑完后顺带跑 blk.40 + nextn 头（可选钩子；失败不影响主路径，
+    // 预测槽保持无效 → 草稿源返回空块）。res_hc = 本批末层输出（resB）。
+    if (nextn != nullptr && nextn->run != nullptr) {
+        (void)nextn->run(nextn->ctx, cache, queues, pool, session, resB, token_ids, tokens,
+                         posStart);
+    }
     session.position = posStart + tokens;
     session.tokens_seen.insert(session.tokens_seen.end(), token_ids, token_ids + tokens);
     // I01 transaction：分支期间记录 KV / indexer 写过的最高位置（discard 清行用）。
@@ -2661,9 +2793,11 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      rt::BufferPool& pool, const Qwen4expPlan& plan,
                                      const Qwen4expWeights& weights, Qwen4expSession& session,
                                      const std::int32_t* token_ids, std::uint32_t tokens,
-                                     rt::BufferId logits_out, std::string_view task) {
+                                     rt::BufferId logits_out, std::string_view task,
+                                     const Qwen4expLayerExport& export_spec,
+                                     const Qwen4expNextnHook* nextn) {
     return appendImpl(cache, queues, pool, plan, weights, session, token_ids, tokens, logits_out,
-                      nullptr, task);
+                      nullptr, task, export_spec, nextn);
 }
 
 bool qwen4exp_spec_enabled() {
@@ -2720,7 +2854,8 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
     {
         RT_PROFILE_SCOPE("gen.prefill");
         st = appendImpl(cache, queues, pool, plan, weights, session, prompt_ids, prompt_tokens,
-                        logitsBuf, prefillFused ? argmaxP : nullptr, task);
+                        logitsBuf, prefillFused ? argmaxP : nullptr, task, Qwen4expLayerExport{},
+                        nullptr);
     }
     if (!st.ok()) return st;
 
@@ -2775,7 +2910,7 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
         {
             RT_PROFILE_SCOPE("gen.decode_step");
             st = appendImpl(cache, queues, pool, plan, weights, session, &one, 1, logitsBuf,
-                            fuseOut ? argmaxP : nullptr, task);
+                            fuseOut ? argmaxP : nullptr, task, Qwen4expLayerExport{}, nullptr);
         }
         if (!st.ok()) return st;
     }
@@ -2846,7 +2981,7 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      const Qwen4expWeights& weights, Qwen4expSession& session,
                                      const Qwen4expSession& checkpoint, std::uint32_t target,
                                      std::uint32_t* out_replayed_steps, rt::BufferId next_logits,
-                                     std::string_view task) {
+                                     std::string_view task, const Qwen4expNextnHook* nextn) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (out_replayed_steps != nullptr) *out_replayed_steps = 0;
@@ -2889,7 +3024,7 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
         const rt::BufferId dst = (last && next_logits != 0) ? next_logits : scratchLogits;
         const std::int32_t one = replayTokens[i];
         st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, &one, 1, dst,
-                                     task);
+                                     task, Qwen4expLayerExport{}, nextn);
         if (!st.ok()) return st;
     }
 

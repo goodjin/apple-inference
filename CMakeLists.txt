@@ -2595,3 +2595,55 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_lookup_test.c
     I03_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME qwen4exp_draft_lookup_selftest COMMAND qwen4exp_draft_lookup_selftest)
 endif()
+
+# --- I04.mtp : MTP（nextn）侧车草稿源（v1 单位置，GGUF 侧车参数化）-----------
+# 任务卡 tasks/I.md I04；设计 I-engine.md v3/v3.1 §3.2（D4：GGUF 侧车 32 张量）。
+# engine/qwen4exp_draft_mtp.{hpp,cpp} : 侧车 GGUF 解析/转换（Q4_0→Q4_1 精确、Q4_0→Q4_K
+#   有损）/单层 ATTN plan 合成/nextn 头 + blk.40 复用 run_qwen4exp_layer + MtpDraftSource
+#   （DraftSource；开关 QWEN4EXP_DRAFT_MTP 默认 0）。
+# engine/qwen4exp.{hpp,cpp} : Qwen4expLayerExport 扩展 raw_outs（trunk 末层 res_hc 原始导出）。
+# qwen4exp_draft_mtp_selftest : 合成小侧车逐段对拍 + 契约 + 真侧车/真主模型黑盒校准
+#   （模型/spec/侧车缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i04_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i04_home "$ENV{USERPROFILE}")
+endif()
+set(I04_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i04_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I04_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_mtp_test.cpp")
+  add_executable(qwen4exp_draft_mtp_selftest
+    tests/engine/qwen4exp_draft_mtp_test.cpp
+    engine/qwen4exp_draft_mtp.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_draft_mtp_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_draft_mtp_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_draft_mtp_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_draft_mtp_selftest PRIVATE
+    I04_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I04_MODEL_DIR_DEFAULT="${I04_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_draft_mtp_selftest COMMAND qwen4exp_draft_mtp_selftest)
+endif()
