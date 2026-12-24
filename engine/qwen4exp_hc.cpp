@@ -11,6 +11,9 @@
 #include "profile.hpp"
 
 #include "gemm.hpp"
+#include "gemm_q4_k_simdgroup.hpp"
+#include "gemm_q8_0_simdgroup.hpp"
+#include "h04_switch.hpp"
 #include "qwen4exp_kernels_hc.hpp"
 
 #include <cstddef>
@@ -118,13 +121,25 @@ Qwen4expStatus gemm_apply(WeightDtype dtype, rt::PipelineCache& cache, rt::Queue
             st = rt::gemm_bf16(cache, queues, w, x, y, n, rows, tokens, nullptr, task);
             break;
         case WeightDtype::Q8_0:
-            st = rt::gemm_q8_0(cache, queues, w, x, y, n, rows, tokens, nullptr, task);
+            // H04 开关（默认 0）：开时切到 simdgroup 矩阵原语内核，关时现路径。
+            if (rt::h04SimdgroupEnabled()) {
+                st = rt::gemm_q8_0_simdgroup(cache, queues, w, x, y, n, rows, tokens, nullptr,
+                                             task);
+            } else {
+                st = rt::gemm_q8_0(cache, queues, w, x, y, n, rows, tokens, nullptr, task);
+            }
             break;
         case WeightDtype::IQ4_NL:
             st = rt::gemm_iq4_nl(cache, queues, w, x, y, n, rows, tokens, nullptr, task);
             break;
         case WeightDtype::Q4_K:
-            st = rt::gemm_q4_k(cache, queues, w, x, y, n, rows, tokens, nullptr, task);
+            // H04 开关（默认 0）：开时切到 simdgroup 矩阵原语内核，关时现路径。
+            if (rt::h04SimdgroupEnabled()) {
+                st = rt::gemm_q4_k_simdgroup(cache, queues, w, x, y, n, rows, tokens, nullptr,
+                                             task);
+            } else {
+                st = rt::gemm_q4_k(cache, queues, w, x, y, n, rows, tokens, nullptr, task);
+            }
             break;
         case WeightDtype::Q4_1:
             st = rt::gemm_q4_1(cache, queues, w, x, y, n, rows, tokens, nullptr, task);

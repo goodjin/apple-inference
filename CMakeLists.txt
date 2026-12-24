@@ -1939,7 +1939,9 @@ add_executable(qwen4exp_hc_selftest
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_kernels>
   $<TARGET_OBJECTS:runtime_gemv>
-  $<TARGET_OBJECTS:runtime_gemm>)
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>)
 target_include_directories(qwen4exp_hc_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/engine
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime
@@ -1957,7 +1959,9 @@ add_executable(qwen4exp_ple_selftest
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_kernels>
   $<TARGET_OBJECTS:runtime_gemv>
-  $<TARGET_OBJECTS:runtime_gemm>)
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>)
 target_include_directories(qwen4exp_ple_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/engine
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime
@@ -2071,7 +2075,10 @@ add_executable(qwen4exp_moe_selftest
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_gemv>
-  $<TARGET_OBJECTS:runtime_gemm>)
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>)
 target_compile_options(qwen4exp_moe_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 target_include_directories(qwen4exp_moe_selftest PRIVATE
@@ -2142,6 +2149,9 @@ target_sources(a04 PRIVATE
   $<TARGET_OBJECTS:runtime_kernels>
   $<TARGET_OBJECTS:runtime_gemv>
   $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
   $<TARGET_OBJECTS:runtime_attention>)
 
 if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
@@ -2173,6 +2183,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_test.cpp")
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
     $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
     $<TARGET_OBJECTS:runtime_attention>
     $<TARGET_OBJECTS:runtime_test_support>)
   target_include_directories(qwen4exp_selftest PRIVATE
@@ -2224,6 +2237,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_replay_test.cpp")
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
     $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
     $<TARGET_OBJECTS:runtime_attention>
     $<TARGET_OBJECTS:runtime_test_support>)
   target_include_directories(qwen4exp_replay_selftest PRIVATE
@@ -2238,3 +2254,84 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_replay_test.cpp")
     G10_MODEL_DIR_DEFAULT="${G10_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_replay_selftest COMMAND qwen4exp_replay_selftest)
 endif()
+
+
+# --- H04.tensor : Metal simdgroup 矩阵原语试验内核（E05 纯追加新文件）----------
+# Design of record: docs/engine/design/H-engine.md v2 §2③ H04 row, §6.1 write lock,
+# §3.1 compare protocol, §4.1 switch QWEN4EXP_H04_SIMDGROUP (default 0), §7①.
+#
+# runtime/gemm_q4_k_simdgroup.{hpp,cpp}     : Q4_K simdgroup_matrix<float,8,8> gemm
+#   (E05 pure append, new files; runtime/gemm.cpp / gemv.cpp untouched).
+# runtime/gemm_q8_0_simdgroup.{hpp,cpp}     : Q8_0 simdgroup gemm (H01 kernel-shape
+#   items in this model are Q8_0: out_proj / ssm.out_proj / attn.k/v / ple.value).
+# runtime/mul_mat_id_q4_k_simdgroup.{hpp,cpp}: mirror of rt::mul_mat_id_q4_k with
+#   only the inner gemv_q4_k swapped for gemm_q4_k_simdgroup(tokens=1); same
+#   slicing / copies / temp buffers (copy elimination belongs to H02/H05/H06).
+# runtime/h04_switch.hpp                    : env switch reader (header-only).
+# engine/qwen4exp_hc.cpp / qwen4exp_moe.cpp : call-site dispatch on the switch.
+# h04_simdgroup_selftest : numeric (tier B vs existing kernels + CPU f64), boundaries
+#   (rows/cols/T % 8 != 0), real shapes (T=1/2/4/5/8/64), invalid args, determinism,
+#   mul_mat_id mirror, switch-off bitwise == existing entry / switch-on dispatch.
+# h04_simdgroup_bench (not in ctest) : per-shape A/B bench through QWEN4EXP_PROFILE.
+add_library(runtime_gemm_q4_k_simdgroup OBJECT runtime/gemm_q4_k_simdgroup.cpp)
+target_include_directories(runtime_gemm_q4_k_simdgroup PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_gemm_q4_k_simdgroup PUBLIC
+  "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_gemm_q4_k_simdgroup PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_library(runtime_gemm_q8_0_simdgroup OBJECT runtime/gemm_q8_0_simdgroup.cpp)
+target_include_directories(runtime_gemm_q8_0_simdgroup PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_gemm_q8_0_simdgroup PUBLIC
+  "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_gemm_q8_0_simdgroup PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_library(runtime_mul_mat_id_q4_k_simdgroup OBJECT
+  runtime/mul_mat_id_q4_k_simdgroup.cpp)
+target_include_directories(runtime_mul_mat_id_q4_k_simdgroup PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(runtime_mul_mat_id_q4_k_simdgroup PUBLIC
+  "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_mul_mat_id_q4_k_simdgroup PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_executable(h04_simdgroup_selftest
+  tests/runtime/h04_simdgroup_selftest.cpp
+  engine/qwen4exp_hc.cpp
+  engine/qwen4exp_moe.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>)
+target_include_directories(h04_simdgroup_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(h04_simdgroup_selftest PRIVATE
+  "-framework Metal" "-framework Foundation")
+target_compile_options(h04_simdgroup_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME h04_simdgroup_selftest COMMAND h04_simdgroup_selftest)
+
+add_executable(h04_simdgroup_bench
+  tests/runtime/h04_simdgroup_bench.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>)
+target_include_directories(h04_simdgroup_bench PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(h04_simdgroup_bench PRIVATE
+  "-framework Metal" "-framework Foundation")
+target_compile_options(h04_simdgroup_bench PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)

@@ -7,7 +7,11 @@
 #include "qwen4exp_moe.hpp"
 
 #include "gemm.hpp"
+#include "gemm_q4_k_simdgroup.hpp"
+#include "gemm_q8_0_simdgroup.hpp"
 #include "gemv.hpp"
+#include "h04_switch.hpp"
+#include "mul_mat_id_q4_k_simdgroup.hpp"
 #include "qwen4exp_kernels_moe.hpp"
 #include "profile.hpp"
 
@@ -343,17 +347,28 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
         return runtimeError(err, object, task);
     };
 
+    // H04 开关（默认 0）：开时 mul_mat_id 的内层 Q4_K 内核换成 simdgroup 矩阵原语
+    // （同样的切片/拷贝调度，只换内核，见 runtime/gemm_q4_k_simdgroup.hpp）。
+    auto mulMatIdQ4K = [&](rt::BufferId w, rt::BufferId xs, rt::BufferId ys, std::uint32_t inDim,
+                           std::uint32_t outDim, std::uint32_t xUsed) {
+        if (rt::h04SimdgroupEnabled()) {
+            return rt::mul_mat_id_q4_k_simdgroup(cache, queues, pool, w, xs, ys, expert_ids,
+                                                 inDim, outDim, n_expert, n_used, tokens, xUsed,
+                                                 task);
+        }
+        return rt::mul_mat_id_q4_k(cache, queues, pool, w, xs, ys, expert_ids, inDim, outDim,
+                                   n_expert, n_used, tokens, xUsed, task);
+    };
+
     // ---- 1. 被选专家 gate / up（Q4_K mul_mat_id，x_used=1：所有 slot 共用 cur 行）----
     {
         RT_PROFILE_SCOPE("moe.mulmatid.gate");
-        rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_gate_exps, cur, gateE, expert_ids,
-                                 n_embd, ff, n_expert, n_used, tokens, 1u, task);
+        rs = mulMatIdQ4K(ffn_gate_exps, cur, gateE, n_embd, ff, 1u);
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_exps");
     {
         RT_PROFILE_SCOPE("moe.mulmatid.up");
-        rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_up_exps, cur, upE, expert_ids, n_embd,
-                                 ff, n_expert, n_used, tokens, 1u, task);
+        rs = mulMatIdQ4K(ffn_up_exps, cur, upE, n_embd, ff, 1u);
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_up_exps");
 
@@ -368,15 +383,17 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     // ---- 3. 被选专家 down（x_used=n_used：每 slot 一行 swiglu 输出）----
     {
         RT_PROFILE_SCOPE("moe.mulmatid.down");
-        rs = rt::mul_mat_id_q4_k(cache, queues, pool, ffn_down_exps, hE, downE, expert_ids, ff,
-                                 n_embd, n_expert, n_used, tokens, n_used, task);
+        rs = mulMatIdQ4K(ffn_down_exps, hE, downE, ff, n_embd, n_used);
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_exps");
 
     // ---- 4. 共享专家（Q8_0 二维权重；T=1 gemv / T>1 gemm，照 G07 分派）----
     {
         RT_PROFILE_SCOPE("moe.shexp.gemm_gate");
-        if (tokens == 1u) {
+        if (rt::h04SimdgroupEnabled()) {
+            rs = rt::gemm_q8_0_simdgroup(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff,
+                                         tokens, nullptr, task);
+        } else if (tokens == 1u) {
             rs = rt::gemv_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, nullptr,
                                task);
         } else {
@@ -387,7 +404,10 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_shexp");
     {
         RT_PROFILE_SCOPE("moe.shexp.gemm_up");
-        if (tokens == 1u) {
+        if (rt::h04SimdgroupEnabled()) {
+            rs = rt::gemm_q8_0_simdgroup(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff,
+                                         tokens, nullptr, task);
+        } else if (tokens == 1u) {
             rs = rt::gemv_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, nullptr, task);
         } else {
             rs = rt::gemm_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, tokens, nullptr,
@@ -403,7 +423,10 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "shexp_swiglu");
     {
         RT_PROFILE_SCOPE("moe.shexp.gemm_down");
-        if (tokens == 1u) {
+        if (rt::h04SimdgroupEnabled()) {
+            rs = rt::gemm_q8_0_simdgroup(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd,
+                                         tokens, nullptr, task);
+        } else if (tokens == 1u) {
             rs = rt::gemv_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, nullptr, task);
         } else {
             rs = rt::gemm_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, tokens,
