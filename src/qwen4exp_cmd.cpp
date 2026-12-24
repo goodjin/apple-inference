@@ -117,6 +117,19 @@ int generateMain(int argc, char** argv) {
     // H01 插桩（QWEN4EXP_PROFILE=1 才生效）：AutoDump 在任意 return 路径上落盘。
     rt::profile::AutoDump prof_auto_dump;
     RT_PROFILE_SCOPE("cmd.total");
+    // H05 开关的 env 解析：QWEN4EXP_H05_BATCH 只认 "1"（开）/ "0" 或未设（关），
+    // 与 rt::h05BatchEnabled() 同口径；其它取值按关处理并提示一条 stderr，
+    // 避免写错值静默失效。开关本身在各调用点现读（不缓存），不在 cmd 里传递。
+    if (const char* h05v = std::getenv("QWEN4EXP_H05_BATCH")) {
+        const bool on = (h05v[0] == '1' && h05v[1] == '\0');
+        const bool off = (h05v[0] == '\0') || (h05v[0] == '0' && h05v[1] == '\0');
+        if (!on && !off) {
+            std::fprintf(stderr,
+                         "a04 generate-qwen4exp: QWEN4EXP_H05_BATCH='%s' 只认 \"1\"（开）与 "
+                         "\"0\"/未设（关），按关处理\n",
+                         h05v);
+        }
+    }
     std::string modelDir, specPath, prompt, idsPath, outPath;
     bool havePrompt = false;
     bool haveIds = false;

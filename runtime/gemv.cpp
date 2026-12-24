@@ -763,4 +763,61 @@ Status gemv_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
                    static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
 }
 
+// H05 submit（E05 纯追加；既有 gemv_q4_k / gemv_q4_k_offset 一行不动）：不提交，
+// 只把一次 gemv_q4_k_offset 的 kernel 句柄、实参描述、参数块字节与调度几何填进
+// out，供 QueueSet::submitBatch 编进批量命令缓冲。校验与 gemv_q4_k_offset 完全
+// 相同（validateGemv → weightOffset 144 块对齐 → offset + rows·stride 不溢出；
+// 全部 InvalidArgument(stage=queue)，失败发生在 cache.get 之前，out 置空）。
+// 内核源码串与缓存键与 gemv_q4_k_offset 相同（同一 kernel，PipelineCache 命中
+// 同一个 pipeline）；args 顺序 = buffer 索引序：W(Read) / x(Read) / y(ReadWrite)
+// / 16 字节参数块 ConstBytes（n@0 + rows@4 + weightOffset@8，小端，字节放进
+// out.constBytes）。
+Status gemv_q4_k_offset_command(PipelineCache& cache, BufferId w, BufferId x, BufferId y,
+                                std::uint32_t n, std::uint32_t rows,
+                                std::uint64_t weightOffset, BatchCommand& out,
+                                std::string_view task) {
+    out = BatchCommand{};
+    const std::uint64_t stride = gemvQuantStride(n, 256u, 144u);
+    const Status invalid = validateGemv(task, n, rows, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    if (weightOffset % 144u != 0u) {
+        return invalidArgument(task, "weightOffset not aligned to 144-byte Q4_K block: " +
+                                          std::to_string(weightOffset));
+    }
+    const std::uint64_t sliceBytes = static_cast<std::uint64_t>(rows) * stride;
+    if (weightOffset > 0xFFFFFFFFFFFFFFFFull - sliceBytes) {
+        return invalidArgument(task, "weightOffset + rows*stride overflows uint64");
+    }
+    static const std::string offsetSource =
+        std::string(kGemvQ4KMsl) + kGemvQ4KOffsetExtraMsl;
+    Kernel kernel;
+    Status st = cache.get(offsetSource.c_str(), "gemv_q4_k_offset", CompileOptions{}, kernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    unsigned char param[16];
+    const std::uint32_t paramN = n;
+    const std::uint32_t paramRows = rows;
+    std::memcpy(param, &paramN, sizeof(paramN));
+    std::memcpy(param + 4, &paramRows, sizeof(paramRows));
+    std::memcpy(param + 8, &weightOffset, sizeof(weightOffset));
+    KernelArgDesc paramDesc;
+    paramDesc.kind = KernelArgDesc::Kind::ConstBytes;
+    paramDesc.buffer = 0;
+    paramDesc.access = Access::Read;
+    paramDesc.bytes = nullptr;  // 批量路径不读该指针：字节在 constBytes 里
+    paramDesc.byteLen = static_cast<Bytes>(sizeof(param));
+    out.kernel = std::move(kernel);
+    out.args.push_back(bufferArg(w, Access::Read));
+    out.args.push_back(bufferArg(x, Access::Read));
+    out.args.push_back(bufferArg(y, Access::ReadWrite));
+    out.args.push_back(paramDesc);
+    out.constBytes.assign(param, param + sizeof(param));
+    out.dispatch = gemvDispatch(rows);
+    return ok();
+}
+
 }  // namespace rt

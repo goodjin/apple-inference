@@ -972,6 +972,206 @@ Status Submitter::submitOnce(const Kernel& kernel, const std::vector<KernelArgDe
     return ok();
 }
 
+// H05 submit（纯追加；既有 submitOnce 一行不动）：整批命令编进同一个命令缓冲
+// （一个 compute encoder、按 commands 顺序编码、相邻命令间插 buffer 屏障），
+// 一次 commit、一个完成回调。资源绑定按缓冲 id 去重后只绑一次（Access 取并）。
+// 契约见 submitter.hpp。
+Status Submitter::submitBatchOnce(const std::vector<BatchCommand>& commands,
+                                  std::function<void(const Completion&)> onDone,
+                                  SubmissionId& out, std::string_view task) {
+    out = 0;
+
+    if (!device_.available()) {
+        return makeStatus(Status::Code::DeviceLost, kStageQueue, task, 0,
+                          "device unavailable: " + device_.reason());
+    }
+    if (commands.empty()) {
+        return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                          "empty command batch");
+    }
+
+    // ① 整批提交前校验：全部在分配提交号、碰缓冲池之前拒绝。
+    std::vector<const detail::KernelNative*> natives;
+    natives.reserve(commands.size());
+    for (std::size_t ci = 0; ci < commands.size(); ++ci) {
+        const BatchCommand& cmd = commands[ci];
+        const std::string where = "command[" + std::to_string(ci) + "]: ";
+        if (!cmd.kernel) {
+            return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                              where + "empty kernel handle");
+        }
+        const detail::KernelNative* native =
+            static_cast<const detail::KernelNative*>(cmd.kernel.nativeHandle());
+        if (native == nullptr || native->pipelineState == nullptr) {
+            return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                              where + "kernel handle has no pipeline state");
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (cmd.dispatch.groupsPerGrid[i] == 0 || cmd.dispatch.threadsPerGroup[i] == 0) {
+                return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                                  where + "dispatch geometry has a zero dimension");
+            }
+        }
+        const std::uint64_t threadsPerGroup =
+            static_cast<std::uint64_t>(cmd.dispatch.threadsPerGroup[0]) *
+            static_cast<std::uint64_t>(cmd.dispatch.threadsPerGroup[1]) *
+            static_cast<std::uint64_t>(cmd.dispatch.threadsPerGroup[2]);
+        if (threadsPerGroup > static_cast<std::uint64_t>(native->maxTotalThreadsPerThreadgroup)) {
+            return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                              where + "threadsPerGroup exceeds the pipeline limit");
+        }
+        std::uint64_t constLen = 0;
+        for (const KernelArgDesc& arg : cmd.args) {
+            if (arg.kind != KernelArgDesc::Kind::ConstBytes) continue;
+            if (arg.byteLen > 4096) {
+                return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                                  where + "constant argument larger than 4 KiB");
+            }
+            constLen += arg.byteLen;
+        }
+        if (constLen != cmd.constBytes.size()) {
+            return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                              where + "constant argument bytes length mismatch");
+        }
+        natives.push_back(native);
+    }
+
+    // ② 分配提交号（与 submitOnce 共用同一计数器，全局单调不重复）。
+    const SubmissionId submit = nextSubmit_.fetch_add(1);
+
+    // ③ 资源绑定复用：整批按缓冲 id 去重（首次出现顺序），每块只绑一次；
+    //    同一块被多条命令以不同访问模式引用时取并（Read + 写 → ReadWrite）。
+    struct UniqueBind {
+        BufferId id = 0;
+        Access access = Access::Read;
+    };
+    std::vector<UniqueBind> uniques;
+    std::unordered_map<BufferId, std::size_t> uniqueIndex;
+    for (const BatchCommand& cmd : commands) {
+        for (const KernelArgDesc& arg : cmd.args) {
+            if (arg.kind != KernelArgDesc::Kind::BufferRef) continue;
+            auto it = uniqueIndex.find(arg.buffer);
+            if (it == uniqueIndex.end()) {
+                uniqueIndex.emplace(arg.buffer, uniques.size());
+                UniqueBind u;
+                u.id = arg.buffer;
+                u.access = arg.access;
+                uniques.push_back(u);
+            } else {
+                Access& a = uniques[it->second].access;
+                if (a != arg.access) a = Access::ReadWrite;
+            }
+        }
+    }
+    std::vector<BufferPool::BindRequest> requests;
+    requests.reserve(uniques.size());
+    for (const UniqueBind& u : uniques) {
+        BufferPool::BindRequest req;
+        req.buffer = u.id;
+        req.access = u.access;
+        requests.push_back(req);
+    }
+    std::vector<const void*> boundNative;
+    Status bindStatus = pool_.bindAllForSubmit(requests, submit, task, boundNative);
+    if (bindStatus.code != Status::Code::Ok) return bindStatus;
+
+    std::unordered_map<BufferId, const void*> nativeByBuffer;
+    nativeByBuffer.reserve(uniques.size());
+    for (std::size_t i = 0; i < uniques.size(); ++i) {
+        nativeByBuffer.emplace(uniques[i].id, boundNative[i]);
+    }
+
+    // ④ 提交器锁：一个命令缓冲、一个 compute encoder、按顺序编码 + 缓冲屏障、
+    //    注册回调、commit。失败先放锁再回滚池绑定（与 submitOnce 同序）。
+    auto state = std::make_shared<CompletionState>();
+    state->pool = &pool_;
+    state->submit = submit;
+    state->task = std::string(task);
+    state->onDone = std::move(onDone);
+    state->bound.reserve(uniques.size());
+    for (const UniqueBind& u : uniques) state->bound.push_back(u.id);
+
+    bool encoded = false;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queue_.get();
+        id<MTLCommandBuffer> cmdBuf = queue != nil ? [queue commandBuffer] : nil;
+        id<MTLComputeCommandEncoder> encoder =
+            cmdBuf != nil ? [cmdBuf computeCommandEncoder] : nil;
+        if (encoder == nil) {
+            encoded = false;
+        } else {
+            for (std::size_t ci = 0; ci < commands.size(); ++ci) {
+                const BatchCommand& cmd = commands[ci];
+                // 批内依赖：相邻命令之间加缓冲内存屏障（同一 encoder 内 dispatch
+                // 按编码顺序串行；屏障显式保证写后读/读后写对后续 kernel 可见）。
+                if (ci > 0) {
+                    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+                id<MTLComputePipelineState> pipeline =
+                    (__bridge id<MTLComputePipelineState>)natives[ci]->pipelineState;
+                [encoder setComputePipelineState:pipeline];
+                std::size_t constOff = 0;
+                for (std::size_t i = 0; i < cmd.args.size(); ++i) {
+                    const KernelArgDesc& arg = cmd.args[i];
+                    if (arg.kind == KernelArgDesc::Kind::BufferRef) {
+                        auto it = nativeByBuffer.find(arg.buffer);
+                        id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)it->second;
+                        [encoder setBuffer:buffer offset:0 atIndex:i];
+                    } else {
+                        const unsigned char* ptr =
+                            cmd.constBytes.empty() ? nullptr : cmd.constBytes.data() + constOff;
+                        [encoder setBytes:ptr length:static_cast<NSUInteger>(arg.byteLen) atIndex:i];
+                        constOff += static_cast<std::size_t>(arg.byteLen);
+                    }
+                }
+                const MTLSize grid = MTLSizeMake(cmd.dispatch.groupsPerGrid[0],
+                                                 cmd.dispatch.groupsPerGrid[1],
+                                                 cmd.dispatch.groupsPerGrid[2]);
+                const MTLSize group = MTLSizeMake(cmd.dispatch.threadsPerGroup[0],
+                                                  cmd.dispatch.threadsPerGroup[1],
+                                                  cmd.dispatch.threadsPerGroup[2]);
+                [encoder dispatchThreadgroups:grid threadsPerThreadgroup:group];
+            }
+            [encoder endEncoding];
+
+            // 回调先注册，再 commit（与 submitOnce 同形）。
+            [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+                Completion c;
+                const MTLCommandBufferStatus status = finished.status;
+                c.rawStatus = static_cast<std::int64_t>(status);
+                c.completed = (status == MTLCommandBufferStatusCompleted);
+                if (finished.error != nil) {
+                    c.errorCode = static_cast<std::uint64_t>(finished.error.code);
+                }
+                c.gpuStart = finished.GPUStartTime;
+                c.gpuEnd = finished.GPUEndTime;
+
+                // 回调顺序：池锁减在途（去重后的绑定表，每块一次）→ 释放 → onDone。
+                if (state->pool != nullptr) {
+                    for (BufferId id : state->bound) {
+                        state->pool->onLastComplete(id, state->submit, state->task);
+                    }
+                }
+                if (state->onDone) state->onDone(c);
+            }];
+            [cmdBuf commit];
+            encoded = true;
+        }
+    }
+
+    if (!encoded) {
+        for (const UniqueBind& u : uniques) {
+            pool_.unbindForSubmit(u.id, submit, task);
+        }
+        return makeStatus(Status::Code::Internal, kStageQueue, task, 0,
+                          "command buffer encoding or commit failed");
+    }
+
+    out = submit;
+    return ok();
+}
+
 // ---------------------------------------------------------------------------
 // E02 批次层（设计 §3.0–§3.5，v5；本卡 = E02.core.01，不含 cancel）
 // ---------------------------------------------------------------------------
@@ -1109,6 +1309,82 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
         deferredHook = record->pendingHook;
         if (deferredHook) ++deferredHookCount_;  // 推迟路径计数（只给测试读）
         record->pendingHook = false;  // 取走：此后 finishBatch 自己派钩子
+        deferredCompletion = record->pendingCompletion;
+        deferredObserver = completionObserver_;
+    }
+    if (deferredHook && deferredObserver) {
+        deferredObserver(out, deferredCompletion);
+    }
+    if (profOn) profile::note_submit(profile::now_ns() - profT0);
+    return ok();
+}
+
+// H05 submit（纯追加；既有 submit 一行不动）：批量提交入口。与 submit 同形：
+// 设备检查 → 队列层校验 → submitBatchOnce → 登记批次记录；一个 BatchId、一个
+// 批次记录、一次完成回调（观察/变换钩子同 submit；preRegistrationHook 不调用）。
+Status QueueSet::submitBatch(QueueId queue, const std::vector<BatchCommand>& commands,
+                             BatchId& out, std::string_view task) {
+    out = 0;
+    // H01 插桩（默认关）：整批编码 + commit 的墙钟；只记成功提交。
+    const bool profOn = profile::enabled();
+    const std::int64_t profT0 = profOn ? profile::now_ns() : 0;
+
+    if (!device_.available()) {
+        return makeStatus(Status::Code::DeviceLost, kStageQueue, task, 0,
+                          "device unavailable: " + device_.reason());
+    }
+    if (queue != 1) {
+        return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, queue,
+                          "queue set holds a single queue (id 1)");
+    }
+    if (commands.empty()) {
+        return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                          "empty command batch");
+    }
+    // 队列层校验与 submit 同款：任一命令空 kernel / 几何含 0 → 在碰缓冲池之前拒绝。
+    for (const BatchCommand& cmd : commands) {
+        if (!cmd.kernel) {
+            return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                              "empty kernel handle");
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (cmd.dispatch.groupsPerGrid[i] == 0 || cmd.dispatch.threadsPerGroup[i] == 0) {
+                return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                                  "dispatch geometry has a zero dimension");
+            }
+        }
+    }
+
+    // 批次槽：先建记录，回调闭包只捕获槽；submitBatchOnce 成功后在队列锁内填
+    // 批次号并登记；失败则丢弃（不留 finished=false 的孤儿记录）。
+    auto record = std::make_shared<BatchRecord>();
+    Status s = submitter_.submitBatchOnce(
+        commands,
+        [this, record](const Completion& c) {
+            std::function<Completion(const Completion&)> transform;
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                transform = completionTransform_;
+            }
+            const Completion effective = transform ? transform(c) : c;
+            finishBatch(record, effective);
+        },
+        out, task);
+    if (s.code != Status::Code::Ok) return s;
+
+    // 登记批次（与 submit 同形：registered 与 pendingHook 在同一把锁下串行，
+    // 回调早于登记时把观察钩子推迟到这里调，恰一次、批次号正确）。
+    bool deferredHook = false;
+    Completion deferredCompletion;
+    std::function<void(BatchId, const Completion&)> deferredObserver;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        record->id = out;
+        batches_[out] = record;
+        record->registered = true;
+        deferredHook = record->pendingHook;
+        if (deferredHook) ++deferredHookCount_;
+        record->pendingHook = false;
         deferredCompletion = record->pendingCompletion;
         deferredObserver = completionObserver_;
     }

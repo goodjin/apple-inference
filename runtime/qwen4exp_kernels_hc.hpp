@@ -41,6 +41,7 @@
 #include "queue.hpp"
 #include "runtime.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -165,6 +166,37 @@ Status output_argmax_f32(PipelineCache& cache, QueueSet& queues, BufferId w, Buf
 Status output_argmax_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
                           BufferId partials, std::uint32_t n, std::uint32_t rows,
                           std::string_view task = {});
+
+// ---------------------------------------------------------------------------
+// H05 submit 新增内核（默认关，只由 engine 的 QWEN4EXP_H05_BATCH=1 路径调用）
+// ---------------------------------------------------------------------------
+
+// 批量 IMROPE：x / y 是 [n_rows, n_heads_per_row, head_dim] 连续 f32（每 row
+// 有 n_heads_per_row 个头、每头 head_dim 维）。第 r 个 row 的每个头用同一个
+// 位置 pos_r = pos0 + r·pos_step（四轴同值——engine 的 makeRopeParams 即把四个
+// 轴都设成该 token/块的位置）。每个头 (r, h) 的旋转与
+//   rt::rope(n_heads = n_heads_per_row, head_dim, n_dims_rot, freq_base,
+//            sections, pos = {pos_r, pos_r, pos_r, pos_r})
+// 逐语句相同（同一频率算法 f64 pow 后转 f32、同一 theta = float(pos_r)·freq、
+// 同一 cos/sin 与乘加表达式）→ **逐位相同**（h05_submit_selftest 逐位断言）。
+// 一次 dispatch 覆盖全部 n_rows×n_heads_per_row 个头：grid = {1, total_heads, 1}、
+// threadsPerGroup = {min(256, head_dim), 1, 1}。
+// 校验（InvalidArgument, stage="queue"）：n_rows == 0；n_heads_per_row == 0；
+// head_dim 不在 [1, 256]；n_dims_rot 为奇数 / < 2 / > head_dim；sections 之和
+// 不等于 n_dims_rot/2；freq_base 非有限正数；pos0 或最大位置
+// pos0 + (n_rows−1)·pos_step 超过 2^24；x == y；总头数超过 uint32。
+struct RopeBatchParams {
+    std::uint32_t n_heads_per_row = 0;
+    std::uint32_t head_dim = 0;
+    std::uint32_t n_dims_rot = 0;
+    double freq_base = 0.0;
+    std::array<std::uint32_t, 4> sections{};
+    std::uint32_t pos0 = 0;
+    std::uint32_t pos_step = 0;
+};
+Status rope_batch(PipelineCache& cache, QueueSet& queues, BufferId x, BufferId y,
+                  const RopeBatchParams& p, std::uint32_t n_rows,
+                  std::string_view task = {});
 
 }  // namespace rt
 

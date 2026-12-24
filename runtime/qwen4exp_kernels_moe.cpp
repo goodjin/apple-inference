@@ -6,6 +6,7 @@
 #include "qwen4exp_kernels_moe.hpp"
 
 #include "gemv.hpp"
+#include "h05_switch.hpp"
 #include "profile.hpp"
 
 #include <algorithm>
@@ -318,6 +319,137 @@ void releaseAll(BufferPool& pool, std::vector<BufferId>& ids, std::string_view t
     ids.clear();
 }
 
+// H05 submit：MoE mul_mat_id 的合批入口（QWEN4EXP_H05_BATCH=1；默认关 = 现路径
+// 零变化）。每个 (t, k) slot 用**独立**的两块临时缓冲（xRow_s / yRow_s；B2：
+// 不再跨 slot 复用同一块，批内依赖只靠命令顺序 + buffer 屏障，不靠逐次 wait
+// 串行化）。每个 slot 的 copy_x → gemv_q4_k_offset（H02 偏移直取切片；H05 开
+// 隐含 H02 布局生效，不再依赖 QWEN4EXP_H02_PACK）→ copy_y 按序进入同一个
+// BatchCommand 列表；整批一次 QueueSet::submitBatch、一次 wait，结束后统一归还
+// 临时缓冲。输出与关态（逐 op submit+wait）逐位相同：每条命令的内核/实参/
+// 调度与关态路径逐项相同，批内按同一顺序串行执行。
+//
+// 批大小上限 kMaxBatchSlots：一次 submitBatch 最多覆盖这么多个 (t, k) slot
+// （每 slot 3 条命令、2 块临时缓冲；512 slot → 1536 条命令、1024 块临时缓冲，
+// 页对齐 16 KiB 时峰值 live ≈ 16 MiB）。decode T=1 n_used=8 → 8 slot，
+// 一次 mul_mat_id 一个批次；prefill T=64 → 512 slot，一个批次；T=256 → 2048
+// slot，切成 4 个批次（临时缓冲峰值不随 T 线性涨，仍只有 16 MiB）。
+constexpr std::uint64_t kMaxBatchSlots = 512;
+
+Status mulMatIdBatch(PipelineCache& cache, QueueSet& queues, BufferPool& pool, BufferId w,
+                     BufferId x, BufferId y, const std::uint32_t* ids, std::uint32_t in_dim,
+                     std::uint32_t out_dim, std::uint32_t n_used, std::uint32_t n_tokens,
+                     std::uint32_t x_used, std::uint64_t xRowBytes, std::uint64_t yRowBytes,
+                     std::uint64_t sliceBytes, std::string_view task) {
+    RT_PROFILE_SCOPE("mulmatid.batch");
+    Kernel copyKernel;
+    Status st = cache.get(kMoeCopyKernelMsl, "q4_moe_copy_bytes", CompileOptions{}, copyKernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    const std::uint64_t totalSlots = static_cast<std::uint64_t>(n_tokens) * n_used;
+    std::vector<BufferId> temps;
+    std::vector<BufferId> xRows;
+    std::vector<BufferId> yRows;
+    std::vector<BatchCommand> commands;
+    temps.reserve(static_cast<std::size_t>(kMaxBatchSlots * 2));
+    xRows.reserve(static_cast<std::size_t>(kMaxBatchSlots));
+    yRows.reserve(static_cast<std::size_t>(kMaxBatchSlots));
+    commands.reserve(static_cast<std::size_t>(kMaxBatchSlots * 3));
+
+    auto fail = [&](const Status& err) -> Status {
+        releaseAll(pool, temps, task);
+        Status out = err;
+        out.task = std::string(task);
+        return out;
+    };
+    auto allocTemp = [&](std::uint64_t bytes, std::string_view what, BufferId& outId) -> Status {
+        BufferDesc desc;
+        desc.bytes = bytes;
+        desc.access = Access::ReadWrite;
+        void* ptr = nullptr;
+        Bytes outBytes = 0;
+        Status s = pool.allocate(desc, outId, ptr, outBytes, task);
+        if (s.code == Status::Code::Ok) {
+            temps.push_back(outId);
+        } else {
+            s.message = "mul_mat_id: 临时缓冲 " + std::string(what) + " 分配失败：" + s.message;
+        }
+        return s;
+    };
+    // 拷贝命令（与 moe_copy_bytes 同一内核 / 参数块布局 / 调度：24 字节
+    // srcOff + dstOff + nbytes，grid = ceil(nbytes/256) 组 × 256 线程）。
+    auto makeCopy = [&](BufferId src, BufferId dst, std::uint64_t srcOff, std::uint64_t dstOff,
+                        std::uint64_t nbytes) -> BatchCommand {
+        BatchCommand cmd;
+        cmd.kernel = copyKernel;
+        unsigned char bytes[24];
+        storeU64(bytes, 0, srcOff);
+        storeU64(bytes, 8, dstOff);
+        storeU64(bytes, 16, nbytes);
+        KernelArgDesc param;
+        param.kind = KernelArgDesc::Kind::ConstBytes;
+        param.buffer = 0;
+        param.access = Access::Read;
+        param.bytes = nullptr;  // 批量路径不读该指针：字节在 constBytes 里
+        param.byteLen = 24;
+        cmd.args.push_back(bufferArg(src, Access::Read));
+        cmd.args.push_back(bufferArg(dst, Access::ReadWrite));
+        cmd.args.push_back(param);
+        cmd.constBytes.assign(bytes, bytes + sizeof(bytes));
+        cmd.dispatch = linearDispatch(nbytes);
+        return cmd;
+    };
+
+    for (std::uint64_t base = 0; base < totalSlots; base += kMaxBatchSlots) {
+        const std::uint64_t chunk =
+            std::min<std::uint64_t>(kMaxBatchSlots, totalSlots - base);
+        xRows.clear();
+        yRows.clear();
+        commands.clear();
+        for (std::uint64_t i = 0; i < chunk; ++i) {
+            BufferId xRow = 0, yRow = 0;
+            st = allocTemp(xRowBytes, "xRow", xRow);
+            if (st.code == Status::Code::Ok) {
+                xRows.push_back(xRow);
+                st = allocTemp(yRowBytes, "yRow", yRow);
+            }
+            if (st.code == Status::Code::Ok) yRows.push_back(yRow);
+            if (st.code != Status::Code::Ok) return fail(st);
+        }
+        for (std::uint64_t i = 0; i < chunk; ++i) {
+            const std::uint64_t slot = base + i;
+            const std::uint32_t t = static_cast<std::uint32_t>(slot / n_used);
+            const std::uint32_t k = static_cast<std::uint32_t>(slot % n_used);
+            const std::uint32_t id = ids[slot];
+            const std::uint64_t wOff = static_cast<std::uint64_t>(id) * sliceBytes;
+            const std::uint32_t xRowIdx = t * x_used + (x_used == 1u ? 0u : k);
+            const std::uint64_t xOff = static_cast<std::uint64_t>(xRowIdx) * xRowBytes;
+            const std::uint64_t yOff = slot * yRowBytes;
+            commands.push_back(makeCopy(x, xRows[i], xOff, 0, xRowBytes));
+            BatchCommand gemvCmd;
+            st = gemv_q4_k_offset_command(cache, w, xRows[i], yRows[i], in_dim, out_dim, wOff,
+                                          gemvCmd, task);
+            if (st.code != Status::Code::Ok) return fail(st);
+            commands.push_back(std::move(gemvCmd));
+            commands.push_back(makeCopy(yRows[i], y, 0, yOff, yRowBytes));
+        }
+        BatchId batch = 0;
+        st = queues.submitBatch(1, commands, batch, task);
+        if (st.code == Status::Code::Ok) {
+            BatchInfo info;
+            st = queues.wait(batch, kMoeWaitTimeoutMs, info);
+            if (st.code != Status::Code::Timeout) {
+                queues.forget(batch, task);
+            }
+        }
+        releaseAll(pool, temps, task);
+        st.task = std::string(task);
+        if (st.code != Status::Code::Ok) return st;
+    }
+    return ok();
+}
+
 }  // namespace
 
 Status moe_copy_bytes(PipelineCache& cache, QueueSet& queues, BufferId src, BufferId dst,
@@ -406,6 +538,14 @@ Status mul_mat_id_q4_k(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
     const std::uint64_t ySlots = static_cast<std::uint64_t>(n_tokens) * n_used;
     if (xRows * in_dim > 0xFFFFFFFFull || ySlots * out_dim > 0xFFFFFFFFull) {
         return invalidArgument(task, "mul_mat_id: element count exceeds 2^32-1");
+    }
+
+    // H05 submit（QWEN4EXP_H05_BATCH=1，默认关 = 下面这条路径零变化）：整批
+    // 合批入口，一次 submitBatch + 一次 wait（每个 slot 独立临时缓冲，偏移
+    // 直取切片）。关态继续走既有逐 op 路径（H02 开关照旧）。
+    if (h05BatchEnabled()) {
+        return mulMatIdBatch(cache, queues, pool, w, x, y, ids, in_dim, out_dim, n_used,
+                             n_tokens, x_used, xRowBytes, yRowBytes, sliceBytes, task);
     }
 
     // H02 pack（QWEN4EXP_H02_PACK=1，默认关）：专家切片本就是缓冲里按

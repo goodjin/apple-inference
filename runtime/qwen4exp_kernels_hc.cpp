@@ -1190,4 +1190,177 @@ Status output_argmax_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, Bu
                            task);
 }
 
+// ---------------------------------------------------------------------------
+// H05 submit：批量 IMROPE 内核（独立 MSL 源码串，不改 kHcMsl —— 既有内核的
+// 缓存键 / 行为不变）。算术与 E04 runtime/kernels.cpp 的 rope_imrope 逐语句相同：
+//   base = head * head_dim（head = tid.y）；head 内 stride = min(256, head_dim)；
+//   theta = static_cast<float>(pos) * freq；c/s = cos/sin(theta)；
+//   y[i] = x0·c − x1·s，y[i+n_pairs] = x0·s + x1·c；i ≥ n_dims_rot 原样拷贝。
+// 唯一差别：位置来自 params 的 pos0 + (head / n_heads_per_row) · pos_step
+// （四轴同值，等价于 rt::rope 的 pos 四项全等）；参数块布局：
+//   [0] n_dims_rot  [4] head_dim  [8] n_heads_per_row  [12] pos0  [16] pos_step
+//   [20..] freq[n_pairs]（f32 小端）
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kH05RopeBatchMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+uint h05_rope_load_u32(device const uchar* p, uint offset) {
+    return uint(p[offset]) | (uint(p[offset + 1]) << 8) | (uint(p[offset + 2]) << 16) |
+           (uint(p[offset + 3]) << 24);
+}
+
+kernel void q4_rope_batch_main(device const float* x [[buffer(0)]],
+                               device float* y [[buffer(1)]],
+                               device const uchar* pbuf [[buffer(2)]],
+                               uint3 tid [[thread_position_in_grid]]) {
+    const uint n_dims_rot = h05_rope_load_u32(pbuf, 0);
+    const uint head_dim = h05_rope_load_u32(pbuf, 4);
+    const uint n_heads_per_row = h05_rope_load_u32(pbuf, 8);
+    const uint pos0 = h05_rope_load_u32(pbuf, 12);
+    const uint pos_step = h05_rope_load_u32(pbuf, 16);
+    const uint n_pairs = n_dims_rot / 2u;
+    const uint head = tid.y;
+    const uint stride = head_dim < 256u ? head_dim : 256u;
+    const uint base = head * head_dim;
+    const uint row = head / n_heads_per_row;
+    const uint pos = pos0 + row * pos_step;
+    for (uint i = tid.x; i < head_dim; i += stride) {
+        if (i < n_pairs) {
+            const float x0 = x[base + i];
+            const float x1 = x[base + i + n_pairs];
+            const float freq = as_type<float>(h05_rope_load_u32(pbuf, 20u + 4u * i));
+            const float theta = static_cast<float>(pos) * freq;
+            const float c = metal::cos(theta);
+            const float s = metal::sin(theta);
+            y[base + i] = x0 * c - x1 * s;
+            y[base + i + n_pairs] = x0 * s + x1 * c;
+        } else if (i >= n_dims_rot) {
+            y[base + i] = x[base + i];
+        }
+    }
+}
+)METAL";
+
+constexpr std::uint32_t kH05RopeMaxPos = 1u << 24;
+constexpr std::uint32_t kH05RopeMaxPairs = 128;
+
+void h05StoreU32(unsigned char* dst, std::size_t off, std::uint32_t v) {
+    dst[off] = static_cast<unsigned char>(v & 0xFFu);
+    dst[off + 1] = static_cast<unsigned char>((v >> 8) & 0xFFu);
+    dst[off + 2] = static_cast<unsigned char>((v >> 16) & 0xFFu);
+    dst[off + 3] = static_cast<unsigned char>((v >> 24) & 0xFFu);
+}
+
+}  // namespace
+
+Status rope_batch(PipelineCache& cache, QueueSet& queues, BufferId x, BufferId y,
+                  const RopeBatchParams& p, std::uint32_t n_rows, std::string_view task) {
+    if (n_rows == 0) {
+        return invalidArg(task, "rope_batch: n_rows must be >= 1");
+    }
+    if (p.n_heads_per_row == 0) {
+        return invalidArg(task, "rope_batch: n_heads_per_row must be >= 1");
+    }
+    if (p.head_dim == 0 || p.head_dim > 256) {
+        return invalidArg(task, "rope_batch: head_dim must be in [1, 256]");
+    }
+    if (p.n_dims_rot < 2) {
+        return invalidArg(task, "rope_batch: n_dims_rot must be >= 2");
+    }
+    if (p.n_dims_rot > p.head_dim) {
+        return invalidArg(task, "rope_batch: n_dims_rot must be <= head_dim");
+    }
+    if ((p.n_dims_rot % 2u) != 0u) {
+        return invalidArg(task, "rope_batch: n_dims_rot must be even");
+    }
+    const std::uint32_t n_pairs = p.n_dims_rot / 2u;
+    const std::uint64_t section_sum = static_cast<std::uint64_t>(p.sections[0]) +
+                                      static_cast<std::uint64_t>(p.sections[1]) +
+                                      static_cast<std::uint64_t>(p.sections[2]) +
+                                      static_cast<std::uint64_t>(p.sections[3]);
+    if (section_sum != static_cast<std::uint64_t>(n_pairs)) {
+        return invalidArg(task, "rope_batch: sections sum must equal n_dims_rot / 2");
+    }
+    if (!std::isfinite(p.freq_base) || p.freq_base <= 0.0) {
+        return invalidArg(task, "rope_batch: freq_base must be a finite positive number");
+    }
+    if (p.pos0 > kH05RopeMaxPos) {
+        return invalidArg(task, "rope_batch: pos0 must be <= 2^24");
+    }
+    const std::uint64_t posMax = static_cast<std::uint64_t>(p.pos0) +
+                                 static_cast<std::uint64_t>(n_rows - 1u) * p.pos_step;
+    if (posMax > kH05RopeMaxPos) {
+        return invalidArg(task, "rope_batch: pos0 + (n_rows-1)*pos_step must be <= 2^24");
+    }
+    if (x == y) {
+        return invalidArg(task, "rope_batch: x and y must be two distinct buffers");
+    }
+    const std::uint64_t totalHeads = static_cast<std::uint64_t>(n_rows) * p.n_heads_per_row;
+    if (totalHeads > 0xFFFFFFFFull) {
+        return invalidArg(task, "rope_batch: n_rows * n_heads_per_row exceeds uint32");
+    }
+
+    // 频率：与 rt::rope（runtime/kernels.cpp）同一算法 —— exponent = -2j/n_dims_rot，
+    // f64 pow 后舍入到 float32。
+    float freq[kH05RopeMaxPairs];
+    for (std::uint32_t j = 0; j < n_pairs; ++j) {
+        const double exponent =
+            -2.0 * static_cast<double>(j) / static_cast<double>(p.n_dims_rot);
+        freq[j] = static_cast<float>(std::pow(p.freq_base, exponent));
+    }
+    unsigned char bytes[20 + 4 * kH05RopeMaxPairs];
+    h05StoreU32(bytes, 0, p.n_dims_rot);
+    h05StoreU32(bytes, 4, p.head_dim);
+    h05StoreU32(bytes, 8, p.n_heads_per_row);
+    h05StoreU32(bytes, 12, p.pos0);
+    h05StoreU32(bytes, 16, p.pos_step);
+    for (std::uint32_t j = 0; j < n_pairs; ++j) {
+        std::memcpy(bytes + 20 + 4 * j, &freq[j], sizeof(freq[j]));
+    }
+    const std::size_t paramLen = 20 + 4 * static_cast<std::size_t>(n_pairs);
+
+    Kernel kernel;
+    Status st = cache.get(kH05RopeBatchMsl, "q4_rope_batch_main", CompileOptions{}, kernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    KernelArgDesc param;
+    param.kind = KernelArgDesc::Kind::ConstBytes;
+    param.buffer = 0;
+    param.access = Access::Read;
+    param.bytes = bytes;
+    param.byteLen = static_cast<Bytes>(paramLen);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufArg(x, Access::Read));
+    args.push_back(bufArg(y, Access::ReadWrite));
+    args.push_back(param);
+    Dispatch dispatch;
+    dispatch.groupsPerGrid[0] = 1;
+    dispatch.groupsPerGrid[1] = static_cast<std::uint32_t>(totalHeads);
+    dispatch.groupsPerGrid[2] = 1;
+    dispatch.threadsPerGroup[0] = p.head_dim < 256u ? p.head_dim : 256u;
+    dispatch.threadsPerGroup[1] = 1;
+    dispatch.threadsPerGroup[2] = 1;
+
+    BatchId batch = 0;
+    st = queues.submit(1, args, kernel, dispatch, batch, task);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    BatchInfo info;
+    st = queues.wait(batch, kQwen4expHcWaitTimeoutMs, info);
+    if (st.code == Status::Code::Timeout) {
+        st.task = std::string(task);
+        return st;
+    }
+    queues.forget(batch, task);
+    st.task = std::string(task);
+    return st;
+}
+
 }  // namespace rt
