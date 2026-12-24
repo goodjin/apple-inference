@@ -324,4 +324,90 @@ Status qsa_top_k_select(const float* scores, std::uint32_t n_kv, std::uint32_t t
     return ok();
 }
 
+// ---- J01：分页 indexer cache 的块池化（纯追加；见 hpp 的 J01 段） ----
+
+namespace {
+constexpr const char* kQsaPoolPagedMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+uint qsa_load_u32(device const uchar* p, uint off) {
+    return uint(p[off]) | (uint(p[off + 1]) << 8) | (uint(p[off + 2]) << 16) |
+           (uint(p[off + 3]) << 24);
+}
+
+// 参数块（16 字节）：0 idx_dim、4 ratio、8 n_blocks、12 block_offset。
+kernel void qwen4exp_qsa_pool_paged_main(device const float* k_raw_page [[buffer(0)]],
+                                         device float* pooled [[buffer(1)]],
+                                         device const uchar* pbuf [[buffer(2)]],
+                                         uint3 tgid [[threadgroup_position_in_grid]],
+                                         uint3 tpos [[thread_position_in_threadgroup]],
+                                         uint3 tgsize [[threads_per_threadgroup]]) {
+    const uint idx_dim = qsa_load_u32(pbuf, 0);
+    const uint ratio = qsa_load_u32(pbuf, 4);
+    const uint n_blocks = qsa_load_u32(pbuf, 8);
+    const uint block_offset = qsa_load_u32(pbuf, 12);
+
+    const uint b = tgid.x;
+    if (b >= n_blocks) {
+        return;
+    }
+    const uint tid = tpos.x;
+    const uint stride = tgsize.x;
+    const float inv = 1.0f / static_cast<float>(ratio);
+    for (uint d = tid; d < idx_dim; d += stride) {
+        float acc = 0.0f;
+        for (uint i = 0; i < ratio; ++i) {
+            acc += k_raw_page[(b * ratio + i) * idx_dim + d];
+        }
+        pooled[(block_offset + b) * idx_dim + d] = acc * inv;
+    }
+}
+)METAL";
+}  // namespace
+
+Status qsa_pool_paged(PipelineCache& cache, QueueSet& queues, BufferId k_raw_page,
+                      BufferId pooled, std::uint32_t idx_dim, std::uint32_t ratio,
+                      std::uint32_t n_blocks, std::uint32_t block_offset,
+                      std::string_view task) {
+    if (idx_dim == 0 || idx_dim > kQsaMaxIdxDim) {
+        return invalidArgument(task, "qsa_pool_paged: idx_dim must be in [1, 4096]");
+    }
+    if (ratio == 0 || ratio > kQsaMaxRatio) {
+        return invalidArgument(task, "qsa_pool_paged: ratio must be in [1, 1024]");
+    }
+    if (n_blocks == 0) {
+        return invalidArgument(task, "qsa_pool_paged: n_blocks must be >= 1");
+    }
+    if (k_raw_page == pooled) {
+        return invalidArgument(task, "qsa_pool_paged: k_raw_page and pooled must be distinct buffers");
+    }
+    const std::uint64_t outBlocks = static_cast<std::uint64_t>(block_offset) + n_blocks;
+    if (!elemCountFits(static_cast<std::uint64_t>(n_blocks) * ratio * idx_dim) ||
+        !elemCountFits(outBlocks * idx_dim)) {
+        return invalidArgument(task, "qsa_pool_paged: buffer element count exceeds 2^32-1");
+    }
+    unsigned char bytes[kQsaParamBytes];
+    std::memset(bytes, 0, sizeof(bytes));
+    storeU32(bytes, 0, idx_dim);
+    storeU32(bytes, 4, ratio);
+    storeU32(bytes, 8, n_blocks);
+    storeU32(bytes, 12, block_offset);
+
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(k_raw_page, Access::Read));
+    args.push_back(bufferArg(pooled, Access::Write));
+
+    Dispatch dispatch;
+    dispatch.groupsPerGrid[0] = n_blocks;
+    dispatch.groupsPerGrid[1] = 1;
+    dispatch.groupsPerGrid[2] = 1;
+    dispatch.threadsPerGroup[0] = idx_dim < kQsaThreads ? idx_dim : kQsaThreads;
+    dispatch.threadsPerGroup[1] = 1;
+    dispatch.threadsPerGroup[2] = 1;
+
+    return submitAndWait(cache, queues, kQsaPoolPagedMsl, "qwen4exp_qsa_pool_paged_main",
+                         std::move(args), bytes, dispatch, task);
+}
+
 }  // namespace rt

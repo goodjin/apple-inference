@@ -156,6 +156,58 @@ Status attention_qsa_decode(PipelineCache& cache, QueueSet& queues,
                             std::uint32_t top_width, float scale,
                             std::string_view task = {});
 
+// ---- J01：QSA 稀疏注意力的分页变体（纯追加；E 冻结路径零改动） ----
+//
+// 背景（design/J-engine.md v2 §2.2）：既有 QSA 内核对 kv_state 的行跨距是整块
+// 缓冲的 max_ctx。页化后一页只有 row_stride 个 token 行（页内布局同整块缓冲的
+// 前缀：[2, n_kv_heads, row_stride, head_dim] f32，行主序），跨距由 row_stride
+// 给出；既有入口/内核一行不动，本段全部是新函数与新 MSL 内核。
+//
+// 页化稀疏注意力按「top_k 选中集合的原始顺序」逐段累加（G06 冻结顺序：在线
+// softmax 对累加顺序敏感，不得按页重排）。调用方把 top_k 按「连续落在同一页」
+// 切成若干段（run），每段调用一次：
+//   - 第一段：attention_qsa_prefill_paged（把当前 token 的 k/v 行写入 kv_page 的
+//     页内行 pos − page_base，然后对 top_k[top_start, top_start+top_count) 累加）；
+//   - 后续段：attention_qsa_decode_paged（不写 kv_page，只对下一段 top_k 累加）。
+// 跨段状态放在调用方提供的 state 缓冲 [n_heads, 3, head_dim] f32（每头三行：
+// acc / m / l，均按线程列 d 独立存放——同一线程只读写自己的列，段间无需屏障；
+// l==0 表示尚无可见 cell）。flags 位：
+//   kAttentionQsaPagedFirst：本段是首段（state 初始化，不读旧 state）；
+//   kAttentionQsaPagedLast ：本段是末段（写 out[h, :] = have ? acc/l : 0）。
+// 段内累加顺序、在线 softmax 公式、GQA 映射、点积 dd 升序与既有 QSA 内核一致；
+// 单段覆盖全部 top_k 时（row_stride=max_ctx、page_base=0）与既有内核逐位一致。
+inline constexpr std::uint32_t kAttentionQsaPagedFirst = 1u << 0;
+inline constexpr std::uint32_t kAttentionQsaPagedLast = 1u << 1;
+
+// 把单 token 的 k/v（[n_kv_heads, head_dim] f32）写入 KV 页的第 row 行
+// （0 ≤ row < row_stride；页布局 [2, n_kv_heads, row_stride, head_dim]）。
+Status attention_qsa_kv_write_paged(PipelineCache& cache, QueueSet& queues, BufferId k,
+                                    BufferId v, BufferId kv_page, std::uint32_t n_kv_heads,
+                                    std::uint32_t head_dim, std::uint32_t row_stride,
+                                    std::uint32_t row, std::string_view task = {});
+
+// 页化 QSA prefill（单查询位置 seq_len==1）：写 k/v 行 + 对一段 top_k 累加。
+Status attention_qsa_prefill_paged(PipelineCache& cache, QueueSet& queues, BufferId q,
+                                   BufferId k, BufferId v, BufferId kv_page, BufferId top_k,
+                                   BufferId out, BufferId state, std::uint32_t n_heads,
+                                   std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                                   std::uint32_t row_stride, std::uint32_t page_base,
+                                   std::uint32_t pos, std::uint32_t top_start,
+                                   std::uint32_t top_count, std::uint32_t top_width,
+                                   std::uint32_t flags, float scale,
+                                   std::string_view task = {});
+
+// 页化 QSA decode / 后续段累加：不写 kv_page，只对 top_k 一段累加。
+Status attention_qsa_decode_paged(PipelineCache& cache, QueueSet& queues, BufferId q,
+                                  BufferId kv_page, BufferId top_k, BufferId out,
+                                  BufferId state, std::uint32_t n_heads,
+                                  std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                                  std::uint32_t row_stride, std::uint32_t page_base,
+                                  std::uint32_t pos, std::uint32_t top_start,
+                                  std::uint32_t top_count, std::uint32_t top_width,
+                                  std::uint32_t flags, float scale,
+                                  std::string_view task = {});
+
 }  // namespace rt
 
 #endif  // RT_ATTENTION_HPP

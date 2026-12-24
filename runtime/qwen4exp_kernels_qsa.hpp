@@ -123,6 +123,21 @@ Status qsa_top_k_select(const float* scores, std::uint32_t n_kv, std::uint32_t t
                         std::uint32_t ratio, std::vector<std::uint32_t>& out,
                         std::string_view task = {});
 
+// ---- J01：分页 indexer cache 的块池化（纯追加） ----
+//
+// 页化后 indexer cache 按页存放（每页 row_stride 行、行跨距 idx_dim 不变）；一页
+// 内的整块池化 = 对页内 row 0..n_blocks*ratio-1 做与 qsa_pool 相同的块均值，写到
+// pooled 的第 block_offset 块起：
+//   pooled[(block_offset+b), d] = (Σ_{i=0}^{ratio-1} k_raw_page[(b*ratio+i), d]) * (1/ratio)
+// 调用方保证 n_blocks >= 1（无整块时按既有 qsa_pool 口径不提交）、页布局与前
+// ratio 一致（页 token 数 % ratio == 0）。校验（InvalidArgument(stage="queue")）：
+// idx_dim ∈ [1,4096]、ratio ∈ [1,1024]、n_blocks ≥ 1、k_raw_page != pooled、
+// (block_offset+n_blocks)*idx_dim 与 n_blocks*ratio*idx_dim ≤ 2^32−1。
+Status qsa_pool_paged(PipelineCache& cache, QueueSet& queues, BufferId k_raw_page,
+                      BufferId pooled, std::uint32_t idx_dim, std::uint32_t ratio,
+                      std::uint32_t n_blocks, std::uint32_t block_offset,
+                      std::string_view task = {});
+
 }  // namespace rt
 
 #endif  // RT_QWEN4EXP_KERNELS_QSA_HPP

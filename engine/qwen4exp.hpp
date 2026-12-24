@@ -64,6 +64,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -220,12 +221,47 @@ void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights);
 // 会话状态容器（全部放 BufferPool）
 // ---------------------------------------------------------------------------
 
+// ---- J01：分页 KV/indexer 页（只页 KV+indexer；SSM/conv/PLE 定长不动） ----
+//
+// 一页 = BufferPool 里一块对齐缓冲（Shared 存储，CPU 可见）。页由 shared_ptr 的
+// 引用计数共享：fork 把页表项 shared_ptr 复制一份（refs +1，不拷贝内容）；写
+// 共享页前先写时复制（引擎内部保证，见 qwen4exp_paged_writable_page）；引用计数
+// 归零时 ~Qwen4expPage 把 BufferId 归还给 pool。页内布局：
+//   KV 页      [2, n_kv_heads, page_tokens, head_dim] f32（行跨距 = page_tokens）
+//   indexer 页 [page_tokens, idx_dim] f32（行跨距 = idx_dim）
+struct Qwen4expPage {
+    rt::BufferId id = 0;
+    void* cpu = nullptr;
+    std::uint64_t bytes = 0;
+    rt::BufferPool* pool = nullptr;  // 非拥有；析构时归还页
+    ~Qwen4expPage();
+};
+using Qwen4expPagePtr = std::shared_ptr<Qwen4expPage>;
+
+// J01 默认页大小（token 数）与每层页数上限。env：
+//   QWEN4EXP_PAGED=1 开启分页（默认 0 = 现路径零变化；非法值 open 拒收）
+//   QWEN4EXP_PAGE_TOKENS=<n> 页大小（默认 32；必须为正整数且为 4 的倍数——
+//     QSA r=4 的块对齐要求；非法值 open 拒收）
+// 页数上限 kQwen4expMaxPagesPerLayer：paged 会话 max_ctx ≤ page_tokens × 上限。
+inline constexpr std::uint32_t kQwen4expDefaultPageTokens = 32;
+inline constexpr std::uint32_t kQwen4expMaxPagesPerLayer = 65536;
+
 struct Qwen4expSession {
     std::uint32_t max_ctx = 0;
     std::uint32_t position = 0;  // 已消费 token 数（= 下个 token 的位置）
     int n_layer = 0;
 
+    // J01 页模式（paged==true 时 kv_state/indexer_cache 恒为 0，clear_ranges 不含
+    // KV/indexer；页表按页号稀疏存放，缺页惰性分配、页 0 在 open 时分配）。
+    bool paged = false;
+    std::uint32_t page_tokens = 0;
+    std::uint64_t kv_page_bytes = 0;   // 每页 KV 缓冲字节数
+    std::uint64_t idx_page_bytes = 0;  // 每页 indexer 缓冲字节数
+    std::vector<std::vector<Qwen4expPagePtr>> kv_pages;   // [n_layer][page]
+    std::vector<std::vector<Qwen4expPagePtr>> idx_pages;  // [n_layer][page]
+
     // ATTN 层（非 ATTN 层为 0）：kv_state [2, n_kv_heads, max_ctx, head_dim] f32
+    // （非分页模式；paged 模式下为 0，见 kv_pages）
     std::vector<rt::BufferId> kv_state;
     std::vector<void*> kv_state_cpu;  // I01 transaction：KV CPU 指针（discard 清行用）
     // indexer_cache：f32，写 GPU 算出的 raw k（llama.cpp 的 cache 是 f16）。已知基线差：
@@ -276,14 +312,44 @@ struct Qwen4expSession {
 };
 
 // 会话初始化：分配 KV/indexer/SSM/PLE 状态缓冲并清零。max_ctx ∈ [1, 2^24]。
+// J01：env QWEN4EXP_PAGED=1 时分页模式——SSM/conv/PLE 照旧全量分配；KV/indexer
+// 只分配页 0（每 ATTN 层一页 KV + 一页 indexer，清零），其余页在写入位置时惰性
+// 分配。paged 模式 max_ctx ≤ page_tokens × kQwen4expMaxPagesPerLayer；env 非法/
+// 超出页数上限/页大小不与 QSA ratio 对齐 → InvalidArgument。
 HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                    std::uint32_t max_ctx, Qwen4expSession& out,
                                    std::string_view task = "g09.hybrid");
+
+// J01：取 paged 会话某层某页的可写页（供引擎写路径与页测试使用）：
+//   - 缺页 → 分配一块清零新页（refs=1）；
+//   - 页被共享（refs>1）→ 写时复制：分配新页、整页拷贝旧内容、替换页表项
+//     （旧页 refs 减 1，不被修改）；
+//   - 独占页 → 原样返回。
+// il ∈ [0, layer_count)，且必须是 ATTN 层；非 paged 会话 / 非 ATTN 层 /
+// page_index ≥ 页数上限 → InvalidArgument。额度不足按 OutOfMemory 传播。
+HybridStatus qwen4exp_paged_writable_page(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                          Qwen4expSession& session, int il, bool indexer,
+                                          std::uint32_t page_index, Qwen4expPagePtr* out,
+                                          std::string_view task = "j01.pages");
+
+// J01：页表观测量（paged 会话的已分配页数 / 共享页数 / 字节数 / 引用总数）。
+struct Qwen4expPageStats {
+    std::uint64_t kv_pages = 0;   // 已分配 KV 页数
+    std::uint64_t idx_pages = 0;  // 已分配 indexer 页数
+    std::uint64_t shared_pages = 0;  // refs>1 的页数（KV+indexer）
+    std::uint64_t refs_total = 0;    // 全部已分配页的引用计数之和
+    std::uint64_t live_bytes = 0;    // 已分配页的缓冲字节数（对齐后）
+};
+HybridStatus qwen4exp_session_page_stats(const Qwen4expSession& session,
+                                         Qwen4expPageStats* out,
+                                         std::string_view task = "j01.pages");
 
 // 释放全部状态缓冲。
 void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session);
 
 // 清空：状态全填 0、position 归 0、tokens_seen 清空（新会话语义）。
+// J01 paged：KV/indexer 页全部释放（共享页只减引用，留给其他引用方），并为每个
+// ATTN 层重建清零的页 0；clear_ranges（SSM/conv/PLE）照旧清零。
 HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& session,
                                     std::string_view task = "g09.hybrid");
 
@@ -295,6 +361,10 @@ HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& sessi
 // 同 plan/max_ctx，缓冲布局一致）。复制 KV/indexer cache/SSM conv 与 state
 // （含双缓冲当前指针）/PLE 历史/position/tokens_seen；权重不随会话复制（多会话
 // 共享同一 Qwen4expWeights，G10 新会话并发验收）。src 不被修改。
+// J01 paged：KV/indexer 页改为共享页引用（页表项 refs+1、不拷贝页内容；写方在
+// 写入共享页前 COW，只读方页内容不变）——fork 成本随实际分配页数走，不再深拷
+// 180 MiB（4096 ctx）；SSM/conv/PLE 与 position/tokens_seen 仍深拷贝。paged 与
+// 非 paged 会话之间、或 page_tokens 不同 → InvalidArgument。
 // I01：src 或 dst 有活动事务分支（txn.mask != 0）→ InvalidArgument（先
 // accept/discard）；无活动分支时行为与 G10 完全一致。
 HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,

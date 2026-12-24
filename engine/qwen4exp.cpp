@@ -37,6 +37,7 @@
 #include "pipeline.hpp"
 #include "q4_1_cpu.hpp"
 #include "qwen4exp_kernels_hc.hpp"
+#include "qwen4exp_kernels_qsa.hpp"
 #include "profile.hpp"
 #include "queue.hpp"
 #include "runtime.hpp"
@@ -1184,6 +1185,112 @@ void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights) {
 }
 
 // ---------------------------------------------------------------------------
+// J01：分页 KV/indexer 页的内部辅助
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool parseU32Strict(const char* text, std::uint32_t* out) {
+    if (text == nullptr || text[0] == '\0') return false;
+    std::uint64_t v = 0;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10 + static_cast<std::uint64_t>(*p - '0');
+        if (v > 0xFFFFFFFFull) return false;
+    }
+    *out = static_cast<std::uint32_t>(v);
+    return true;
+}
+
+// 解析分页 env：QWEN4EXP_PAGED（默认 0=关）与 QWEN4EXP_PAGE_TOKENS（默认 32）。
+// paged 开时 page_tokens 必须为正整数且为 4 的倍数（QSA r=4 块对齐），并 ≤ max_ctx；
+// 非法值 → InvalidArgument（open 拒收）。paged 关时不检查 PAGE_TOKENS（关态零变化）。
+HybridStatus parsePagedEnv(std::uint32_t max_ctx, bool* outPaged, std::uint32_t* outPageTokens,
+                           std::string_view task) {
+    bool paged = false;
+    if (const char* env = std::getenv("QWEN4EXP_PAGED")) {
+        if (env[0] == '\0' || std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+            std::strcmp(env, "off") == 0) {
+            paged = false;
+        } else if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
+                   std::strcmp(env, "on") == 0) {
+            paged = true;
+        } else {
+            return invalidArg("QWEN4EXP_PAGED", "QWEN4EXP_PAGED 非法值（应为 0 或 1）", task);
+        }
+    }
+    std::uint32_t pageTokens = kQwen4expDefaultPageTokens;
+    if (paged) {
+        if (const char* env = std::getenv("QWEN4EXP_PAGE_TOKENS")) {
+            if (!parseU32Strict(env, &pageTokens)) {
+                return invalidArg("QWEN4EXP_PAGE_TOKENS",
+                                  "QWEN4EXP_PAGE_TOKENS 非法值（应为正整数）", task);
+            }
+        }
+        if (pageTokens == 0 || pageTokens > max_ctx || (pageTokens % 4u) != 0u) {
+            return invalidArg("QWEN4EXP_PAGE_TOKENS",
+                              "QWEN4EXP_PAGE_TOKENS 必须在 [4, max_ctx] 且为 4 的倍数", task);
+        }
+        const std::uint64_t pages =
+            (static_cast<std::uint64_t>(max_ctx) + pageTokens - 1) / pageTokens;
+        if (pages > kQwen4expMaxPagesPerLayer) {
+            return invalidArg("max_ctx", "分页页数超过上限 kQwen4expMaxPagesPerLayer", task);
+        }
+    }
+    *outPaged = paged;
+    *outPageTokens = pageTokens;
+    return okStatus(task);
+}
+
+HybridStatus allocZeroPage(rt::BufferPool& pool, std::uint64_t bytes, Qwen4expPagePtr* out,
+                           std::string_view task) {
+    rt::BufferDesc desc;
+    desc.bytes = bytes;
+    desc.access = rt::Access::ReadWrite;
+    rt::BufferId bid = 0;
+    void* p = nullptr;
+    rt::Bytes outBytes = 0;
+    const rt::Status st = pool.allocate(desc, bid, p, outBytes, task);
+    if (st.code != rt::Status::Code::Ok) return runtimeError(st, "paged.page", task);
+    std::memset(p, 0, static_cast<std::size_t>(outBytes));
+    auto pg = std::make_shared<Qwen4expPage>();
+    pg->id = bid;
+    pg->cpu = p;
+    pg->bytes = outBytes;
+    pg->pool = &pool;
+    *out = std::move(pg);
+    return okStatus(task);
+}
+
+// 取可写页（内部核心）：缺页惰性分配（清零）；共享页（use_count>1）写时复制——
+// 分配新页整页拷贝后替换页表项（旧页引用减 1、内容不被修改）；独占页原样返回。
+HybridStatus writablePage(rt::BufferPool& pool, Qwen4expPagePtr& slot, std::uint64_t bytes,
+                          std::string_view task) {
+    if (bytes == 0) return invalidArg("page", "页字节数为 0（非分页会话）", task);
+    if (!slot) {
+        Qwen4expPagePtr pg;
+        HybridStatus st = allocZeroPage(pool, bytes, &pg, task);
+        if (st.ok()) slot = std::move(pg);
+        return st;
+    }
+    if (slot.use_count() > 1) {
+        Qwen4expPagePtr pg;
+        HybridStatus st = allocZeroPage(pool, bytes, &pg, task);
+        if (!st.ok()) return st;
+        const std::uint64_t n = std::min(pg->bytes, slot->bytes);
+        if (n > 0) std::memcpy(pg->cpu, slot->cpu, static_cast<std::size_t>(n));
+        slot = std::move(pg);
+    }
+    return okStatus(task);
+}
+
+}  // namespace
+
+Qwen4expPage::~Qwen4expPage() {
+    if (id != 0 && pool != nullptr) pool->release(id, "j01.pages");
+}
+
+// ---------------------------------------------------------------------------
 // 会话状态
 // ---------------------------------------------------------------------------
 
@@ -1195,11 +1302,48 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
     if (max_ctx == 0 || max_ctx > (1u << 24)) {
         return invalidArg("max_ctx", "max_ctx 必须在 [1, 2^24]", task);
     }
+    bool paged = false;
+    std::uint32_t pageTokens = kQwen4expDefaultPageTokens;
+    {
+        HybridStatus envSt = parsePagedEnv(max_ctx, &paged, &pageTokens, task);
+        if (!envSt.ok()) return envSt;
+    }
+    if (paged) {
+        for (int il = 0; il < hp.block_count; ++il) {
+            if (plan.layer_kind(il) != Qwen4expLayerKind::Attn) continue;
+            const int ratio = (il < static_cast<int>(g.compress_ratios.size()))
+                                  ? g.compress_ratios[static_cast<std::size_t>(il)]
+                                  : 0;
+            if (ratio <= 0 || (pageTokens % static_cast<std::uint32_t>(ratio)) != 0u) {
+                return invalidArg("QWEN4EXP_PAGE_TOKENS",
+                                  "页大小必须与 QSA compress_ratio 对齐（page_tokens % ratio == 0）",
+                                  task);
+            }
+        }
+    }
     Qwen4expSession s;
     s.max_ctx = max_ctx;
     s.position = 0;
     s.n_layer = hp.block_count;
     const std::size_t nl = static_cast<std::size_t>(hp.block_count);
+    s.paged = paged;
+    s.page_tokens = paged ? pageTokens : 0;
+    if (paged) {
+        s.kv_page_bytes = 2ull * static_cast<std::uint64_t>(g.n_kv_head) * pageTokens *
+                          static_cast<std::uint64_t>(g.head_dim) * sizeof(float);
+        s.idx_page_bytes = static_cast<std::uint64_t>(pageTokens) *
+                           static_cast<std::uint64_t>(g.idx_dim) * sizeof(float);
+        const std::size_t maxPages =
+            (static_cast<std::size_t>(max_ctx) + pageTokens - 1) / pageTokens;
+        s.kv_pages.assign(nl, {});
+        s.idx_pages.assign(nl, {});
+        for (int il = 0; il < hp.block_count; ++il) {
+            if (plan.layer_kind(il) == Qwen4expLayerKind::Attn) {
+                s.kv_pages[static_cast<std::size_t>(il)].assign(maxPages, nullptr);
+                s.idx_pages[static_cast<std::size_t>(il)].assign(maxPages, nullptr);
+            }
+        }
+    }
     s.kv_state.assign(nl, 0);
     s.kv_state_cpu.assign(nl, nullptr);
     s.indexer_cache.assign(nl, 0);
@@ -1244,15 +1388,28 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
         const std::size_t li = static_cast<std::size_t>(il);
         HybridStatus st;
         if (kind == Qwen4expLayerKind::Attn) {
-            const std::uint64_t kvBytes = 2ull * g.n_kv_head * max_ctx * g.head_dim * sizeof(float);
-            st = allocZero(kvBytes, "kv_state", &s.kv_state[li], &s.kv_state_cpu[li]);
-            if (!st.ok()) return fail(st);
-            const std::uint64_t idxBytes =
-                static_cast<std::uint64_t>(max_ctx) * g.idx_dim * sizeof(float);
-            void* idxPtr = nullptr;
-            st = allocZero(idxBytes, "indexer_cache", &s.indexer_cache[li], &idxPtr);
-            if (!st.ok()) return fail(st);
-            s.indexer_cache_cpu[li] = idxPtr;
+            if (s.paged) {
+                // J01：按需分页——open 只分配页 0（KV + indexer，清零），其余页写入
+                // 时惰性分配；不占 clear_ranges（页表自身管理清空/释放）。
+                Qwen4expPagePtr pg;
+                st = allocZeroPage(pool, s.kv_page_bytes, &pg, task);
+                if (!st.ok()) return fail(st);
+                s.kv_pages[li][0] = std::move(pg);
+                st = allocZeroPage(pool, s.idx_page_bytes, &pg, task);
+                if (!st.ok()) return fail(st);
+                s.idx_pages[li][0] = std::move(pg);
+            } else {
+                const std::uint64_t kvBytes =
+                    2ull * g.n_kv_head * max_ctx * g.head_dim * sizeof(float);
+                st = allocZero(kvBytes, "kv_state", &s.kv_state[li], &s.kv_state_cpu[li]);
+                if (!st.ok()) return fail(st);
+                const std::uint64_t idxBytes =
+                    static_cast<std::uint64_t>(max_ctx) * g.idx_dim * sizeof(float);
+                void* idxPtr = nullptr;
+                st = allocZero(idxBytes, "indexer_cache", &s.indexer_cache[li], &idxPtr);
+                if (!st.ok()) return fail(st);
+                s.indexer_cache_cpu[li] = idxPtr;
+            }
         } else {
             const std::uint64_t histRows = static_cast<std::uint64_t>(g.ssm_conv_kernel - 1);
             const std::uint64_t convBytes = histRows * g.conv_dim * sizeof(float);
@@ -1306,6 +1463,12 @@ void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session) {
     }
     session->kv_state_cpu.assign(session->kv_state_cpu.size(), nullptr);
     session->indexer_cache_cpu.assign(session->indexer_cache_cpu.size(), nullptr);
+    session->kv_pages.clear();
+    session->idx_pages.clear();
+    session->paged = false;
+    session->page_tokens = 0;
+    session->kv_page_bytes = 0;
+    session->idx_page_bytes = 0;
     session->clear_ranges.clear();
     session->position = 0;
     session->tokens_seen.clear();
@@ -1315,6 +1478,24 @@ HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& sessi
                                     std::string_view task) {
     for (const auto& r : session.clear_ranges) {
         if (r.ptr != nullptr && r.bytes > 0) std::memset(r.ptr, 0, static_cast<std::size_t>(r.bytes));
+    }
+    if (session.paged) {
+        // 清空 = 释放全部 KV/indexer 页（引用计数减；共享页留给其他引用方），再为
+        // 每个 ATTN 层重建清零的页 0（与 open 后的新会话状态一致）。
+        for (std::size_t li = 0; li < session.kv_pages.size(); ++li) {
+            for (auto& pg : session.kv_pages[li]) pg.reset();
+            for (auto& pg : session.idx_pages[li]) pg.reset();
+        }
+        for (std::size_t li = 0; li < session.kv_pages.size(); ++li) {
+            if (session.kv_pages[li].empty()) continue;
+            Qwen4expPagePtr pg;
+            HybridStatus st = allocZeroPage(pool, session.kv_page_bytes, &pg, task);
+            if (!st.ok()) return st;
+            session.kv_pages[li][0] = std::move(pg);
+            st = allocZeroPage(pool, session.idx_page_bytes, &pg, task);
+            if (!st.ok()) return st;
+            session.idx_pages[li][0] = std::move(pg);
+        }
     }
     {
         auto& tx = session.txn;
@@ -1327,6 +1508,52 @@ HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& sessi
     std::fill(session.ssm_conv_cur.begin(), session.ssm_conv_cur.end(), 0);
     std::fill(session.ssm_state_cur.begin(), session.ssm_state_cur.end(), 0);
     std::fill(session.ple_hist_cur.begin(), session.ple_hist_cur.end(), 0);
+    return okStatus(task);
+}
+
+HybridStatus qwen4exp_paged_writable_page(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                          Qwen4expSession& session, int il, bool indexer,
+                                          std::uint32_t page_index, Qwen4expPagePtr* out,
+                                          std::string_view task) {
+    if (out == nullptr) return invalidArg("out", "out 不能为空", task);
+    *out = nullptr;
+    if (!session.paged) return invalidArg("session", "会话未开启分页", task);
+    if (il < 0 || il >= plan.layer_count()) return invalidArg("il", "层号越界", task);
+    if (plan.layer_kind(il) != Qwen4expLayerKind::Attn) {
+        return invalidArg("il", "非 ATTN 层没有 KV/indexer 页", task);
+    }
+    const std::size_t li = static_cast<std::size_t>(il);
+    std::vector<Qwen4expPagePtr>& tbl = indexer ? session.idx_pages[li] : session.kv_pages[li];
+    if (page_index >= tbl.size()) {
+        return invalidArg("page_index", "页号超过页数上限", task);
+    }
+    const std::uint64_t bytes = indexer ? session.idx_page_bytes : session.kv_page_bytes;
+    HybridStatus st = writablePage(pool, tbl[page_index], bytes, task);
+    if (!st.ok()) return st;
+    *out = tbl[page_index];
+    return okStatus(task);
+}
+
+HybridStatus qwen4exp_session_page_stats(const Qwen4expSession& session, Qwen4expPageStats* out,
+                                         std::string_view task) {
+    if (out == nullptr) return invalidArg("out", "out 不能为空", task);
+    if (!session.paged) return invalidArg("session", "会话未开启分页", task);
+    Qwen4expPageStats st;
+    auto scan = [&](const std::vector<std::vector<Qwen4expPagePtr>>& tables, std::uint64_t* pages) {
+        for (const auto& tbl : tables) {
+            for (const auto& pg : tbl) {
+                if (!pg) continue;
+                ++(*pages);
+                const std::uint64_t refs = static_cast<std::uint64_t>(pg.use_count());
+                st.refs_total += refs;
+                if (refs > 1) ++st.shared_pages;
+                st.live_bytes += pg->bytes;
+            }
+        }
+    };
+    scan(session.kv_pages, &st.kv_pages);
+    scan(session.idx_pages, &st.idx_pages);
+    *out = st;
     return okStatus(task);
 }
 
@@ -1530,7 +1757,6 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                           const Geom& g, const Qwen4expLayerWeights& lw, Qwen4expSession& session,
                           int il, rt::BufferId cur, rt::BufferId block_out, std::uint32_t tokens,
                           std::uint32_t pos_start, Scratch& sc, std::string_view task) {
-    (void)pool;
     const std::size_t li = static_cast<std::size_t>(il);
     const std::uint32_t q_rows =
         static_cast<std::uint32_t>(2 * g.n_head * g.head_dim);
@@ -1720,13 +1946,34 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     }
 
     // 3) indexer raw k 写入 cache（行 = token 位置；CPU 直写 Shared 存储）
+    //    J01 paged：按页写入（页内行 = pos % page_tokens；缺页惰性分配、共享页 COW）。
     {
         RT_PROFILE_SCOPE("attn.cache_write_cpu");
-        for (std::uint32_t t = 0; t < tokens; ++t) {
-            std::memcpy(static_cast<float*>(session.indexer_cache_cpu[li]) +
-                            static_cast<std::size_t>(pos_start + t) * g.idx_dim,
-                        static_cast<const float*>(idxkP) + static_cast<std::size_t>(t) * g.idx_dim,
-                        static_cast<std::size_t>(g.idx_dim) * sizeof(float));
+        if (session.paged) {
+            const std::uint32_t P = session.page_tokens;
+            std::uint32_t lastPage = 0xFFFFFFFFu;
+            for (std::uint32_t t = 0; t < tokens; ++t) {
+                const std::uint32_t pos = pos_start + t;
+                const std::uint32_t pidx = pos / P;
+                const std::uint32_t row = pos % P;
+                if (pidx != lastPage) {
+                    st = writablePage(pool, session.idx_pages[li][pidx], session.idx_page_bytes,
+                                      task);
+                    if (!st.ok()) return st;
+                    lastPage = pidx;
+                }
+                std::memcpy(static_cast<float*>(session.idx_pages[li][pidx]->cpu) +
+                                static_cast<std::size_t>(row) * g.idx_dim,
+                            static_cast<const float*>(idxkP) + static_cast<std::size_t>(t) * g.idx_dim,
+                            static_cast<std::size_t>(g.idx_dim) * sizeof(float));
+            }
+        } else {
+            for (std::uint32_t t = 0; t < tokens; ++t) {
+                std::memcpy(static_cast<float*>(session.indexer_cache_cpu[li]) +
+                                static_cast<std::size_t>(pos_start + t) * g.idx_dim,
+                            static_cast<const float*>(idxkP) + static_cast<std::size_t>(t) * g.idx_dim,
+                            static_cast<std::size_t>(g.idx_dim) * sizeof(float));
+            }
         }
     }
 
@@ -1750,6 +1997,13 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     rt::BufferId pooledBuf = 0, pooledNormBuf = 0, pooledRopeBuf = 0, scoreBuf = 0;
     void *pooledNormP = nullptr, *scoreP = nullptr;
     std::vector<float> gatedHost(static_cast<std::size_t>(tokens * hd_tot));
+    rt::BufferId pagedState = 0;
+    if (session.paged) {
+        st = sc.alloc(floatsBytes(3ull * static_cast<std::uint64_t>(g.n_head) *
+                                      static_cast<std::uint64_t>(g.head_dim)),
+                      "attn.paged_state", task, &pagedState, nullptr);
+        if (!st.ok()) return st;
+    }
 
     {
     RT_PROFILE_SCOPE("attn.qsa_loop");
@@ -1775,10 +2029,36 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                 st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
                               "attn.qsa_pooled", task, &pooledBuf, nullptr);
                 if (!st.ok()) return st;
-                QsaStatus qs = engine::qsa_pool(cache, queues, session.indexer_cache[li], pooledBuf,
-                                        static_cast<std::uint32_t>(g.idx_dim), n_kv,
-                                        static_cast<std::uint32_t>(ratio), task);
-                if (!qs.ok()) return fromQsa(qs, task);
+                if (session.paged) {
+                    // J01：页化 indexer cache 逐页池化（页大小与 ratio 对齐：每页整块数 = P/ratio）。
+                    const std::uint32_t P = session.page_tokens;
+                    if ((P % static_cast<std::uint32_t>(ratio)) != 0u) {
+                        return invalidArg("page_tokens", "页大小与 QSA ratio 不对齐", task);
+                    }
+                    const std::uint32_t blocksPerPage = P / static_cast<std::uint32_t>(ratio);
+                    const std::uint32_t pagesNeeded =
+                        (n_blocks + blocksPerPage - 1) / blocksPerPage;
+                    for (std::uint32_t pg = 0; pg < pagesNeeded; ++pg) {
+                        const Qwen4expPagePtr& page = session.idx_pages[li][pg];
+                        if (!page) return invalidArg("idx_pages", "indexer 页缺失", task);
+                        const std::uint32_t rows =
+                            std::min(P, n_kv - pg * P);
+                        const std::uint32_t blocksHere = rows / static_cast<std::uint32_t>(ratio);
+                        if (blocksHere == 0) continue;
+                        const rt::Status rs = rt::qsa_pool_paged(
+                            cache, queues, page->id, pooledBuf,
+                            static_cast<std::uint32_t>(g.idx_dim),
+                            static_cast<std::uint32_t>(ratio), blocksHere, pg * blocksPerPage, task);
+                        if (rs.code != rt::Status::Code::Ok) {
+                            return runtimeError(rs, "attn.qsa.pool_paged", task);
+                        }
+                    }
+                } else {
+                    QsaStatus qs = engine::qsa_pool(cache, queues, session.indexer_cache[li], pooledBuf,
+                                            static_cast<std::uint32_t>(g.idx_dim), n_kv,
+                                            static_cast<std::uint32_t>(ratio), task);
+                    if (!qs.ok()) return fromQsa(qs, task);
+                }
             }
             {
                 RT_PROFILE_SCOPE("attn.qsa.pooled_norm");
@@ -1848,12 +2128,54 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
             st = sc.alloc(floatsBytes(hd_tot), "attn.out", task, &attnOut, &attnOutP);
             if (!st.ok()) return st;
             // 选中集合顺序 = qsa_top_k 输出顺序，不重排不去重；kq_scale 恒 1/16。
-            QsaStatus qs = qsa_sparse_attn(cache, queues, qTok, kTok, vTok, session.kv_state[li],
-                                           topkBuf, attnOut, static_cast<std::uint32_t>(g.n_head),
-                                           static_cast<std::uint32_t>(g.n_kv_head),
-                                           static_cast<std::uint32_t>(g.head_dim),
-                                           session.max_ctx, pos, 1, topWidth, kQsaAttnScale, task);
-            if (!qs.ok()) return fromQsa(qs, task);
+            if (session.paged) {
+                // J01：页化稀疏注意力。写当前 token 的 k/v 行到所在页，再按 top_k
+                // 原始顺序、把「连续落在同一页」的项切成若干段逐段累加（段间状态在
+                // pagedState；首段走 prefill_paged 写 k/v，后续段走 decode_paged）。
+                const std::uint32_t P = session.page_tokens;
+                const std::uint32_t kvPageIdx = pos / P;
+                st = writablePage(pool, session.kv_pages[li][kvPageIdx], session.kv_page_bytes,
+                                  task);
+                if (!st.ok()) return st;
+                // 先把当前 token 的 k/v 写入所在页（页内行 pos % P；跨距 P）。
+                rt::Status wrs = rt::attention_qsa_kv_write_paged(
+                    cache, queues, kTok, vTok, session.kv_pages[li][kvPageIdx]->id,
+                    static_cast<std::uint32_t>(g.n_kv_head),
+                    static_cast<std::uint32_t>(g.head_dim), P, pos % P, task);
+                if (wrs.code != rt::Status::Code::Ok) {
+                    return runtimeError(wrs, "attn.qsa.kv_write_paged", task);
+                }
+                // 再按 top_k 原始顺序、把连续落在同一页的项切成段逐段累加（首段
+                // First、末段 Last；段间状态在 pagedState）。
+                std::uint32_t i = 0;
+                while (i < topWidth) {
+                    const std::uint32_t pgIdx = selected[i] / P;
+                    std::uint32_t j = i + 1;
+                    while (j < topWidth && (selected[j] / P) == pgIdx) ++j;
+                    const Qwen4expPagePtr& page = session.kv_pages[li][pgIdx];
+                    if (!page) return invalidArg("kv_pages", "KV 页缺失", task);
+                    std::uint32_t flags = 0;
+                    if (i == 0) flags |= rt::kAttentionQsaPagedFirst;
+                    if (j == topWidth) flags |= rt::kAttentionQsaPagedLast;
+                    const rt::Status rs = rt::attention_qsa_decode_paged(
+                        cache, queues, qTok, page->id, topkBuf, attnOut, pagedState,
+                        static_cast<std::uint32_t>(g.n_head),
+                        static_cast<std::uint32_t>(g.n_kv_head),
+                        static_cast<std::uint32_t>(g.head_dim), P, pgIdx * P, pos, i, j - i,
+                        topWidth, flags, kQsaAttnScale, task);
+                    if (rs.code != rt::Status::Code::Ok) {
+                        return runtimeError(rs, "attn.qsa.attn_paged", task);
+                    }
+                    i = j;
+                }
+            } else {
+                QsaStatus qs = qsa_sparse_attn(cache, queues, qTok, kTok, vTok, session.kv_state[li],
+                                               topkBuf, attnOut, static_cast<std::uint32_t>(g.n_head),
+                                               static_cast<std::uint32_t>(g.n_kv_head),
+                                               static_cast<std::uint32_t>(g.head_dim),
+                                               session.max_ctx, pos, 1, topWidth, kQsaAttnScale, task);
+                if (!qs.ok()) return fromQsa(qs, task);
+            }
         }
 
         {
@@ -2451,6 +2773,8 @@ namespace {
 // clear_ranges 逐项对应同一组状态缓冲：KV/indexer/SSM conv+state/PLE 历史）。
 bool sessionLayoutMatches(const Qwen4expSession& a, const Qwen4expSession& b) {
     if (a.max_ctx != b.max_ctx || a.n_layer != b.n_layer) return false;
+    if (a.paged != b.paged || a.page_tokens != b.page_tokens) return false;
+    if (a.kv_page_bytes != b.kv_page_bytes || a.idx_page_bytes != b.idx_page_bytes) return false;
     if (a.clear_ranges.size() != b.clear_ranges.size()) return false;
     for (std::size_t i = 0; i < a.clear_ranges.size(); ++i) {
         if (a.clear_ranges[i].bytes != b.clear_ranges[i].bytes) return false;
@@ -2486,6 +2810,13 @@ HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
         return invalidArg("txn", "会话有活动分支（先 accept/discard 再 fork/commit）", task);
     }
     copySessionBuffers(src, dst);
+    if (src.paged) {
+        // J01：分页会话的 fork 共享页引用（refs +1，不拷贝页内容）——写方在写入
+        // 共享页前做 COW（writablePage），只读方看到的页内容不被修改。页表按值复制
+        // shared_ptr（dst 原有页在此释放）。
+        dst.kv_pages = src.kv_pages;
+        dst.idx_pages = src.idx_pages;
+    }
     dst.position = src.position;
     dst.tokens_seen = src.tokens_seen;
     dst.ssm_conv_cur = src.ssm_conv_cur;
@@ -2616,8 +2947,13 @@ bool collectLayerStateViews(const Qwen4expSession& s, const Qwen4expPlan& plan,
         LayerStateView& v = out[static_cast<std::size_t>(il)];
         std::uint64_t bytes = 0;
         if (plan.layer_kind(il) == Qwen4expLayerKind::Attn) {
-            if (!next(&v.kv, &v.kvBytes)) return false;
-            if (!next(&v.idx, &v.idxBytes)) return false;
+            if (s.paged) {
+                // J01：分页会话的 KV/indexer 在页表里，不在 clear_ranges 中；
+                // v.kv / v.idx 保持 nullptr（discard 走页化清零路径）。
+            } else {
+                if (!next(&v.kv, &v.kvBytes)) return false;
+                if (!next(&v.idx, &v.idxBytes)) return false;
+            }
         } else {
             if (!next(&v.convA, &v.convBytes)) return false;
             if (!next(&v.convB, &bytes)) return false;
@@ -2647,6 +2983,36 @@ void zeroPositionRows(void* base, std::uint32_t nSlices, std::uint32_t maxCtx,
         const std::uint64_t off = (static_cast<std::uint64_t>(s) * maxCtx + posBegin) * rowBytes;
         std::memset(p + off, 0, static_cast<std::size_t>(bytes));
     }
+}
+
+// J01：分页会话按位置清零 KV/indexer 行 [posBegin, posEnd)。共享页先写时复制
+// （只读共享页不被修改）；缺页跳过（未分配页的行恒为 0）。
+HybridStatus zeroPagedPositionRows(rt::BufferPool& pool, Qwen4expSession& session,
+                                   std::vector<Qwen4expPagePtr>& table, std::uint64_t pageBytes,
+                                   std::uint32_t nSlices, std::uint32_t sliceDim,
+                                   std::uint32_t posBegin, std::uint32_t posEnd,
+                                   std::string_view task) {
+    if (posEnd <= posBegin) return okStatus(task);
+    const std::uint32_t P = session.page_tokens;
+    const std::uint32_t firstPage = posBegin / P;
+    const std::uint32_t lastPage = (posEnd - 1) / P;
+    const std::uint64_t rowBytes = static_cast<std::uint64_t>(sliceDim) * sizeof(float);
+    for (std::uint32_t pg = firstPage; pg <= lastPage; ++pg) {
+        Qwen4expPagePtr& slot = table[pg];
+        if (!slot) continue;
+        HybridStatus st = writablePage(pool, slot, pageBytes, task);
+        if (!st.ok()) return st;
+        const std::uint32_t pageStart = pg * P;
+        const std::uint32_t lo = (posBegin > pageStart ? posBegin : pageStart) - pageStart;
+        const std::uint32_t hi = (posEnd < pageStart + P ? posEnd : pageStart + P) - pageStart;
+        auto* base = static_cast<std::uint8_t*>(slot->cpu);
+        const std::uint64_t bytes = static_cast<std::uint64_t>(hi - lo) * rowBytes;
+        for (std::uint32_t sl = 0; sl < nSlices; ++sl) {
+            const std::uint64_t off = (static_cast<std::uint64_t>(sl) * P + lo) * rowBytes;
+            std::memset(base + off, 0, static_cast<std::size_t>(bytes));
+        }
+    }
+    return okStatus(task);
 }
 
 HybridStatus allocTxnSnap(rt::BufferPool& pool, std::uint64_t bytes, const char* name,
@@ -2840,19 +3206,40 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
     if (mask & kQwen4expStateKv) {
         const std::uint32_t p = tx.branch_pos[0];
         const std::uint32_t hw = tx.kv_high_water;
-        for (std::size_t li = 0; li < nl; ++li) {
-            if (views[li].kvBytes == 0) continue;
-            zeroPositionRows(views[li].kv, static_cast<std::uint32_t>(2 * g.n_kv_head),
-                             session.max_ctx, static_cast<std::uint32_t>(g.head_dim), p, hw);
+        if (session.paged) {
+            for (std::size_t li = 0; li < nl; ++li) {
+                if (session.kv_pages[li].empty()) continue;
+                HybridStatus zst = zeroPagedPositionRows(
+                    pool, session, session.kv_pages[li], session.kv_page_bytes,
+                    static_cast<std::uint32_t>(2 * g.n_kv_head),
+                    static_cast<std::uint32_t>(g.head_dim), p, hw, task);
+                if (!zst.ok()) return zst;
+            }
+        } else {
+            for (std::size_t li = 0; li < nl; ++li) {
+                if (views[li].kvBytes == 0) continue;
+                zeroPositionRows(views[li].kv, static_cast<std::uint32_t>(2 * g.n_kv_head),
+                                 session.max_ctx, static_cast<std::uint32_t>(g.head_dim), p, hw);
+            }
         }
     }
     if (mask & kQwen4expStateIndexer) {
         const std::uint32_t p = tx.branch_pos[3];
         const std::uint32_t hw = tx.idx_high_water;
-        for (std::size_t li = 0; li < nl; ++li) {
-            if (views[li].idxBytes == 0) continue;
-            zeroPositionRows(views[li].idx, 1, session.max_ctx,
-                             static_cast<std::uint32_t>(g.idx_dim), p, hw);
+        if (session.paged) {
+            for (std::size_t li = 0; li < nl; ++li) {
+                if (session.idx_pages[li].empty()) continue;
+                HybridStatus zst = zeroPagedPositionRows(
+                    pool, session, session.idx_pages[li], session.idx_page_bytes, 1,
+                    static_cast<std::uint32_t>(g.idx_dim), p, hw, task);
+                if (!zst.ok()) return zst;
+            }
+        } else {
+            for (std::size_t li = 0; li < nl; ++li) {
+                if (views[li].idxBytes == 0) continue;
+                zeroPositionRows(views[li].idx, 1, session.max_ctx,
+                                 static_cast<std::uint32_t>(g.idx_dim), p, hw);
+            }
         }
     }
     // 2) SSM state：把分支时刻活跃缓冲的快照同时写回两块 ping-pong 缓冲，并恢复
