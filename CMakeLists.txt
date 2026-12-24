@@ -2259,3 +2259,63 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_lookup_test.c
     I03_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME qwen4exp_draft_lookup_selftest COMMAND qwen4exp_draft_lookup_selftest)
 endif()
+
+# --- I05.dflash : DFlash2 特征提取、块预测与草稿源（dflash）-------------------
+# 任务卡 tasks/I.md I05：单独接入 DFlash2 特征提取、块预测与验证；验收 = 按配置确认
+# 特征层、块大小和掩码；不混用 MTP 状态。设计 I-engine.md v2 §3.3。
+# engine/qwen4exp_draft_dflash.{hpp,cpp} : DFlash2 配置/safetensors 加载（BF16/F32）、
+#   特征投影 concat→fc→hidden_norm、5 层 GQA sliding + 分组卷积块前向、candidate_selector
+#   格点贪心、DFlashDraftSource（DraftSource；开关 QWEN4EXP_DRAFT_DFLASH 默认 0）。
+# engine/qwen4exp.{hpp,cpp} : 中间层 hidden 导出旁路（Qwen4expLayerExport，默认空=零变化）。
+# qwen4exp_draft_dflash_selftest : 合成权重逐位/golden + 真模型导出零副作用 + "hello"
+#   16 步观测量（模型/spec/dflash 模型目录缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i05_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i05_home "$ENV{USERPROFILE}")
+endif()
+set(I05_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i05_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I05_MODEL_DIR overrides")
+set(I05_DFLASH_DIR_DEFAULT
+  "${_qwen4exp_i05_home}/local-ai/models/qwen4-35b-a3b-dflash2"
+  CACHE PATH "Default Qwen4-35B-A3B DFlash2 draft-model directory; env I05_DFLASH_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_dflash_test.cpp")
+  add_executable(qwen4exp_draft_dflash_selftest
+    tests/engine/qwen4exp_draft_dflash_test.cpp
+    engine/qwen4exp_draft_dflash.cpp
+    engine/qwen4exp_draft_lookup.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    compiler/json.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_draft_dflash_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+  target_link_libraries(qwen4exp_draft_dflash_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_draft_dflash_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_draft_dflash_selftest PRIVATE
+    I05_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I05_MODEL_DIR_DEFAULT="${I05_MODEL_DIR_DEFAULT}"
+    I05_DFLASH_DIR_DEFAULT="${I05_DFLASH_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_draft_dflash_selftest COMMAND qwen4exp_draft_dflash_selftest)
+endif()

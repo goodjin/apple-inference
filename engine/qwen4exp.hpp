@@ -193,6 +193,8 @@ struct Qwen4expWeights {
     std::uint32_t token_embd_row_bytes = 0;
     WeightDtype token_embd_dtype = WeightDtype::Q8_0;
     rt::BufferId output = 0;              // Q8_0/F32 [n_vocab rows, n_embd]
+    const std::uint8_t* output_host = nullptr;  // I05：output 的主机指针（Shared 存储，DFlash 复用主模型 lm_head）
+    std::uint32_t output_row_bytes = 0;         // 每行字节数（Q8_0: n_embd/32*34；F32: n_embd*4）
     WeightDtype output_dtype = WeightDtype::Q8_0;
     rt::BufferId output_hc_norm = 0;      // F32 [hc_dim]
     rt::BufferId output_hc_down = 0;      // [hc_lr, hc_dim]
@@ -301,6 +303,20 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
 // 逐层 / 逐栈 / 输出头
 // ---------------------------------------------------------------------------
 
+// I05 中间层 hidden 导出（设计 I-engine v2 §3.3「特征提取」；旁路读取，零副作用）：
+//   layers[i] 为要导出的层号（< plan.layer_count()）；outs[i] 为调用方持有的
+//   [tokens, n_embd] f32 缓冲。命中 layers[i] == il 时，在 run_qwen4exp_layer 末尾
+//   把该层输出 res_hc_out 用「与 run_qwen4exp_final 同款 output hc_mix（w_inject=0，
+//   weights.output_hc_*）」归约为 mixed hidden [tokens, n_embd] 写进 outs[i]。
+//   导出只读 res_hc_out、不参与层间接力、不改主前向数值（开/关导出 logits 逐位一致）。
+//   count==0（默认）即空导出：现路径零变化、不做任何额外工作。
+//   outs[i] 不得为 0，不得与 res_hc / res_hc_out 别名；权重 output_hc_* 未加载时拒收。
+struct Qwen4expLayerExport {
+    const std::uint32_t* layers = nullptr;
+    rt::BufferId* outs = nullptr;
+    std::uint32_t count = 0;
+};
+
 // 单层前向（按层型分派 SSM/PLE/ATTN；内部完成两侧 HC mix/combine + MoE）：
 //   res_hc      [T, hc, n_embd] f32，输入残差流（层输入）
 //   res_hc_out  [T, hc, n_embd] f32，层输出（必须与 res_hc 不同缓冲）
@@ -314,7 +330,8 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 Qwen4expSession& session, rt::BufferId res_hc,
                                 rt::BufferId res_hc_out, const std::int32_t* token_ids,
                                 std::uint32_t tokens, std::uint32_t pos_start,
-                                std::string_view task = "g09.hybrid");
+                                std::string_view task = "g09.hybrid",
+                                const Qwen4expLayerExport& export_spec = {});
 
 // 完整层栈：res_hc_in [T, hc, n_embd] → res_hc_out [T, hc, n_embd]（40 层）。
 // res_hc_out 可与 res_hc_in 不同；内部 ping-pong 不覆盖输入（层输出缓冲由
@@ -324,7 +341,8 @@ HybridStatus run_qwen4exp_stack(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 const Qwen4expWeights& weights, Qwen4expSession& session,
                                 rt::BufferId res_hc_in, rt::BufferId res_hc_out,
                                 const std::int32_t* token_ids, std::uint32_t tokens,
-                                std::uint32_t pos_start, std::string_view task = "g09.hybrid");
+                                std::uint32_t pos_start, std::string_view task = "g09.hybrid",
+                                const Qwen4expLayerExport& export_spec = {});
 
 // 输出头：最终 HC mix（w_inject=nullptr，只产 mixed）+ output gemv。
 //   res_hc  [T, hc, n_embd] f32
@@ -357,7 +375,8 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      const Qwen4expWeights& weights,
                                      Qwen4expSession& session, const std::int32_t* token_ids,
                                      std::uint32_t tokens, rt::BufferId logits_out,
-                                     std::string_view task = "g09.hybrid");
+                                     std::string_view task = "g09.hybrid",
+                                     const Qwen4expLayerExport& export_spec = {});
 
 // greedy 生成结果（jsonl 输出所需的每步信息）。
 struct Qwen4expGenerateResult {
