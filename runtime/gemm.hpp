@@ -83,6 +83,31 @@ Status gemm_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
                  std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
                  std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
 
+// H06 grouped（E06 纯追加；既有 gemm_* 入口的签名与实现一行不动）：不提交，只
+// 构造一条 Q4_K 多位置 gemm 的 BatchCommand（见 runtime.hpp），供
+// QueueSet::submitBatch 把「按专家聚组的多位置 gemm + 聚集/散射拷贝」编进同一个
+// 命令缓冲。
+//   - 内核 `gemm_q4_k_offset`：算术与 gemm_q4_k / gemv_q4_k_offset 逐语句相同
+//     （同一 Q4_K 解码、同一行内累加顺序），只在寻址上加三个偏移：
+//       w 的 64 位字节偏移 weightOffset（专家切片 id×sliceBytes，须 144 字节块
+//       对齐）；x 的 64 位元素偏移 xElemOffset；y 的 64 位元素偏移 yElemOffset。
+//     内核源码串 = kGemmQ4KMsl + 偏移扩展段（既有 kGemmQ4KMsl 一字未改，两者
+//     缓存键不同）。因此同一 x 行、同一权重切片下，结果与 gemv_q4_k_offset /
+//     gemm_q4_k 逐位相同（H06 硬门「聚组后逐 token 输出与未聚组逐位一致」）。
+//   - 校验：validateGemm（n/rows/tokens/体积/别名）→ weightOffset % 144 == 0 →
+//     weightOffset + rows·stride 不溢出 uint64 → xElemOffset + tokens·n、
+//     yElemOffset + tokens·rows 不溢出 uint64；全部 InvalidArgument(stage=queue)，
+//     失败发生在 cache.get 之前，out 置空。
+//   - args = W(Read) / x(Read) / y(ReadWrite) / 40 字节参数块 ConstBytes
+//     （n(u32)@0 + rows(u32)@4 + tokens(u32)@8 + 0(u32)@12 + weightOffset(u64)@16 +
+//     xElemOffset(u64)@24 + yElemOffset(u64)@32，小端，字节写进 out.constBytes）；
+//     dispatch = gemmDispatch(tokens, rows)（256 线程 / 组，每 (行, 位置) 一线程）。
+Status gemm_q4_k_offset_command(PipelineCache& cache, BufferId w, BufferId x, BufferId y,
+                                std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                                std::uint64_t weightOffset, std::uint64_t xElemOffset,
+                                std::uint64_t yElemOffset, BatchCommand& out,
+                                std::string_view task = {});
+
 }  // namespace rt
 
 #endif  // RT_GEMM_HPP

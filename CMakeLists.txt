@@ -2283,7 +2283,8 @@ add_executable(qwen4exp_moe_pack_selftest
   engine/qwen4exp_plan.cpp
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
-  $<TARGET_OBJECTS:runtime_gemv>)
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>)
 target_include_directories(qwen4exp_moe_pack_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/engine
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime
@@ -2413,7 +2414,8 @@ add_executable(h05_submit_selftest
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_kernels>
   $<TARGET_OBJECTS:runtime_gemv>
-  $<TARGET_OBJECTS:runtime_test_support>)
+  $<TARGET_OBJECTS:runtime_test_support>
+  $<TARGET_OBJECTS:runtime_gemm>)
 target_include_directories(h05_submit_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/engine
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime
@@ -2422,3 +2424,41 @@ target_link_libraries(h05_submit_selftest PRIVATE "-framework Metal" "-framework
 target_compile_options(h05_submit_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 add_test(NAME h05_submit_selftest COMMAND h05_submit_selftest)
+
+# --- H06.grouped : 跨位置聚合同层专家（QWEN4EXP_H06_GROUP，默认 0 = H05/G10 路径零变化）--
+# Design of record: docs/engine/design/H-engine.md v2 §2① H06 行 / B3 闭合契约 / §4.1 开关表 /
+# §5.1 分尺寸决策表（N2：T=5 默认关）/ §6.1 写锁；任务卡 docs/engine/tasks/H.md H06 行。
+#
+# runtime/gemm.{hpp,cpp}               : E06 纯追加 gemm_q4_k_offset_command（Q4_K 多位置
+#                                        gemm 的 BatchCommand：权重 64 位字节偏移 + x/y 元素
+#                                        偏移；内核 gemm_q4_k_offset 与 gemm_q4_k /
+#                                        gemv_q4_k_offset 逐语句同算术；既有入口一行不动）。
+# runtime/qwen4exp_kernels_moe.{hpp,cpp}: 纯追加 MoeExpertGroup / MoeGroupPlan 与
+#                                        mul_mat_id_q4_k_grouped（聚集拷贝 → 每组一次多位置
+#                                        gemm → 散射回原逐 slot 布局 y[(t*n_used+k)*out_dim+j]，
+#                                        再走原 moe_merge；整批 submitBatch；每批 ≤512 slot）。
+# runtime/h06_switch.hpp               : 开关读取（header-only；H02/H05 布局守卫 + T 阈值 8）。
+# engine/qwen4exp_moe.cpp              : 调用侧按 expert_id 聚合 ids（moe.h06.group_plan
+#                                        计时）+ H06 开时 mulMatIdQ4K 优先走聚组路径。
+# h06_grouped_selftest                 : H06 验收套件（tests/engine/qwen4exp_moe_group_test.cpp）：
+#                                        开关矩阵；B3 硬门① 聚组 down 布局 == 逐 slot 布局
+#                                        逐位；B3 硬门②③ 完全重复/完全分散/混合 × T=17/65 ×
+#                                        256 专家 engine 输出逐位；计划拒收；开关关 = H05 零变化。
+add_executable(h06_grouped_selftest
+  tests/engine/qwen4exp_moe_group_test.cpp
+  engine/qwen4exp_moe.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>)
+target_compile_options(h06_grouped_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_include_directories(h06_grouped_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(h06_grouped_selftest PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME h06_grouped_selftest COMMAND h06_grouped_selftest)

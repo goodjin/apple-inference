@@ -46,6 +46,7 @@
 
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 namespace rt {
 
@@ -194,6 +195,56 @@ Status moe_merge(PipelineCache& cache, QueueSet& queues, BufferId down, BufferId
                  BufferId shared_val, BufferId sig, BufferId out, std::uint32_t n_embd,
                  std::uint32_t n_used, std::uint32_t tokens,
                  std::string_view task = "g08.moe");
+
+// ===========================================================================
+// H06 grouped：跨位置聚合同层专家（QWEN4EXP_H06_GROUP=1；默认关 = H05/G10 路径零变化）
+//
+// 权威设计：docs/engine/design/H-engine.md v2 §2① H06 行 / B3 闭合契约 / §4.1 开关
+// 表 / §5.1 分尺寸决策表（N2）/ §6.1 写锁。
+//
+// 聚组计划（由 engine 调用侧按 expert_id 聚合 ids 得到，见 engine/qwen4exp_moe.cpp）：
+//   groups  按 expert_id 升序（每组：expert_id、在 slots 中的起始偏移 offset、数量 count）
+//   slots   平铺 slot 索引 = t*n_used + k；组内按 slot 升序；每个 slot 恰好出现一次
+//
+// mul_mat_id_q4_k_grouped：按计划逐专家执行一次多位置 Q4_K gemm（T 维 = 该组
+// 位置数），再**散射回原逐 token 布局**（B3 散射契约，红线）：
+//   1. 聚集：对组内每个 slot s = t*n_used + k，把 x 的第 xRowIdx = t*x_used +
+//      (x_used == 1 ? 0 : k) 行拷进本批聚集缓冲的第 rowBase+j 行；
+//   2. 每专家一次多位置 gemm：gemm_q4_k_offset_command（权重偏移
+//      expert_id×sliceBytes，x/y 元素偏移 rowBase×in_dim / rowBase×out_dim，
+//      tokens = 本批该组的行数）；内核算术与 gemv_q4_k_offset / gemm_q4_k 逐语句
+//      相同 → 每个位置的结果与逐 slot gemv 逐位相同；
+//   3. 散射：把该组第 j 行的输出拷回 y[(t*n_used + k)*out_dim + j]，即原逐 slot
+//      布局（与 moe_merge 读取的 idx=(t*n_used+slot)*n_embd+j 一致）。**不在聚组
+//      布局上做 merge**；moe_merge 一行不动，slot 0→n_used−1 的累加顺序不变
+//      （G-engine §10.2-⑲ 冻结口径）。
+//   聚集拷贝 + gemm + 散射拷贝全部编进同一个 QueueSet::submitBatch 批次（相邻命令
+//   间 buffer 屏障，批内顺序串行），一次 submit + 一次 wait；每批最多
+//   kMaxGroupSlots=512 个 slot（与 H05 的 kMaxBatchSlots 同值）；单个大组跨批时
+//   按行切段（每段独立 gemm，逐位不受影响）。临时缓冲：每批 2 块（聚集 x 缓冲
+//   chunkSlots×in_dim×4 字节 + 输出 y 缓冲 chunkSlots×out_dim×4 字节），批结束
+//   统一归还。
+// 校验：与 mul_mat_id_q4_k 同款维度/别名检查；另查 plan 形状（groups 非空、offset
+//   连续且从 0 开始、count ≥ 1、expert_id < n_expert、slots.size() == n_tokens*n_used、
+//   每个 slot < n_tokens*n_used 且恰好出现一次）；全部 InvalidArgument(stage="queue")。
+// 输出布局与逐 slot 路径逐位相同（B3 硬门①「聚组后 down 布局 == 逐 slot 布局」）。
+struct MoeExpertGroup {
+    std::uint32_t expert_id = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t count = 0;
+};
+
+struct MoeGroupPlan {
+    std::vector<MoeExpertGroup> groups;
+    std::vector<std::uint32_t> slots;
+};
+
+Status mul_mat_id_q4_k_grouped(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
+                               BufferId w, BufferId x, BufferId y, const MoeGroupPlan& plan,
+                               std::uint32_t in_dim, std::uint32_t out_dim,
+                               std::uint32_t n_expert, std::uint32_t n_used,
+                               std::uint32_t n_tokens, std::uint32_t x_used,
+                               std::string_view task = "g08.moe");
 
 }  // namespace rt
 

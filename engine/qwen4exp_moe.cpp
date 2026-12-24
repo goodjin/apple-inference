@@ -11,10 +11,12 @@
 #include "gemm_q8_0_simdgroup.hpp"
 #include "gemv.hpp"
 #include "h04_switch.hpp"
+#include "h06_switch.hpp"
 #include "mul_mat_id_q4_k_simdgroup.hpp"
 #include "qwen4exp_kernels_moe.hpp"
 #include "profile.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -57,6 +59,35 @@ MoeStatus runtimeError(const rt::Status& rs, std::string object, std::string_vie
 
 // 结果清空（失败路径不留半成品）。
 void clearResult(MoeRouteResult& out) { out = MoeRouteResult{}; }
+
+// H06 grouped：调用侧按 expert_id 聚合 ids（组按 expert_id 升序，组内 slot 升序，
+// 每个 slot 恰好一次；slot = t*n_used + k）。稳定排序 O(S log S)，S = tokens*n_used。
+// 纯 CPU，不碰 GPU；耗时由调用点记在 profile 的 moe.h06.group_plan。
+void buildMoeGroupPlan(const std::uint32_t* ids, std::uint32_t tokens, std::uint32_t n_used,
+                       rt::MoeGroupPlan& out) {
+    const std::size_t total = static_cast<std::size_t>(tokens) * n_used;
+    out.groups.clear();
+    out.slots.resize(total);
+    for (std::size_t s = 0; s < total; ++s) {
+        out.slots[s] = static_cast<std::uint32_t>(s);
+    }
+    std::stable_sort(out.slots.begin(), out.slots.end(),
+                     [ids](std::uint32_t a, std::uint32_t b) { return ids[a] < ids[b]; });
+    std::size_t i = 0;
+    while (i < total) {
+        const std::uint32_t id = ids[out.slots[i]];
+        std::size_t j = i + 1;
+        while (j < total && ids[out.slots[j]] == id) {
+            ++j;
+        }
+        rt::MoeExpertGroup g;
+        g.expert_id = id;
+        g.offset = static_cast<std::uint32_t>(i);
+        g.count = static_cast<std::uint32_t>(j - i);
+        out.groups.push_back(g);
+        i = j;
+    }
+}
 
 }  // namespace
 
@@ -275,6 +306,16 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
         }
     }
 
+    // ---- H06 grouped：调用侧按 expert_id 聚合 ids（一次性，gate/up/down 共用）----
+    // H06 生效且 tokens ≥ 阈值（设计 N2：T=5 默认关）才分组；关态/低 T 不建计划，
+    // 下面 mulMatIdQ4K 仍走 H05/H04/G10 原路径（零变化）。
+    rt::MoeGroupPlan groupPlan;
+    const bool grouped = rt::h06GroupActive(tokens);
+    if (grouped) {
+        RT_PROFILE_SCOPE("moe.h06.group_plan");
+        buildMoeGroupPlan(expert_ids, tokens, n_used, groupPlan);
+    }
+
     // ---- 临时缓冲（10 块；任一失败按已借列表逆序归还）----
     std::vector<rt::BufferId> temps;
     const std::string_view poolTask = task;
@@ -351,6 +392,12 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
     // （同样的切片/拷贝调度，只换内核，见 runtime/gemm_q4_k_simdgroup.hpp）。
     auto mulMatIdQ4K = [&](rt::BufferId w, rt::BufferId xs, rt::BufferId ys, std::uint32_t inDim,
                            std::uint32_t outDim, std::uint32_t xUsed) {
+        // H06 grouped 优先：聚组路径取代逐 (token×专家) 派发（与 H05 合批是两个
+        // 互斥的 MoE 调度模式；H06 关时下面 H04 / H05 / G10 路径逐句不变）。
+        if (grouped) {
+            return rt::mul_mat_id_q4_k_grouped(cache, queues, pool, w, xs, ys, groupPlan, inDim,
+                                               outDim, n_expert, n_used, tokens, xUsed, task);
+        }
         if (rt::h04SimdgroupEnabled()) {
             return rt::mul_mat_id_q4_k_simdgroup(cache, queues, pool, w, xs, ys, expert_ids,
                                                  inDim, outDim, n_expert, n_used, tokens, xUsed,
