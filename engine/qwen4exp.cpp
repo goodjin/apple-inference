@@ -3015,6 +3015,29 @@ HybridStatus zeroPagedPositionRows(rt::BufferPool& pool, Qwen4expSession& sessio
     return okStatus(task);
 }
 
+// J01：discard(Kv|Indexer) 在 paged 会话上的联合 COW——同一页号的 KV 页与 indexer
+// 页「同生死」：区间内任一表该页被共享（refs>1）→ 两张表同页号一起 COW 成本会话
+// 私有；任一侧缺页 → 另一侧也补一块清零页（缺页语义=全零行）。只读共享方逐位不变；
+// 之后清零只写本会话私有页。
+HybridStatus pairPagedPagesForDiscard(rt::BufferPool& pool, Qwen4expSession& session,
+                                      std::size_t li, std::uint32_t pageFirst,
+                                      std::uint32_t pageLast, std::string_view task) {
+    const std::size_t n = std::min(session.kv_pages[li].size(), session.idx_pages[li].size());
+    for (std::uint32_t pg = pageFirst; pg <= pageLast && pg < n; ++pg) {
+        Qwen4expPagePtr& sk = session.kv_pages[li][pg];
+        Qwen4expPagePtr& si = session.idx_pages[li][pg];
+        if (!sk && !si) continue;  // 未分配页：两表都视为全零，无需配对
+        const bool shared = (sk && sk.use_count() > 1) || (si && si.use_count() > 1);
+        if (!sk || !si || shared) {
+            HybridStatus st = writablePage(pool, sk, session.kv_page_bytes, task);
+            if (!st.ok()) return st;
+            st = writablePage(pool, si, session.idx_page_bytes, task);
+            if (!st.ok()) return st;
+        }
+    }
+    return okStatus(task);
+}
+
 HybridStatus allocTxnSnap(rt::BufferPool& pool, std::uint64_t bytes, const char* name,
                           rt::BufferId* id, void** ptr, std::string_view task) {
     rt::BufferDesc desc;
@@ -3171,6 +3194,9 @@ HybridStatus accept_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& p
         tx.conv_snap_ssm_cur.clear();
         tx.conv_snap_ple_cur.clear();
     }
+    // J01：accept 后同样把 high_water 收回到分支点（非活动状态不残留跨分支区间）。
+    if (mask & kQwen4expStateKv) tx.kv_high_water = tx.branch_pos[0];
+    if (mask & kQwen4expStateIndexer) tx.idx_high_water = tx.branch_pos[3];
     tx.mask &= ~mask;
     return okStatus(task);
 }
@@ -3200,6 +3226,28 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
         const std::uint32_t p = tx.branch_pos[4];
         if (session.position < p || session.tokens_seen.size() < p) {
             return invalidArg("sample", "状态长度早于分支点，无法取消", task);
+        }
+    }
+    // 0) J01：paged 会话且同时 discard Kv+Indexer 时，区间涉及页号先做联合 COW
+    //    （两表同页号一起私有化/补齐零页；只读共享方逐位不变），再进入清零。
+    if (session.paged && (mask & kQwen4expStateKv) && (mask & kQwen4expStateIndexer)) {
+        const std::uint32_t P = session.page_tokens;
+        const std::uint32_t pK = tx.branch_pos[0];
+        const std::uint32_t hwK = tx.kv_high_water;
+        const std::uint32_t pI = tx.branch_pos[3];
+        const std::uint32_t hwI = tx.idx_high_water;
+        const bool hasK = hwK > pK;
+        const bool hasI = hwI > pI;
+        if (hasK || hasI) {
+            const std::uint32_t first =
+                std::min(hasK ? pK : pI, hasI ? pI : pK) / P;
+            const std::uint32_t last =
+                (std::max(hasK ? hwK : pI, hasI ? hwI : pK) - 1) / P;
+            for (std::size_t li = 0; li < nl; ++li) {
+                if (session.kv_pages[li].empty()) continue;
+                HybridStatus pst = pairPagedPagesForDiscard(pool, session, li, first, last, task);
+                if (!pst.ok()) return pst;
+            }
         }
     }
     // 1) KV / indexer：按位置 COW —— 清零分支期间写过的行（前缀不改）。
@@ -3306,6 +3354,10 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
         session.position = p;
         session.tokens_seen.resize(p);
     }
+    // 5) J01：discard 后清 txn 记账——high_water 回到各自分支点（区间为空），
+    //    不残留跨分支的 [branch_pos, high_water)；下次 branch 会重新置位。
+    if (mask & kQwen4expStateKv) tx.kv_high_water = tx.branch_pos[0];
+    if (mask & kQwen4expStateIndexer) tx.idx_high_water = tx.branch_pos[3];
     tx.mask &= ~mask;
     return okStatus(task);
 }

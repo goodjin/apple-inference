@@ -454,6 +454,15 @@ HybridStatus accept_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& p
 // 记录。mask 必须是当前活动分支位的子集；mask==0 no-op。
 // Ssm/Conv：两块 ping-pong 缓冲均写回分支时刻活跃缓冲，cur=分支时刻活跃；
 // Kv/Indexer：分支期间写过的行清零；Sample：position/tokens_seen 回分支点。
+// J01（paged 会话）：
+//   - discard(Kv|Indexer) 同时给出时，区间涉及的页号先做联合 COW：同一页号的 KV 页
+//     与 indexer 页同生死——任一侧被共享（refs>1）则两表同页号一起换新页（私有），
+//     任一侧缺页则另一侧也补清零页；只读共享方（fork 源）页逐位不变；清零只写本
+//     会话私有页。不变式：discard 后区间 [branch_pos, high_water) 的每一行，两表
+//     都在本会话私有页上（或都回分支前值/零），KV 与 indexer 的页表项页号一一配对。
+//     单类型 mask（只 Kv 或只 Indexer）不做配对（保持 I01 独立状态类型契约）。
+//   - discard / accept 清位后 high_water 回到各自 branch_pos（非活动状态不残留跨
+//     分支区间记账）。
 HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                       Qwen4expSession& session, std::uint32_t mask = 0,
                                       std::string_view task = "i01.txn");

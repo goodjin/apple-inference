@@ -228,6 +228,32 @@ bool pagesEqualSnap(const Qwen4expSession& s, const std::vector<PageSnap>& snap,
 
 double mib(std::uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); }
 
+// 页表配对不变式（B1）：每个 ATTN 层、每个页号上 KV 页与 indexer 页同生死——
+// 要么都存在且共享状态一致（refs>1 与否相同），要么都未分配。
+bool pagedPairingOk(const Qwen4expPlan& plan, const Qwen4expSession& s, std::string& why) {
+    for (int il : attnLayers(plan)) {
+        const std::size_t li = static_cast<std::size_t>(il);
+        const auto& kv = s.kv_pages[li];
+        const auto& ix = s.idx_pages[li];
+        for (std::size_t p = 0; p < kv.size() && p < ix.size(); ++p) {
+            const bool hk = kv[p] != nullptr;
+            const bool hi = ix[p] != nullptr;
+            if (hk != hi) {
+                why = "页存在性不配对 layer=" + std::to_string(il) + " page=" + std::to_string(p) +
+                      " kv=" + (hk ? "1" : "0") + " idx=" + (hi ? "1" : "0");
+                return false;
+            }
+            if (hk && ((kv[p].use_count() > 1) != (ix[p].use_count() > 1))) {
+                why = "页共享状态不配对 layer=" + std::to_string(il) + " page=" +
+                      std::to_string(p) + " kv_refs=" + std::to_string(kv[p].use_count()) +
+                      " idx_refs=" + std::to_string(ix[p].use_count());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // A1. env 契约
 // ---------------------------------------------------------------------------
@@ -801,6 +827,278 @@ void testMemoryLedger(Fx& fx, const Qwen4expPlan& plan) {
         why = "释放后池未回到基线";
     }
     report(name, ok, why, info);
+}
+
+// ---------------------------------------------------------------------------
+// A5. 离线：paged + fork 共享页 + branch/discard(Kv|Indexer|Sample)（评审 B1 处方）
+// ---------------------------------------------------------------------------
+
+void testOfflineTxnForkDiscard(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "pages_offline_txn_fork_discard";
+    EnvGuard g1("QWEN4EXP_PAGED", "1");
+    EnvGuard g2("QWEN4EXP_PAGE_TOKENS", nullptr);
+    bool ok = true;
+    bool acctOk = true;
+    std::string acctWhy;
+    std::string why;
+    std::string info;
+    const std::vector<int> attns = attnLayers(plan);
+    const auto& hp = plan.hparams();
+    const std::uint32_t hd = static_cast<std::uint32_t>(hp.head_dim);
+    const std::uint32_t nkv = static_cast<std::uint32_t>(hp.n_head_kv);
+    const std::uint32_t idxDim = static_cast<std::uint32_t>(hp.indexer_key_length);
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    auto fail = [&](const std::string& m) {
+        if (ok) {
+            ok = false;
+            why = m;
+        }
+    };
+
+    Qwen4expSession A, B, C;
+    // 写 [p0,p1) 的行（KV 每 slice 每行 = kvVal；indexer 行 = idxByte 字节）。
+    auto writeRows = [&](Qwen4expSession& s, std::uint32_t p0, std::uint32_t p1, float kvVal,
+                         std::uint8_t idxByte) -> bool {
+        const std::uint32_t P = s.page_tokens;
+        for (int il : attns) {
+            for (std::uint32_t pos = p0; pos < p1; ++pos) {
+                const std::uint32_t pgIdx = pos / P;
+                const std::uint32_t row = pos % P;
+                Qwen4expPagePtr pg;
+                engine::HybridStatus r = engine::qwen4exp_paged_writable_page(
+                    fx.pool, plan, s, il, false, pgIdx, &pg);
+                if (!r.ok()) {
+                    fail("kv page: " + r.message);
+                    return false;
+                }
+                auto* kv = static_cast<float*>(pg->cpu);
+                for (std::uint32_t sl = 0; sl < 2 * nkv; ++sl) {
+                    float* dst = kv + (static_cast<std::size_t>(sl) * P + row) * hd;
+                    for (std::uint32_t d = 0; d < hd; ++d) dst[d] = kvVal;
+                }
+                r = engine::qwen4exp_paged_writable_page(fx.pool, plan, s, il, true, pgIdx, &pg);
+                if (!r.ok()) {
+                    fail("idx page: " + r.message);
+                    return false;
+                }
+                std::memset(static_cast<float*>(pg->cpu) + static_cast<std::size_t>(row) * idxDim,
+                            idxByte, static_cast<std::size_t>(idxDim) * sizeof(float));
+            }
+        }
+        return true;
+    };
+    auto kvRowValue = [&](const Qwen4expSession& s, int il, std::uint32_t pos,
+                          std::uint32_t slice) -> float {
+        const Qwen4expPagePtr& pg =
+            s.kv_pages[static_cast<std::size_t>(il)][pos / s.page_tokens];
+        if (!pg) return 0.0f;
+        return static_cast<const float*>(pg->cpu)[
+            (static_cast<std::size_t>(slice) * s.page_tokens + pos % s.page_tokens) * hd];
+    };
+    auto idxRowByte = [&](const Qwen4expSession& s, int il, std::uint32_t pos) -> std::uint8_t {
+        const Qwen4expPagePtr& pg =
+            s.idx_pages[static_cast<std::size_t>(il)][pos / s.page_tokens];
+        if (!pg) return 0;
+        return static_cast<const std::uint8_t*>(pg->cpu)[
+            static_cast<std::size_t>(pos % s.page_tokens) * idxDim * sizeof(float)];
+    };
+
+    engine::HybridStatus st = engine::open_qwen4exp_session(fx.pool, plan, 256, A);
+    if (!st.ok()) {
+        report(name, false, "open A: " + st.message);
+        return;
+    }
+    if (ok) writeRows(A, 0, 40, 0.5f, 0x3C);
+    A.position = 40;
+    A.tokens_seen.assign(40, 3);
+    std::vector<PageSnap> snapA0;
+    if (ok) snapshotPages(A, snapA0);
+
+    // fork A->B（共享页）；B branch(Kv|Indexer|Sample)@40 → 跨 2 页推进到 76 → discard。
+    if (ok) {
+        st = engine::open_qwen4exp_session(fx.pool, plan, 256, B);
+        if (!st.ok()) fail("open B: " + st.message);
+    }
+    if (ok) {
+        st = engine::fork_qwen4exp_session(fx.pool, plan, A, B);
+        if (!st.ok()) fail("fork A->B: " + st.message);
+    }
+    if (ok) {
+        st = engine::branch_qwen4exp_session(fx.pool, plan, B,
+                                             engine::kQwen4expStateKv |
+                                                 engine::kQwen4expStateIndexer |
+                                                 engine::kQwen4expStateSample);
+        if (!st.ok()) fail("branch B: " + st.message);
+    }
+    if (ok) {
+        writeRows(B, 40, 76, 0.25f, 0x11);
+        B.position = 76;
+        B.tokens_seen.resize(76, 5);
+        B.txn.kv_high_water = 76;
+        B.txn.idx_high_water = 76;
+    }
+    // 推进后：A 的页未被改动；B 的页 1/2 上 KV 与 indexer 同私有。
+    if (ok) {
+        std::string w;
+        if (!pagesEqualSnap(A, snapA0, w)) fail("B 推进后 A 页被改: " + w);
+        if (!pagedPairingOk(plan, B, w)) fail("B 推进后配对破坏: " + w);
+    }
+    if (ok) {
+        st = engine::discard_qwen4exp_session(fx.pool, plan, B,
+                                              engine::kQwen4expStateKv |
+                                                  engine::kQwen4expStateIndexer |
+                                                  engine::kQwen4expStateSample);
+        if (!st.ok()) fail("discard B: " + st.message);
+    }
+    // (a) fork 源 A 各页逐位不变；(c) 两表配对 + [40,76) 清零 + [0,40) 保留。
+    if (ok) {
+        std::string w;
+        if (!pagesEqualSnap(A, snapA0, w)) fail("discard 后 fork 源 A 页变化: " + w);
+        if (!pagedPairingOk(plan, B, w)) fail("discard 后配对破坏: " + w);
+        if (B.position != 40 || B.tokens_seen.size() != 40) {
+            fail("discard 后 Sample 未回到 40");
+        }
+        if (B.txn.kv_high_water != 40 || B.txn.idx_high_water != 40) {
+            acctOk = false;
+            acctWhy = "discard 后 txn 记账（high_water）未回到分支点: kv=" +
+                      std::to_string(B.txn.kv_high_water) + " idx=" +
+                      std::to_string(B.txn.idx_high_water);
+        }
+        for (int il : attns) {
+            for (std::uint32_t pos : {0u, 31u, 32u, 39u, 40u, 47u, 63u, 64u, 75u, 76u}) {
+                const bool kept = pos < 40;
+                const bool inAdv = pos >= 40 && pos < 76;
+                const float wantKv = kept ? 0.5f : 0.0f;
+                const std::uint8_t wantIdx = kept ? 0x3C : 0x00;
+                if (inAdv && (kvRowValue(B, il, pos, 0) != wantKv ||
+                              kvRowValue(B, il, pos, nkv) != wantKv ||
+                              idxRowByte(B, il, pos) != wantIdx)) {
+                    fail("discard 后分支行未清零 il=" + std::to_string(il) +
+                         " pos=" + std::to_string(pos));
+                    break;
+                }
+                if (kept && (kvRowValue(B, il, pos, 0) != wantKv ||
+                             kvRowValue(B, il, pos, nkv) != wantKv ||
+                             idxRowByte(B, il, pos) != wantIdx)) {
+                    fail("discard 误清前缀 il=" + std::to_string(il) +
+                         " pos=" + std::to_string(pos));
+                    break;
+                }
+                if (kvRowValue(B, il, pos, 0) != kvRowValue(A, il, pos, 0) ||
+                    kvRowValue(B, il, pos, nkv) != kvRowValue(A, il, pos, nkv) ||
+                    idxRowByte(B, il, pos) != idxRowByte(A, il, pos)) {
+                    // A 在 [40,76) 无页（视为 0）；B 应已清零对齐。
+                    fail("discard 后 B 行与 A 行不一致 il=" + std::to_string(il) +
+                         " pos=" + std::to_string(pos));
+                    break;
+                }
+            }
+            if (!ok) break;
+        }
+    }
+    // (b) 离线等价：同一时刻 A、B 从 pos=40 写同一批行（40..55），两表逐位一致。
+    if (ok) {
+        writeRows(A, 40, 56, 0.125f, 0x55);
+        writeRows(B, 40, 56, 0.125f, 0x55);
+        A.position = 56;
+        B.position = 56;
+        A.tokens_seen.resize(56, 8);
+        B.tokens_seen.resize(56, 8);
+        for (int il : attns) {
+            for (std::uint32_t pos = 0; pos < 56; ++pos) {
+                if (kvRowValue(A, il, pos, 0) != kvRowValue(B, il, pos, 0) ||
+                    kvRowValue(A, il, pos, nkv) != kvRowValue(B, il, pos, nkv) ||
+                    idxRowByte(A, il, pos) != idxRowByte(B, il, pos)) {
+                    fail("discard 后续写 A/B 行不逐位一致 il=" + std::to_string(il) +
+                         " pos=" + std::to_string(pos));
+                    break;
+                }
+            }
+            if (!ok) break;
+        }
+        if (ok) {
+            std::string w;
+            if (!pagedPairingOk(plan, A, w) || !pagedPairingOk(plan, B, w)) {
+                fail("续写后配对破坏: " + w);
+            }
+        }
+    }
+    // (d) 直接命中 discard 的 COW 分支：B fork 出 C 共享页后，B 在共享页区间上
+    //     discard → 共享页先 COW（KV 与 indexer 一起变私有），C 逐字节不变。
+    if (ok) {
+        st = engine::open_qwen4exp_session(fx.pool, plan, 256, C);
+        if (!st.ok()) fail("open C: " + st.message);
+    }
+    if (ok) {
+        st = engine::fork_qwen4exp_session(fx.pool, plan, B, C);
+        if (!st.ok()) fail("fork B->C: " + st.message);
+    }
+    std::vector<PageSnap> snapC;
+    if (ok) snapshotPages(C, snapC);
+    if (ok) {
+        st = engine::branch_qwen4exp_session(fx.pool, plan, B,
+                                             engine::kQwen4expStateKv |
+                                                 engine::kQwen4expStateIndexer |
+                                                 engine::kQwen4expStateSample);
+        if (!st.ok()) fail("branch B(2): " + st.message);
+    }
+    if (ok) {
+        // 区间 [56,60) 落在与 C 共享的页 1 上（离线构造：分支点 56，直接写 high_water）。
+        B.txn.kv_high_water = 60;
+        B.txn.idx_high_water = 60;
+        std::vector<Qwen4expPagePtr> kvBefore, ixBefore;
+        for (int il : attns) {
+            kvBefore.push_back(B.kv_pages[static_cast<std::size_t>(il)][1]);
+            ixBefore.push_back(B.idx_pages[static_cast<std::size_t>(il)][1]);
+        }
+        st = engine::discard_qwen4exp_session(fx.pool, plan, B,
+                                              engine::kQwen4expStateKv |
+                                                  engine::kQwen4expStateIndexer |
+                                                  engine::kQwen4expStateSample);
+        if (!st.ok()) fail("discard B(2): " + st.message);
+        if (ok) {
+            std::string w;
+            if (!pagesEqualSnap(C, snapC, w)) fail("discard COW 后 C 页被改: " + w);
+            if (B.position != 56) fail("discard(2) 后 Sample 未回到分支点 56");
+            if (B.txn.kv_high_water != 56 || B.txn.idx_high_water != 56) {
+                acctOk = false;
+                acctWhy = "discard(2) 后 txn 记账（high_water）未回到分支点 56: kv=" +
+                          std::to_string(B.txn.kv_high_water) + " idx=" +
+                          std::to_string(B.txn.idx_high_water);
+            }
+            for (std::size_t k = 0; k < attns.size(); ++k) {
+                const std::size_t li = static_cast<std::size_t>(attns[k]);
+                const Qwen4expPagePtr kvAfter = B.kv_pages[li][1];
+                const Qwen4expPagePtr ixAfter = B.idx_pages[li][1];
+                if (kvAfter.get() == kvBefore[k].get() || ixAfter.get() == ixBefore[k].get()) {
+                    fail("discard 未对共享页做 COW（KV/indexer 应一起换新页）layer=" +
+                         std::to_string(attns[k]));
+                    break;
+                }
+                if (kvAfter.use_count() != 2 || ixAfter.use_count() != 2) {  // 页表项 + 局部变量
+                    fail("discard COW 后页应为本会话私有（页表项 + 局部 = 2 refs，实为 kv=" +
+                         std::to_string(kvAfter.use_count()) + " idx=" +
+                         std::to_string(ixAfter.use_count()) + "）");
+                    break;
+                }
+                // B 的新页与 C 的旧页内容逐位相同（区间行为零：共享页不变式）。
+                if (std::memcmp(kvAfter->cpu, kvBefore[k]->cpu,
+                                static_cast<std::size_t>(kvAfter->bytes)) != 0 ||
+                    std::memcmp(ixAfter->cpu, ixBefore[k]->cpu,
+                                static_cast<std::size_t>(ixAfter->bytes)) != 0) {
+                    fail("discard COW 出的页与共享页内容不一致 layer=" + std::to_string(attns[k]));
+                    break;
+                }
+            }
+            if (ok && !pagedPairingOk(plan, B, w)) fail("discard COW 后配对破坏: " + w);
+        }
+    }
+    engine::release_qwen4exp_session(fx.pool, &C);
+    engine::release_qwen4exp_session(fx.pool, &B);
+    engine::release_qwen4exp_session(fx.pool, &A);
+    if (ok && fx.pool.stats().liveBytes != baseLive) fail("释放后池未回到基线");
+    if (ok) info = "paged fork+共享页 branch(Kv|Indexer|Sample)→跨 2 页推进→discard：源页逐位不变、KV/indexer 页配对、[p,hw) 清零/前缀保留、续写 A/B 逐位一致；共享页 discard 走 COW 成对";
+    report(name, ok && acctOk, ok ? acctWhy : why, info);
 }
 
 // ---------------------------------------------------------------------------
@@ -1601,6 +1899,405 @@ void testRealForkCow(RealCtx& rc) {
     report(name, ok, msg, info);
 }
 
+// ---------------------------------------------------------------------------
+// C2. 真模型：paged + fork 共享页 + branch/discard(Kv|Indexer|Sample)（B1 处方）
+// ---------------------------------------------------------------------------
+
+void testRealTxnDiscardCow(RealCtx& rc) {
+    const std::string name = "real_paged_txn_discard_cow";
+    const auto& hp = rc.plan.hparams();
+    const std::size_t vocab = static_cast<std::size_t>(hp.n_vocab);
+    const std::vector<std::int32_t> all = makePrompt(rc.tokenizer, 128);
+    if (all.size() != 128) {
+        report(name, false, "tokenizer 产出不足 128 token");
+        return;
+    }
+    const std::uint32_t maxCtx = 256;
+    const std::uint64_t baseLive = rc.fx.pool.stats().liveBytes;
+    TBufs tb(rc.fx.pool);
+    std::string why;
+    Buf logitsPrompt, logitsAdv, logitsA, logitsB;
+    if (!tb.allocFloats(40ull * vocab, logitsPrompt, why) ||
+        !tb.allocFloats(36ull * vocab, logitsAdv, why) ||
+        !tb.allocFloats(32ull * vocab, logitsA, why) ||
+        !tb.allocFloats(32ull * vocab, logitsB, why)) {
+        report(name, false, "alloc logits: " + why);
+        return;
+    }
+    bool ok = true;
+    bool acctOk = true;
+    std::string acctWhy;
+    std::string msg;
+    std::string info;
+    Qwen4expSession A, B;
+    EnvGuard g1("QWEN4EXP_PAGED", "1");
+    EnvGuard g2("QWEN4EXP_PAGE_TOKENS", nullptr);
+    engine::HybridStatus st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, A);
+    if (!st.ok()) {
+        ok = false;
+        msg = "open A: " + st.message;
+    }
+    if (ok) {
+        st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, B);
+        if (!st.ok()) {
+            ok = false;
+            msg = "open B: " + st.message;
+        }
+    }
+    if (ok) {
+        st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                             rc.weights, A, all.data(), 40, logitsPrompt.id);
+        if (!st.ok()) {
+            ok = false;
+            msg = "A append 40: " + st.message;
+        }
+    }
+    std::vector<PageSnap> snapA;
+    if (ok) snapshotPages(A, snapA);
+    if (ok) {
+        st = engine::fork_qwen4exp_session(rc.fx.pool, rc.plan, A, B);
+        if (!st.ok()) {
+            ok = false;
+            msg = "fork A->B: " + st.message;
+        }
+    }
+    if (ok) {
+        st = engine::branch_qwen4exp_session(rc.fx.pool, rc.plan, B,
+                                             engine::kQwen4expStateAll);
+        if (!st.ok()) {
+            ok = false;
+            msg = "branch B: " + st.message;
+        }
+    }
+    // 跨 2 页推进：40 → 76（页 1 + 页 2）。
+    if (ok) {
+        st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                             rc.weights, B, all.data() + 40, 36, logitsAdv.id);
+        if (!st.ok()) {
+            ok = false;
+            msg = "B append 36: " + st.message;
+        }
+    }
+    if (ok) {
+        std::string w;
+        if (B.position != 76) {
+            ok = false;
+            msg = "B position 应为 76 实为 " + std::to_string(B.position);
+        } else if (!pagesEqualSnap(A, snapA, w)) {
+            ok = false;
+            msg = "B 分支推进后 fork 源 A 页被改: " + w;
+        } else if (!pagedPairingOk(rc.plan, B, w)) {
+            ok = false;
+            msg = "B 推进后 KV/indexer 页配对破坏: " + w;
+        }
+    }
+    if (ok) {
+        st = engine::discard_qwen4exp_session(rc.fx.pool, rc.plan, B,
+                                              engine::kQwen4expStateAll);
+        if (!st.ok()) {
+            ok = false;
+            msg = "discard B: " + st.message;
+        }
+    }
+    if (ok) {
+        std::string w;
+        if (B.position != 40 || B.tokens_seen.size() != 40) {
+            ok = false;
+            msg = "discard 后 B Sample 未回到 40";
+        } else if (!pagesEqualSnap(A, snapA, w)) {
+            ok = false;
+            msg = "discard 后 fork 源 A 页变化: " + w;
+        } else if (!pagedPairingOk(rc.plan, B, w)) {
+            ok = false;
+            msg = "discard 后 KV/indexer 页配对破坏: " + w;
+        } else {
+            if (B.txn.kv_high_water != 40 || B.txn.idx_high_water != 40) {
+                acctOk = false;
+                acctWhy = "discard 后 txn 记账未回到分支点: kv=" +
+                          std::to_string(B.txn.kv_high_water) + " idx=" +
+                          std::to_string(B.txn.idx_high_water);
+            }
+            // B 的页 1 应逐字节等于 A 的页 1（行 <40 数据 + 行 ≥40 清零）；页 2 全 0。
+            for (int il : attnLayers(rc.plan)) {
+                const std::size_t li = static_cast<std::size_t>(il);
+                const Qwen4expPagePtr& akv = A.kv_pages[li][1];
+                const Qwen4expPagePtr& bkv = B.kv_pages[li][1];
+                const Qwen4expPagePtr& aix = A.idx_pages[li][1];
+                const Qwen4expPagePtr& bix = B.idx_pages[li][1];
+                if (!akv || !bkv || !aix || !bix) {
+                    ok = false;
+                    msg = "discard 后页 1 缺失";
+                    break;
+                }
+                if (std::memcmp(akv->cpu, bkv->cpu, static_cast<std::size_t>(akv->bytes)) != 0 ||
+                    std::memcmp(aix->cpu, bix->cpu, static_cast<std::size_t>(aix->bytes)) != 0) {
+                    ok = false;
+                    msg = "discard 后 B 页 1 与 A 页 1 不逐位一致 layer=" + std::to_string(il);
+                    break;
+                }
+                const Qwen4expPagePtr& b2kv = B.kv_pages[li][2];
+                const Qwen4expPagePtr& b2ix = B.idx_pages[li][2];
+                if (!b2kv || !b2ix) {
+                    ok = false;
+                    msg = "discard 后页 2 缺失（应保留已分配但清零）";
+                    break;
+                }
+                const auto* p2 = static_cast<const std::uint8_t*>(b2kv->cpu);
+                for (std::uint64_t i = 0; i < b2kv->bytes; ++i) {
+                    if (p2[i] != 0) {
+                        ok = false;
+                        msg = "discard 后页 2 KV 未清零 layer=" + std::to_string(il);
+                        break;
+                    }
+                }
+                const auto* q2 = static_cast<const std::uint8_t*>(b2ix->cpu);
+                for (std::uint64_t i = 0; ok && i < b2ix->bytes; ++i) {
+                    if (q2[i] != 0) {
+                        ok = false;
+                        msg = "discard 后页 2 indexer 未清零 layer=" + std::to_string(il);
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+        }
+    }
+    // (b) 两会话从同一位置 40 续写同样 32 token（跨页 1→页 2），logits 逐位一致。
+    if (ok) {
+        st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                             rc.weights, A, all.data() + 40, 32, logitsA.id);
+        if (!st.ok()) {
+            ok = false;
+            msg = "A 续写 32: " + st.message;
+        }
+    }
+    if (ok) {
+        st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                             rc.weights, B, all.data() + 40, 32, logitsB.id);
+        if (!st.ok()) {
+            ok = false;
+            msg = "B 续写 32: " + st.message;
+        }
+    }
+    if (ok) {
+        if (std::memcmp(logitsA.ptr, logitsB.ptr,
+                        static_cast<std::size_t>(32) * vocab * sizeof(float)) != 0) {
+            ok = false;
+            msg = "discard 会话与 fork 源会话续写 32 token 的 logits 不逐位一致";
+        }
+        std::string w;
+        if (ok && !pagedPairingOk(rc.plan, A, w)) {
+            ok = false;
+            msg = "续写后 A 配对破坏: " + w;
+        }
+        if (ok && !pagedPairingOk(rc.plan, B, w)) {
+            ok = false;
+            msg = "续写后 B 配对破坏: " + w;
+        }
+    }
+    engine::release_qwen4exp_session(rc.fx.pool, &B);
+    engine::release_qwen4exp_session(rc.fx.pool, &A);
+    tb.releaseAll();
+    if (ok && rc.fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        msg = "释放后池未回到基线";
+    }
+    if (ok) info = "fork 源页逐位不变；discard 后 B 页与 A 页逐位一致且 KV/indexer 同页配对；续写 32 token logits 逐位一致";
+    report(name, ok && acctOk, ok ? acctWhy : msg, info);
+}
+
+// ---------------------------------------------------------------------------
+// C3. 真模型：paged commit（非 discard 姊妹用例：checkpoint 共享页 + 滚动重放）
+// ---------------------------------------------------------------------------
+
+void testRealTxnCommitPaged(RealCtx& rc) {
+    const std::string name = "real_paged_txn_commit";
+    const auto& hp = rc.plan.hparams();
+    const std::size_t vocab = static_cast<std::size_t>(hp.n_vocab);
+    const std::vector<std::int32_t> all = makePrompt(rc.tokenizer, 64);
+    if (all.size() != 64) {
+        report(name, false, "tokenizer 产出不足 64 token");
+        return;
+    }
+    const std::uint32_t maxCtx = 256;
+    const std::uint64_t baseLive = rc.fx.pool.stats().liveBytes;
+    TBufs tb(rc.fx.pool);
+    std::string why;
+    Buf logitsPrompt, logits8, logits4;
+    if (!tb.allocFloats(40ull * vocab, logitsPrompt, why) ||
+        !tb.allocFloats(8ull * vocab, logits8, why) ||
+        !tb.allocFloats(4ull * vocab, logits4, why)) {
+        report(name, false, "alloc logits: " + why);
+        return;
+    }
+    bool ok = true;
+    std::string msg;
+    std::string info;
+    Qwen4expSession A, C;
+    EnvGuard g1("QWEN4EXP_PAGED", "1");
+    EnvGuard g2("QWEN4EXP_PAGE_TOKENS", nullptr);
+    engine::HybridStatus st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, A);
+    if (!st.ok()) {
+        ok = false;
+        msg = "open A: " + st.message;
+    }
+    if (ok) {
+        st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, C);
+        if (!st.ok()) {
+            ok = false;
+            msg = "open C: " + st.message;
+        }
+    }
+    if (ok) {
+        st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                             rc.weights, A, all.data(), 40, logitsPrompt.id);
+        if (!st.ok()) {
+            ok = false;
+            msg = "A append 40: " + st.message;
+        }
+    }
+    std::vector<PageSnap> snapC;
+    if (ok) {
+        st = engine::fork_qwen4exp_session(rc.fx.pool, rc.plan, A, C);  // C = checkpoint@40（共享页）
+        if (!st.ok()) {
+            ok = false;
+            msg = "fork A->C: " + st.message;
+        } else {
+            snapshotPages(C, snapC);
+        }
+    }
+    // A 推进到 48（COW 尾页、写页 1 的 40..47 行），再 commit 回 target=44（重放 4 步）。
+    if (ok) {
+        st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                             rc.weights, A, all.data() + 40, 8, logits8.id);
+        if (!st.ok()) {
+            ok = false;
+            msg = "A append 8: " + st.message;
+        }
+    }
+    if (ok) {
+        std::uint32_t replayed = 99;
+        st = engine::commit_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                             rc.weights, A, C, 44, &replayed, 0);
+        if (!st.ok()) {
+            ok = false;
+            msg = "commit 44: " + st.message;
+        } else if (replayed != 4 || A.position != 44 || A.tokens_seen.size() != 44) {
+            ok = false;
+            msg = "commit 后 replayed=" + std::to_string(replayed) + " position=" +
+                  std::to_string(A.position) + " tokens=" +
+                  std::to_string(A.tokens_seen.size());
+        } else if (A.tokens_seen != std::vector<std::int32_t>(all.begin(), all.begin() + 44)) {
+            ok = false;
+            msg = "commit 后 tokens_seen 前缀不符";
+        }
+    }
+    if (ok) {
+        std::string w;
+        if (!pagesEqualSnap(C, snapC, w)) {
+            ok = false;
+            msg = "commit 后 checkpoint C 页被改: " + w;
+        } else if (!pagedPairingOk(rc.plan, A, w)) {
+            ok = false;
+            msg = "commit 后 A 配对破坏: " + w;
+        } else {
+            for (int il : attnLayers(rc.plan)) {
+                const std::size_t li = static_cast<std::size_t>(il);
+                const Qwen4expPagePtr& ckv = C.kv_pages[li][1];
+                const Qwen4expPagePtr& akv = A.kv_pages[li][1];
+                const Qwen4expPagePtr& cix = C.idx_pages[li][1];
+                const Qwen4expPagePtr& aix = A.idx_pages[li][1];
+                if (!ckv || !akv || !cix || !aix) {
+                    ok = false;
+                    msg = "commit 后页 1 缺失";
+                    break;
+                }
+                if (akv.get() == ckv.get() || aix.get() == cix.get()) {
+                    ok = false;
+                    msg = "commit 重放后 A 的页 1 未与 checkpoint 分离（应 COW 私有）";
+                    break;
+                }
+                // A 页 1：行 [0,40) 与 C 相同；行 [40,44) 为重放后的值（应等于 C 的
+                // 行 40..43？C 在 40 处，这些行为 0，而 A 写入了 40..43 → A 必须
+                // 等于「A 首次推进 8 步时」的页内容；改为检查行 [44,48)=，即重放
+                // 不覆盖 target 之后：A 端行 [44,48) 应为 0（从 checkpoint 清零复制）。
+                const std::uint32_t P = A.page_tokens;
+                const std::uint32_t hd = static_cast<std::uint32_t>(hp.head_dim);
+                const std::uint32_t nkv = static_cast<std::uint32_t>(hp.n_head_kv);
+                const std::uint32_t idxDim = static_cast<std::uint32_t>(hp.indexer_key_length);
+                const auto* ab = static_cast<const std::uint8_t*>(akv->cpu);
+                const auto* cb = static_cast<const std::uint8_t*>(ckv->cpu);
+                const auto* aib = static_cast<const std::uint8_t*>(aix->cpu);
+                const auto* cib = static_cast<const std::uint8_t*>(cix->cpu);
+                bool bad = false;
+                // 行 [44,48)（全局位置）在页内行 12..15：KV 与 indexer 都必须为 0。
+                for (std::uint32_t row = 12; row < 16; ++row) {
+                    for (std::uint32_t sl = 0; sl < 2 * nkv && !bad; ++sl) {
+                        const std::size_t off =
+                            (static_cast<std::size_t>(sl) * P + row) * hd * sizeof(float);
+                        for (std::size_t b = 0; b < hd * sizeof(float); ++b) {
+                            if (ab[off + b] != 0) {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                    for (std::size_t b = 0; b < idxDim * sizeof(float); ++b) {
+                        if (aib[static_cast<std::size_t>(row) * idxDim * sizeof(float) + b] != 0) {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if (bad) break;
+                }
+                if (bad) {
+                    ok = false;
+                    msg = "commit 后 target 之后的行未清零 layer=" + std::to_string(il);
+                    break;
+                }
+                // 行 [0,40) 中页 0 整页与 C 逐位一致（A 未改页 0，仍可能共享）。
+                const Qwen4expPagePtr& a0 = A.kv_pages[li][0];
+                const Qwen4expPagePtr& c0 = C.kv_pages[li][0];
+                if (std::memcmp(a0->cpu, c0->cpu, static_cast<std::size_t>(a0->bytes)) != 0 ||
+                    std::memcmp(A.idx_pages[li][0]->cpu, C.idx_pages[li][0]->cpu,
+                                static_cast<std::size_t>(C.idx_pages[li][0]->bytes)) != 0) {
+                    ok = false;
+                    msg = "commit 后页 0 与 checkpoint 不一致 layer=" + std::to_string(il);
+                    break;
+                }
+                (void)cb;
+                (void)cib;
+            }
+        }
+    }
+    // 续写 [44,48)：logits 必须与 commit 前 A 首次推进 8 步的 row 4..7 逐位一致。
+    if (ok) {
+        st = engine::append_qwen4exp_session(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                             rc.weights, A, all.data() + 44, 4, logits4.id);
+        if (!st.ok()) {
+            ok = false;
+            msg = "A append 4: " + st.message;
+        } else {
+            const auto* got = static_cast<const float*>(logits4.ptr);
+            const auto* want = static_cast<const float*>(logits8.ptr) +
+                               static_cast<std::size_t>(4) * vocab;
+            if (std::memcmp(got, want, static_cast<std::size_t>(4) * vocab * sizeof(float)) != 0) {
+                ok = false;
+                msg = "commit 到 44 后续写 4 token 的 logits 与首次推进 8 步的 row 4..7 不逐位一致";
+            }
+        }
+    }
+    engine::release_qwen4exp_session(rc.fx.pool, &C);
+    engine::release_qwen4exp_session(rc.fx.pool, &A);
+    tb.releaseAll();
+    if (ok && rc.fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        msg = "释放后池未回到基线";
+    }
+    if (ok) info = "commit(target=44) 重放 4 步：checkpoint 页逐位不变、A 页 COW 私有且 KV/indexer 配对、续写 4 token logits 与首次推进 row4..7 逐位一致";
+    report(name, ok, msg, info);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1614,9 +2311,10 @@ int main(int argc, char** argv) {
     if (!std::filesystem::is_regular_file(specPath, ec) || ec) {
         for (const char* n : {"pages_env_contract", "pages_offline_cow_refcount",
                               "pages_offline_txn_clear", "pages_offline_memory_ledger",
-                              "pages_kernel_bitwise", "real_paged_equals_unpaged",
-                              "real_paged_state_bitwise", "real_paged_boundary_split",
-                              "real_paged_fork_cow"}) {
+                              "pages_offline_txn_fork_discard", "pages_kernel_bitwise",
+                              "real_paged_equals_unpaged", "real_paged_state_bitwise",
+                              "real_paged_boundary_split", "real_paged_fork_cow",
+                              "real_paged_txn_discard_cow", "real_paged_txn_commit"}) {
             skip(n, "spec.json 不存在: " + specPath);
         }
         std::printf("[qwen4exp_pages_selftest] ran=%d failures=%d skipped=%d\n", g_ran, g_failures,
@@ -1627,9 +2325,10 @@ int main(int argc, char** argv) {
     if (!fx.device.available()) {
         for (const char* n : {"pages_env_contract", "pages_offline_cow_refcount",
                               "pages_offline_txn_clear", "pages_offline_memory_ledger",
-                              "pages_kernel_bitwise", "real_paged_equals_unpaged",
-                              "real_paged_state_bitwise", "real_paged_boundary_split",
-                              "real_paged_fork_cow"}) {
+                              "pages_offline_txn_fork_discard", "pages_kernel_bitwise",
+                              "real_paged_equals_unpaged", "real_paged_state_bitwise",
+                              "real_paged_boundary_split", "real_paged_fork_cow",
+                              "real_paged_txn_discard_cow", "real_paged_txn_commit"}) {
             skip(n, "设备不可用");
         }
         std::printf("[qwen4exp_pages_selftest] ran=%d failures=%d skipped=%d\n", g_ran, g_failures,
@@ -1640,13 +2339,15 @@ int main(int argc, char** argv) {
     Qwen4expPlanStatus pst = Qwen4expPlan::load(specPath, plan);
     if (!pst.ok()) {
         for (const char* n : {"pages_env_contract", "pages_offline_cow_refcount",
-                              "pages_offline_txn_clear", "pages_offline_memory_ledger"}) {
+                              "pages_offline_txn_clear", "pages_offline_memory_ledger",
+                              "pages_offline_txn_fork_discard"}) {
             report(n, false, "spec 加载失败: " + pst.message);
         }
     } else {
         testEnvContract(fx, plan);
         testOfflineCowRefcount(fx, plan);
         testOfflineTxnClear(fx, plan);
+        testOfflineTxnForkDiscard(fx, plan);
         testMemoryLedger(fx, plan);
     }
     testKernelBitwise(fx);
@@ -1656,6 +2357,8 @@ int main(int argc, char** argv) {
         skip("real_paged_state_bitwise", "J01_SKIP_REAL 已设置");
         skip("real_paged_boundary_split", "J01_SKIP_REAL 已设置");
         skip("real_paged_fork_cow", "J01_SKIP_REAL 已设置");
+        skip("real_paged_txn_discard_cow", "J01_SKIP_REAL 已设置");
+        skip("real_paged_txn_commit", "J01_SKIP_REAL 已设置");
     } else {
         RealCtx rc;
         std::string why;
@@ -1664,9 +2367,13 @@ int main(int argc, char** argv) {
             skip("real_paged_state_bitwise", why);
             skip("real_paged_boundary_split", why);
             skip("real_paged_fork_cow", why);
+            skip("real_paged_txn_discard_cow", why);
+            skip("real_paged_txn_commit", why);
         } else {
             testRealPagedEqualsUnpaged(rc);
             testRealForkCow(rc);
+            testRealTxnDiscardCow(rc);
+            testRealTxnCommitPaged(rc);
             engine::release_qwen4exp_weights(rc.fx.pool, &rc.weights);
         }
     }
