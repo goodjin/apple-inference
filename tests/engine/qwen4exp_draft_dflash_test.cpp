@@ -1290,7 +1290,9 @@ void testRealModel() {
     {
         engine::Qwen4expSession sBad;
         const engine::HybridStatus ost = engine::open_qwen4exp_session(fx.pool, plan, 64, sBad);
-        engine::Qwen4expLayerExport bad{targets.data(), nullptr, 1};
+        engine::Qwen4expLayerExport bad;  // I-int：统一导出结构（outs_host/outs/raw_outs 三路）
+        bad.layers = targets.data();
+        bad.count = 1;
         rt::BufferId lb = 0;
         void* lp = nullptr;
         bool rejected = false;
