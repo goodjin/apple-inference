@@ -2495,3 +2495,377 @@ target_compile_definitions(h07_tune_selftest PRIVATE
   H07_TUNE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/engine/qwen4exp_tune_table.json"
   H07_SPEC_FILE="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json")
 add_test(NAME h07_tune_selftest COMMAND h07_tune_selftest)
+# --- I01.transaction : 逐状态类型临时分支（C++ 测试卡） -----------------------
+# 任务卡 tasks/I.md I01：为 KV / 递归（SSM state）/ 卷积（conv 历史）/ 压缩索引
+# （indexer cache）/ 采样（贪心状态）分别实现临时分支；验收 = 每种状态单卡、
+# 接受 0 至全部、取消与重算状态一致。
+# engine/qwen4exp.{hpp,cpp} : branch_qwen4exp_session / accept_qwen4exp_session /
+#   discard_qwen4exp_session（位掩码逐状态类型；默认 0 = G10 现行为零变化）。
+# qwen4exp_txn_selftest : acceptance suite in
+#   tests/engine/qwen4exp_txn_test.cpp（离线事务契约 + 五状态单卡 + 32 混合掩码 +
+#   内存代价；真模型小用例；模型/spec 缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i01_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i01_home "$ENV{USERPROFILE}")
+endif()
+set(I01_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i01_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I01_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_txn_test.cpp")
+  add_executable(qwen4exp_txn_selftest
+    tests/engine/qwen4exp_txn_test.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_txn_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_txn_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_txn_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_txn_selftest PRIVATE
+    I01_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I01_MODEL_DIR_DEFAULT="${I01_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_txn_selftest COMMAND qwen4exp_txn_selftest)
+endif()
+
+# --- I02.verifier : 因果块验证与首个不匹配纠正（C++ 测试卡） -------------------
+# 任务卡 tasks/I.md I02：实现因果块验证与首个不匹配纠正，先做贪心；验收 =
+# 候选全错、部分正确、全对与逐步生成相同。
+# engine/qwen4exp_verify.{hpp,cpp} : verify_draft（branch(All) → T=k 批量 append →
+#   逐位 argmax 对拍 → accept(All) → commit 滚动重放到 p+accepted）、
+#   ScriptedDraftSource（确定性测试源，实现共享头 engine/qwen4exp_draft.hpp 的
+#   DraftSource）、generate_qwen4exp_spec（QWEN4EXP_SPEC 开关，默认 0 = G10 原路径）。
+# qwen4exp_verify_selftest : acceptance suite in
+#   tests/engine/qwen4exp_verify_test.cpp（合成栈三模式/128 步硬门/k=2..8 批量口径/
+#   开关与边界；真模型 k=6..8 批量口径 + 128 步硬门；模型/spec 缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i02_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i02_home "$ENV{USERPROFILE}")
+endif()
+set(I02_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i02_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I02_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_verify_test.cpp")
+  add_executable(qwen4exp_verify_selftest
+    tests/engine/qwen4exp_verify_test.cpp
+    engine/qwen4exp_verify.cpp
+    engine/qwen4exp_sampling.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_verify_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_verify_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_verify_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_verify_selftest PRIVATE
+    I02_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I02_MODEL_DIR_DEFAULT="${I02_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_verify_selftest COMMAND qwen4exp_verify_selftest)
+endif()
+
+# --- I03.lookupdraft : 本会话 token 历史查重草稿源（纯 CPU，无 rt 依赖）--------
+# 权威设计：docs/engine/design/I-engine.md v1 §3.1（lookupdraft：从已输入 token 查
+# 重复片段，有限候选、未命中直接退回）；任务卡 docs/engine/tasks/I.md I03 行。
+# engine/qwen4exp_draft.hpp        : 共享接口（DraftBlock / PromptState / DraftSource）
+# engine/qwen4exp_draft_lookup.{hpp,cpp} : LookupDraftSource（最长后缀 n-gram 匹配）
+# 开关 QWEN4EXP_DRAFT_LOOKUP=1（默认关）：关态 available()==false、draft() 首行返回
+# 空块。纯 CPU、只用标准库：不链 runtime/Metal，不依赖模型或 spec，无 SKIP。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_lookup_test.cpp")
+  add_executable(qwen4exp_draft_lookup_selftest
+    tests/engine/qwen4exp_draft_lookup_test.cpp
+    engine/qwen4exp_draft_lookup.cpp)
+  target_include_directories(qwen4exp_draft_lookup_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(qwen4exp_draft_lookup_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_draft_lookup_selftest PRIVATE
+    I03_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME qwen4exp_draft_lookup_selftest COMMAND qwen4exp_draft_lookup_selftest)
+endif()
+
+# --- I04.mtp : MTP（nextn）侧车草稿源（v1 单位置，GGUF 侧车参数化）-----------
+# 任务卡 tasks/I.md I04；设计 I-engine.md v3/v3.1 §3.2（D4：GGUF 侧车 32 张量）。
+# engine/qwen4exp_draft_mtp.{hpp,cpp} : 侧车 GGUF 解析/转换（Q4_0→Q4_1 精确、Q4_0→Q4_K
+#   有损）/单层 ATTN plan 合成/nextn 头 + blk.40 复用 run_qwen4exp_layer + MtpDraftSource
+#   （DraftSource；开关 QWEN4EXP_DRAFT_MTP 默认 0）。
+# engine/qwen4exp.{hpp,cpp} : Qwen4expLayerExport 扩展 raw_outs（trunk 末层 res_hc 原始导出）。
+# qwen4exp_draft_mtp_selftest : 合成小侧车逐段对拍 + 契约 + 真侧车/真主模型黑盒校准
+#   （模型/spec/侧车缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i04_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i04_home "$ENV{USERPROFILE}")
+endif()
+set(I04_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i04_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I04_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_mtp_test.cpp")
+  add_executable(qwen4exp_draft_mtp_selftest
+    tests/engine/qwen4exp_draft_mtp_test.cpp
+    engine/qwen4exp_draft_mtp.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_draft_mtp_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_draft_mtp_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_draft_mtp_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_draft_mtp_selftest PRIVATE
+    I04_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I04_MODEL_DIR_DEFAULT="${I04_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_draft_mtp_selftest COMMAND qwen4exp_draft_mtp_selftest)
+endif()
+# --- I05.dflash : DFlash2 特征提取、块预测与草稿源（dflash）-------------------
+# 任务卡 tasks/I.md I05：单独接入 DFlash2 特征提取、块预测与验证；验收 = 按配置确认
+# 特征层、块大小和掩码；不混用 MTP 状态。设计 I-engine.md v2 §3.3。
+# engine/qwen4exp_draft_dflash.{hpp,cpp} : DFlash2 配置/safetensors 加载（BF16/F32）、
+#   特征投影 concat→fc→hidden_norm、5 层 GQA sliding + 分组卷积块前向、candidate_selector
+#   格点贪心、DFlashDraftSource（DraftSource；开关 QWEN4EXP_DRAFT_DFLASH 默认 0）。
+# engine/qwen4exp.{hpp,cpp} : 中间层 hidden 导出旁路（Qwen4expLayerExport，默认空=零变化）。
+# qwen4exp_draft_dflash_selftest : 合成权重逐位/golden + 真模型导出零副作用 + "hello"
+#   16 步观测量（模型/spec/dflash 模型目录缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i05_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i05_home "$ENV{USERPROFILE}")
+endif()
+set(I05_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i05_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I05_MODEL_DIR overrides")
+set(I05_DFLASH_DIR_DEFAULT
+  "${_qwen4exp_i05_home}/local-ai/models/qwen4-35b-a3b-dflash2"
+  CACHE PATH "Default Qwen4-35B-A3B DFlash2 draft-model directory; env I05_DFLASH_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_dflash_test.cpp")
+  add_executable(qwen4exp_draft_dflash_selftest
+    tests/engine/qwen4exp_draft_dflash_test.cpp
+    engine/qwen4exp_draft_dflash.cpp
+    engine/qwen4exp_draft_lookup.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    compiler/json.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_draft_dflash_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+  target_link_libraries(qwen4exp_draft_dflash_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_draft_dflash_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_draft_dflash_selftest PRIVATE
+    I05_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I05_MODEL_DIR_DEFAULT="${I05_MODEL_DIR_DEFAULT}"
+    I05_DFLASH_DIR_DEFAULT="${I05_DFLASH_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_draft_dflash_selftest COMMAND qwen4exp_draft_dflash_selftest)
+endif()
+
+# --- I06.sampling : 采样策略（温度/top-k/top-p/随机源）与投机拒绝校正（C++ 测试卡）---
+# 任务卡 tasks/I.md I06：分别接温度、top-k、top-p、随机源与投机拒绝校正；验收 =
+# 每策略一实例；校验概率、零概率和拒绝分布，证明不足回普通采样。
+# engine/qwen4exp_sampling.{hpp,cpp} : TemperatureSampler / TopKSampler / TopPSampler /
+#   RandomSource / SpecRejectSampler / SamplingPipeline + 逐步采样参照
+#   generate_qwen4exp_sample + 投机采样 generate_qwen4exp_spec_sampling；
+#   QWEN4EXP_SAMPLING 开关（默认 0 = 贪心路径零变化）。
+# engine/qwen4exp_verify.{hpp,cpp} : VerifyMode（Greedy 默认 / Sampling）+ VerifyResult
+#   纯追加字段 + verify_draft mode 重载。
+# qwen4exp_sampling_selftest : acceptance suite in tests/engine/qwen4exp_sampling_test.cpp
+#   （合成 logits 分布校验/随机源可复现/零概率/拒绝校正蒙特卡洛/不足回退负例；合成栈
+#   投机采样 vs 逐步采样同 seed 同策略逐位一致；真模型同口径；模型/spec 缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i06_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i06_home "$ENV{USERPROFILE}")
+endif()
+set(I06_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i06_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I06_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_sampling_test.cpp")
+  add_executable(qwen4exp_sampling_selftest
+    tests/engine/qwen4exp_sampling_test.cpp
+    engine/qwen4exp_sampling.cpp
+    engine/qwen4exp_verify.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_sampling_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_sampling_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_sampling_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_sampling_selftest PRIVATE
+    I06_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I06_MODEL_DIR_DEFAULT="${I06_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_sampling_selftest COMMAND qwen4exp_sampling_selftest)
+endif()
+
+# --- I-int : 六 I 分支集成 + 草稿源×验证器胶水 + 闭环对拍（联调卡）------------
+# 集成分支 task/I-int：I01 事务 → I02 验证器 → I03 lookup → I04 mtp → I05 dflash →
+# I06 sampling 的合并预演；本卡新增驱动层 engine/qwen4exp_int.{hpp,cpp}（env 显式选源
+# QWEN4EXP_DRAFT_SOURCE=lookup|mtp|dflash + 胶水 attach/hook/层导出/特征/anchor）与
+# 闭环自测 tests/engine/qwen4exp_int_test.cpp（合成栈三源闭环 + 开关矩阵 + 真模型
+# 对拍与 N4 硬门）。qwen4exp_int_selftest [all|synth|real]。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_iint_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_iint_home "$ENV{USERPROFILE}")
+endif()
+set(IINT_MODEL_DIR_DEFAULT
+  "${_qwen4exp_iint_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env IINT_MODEL_DIR overrides")
+set(IINT_DFLASH_DIR_DEFAULT
+  "${_qwen4exp_iint_home}/local-ai/models/qwen4-35b-a3b-dflash2"
+  CACHE PATH "Default Qwen4-35B-A3B DFlash2 draft-model directory; env IINT_DFLASH_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_int_test.cpp")
+  add_executable(qwen4exp_int_selftest
+    tests/engine/qwen4exp_int_test.cpp
+    engine/qwen4exp_int.cpp
+    engine/qwen4exp_verify.cpp
+    engine/qwen4exp_sampling.cpp
+    engine/qwen4exp_draft_lookup.cpp
+    engine/qwen4exp_draft_mtp.cpp
+    engine/qwen4exp_draft_dflash.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    compiler/json.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_int_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+  target_link_libraries(qwen4exp_int_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_int_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_int_selftest PRIVATE
+    IINT_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    IINT_MODEL_DIR_DEFAULT="${IINT_MODEL_DIR_DEFAULT}"
+    IINT_DFLASH_DIR_DEFAULT="${IINT_DFLASH_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_int_selftest COMMAND qwen4exp_int_selftest)
+endif()

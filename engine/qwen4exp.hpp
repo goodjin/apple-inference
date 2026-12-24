@@ -197,6 +197,8 @@ struct Qwen4expWeights {
     std::uint32_t token_embd_row_bytes = 0;
     WeightDtype token_embd_dtype = WeightDtype::Q8_0;
     rt::BufferId output = 0;              // Q8_0/F32 [n_vocab rows, n_embd]
+    const std::uint8_t* output_host = nullptr;  // I05：output 的主机指针（Shared 存储，DFlash 复用主模型 lm_head）
+    std::uint32_t output_row_bytes = 0;         // 每行字节数（Q8_0: n_embd/32*34；F32: n_embd*4）
     WeightDtype output_dtype = WeightDtype::Q8_0;
     rt::BufferId output_hc_norm = 0;      // F32 [hc_dim]
     rt::BufferId output_hc_down = 0;      // [hc_lr, hc_dim]
@@ -231,6 +233,7 @@ struct Qwen4expSession {
 
     // ATTN 层（非 ATTN 层为 0）：kv_state [2, n_kv_heads, max_ctx, head_dim] f32
     std::vector<rt::BufferId> kv_state;
+    std::vector<void*> kv_state_cpu;  // I01 transaction：KV CPU 指针（discard 清行用）
     // indexer_cache：f32，写 GPU 算出的 raw k（llama.cpp 的 cache 是 f16）。已知基线差：
     // n_kv > 2051 触发 top_k 淘汰后，f32/f16 舍入差可能使选中集合翻牌（G10 长生成对拍：
     // 128 步硬门 = 生成 token 序列逐 id 一致 + 步点 argmax 一致；n_kv>2051 用例硬门 =
@@ -257,12 +260,56 @@ struct Qwen4expSession {
     // 已消费 token 历史（PLE n-gram 前驱窗口，位置 0..position-1）
     std::vector<std::int32_t> tokens_seen;
 
+    // ---- I04 内联 nextn（MTP blk.40）状态槽（可选；未 attach 时全 0，不参与主路径数值）----
+    // 由 MtpDraftSource::attach_session 分配并挂进 clear_ranges（clear/fork/commit 全量
+    // 字节拷贝自动覆盖），release_qwen4exp_session 归还。
+    rt::BufferId nextn_kv = 0;            // [2, n_kv_head, max_ctx, head_dim] f32（blk.40 的 KV 槽）
+    void* nextn_kv_cpu = nullptr;
+    rt::BufferId nextn_indexer = 0;       // [max_ctx, idx_dim] f32（blk.40 的 indexer cache 槽）
+    void* nextn_indexer_cpu = nullptr;
+    rt::BufferId nextn_pending_h = 0;     // [hc, n_embd] f32：上次前向末位 trunk res_hc（右移一位的 pending h）
+    void* nextn_pending_h_cpu = nullptr;
+    rt::BufferId nextn_pred = 0;          // 预测缓存（布局见 qwen4exp_draft_mtp.hpp）
+    void* nextn_pred_cpu = nullptr;
+
     // 清空用：全部状态缓冲的 (cpuPtr, bytes)（Shared 存储，CPU 直写 0）。
     struct ClearRange {
         void* ptr = nullptr;
         std::uint64_t bytes = 0;
     };
     std::vector<ClearRange> clear_ranges;
+
+    // I01 transaction：逐状态类型临时分支记录（mask==0 默认无分支 = G10 现行为）。
+    struct Txn {
+        std::uint32_t mask = 0;                    // 活动分支位（每个状态类型一位）
+        std::uint32_t branch_pos[5] = {0, 0, 0, 0, 0};  // 各类型分支时的 position
+        std::uint32_t kv_high_water = 0;           // 分支期间 KV 写到的最高位置
+        std::uint32_t idx_high_water = 0;          // 分支期间 indexer 写到的最高位置
+        // SSM state 快照：每个 SSM/PLE 层一份活跃状态缓冲（连续存于一块缓冲）
+        rt::BufferId ssm_snap = 0;
+        void* ssm_snap_ptr = nullptr;
+        std::uint64_t ssm_snap_bytes = 0;
+        std::vector<std::uint8_t> ssm_snap_cur;    // 快照时逐层 ssm_state_cur
+        // conv 历史快照：SSM conv 历史 + PLE conv 历史（各层活跃缓冲）
+        rt::BufferId conv_snap = 0;
+        void* conv_snap_ptr = nullptr;
+        std::uint64_t conv_snap_bytes = 0;
+        std::vector<std::uint8_t> conv_snap_ssm_cur;  // 快照时逐层 ssm_conv_cur
+        std::vector<std::uint8_t> conv_snap_ple_cur;  // 快照时逐层 ple_hist_cur
+    } txn;
+};
+
+// I04 内联 nextn 钩子（可选；默认 nullptr = 不跑 nextn，主路径零变化）：
+//   append_qwen4exp_session 在 trunk 40 层与输出头跑完后，把本批末层输出
+//   res_hc [T, hc, n_embd] 与本批 token/pos_start 交给 run()：钩子负责跑 blk.40
+//   （复用 run_qwen4exp_layer ATTN 路径，用会话的 nextn_* 槽）与 nextn 头，把「下一位置」
+//   的预测写进会话的 nextn_pred 槽。run() 的返回值被忽略（nextn 失败不影响主路径数值与
+//   成功性；预测槽保持无效 → 草稿源返回空块）。钩子不修改 res_hc/主会话主路径状态。
+struct Qwen4expNextnHook {
+    void* ctx = nullptr;
+    bool (*run)(void* ctx, rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                Qwen4expSession& session, rt::BufferId res_hc, const std::int32_t* token_ids,
+                std::uint32_t tokens, std::uint32_t pos_start) = nullptr;
 };
 
 // 会话初始化：分配 KV/indexer/SSM/PLE 状态缓冲并清零。max_ctx ∈ [1, 2^24]。
@@ -285,6 +332,8 @@ HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& sessi
 // 同 plan/max_ctx，缓冲布局一致）。复制 KV/indexer cache/SSM conv 与 state
 // （含双缓冲当前指针）/PLE 历史/position/tokens_seen；权重不随会话复制（多会话
 // 共享同一 Qwen4expWeights，G10 新会话并发验收）。src 不被修改。
+// I01：src 或 dst 有活动事务分支（txn.mask != 0）→ InvalidArgument（先
+// accept/discard）；无活动分支时行为与 G10 完全一致。
 HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                    const Qwen4expSession& src, Qwen4expSession& dst,
                                    std::string_view task = "g10.replay");
@@ -298,18 +347,108 @@ HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
 // （供 G10 实测重算耗时）。next_logits 非 0 时（须为 [1, n_vocab] f32）接收最后一次
 // 重放 append 产出的 logits（即预测 T[target]，供无缝续生成）；target 等于
 // checkpoint.position（重放 0 步）时不写 next_logits。失败时 session 状态不保证
-// （调用方需从 checkpoint 重来）。
+// （调用方需从 checkpoint 重来）。I01：session 或 checkpoint 有活动事务分支 →
+// InvalidArgument（先 accept/discard）。
 HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
                                      rt::BufferPool& pool, const Qwen4expPlan& plan,
                                      const Qwen4expWeights& weights, Qwen4expSession& session,
                                      const Qwen4expSession& checkpoint, std::uint32_t target,
                                      std::uint32_t* out_replayed_steps = nullptr,
                                      rt::BufferId next_logits = 0,
-                                     std::string_view task = "g10.replay");
+                                     std::string_view task = "g10.replay",
+                                     const Qwen4expNextnHook* nextn = nullptr);
+
+// ---------------------------------------------------------------------------
+// I01 transaction：逐状态类型临时分支（branch / accept / discard）
+// ---------------------------------------------------------------------------
+// 五种状态类型各自独立分支（位掩码可任意组合；"接受 0 至全部"= 逐状态混合接受）：
+//   kKv      (1<<0): ATTN 层 KV cache（kv_state）
+//   kSsm     (1<<1): 递归状态（SSM 层 ssm_state 双缓冲，含 PLE 层的 SSM 槽位）
+//   kConv    (1<<2): 卷积历史（SSM conv 历史 + PLE conv 历史）
+//   kIndexer (1<<3): 压缩索引缓存（indexer_cache）
+//   kSample  (1<<4): 采样/贪心状态（position + tokens_seen）
+// 每状态策略（详见 .runs/I01/REPORT.md §1）：
+//   Kv / Indexer：按位置 COW —— 分支不拷贝；引擎只写位置 [pos, pos+T) 的行，
+//     弃分支时把分支期间写过的行清零（回到从未分支的零尾不变式），零快照内存。
+//   Ssm：分支时把每层活跃状态缓冲逐层快照一份（快照内存 = n_ssm层 × 2 MiB，
+//     max_ctx 无关）；discard 时把该快照同时写回两块 ping-pong 缓冲并恢复 cur
+//     指针。不变式：discard 后两块 ping-pong 缓冲均等于分支时刻活跃缓冲；
+//     cur = 分支时刻活跃（找茬 B1 修复：非活跃缓冲不再残留推进后的值）。
+//   Conv：同 Ssm——快照每层活跃 conv 历史（SSM conv + PLE conv 历史，≈3.1 MiB）；
+//     discard 把快照同时写回两块 ping-pong 缓冲并恢复 ssm_conv_cur / ple_hist_cur。
+//   Sample：不存快照，记分支点 position，弃分支时 O(1) 截断 tokens_seen/position。
+// 语义红线：discard 后状态与从未分支逐位一致；accept 后与不分支直接推进逐位一致；
+// branch 本身不改任何状态缓冲（只读状态 + 分配快照缓冲）。
+// 默认 mask==0 为 no-op；session.txn.mask 默认 0 时 append/fork/commit 走 G10 原路径。
+//
+// 一致性契约（找茬 B2）：
+//   - 「一致组合」= 所有状态类型接受/丢弃到同一推进量（I02 验证器的用法：接受 m 个
+//     token 时各类型一起停在同一 position；可用 commit 滚动重放到 m 做到）。一致组合
+//     的会话继续 append/生成与「不分支直接推进到同一 position」逐位一致。
+//   - 「不一致组合」= 部分类型接受、部分丢弃（逐状态混合接受，如接受 Sample 丢弃
+//     Kv：position 前进而 KV 恢复到分支点；或接受 Kv 丢弃 Sample：position 回退而
+//     KV 保留已接受行）。这类会话各状态的有效长度/有效尾按各类型的 accept/discard
+//     规则独立就位（引擎只保证状态缓冲本身按规则就位），其继续使用的语义由调用方
+//     负责——引擎不维护跨状态的「有效长度相等」不变量（混合接受后「位置 ≥ position
+//     的行恒为 0」不再成立，下一次 append 从当前 position 覆盖写入）。
+//   - 同步前提（找茬 N2）：discard 对 KV 行清零、对 SSM/conv 写回是 CPU 直写
+//     Shared 缓冲；调用前须确保该会话无在途 GPU 工作（当前 append 同步 submit+wait，
+//     紧跟 append 调用天然满足；接入异步路径需先 drain）。
+//   - 活动分支期间 fork/commit 一律拒收（先 accept/discard；I02 验证中途需 fork
+//     检查点时先收分支）。
+inline constexpr std::uint32_t kQwen4expStateKv = 1u << 0;
+inline constexpr std::uint32_t kQwen4expStateSsm = 1u << 1;
+inline constexpr std::uint32_t kQwen4expStateConv = 1u << 2;
+inline constexpr std::uint32_t kQwen4expStateIndexer = 1u << 3;
+inline constexpr std::uint32_t kQwen4expStateSample = 1u << 4;
+inline constexpr std::uint32_t kQwen4expStateAll =
+    kQwen4expStateKv | kQwen4expStateSsm | kQwen4expStateConv | kQwen4expStateIndexer |
+    kQwen4expStateSample;
+
+// 开始临时分支：对 branch_mask 选中的状态类型记录分支点/快照。mask==0 → no-op。
+// 已在该状态类型的活动分支中再次 branch、或未知位 → InvalidArgument。
+// 只要求 session 已 open 且与 plan 匹配；不要求权重（快照只读状态缓冲）。
+HybridStatus branch_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     Qwen4expSession& session, std::uint32_t branch_mask = 0,
+                                     std::string_view task = "i01.txn");
+
+// 接受分支：mask 选中的状态类型保持分支期间推进后的结果（与不分支直接推进逐位
+// 一致），丢弃其分支快照/分支点。mask 必须是当前活动分支位的子集；mask==0 no-op。
+HybridStatus accept_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     Qwen4expSession& session, std::uint32_t mask = 0,
+                                     std::string_view task = "i01.txn");
+
+// 取消分支：mask 选中的状态类型恢复到分支点（与从未分支逐位一致），丢弃分支
+// 记录。mask 必须是当前活动分支位的子集；mask==0 no-op。
+// Ssm/Conv：两块 ping-pong 缓冲均写回分支时刻活跃缓冲，cur=分支时刻活跃；
+// Kv/Indexer：分支期间写过的行清零；Sample：position/tokens_seen 回分支点。
+HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                      Qwen4expSession& session, std::uint32_t mask = 0,
+                                      std::string_view task = "i01.txn");
 
 // ---------------------------------------------------------------------------
 // 逐层 / 逐栈 / 输出头
 // ---------------------------------------------------------------------------
+
+// 中间层导出（旁路读取，零副作用；I04 §3.2 与 I05 §3.3 共用同一机制，三路目标可单用可并用）：
+//   layers[i] 为要导出的层号（< plan.layer_count()）；count==0（默认）即空导出：
+//   现路径零变化、不做任何额外工作。命中 layers[i]==il 时：
+//   outs_host[i]（可空，I05 DFlash2）：调用方持有的 [tokens, n_embd] f32 主机数组，写该层
+//     attention 的输入读（attn 侧 HC mix 产出的单流 mixed，sglang qwen4_exp DFLASH aux
+//     capture 口径）；不是层输出、不是 output hc_mix、不是 4 流等权均值。
+//   outs[i]（可空，I04 口径保留）：rt::BufferId，调用方持有的 [tokens, n_embd] f32 缓冲，
+//     写该层输出 res_hc_out 经 output hc_mix（w_inject=0，weights.output_hc_*）归约的 mixed。
+//   raw_outs[i]（可空，I04）：rt::BufferId，调用方持有的 [tokens, hc, n_embd] f32 缓冲，
+//     写本层 res_hc_out 原样（不归约、不读 output_hc_*；MTP nextn 头的 8192 宽 hidden 路）。
+//   校验：count>0 时 layers 非空且三路目标至少一路非空；层号越界、主机数组为空、缓冲为 0
+//   或与 res_hc/res_hc_out 别名 → InvalidArgument；写 outs 时要求 output_hc_* 已加载。
+struct Qwen4expLayerExport {
+    const std::uint32_t* layers = nullptr;
+    float** outs_host = nullptr;   // I05：每项 [tokens, n_embd] f32 主机数组（attn 输入读）
+    rt::BufferId* outs = nullptr;  // I04：每项 [tokens, n_embd] f32 缓冲（层输出 output hc_mix）
+    rt::BufferId* raw_outs = nullptr;  // I04：每项 [tokens, hc, n_embd] f32 缓冲（层输出原样）
+    std::uint32_t count = 0;
+};
 
 // 单层前向（按层型分派 SSM/PLE/ATTN；内部完成两侧 HC mix/combine + MoE）：
 //   res_hc      [T, hc, n_embd] f32，输入残差流（层输入）
@@ -324,7 +463,8 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 Qwen4expSession& session, rt::BufferId res_hc,
                                 rt::BufferId res_hc_out, const std::int32_t* token_ids,
                                 std::uint32_t tokens, std::uint32_t pos_start,
-                                std::string_view task = "g09.hybrid");
+                                std::string_view task = "g09.hybrid",
+                                const Qwen4expLayerExport& export_spec = {});
 
 // 完整层栈：res_hc_in [T, hc, n_embd] → res_hc_out [T, hc, n_embd]（40 层）。
 // res_hc_out 可与 res_hc_in 不同；内部 ping-pong 不覆盖输入（层输出缓冲由
@@ -334,7 +474,8 @@ HybridStatus run_qwen4exp_stack(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 const Qwen4expWeights& weights, Qwen4expSession& session,
                                 rt::BufferId res_hc_in, rt::BufferId res_hc_out,
                                 const std::int32_t* token_ids, std::uint32_t tokens,
-                                std::uint32_t pos_start, std::string_view task = "g09.hybrid");
+                                std::uint32_t pos_start, std::string_view task = "g09.hybrid",
+                                const Qwen4expLayerExport& export_spec = {});
 
 // 输出头：最终 HC mix（w_inject=nullptr，只产 mixed）+ output gemv。
 //   res_hc  [T, hc, n_embd] f32
@@ -367,7 +508,9 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      const Qwen4expWeights& weights,
                                      Qwen4expSession& session, const std::int32_t* token_ids,
                                      std::uint32_t tokens, rt::BufferId logits_out,
-                                     std::string_view task = "g09.hybrid");
+                                     std::string_view task = "g09.hybrid",
+                                     const Qwen4expLayerExport& export_spec = {},
+                                     const Qwen4expNextnHook* nextn = nullptr);
 
 // greedy 生成结果（jsonl 输出所需的每步信息）。
 struct Qwen4expGenerateResult {
@@ -379,6 +522,12 @@ struct Qwen4expGenerateResult {
     std::vector<std::vector<float>> step_logits;  // 每步 248320 维（可选，consume 后释放）
     bool cancelled = false;
 };
+
+// I02 投机开关（环境变量 QWEN4EXP_SPEC；默认 0 = 关，零行为变化）。
+// 取值 "1" 为开，未设/"0"/其他为关；每次调用现读环境（测试可切换）。
+// 开态由 engine/qwen4exp_verify.cpp 的 generate_qwen4exp_spec 消费；关态该入口
+// 直接委托下面的 generate_qwen4exp，本文件原路径（G10/I01）零变化。
+bool qwen4exp_spec_enabled();
 
 // 贪心生成：由 prompt_ids 起步（调用方先 open session），逐 token argmax，
 // 遇 eos_id 停止；max_tokens 上限；collect_logits=true 时保留每步 logits
