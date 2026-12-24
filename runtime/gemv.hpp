@@ -86,6 +86,27 @@ Status gemv_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
                  std::uint32_t n, std::uint32_t rows,
                  std::uint64_t* weightBytesRead = nullptr, std::string_view task = {});
 
+// H02 pack（纯追加，E05 既有 gemv_q4_k 一行不动）：Q4_K 权重带字节偏移的 gemv。
+// 与 gemv_q4_k 逐运算相同（同一 Q4_K 解码、同一行内累加顺序、同一调度几何），
+// 唯一差别是权重基址：行 r 的块数据从 w 缓冲的 weightOffset + r·stride 处读
+// （stride = ceil(n/256)·144）。用于 MoE 三维专家权重 [in, out, n_expert] 的
+// 直取切片（G08 头文件已钉死 ne=[in,out,n_expert]、nb=[144,1152,589824]）：
+// 专家 id 的切片是一张 [rows, n] Q4_K 行主序矩阵，位于
+// [id·sliceBytes, (id+1)·sliceBytes)，sliceBytes = rows·ceil(n/256)·144
+// （主模型 gate/up：512×1152 = 589824；down：2048×288 = 589824）。
+// 调用方传 weightOffset = id·sliceBytes 即可，结果与「先把该切片拷到单独缓冲
+// 再走 gemv_q4_k」逐位相同（同一乘加顺序；H02 验收：开关开 = G10 路径逐位）。
+//   - 校验同 gemv_q4_k（n ≤ 8192、rows ≤ 1048576、rows·stride ≤ 2^30、
+//     W / x / y 两两不同），另要求 weightOffset % 144 == 0（Q4_K 块对齐，否则
+//     行/块边界错位）且 weightOffset + rows·stride 不溢出 uint64；全部
+//     InvalidArgument(stage=queue)，失败发生在 cache.get 之前。
+//   - weightBytesRead 非空时：通过全部校验后赋 rows·stride（该切片读的字节数，
+//     与 gemv_q4_k 同式；不含 weightOffset）。
+Status gemv_q4_k_offset(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                        BufferId y, std::uint32_t n, std::uint32_t rows,
+                        std::uint64_t weightOffset, std::uint64_t* weightBytesRead = nullptr,
+                        std::string_view task = {});
+
 }  // namespace rt
 
 #endif  // RT_GEMV_HPP

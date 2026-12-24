@@ -351,6 +351,66 @@ kernel void gemv_q4_k(device const uchar* w [[buffer(0)]],
 }
 )METAL";
 
+// H02 pack（纯追加）：gemv_q4_k_offset 内核。与 gemv_q4_k 逐运算相同（同一
+// Q4_K 解码、同一行内累加顺序、同一调度几何），只在行指针定位上加参数块里的
+// 64 位字节偏移 weightOffset。本源码串 = kGemvQ4KMsl + 本段（复用其
+// gemv_load_u32 / gemv_f16_to_f32 / gemv_q4k_scale / gemv_q4k_min 与
+// gemv_q4_k 内核；既有 kGemvQ4KMsl 一字未改，两者缓存键不同）。
+// 参数块 16 字节：n(u32)@0 + rows(u32)@4 + weightOffset(u64)@8（小端）。
+constexpr const char* kGemvQ4KOffsetExtraMsl = R"METAL(
+ulong gemv_load_u64(device const uchar* p, uint offset) {
+    ulong v = 0;
+    for (uint i = 0; i < 8u; ++i) {
+        v |= ulong(p[offset + i]) << (8u * i);
+    }
+    return v;
+}
+
+kernel void gemv_q4_k_offset(device const uchar* w [[buffer(0)]],
+                             device const float* x [[buffer(1)]],
+                             device float* y [[buffer(2)]],
+                             device const uchar* params [[buffer(3)]],
+                             uint tid [[thread_position_in_grid]]) {
+    const uint n = gemv_load_u32(params, 0);
+    const uint rows = gemv_load_u32(params, 4);
+    const ulong weightOffset = gemv_load_u64(params, 8);
+    const uint row = tid;
+    if (row >= rows) {
+        return;
+    }
+    const uint blocks = (n + 255u) / 256u;
+    const uint stride = blocks * 144u;
+    // 行内指针：基址 = w + weightOffset（64 位字节偏移），再按 64 位乘法定位行。
+    device const uchar* wrow = w + static_cast<size_t>(weightOffset) +
+                               static_cast<size_t>(row) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 144u;
+        const float d = gemv_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const float dmin = gemv_f16_to_f32(uint(block[2]) | (uint(block[3]) << 8));
+        const uint first = b * 256u;
+        // 与 gemv_q4_k 逐语句相同的 4×64 元素大组解码与累加顺序。
+        for (uint g = 0; g < 4u; ++g) {
+            device const uchar* qs = block + 16u + g * 32u;
+            const float d1 = d * float(gemv_q4k_scale(block, 2u * g));
+            const float m1 = dmin * float(gemv_q4k_min(block, 2u * g));
+            const float d2 = d * float(gemv_q4k_scale(block, 2u * g + 1u));
+            const float m2 = dmin * float(gemv_q4k_min(block, 2u * g + 1u));
+            for (uint k = 0; k < 32u; ++k) {
+                const uint byte = uint(qs[k]);
+                if (first + g * 64u + k < n) {
+                    acc += (d1 * float(byte & 0xFu) - m1) * x[first + g * 64u + k];
+                }
+                if (first + g * 64u + 32u + k < n) {
+                    acc += (d2 * float(byte >> 4) - m2) * x[first + g * 64u + 32u + k];
+                }
+            }
+        }
+    }
+    y[row] = acc;
+}
+)METAL";
+
 // Q4_1 内核（卡 F03-pre.Q4_1.gemv.01；设计 F-engine.md v2.3 §5.1 / §11.1）：
 // 解码与累加直接拼接 runtime/q4_1_msl.hpp 的共享片段（与 gemm_q4_1 同一段
 // MSL 代码：块 20 字节 / 32 元素、fp16 d/m、低 nibble 前 16 元素、高 nibble
@@ -519,6 +579,58 @@ Status gemvRun(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
     return st;
 }
 
+// H02 pack（纯追加）：gemv_q4_k_offset 的提交路径。与 gemvRun 同形（同一
+// 校验后顺序：cache.get → 参数块 → args → submit → wait → 收尾），参数块
+// 换成 16 字节：n(u32) + rows(u32) + weightOffset(u64)；既有 gemvRun 一行不动。
+Status gemvRunOffset(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
+                     const char* kernelName, BufferId w, BufferId x, BufferId y,
+                     std::uint32_t n, std::uint32_t rows, std::uint64_t weightOffset,
+                     std::uint64_t weightBytes, std::uint64_t* weightBytesRead,
+                     std::string_view task) {
+    if (weightBytesRead != nullptr) {
+        *weightBytesRead = weightBytes;
+    }
+    Kernel kernel;
+    Status st = cache.get(kernelSource, kernelName, CompileOptions{}, kernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(w, Access::Read));
+    args.push_back(bufferArg(x, Access::Read));
+    args.push_back(bufferArg(y, Access::ReadWrite));
+    unsigned char param[16];
+    const std::uint32_t paramN = n;
+    const std::uint32_t paramRows = rows;
+    std::memcpy(param, &paramN, sizeof(paramN));
+    std::memcpy(param + 4, &paramRows, sizeof(paramRows));
+    std::memcpy(param + 8, &weightOffset, sizeof(weightOffset));
+    KernelArgDesc paramDesc;
+    paramDesc.kind = KernelArgDesc::Kind::ConstBytes;
+    paramDesc.buffer = 0;
+    paramDesc.access = Access::Read;
+    paramDesc.bytes = param;
+    paramDesc.byteLen = static_cast<Bytes>(sizeof(param));
+    args.push_back(paramDesc);
+    BatchId batch = 0;
+    st = queues.submit(1, args, kernel, gemvDispatch(rows), batch, task);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    BatchInfo info;
+    st = queues.wait(batch, kGemvWaitTimeoutMs, info);
+    if (st.code == Status::Code::Timeout) {
+        // 批次仍在途：调用方不得 release 缓冲，可稍后自行 wait + forget。
+        st.task = std::string(task);
+        return st;
+    }
+    queues.forget(batch, task);
+    st.task = std::string(task);
+    return st;
+}
+
 // 量化格式的行步长（设计 §1.2）：stride = ceil(n / 块元素数) · 块字节数。
 std::uint64_t gemvQuantStride(std::uint32_t n, std::uint64_t blockElems,
                               std::uint64_t blockBytes) {
@@ -597,6 +709,35 @@ Status gemv_q4_k(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
     // weightBytesRead = rows·stride（设计 §6.1：量化格式 = rows·stride）。
     return gemvRun(cache, queues, kGemvQ4KMsl, "gemv_q4_k", w, x, y, n, rows,
                    static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// Q4_K 权重的带偏移 gemv（H02 pack，纯追加；设计 H-engine.md v2 §2① H02 行 /
+// §6.1 写锁；既有 gemv_q4_k 一行不动）。校验顺序：validateGemv（同 gemv_q4_k）
+// → weightOffset 块对齐（144 的倍数）→ weightOffset + rows·stride 不溢出；全部
+// 在碰 GPU 之前。内核源码 = kGemvQ4KMsl + kGemvQ4KOffsetExtraMsl（同一解码与
+// 累加序列，基址加 weightOffset）。
+Status gemv_q4_k_offset(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                        BufferId y, std::uint32_t n, std::uint32_t rows,
+                        std::uint64_t weightOffset, std::uint64_t* weightBytesRead,
+                        std::string_view task) {
+    const std::uint64_t stride = gemvQuantStride(n, 256u, 144u);
+    const Status invalid = validateGemv(task, n, rows, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    if (weightOffset % 144u != 0u) {
+        return invalidArgument(task, "weightOffset not aligned to 144-byte Q4_K block: " +
+                                          std::to_string(weightOffset));
+    }
+    const std::uint64_t sliceBytes = static_cast<std::uint64_t>(rows) * stride;
+    if (weightOffset > 0xFFFFFFFFFFFFFFFFull - sliceBytes) {
+        return invalidArgument(task, "weightOffset + rows*stride overflows uint64");
+    }
+    static const std::string offsetSource =
+        std::string(kGemvQ4KMsl) + kGemvQ4KOffsetExtraMsl;
+    // weightBytesRead = rows·stride（切片内读的字节数，与 gemv_q4_k 同式）。
+    return gemvRunOffset(cache, queues, offsetSource.c_str(), "gemv_q4_k_offset", w, x, y, n,
+                         rows, weightOffset, sliceBytes, weightBytesRead, task);
 }
 
 // Q4_1 权重的 gemv（卡 F03-pre.Q4_1.gemv.01；设计 F-engine.md v2.3 §5.1 / §11.1）。

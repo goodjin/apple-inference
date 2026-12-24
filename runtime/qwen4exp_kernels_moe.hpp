@@ -133,6 +133,20 @@ Status moe_copy_bytes(PipelineCache& cache, QueueSet& queues, BufferId src, Buff
 // MUL_MAT_ID（Q4_K 三维专家权重，按 id 循环调 E05 gemv_q4_k）：
 //   y[t][k][o] = Σ_i W[ids[t*n_used + k]][o][i] · x_row[(t, k)][i]
 // ids 按给定顺序使用（不排序、不去重；重复 id 产生重复输出槽）。
+//
+// H02 pack 开关（env `QWEN4EXP_H02_PACK`，默认关 = G10 路径零变化）：
+//   - 0（关）：每 (t, k) 用 moe_copy_bytes 把专家切片拷进临时 wSlice 再走
+//              gemv_q4_k（G10 原路径：copy_w → copy_x → gemv → copy_y）。
+//   - 1（开）：不借 wSlice、不拷切片，直接调 E05 纯追加的
+//              gemv_q4_k_offset(w, xRow, yRow, in_dim, out_dim, id×sliceBytes)
+//              从专家缓冲的 id×sliceBytes 处读（copy_x / copy_y 保留：gemv
+//              入口没有 x/y 字节偏移参数，x/y 行仍经临时缓冲搬运）。
+// **切片布局契约（H02 定，H06 依赖，勿改）**：w 缓冲按 GGUF 原样上传、不重排，
+//   每专家切片 = [out_dim, in_dim] 行主序 Q4_K 矩阵（in 最快维，行步长
+//   ceil(in_dim/256)×144），专家 id 的切片位于 [id×sliceBytes, (id+1)×sliceBytes)，
+//   sliceBytes = out_dim×ceil(in_dim/256)×144（主模型 gate/up = 512×1152 = 589824，
+//   down = 2048×288 = 589824）。开态结果与关态（copy_w+gemv_q4_k）逐位相同
+//   ——同一 Q4_K 解码与累加顺序（乘加序不变，仅权重基址加偏移）。
 // x_used == 1：x 是 [tokens, in_dim]，同一 token 的所有 slot 共用该行
 //   （gate/up 投影）；x_used == n_used：x 是 [tokens, n_used, in_dim]，每 slot
 //   一行（down 投影，输入是 swiglu 输出）。

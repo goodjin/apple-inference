@@ -2238,3 +2238,44 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_replay_test.cpp")
     G10_MODEL_DIR_DEFAULT="${G10_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_replay_selftest COMMAND qwen4exp_replay_selftest)
 endif()
+
+# --- H02.pack : 打包消除 mul_mat_id 的 copy_w 重拷（E05 纯追加 gemv_q4_k_offset）--
+# Design of record: docs/engine/design/H-engine.md v2 §2① H02 行、§3.1 对照协议、
+# §6.1 写锁（runtime/gemv.{hpp,cpp} 纯追加 gemv_q4_k_offset，既有 gemv_q4_k
+# 一行不动；runtime/qwen4exp_kernels_moe.cpp 直取偏移切片；开关
+# QWEN4EXP_H02_PACK 默认 0 = G10 路径零变化）。
+#
+# qwen4exp_moe_pack_selftest : H02 验收套件（tests/engine/qwen4exp_moe_pack_test.cpp）：
+#   1. gemv_q4_k_offset 提交前拒收（范围/别名/偏移非 144 块对齐/溢出）；
+#   2. 随机量化参数下 offset gemv 与「拷切片 + gemv_q4_k」逐位相同；
+#   3. 256 专家偏移扫描（真维度 sliceBytes = 589824，CPU 精确参考 + 边界 0/1/254/255）；
+#   4. mul_mat_id 开关未设/0/1 三态逐位一致（合成 256 专家，x_used=1 与 n_used）；
+#   5. 真模型小用例（blk.0.ffn_gate_exps 实权重上 offset vs copy+gemv 逐位相同；
+#      模型/spec 缺失即 SKIP 打印）。
+# 链接 engine_qwen4exp_plan 读 spec；H02_REPO_ROOT / H02_MODEL_DIR_DEFAULT 供
+# 真模型用例定位（env G10_SPEC / G10_MODEL_DIR 可覆盖）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_h02_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_h02_home "$ENV{USERPROFILE}")
+endif()
+set(H02_MODEL_DIR_DEFAULT
+  "${_qwen4exp_h02_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory for H02 real-model case; env G10_MODEL_DIR overrides")
+add_executable(qwen4exp_moe_pack_selftest
+  tests/engine/qwen4exp_moe_pack_test.cpp
+  engine/qwen4exp_plan.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>)
+target_include_directories(qwen4exp_moe_pack_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_moe_pack_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(qwen4exp_moe_pack_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_compile_definitions(qwen4exp_moe_pack_selftest PRIVATE
+  H02_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+  H02_MODEL_DIR_DEFAULT="${H02_MODEL_DIR_DEFAULT}")
+add_test(NAME qwen4exp_moe_pack_selftest COMMAND qwen4exp_moe_pack_selftest)
