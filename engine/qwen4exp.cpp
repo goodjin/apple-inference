@@ -37,6 +37,7 @@
 #include "pipeline.hpp"
 #include "q4_1_cpu.hpp"
 #include "qwen4exp_kernels_hc.hpp"
+#include "qwen4exp_kernels_moe.hpp"
 #include "profile.hpp"
 #include "queue.hpp"
 #include "runtime.hpp"
@@ -1919,11 +1920,43 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 Qwen4expSession& session, rt::BufferId res_hc,
                                 rt::BufferId res_hc_out, const std::int32_t* token_ids,
                                 std::uint32_t tokens, std::uint32_t pos_start,
-                                std::string_view task) {
+                                std::string_view task, const Qwen4expLayerExport& export_spec) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (il < 0 || il >= plan.layer_count()) {
         return invalidArg("il", "层号越界", task);
+    }
+    if (export_spec.count > 0) {
+        if (export_spec.layers == nullptr ||
+            (export_spec.outs == nullptr && export_spec.raw_outs == nullptr)) {
+            return invalidArg("export", "export_layers / export_outs 为空", task);
+        }
+        for (std::uint32_t ei = 0; ei < export_spec.count; ++ei) {
+            if (export_spec.layers[ei] >= static_cast<std::uint32_t>(plan.layer_count())) {
+                return invalidArg("export_layers", "导出层号越界", task);
+            }
+            if (export_spec.outs != nullptr) {
+                if (export_spec.outs[ei] == 0) {
+                    return invalidArg("export_outs", "导出缓冲为 0", task);
+                }
+                if (export_spec.outs[ei] == res_hc || export_spec.outs[ei] == res_hc_out) {
+                    return invalidArg("export_outs", "导出缓冲与残差流缓冲别名", task);
+                }
+            }
+            if (export_spec.raw_outs != nullptr) {
+                if (export_spec.raw_outs[ei] == 0) {
+                    return invalidArg("export_raw_outs", "导出缓冲为 0", task);
+                }
+                if (export_spec.raw_outs[ei] == res_hc || export_spec.raw_outs[ei] == res_hc_out) {
+                    return invalidArg("export_raw_outs", "导出缓冲与残差流缓冲别名", task);
+                }
+            }
+        }
+        if (export_spec.outs != nullptr &&
+            (weights.output_hc_norm == 0 || weights.output_hc_down == 0 ||
+             weights.output_hc_up == 0)) {
+            return invalidArg("export", "output hc_mix 权重未加载", task);
+        }
     }
     if (weights.layers.size() != static_cast<std::size_t>(plan.layer_count())) {
         return invalidArg("weights", "权重层数与 plan 不符（未 load 或尺寸不符）", task);
@@ -2178,6 +2211,49 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
         sc.finishError(statusInFlight(fromHc(cs, task)));
         return fromHc(cs, task);
     }
+
+    // 8) 中间层导出（旁路读取，零副作用）：命中导出层时
+    //    - raw_outs[i]：res_hc_out [T, hc, n_embd] 原样拷出（I04 MTP 8192 宽 hidden 路）；
+    //    - outs[i]：res_hc_out 经 output hc_mix（w_inject=0）归约为 mixed [T, n_embd]（I05）。
+    //    不参与层间接力、不改 res_hc_out。
+    for (std::uint32_t ei = 0; ei < export_spec.count; ++ei) {
+        if (export_spec.layers[ei] != static_cast<std::uint32_t>(il)) continue;
+        if (export_spec.raw_outs != nullptr) {
+            RT_PROFILE_SCOPE("layer.export_raw");
+            const rt::Status rs = rt::moe_copy_bytes(
+                cache, queues, res_hc_out, export_spec.raw_outs[ei], 0, 0,
+                static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float), task);
+            if (rs.code != rt::Status::Code::Ok) {
+                sc.finishError(statusInFlight(runtimeError(rs, "export_raw_outs", task)));
+                return runtimeError(rs, "export_raw_outs", task);
+            }
+        }
+        if (export_spec.outs != nullptr) {
+            HcMixParams xmp;
+            xmp.n_embd = static_cast<std::uint32_t>(g.n_embd);
+            xmp.hc = static_cast<std::uint32_t>(g.hc);
+            xmp.hc_lr = static_cast<std::uint32_t>(g.hc_lr);
+            xmp.tokens = tokens;
+            xmp.eps = static_cast<float>(g.eps);
+            HcMixWeights xmw;
+            xmw.w_norm = weights.output_hc_norm;
+            xmw.w_down = weights.output_hc_down;
+            xmw.w_up = weights.output_hc_up;
+            xmw.w_inject = 0;
+            xmw.down_dtype = weights.output_hc_down_dtype;
+            xmw.up_dtype = weights.output_hc_up_dtype;
+            Qwen4expStatus xs;
+            {
+                RT_PROFILE_SCOPE("layer.export_mix");
+                xs = hc_mix(cache, queues, pool, xmp, res_hc_out, xmw, export_spec.outs[ei], 0,
+                            nullptr, task);
+            }
+            if (!xs.ok()) {
+                sc.finishError(statusInFlight(fromHc(xs, task)));
+                return fromHc(xs, task);
+            }
+        }
+    }
     return okStatus(task);
 }
 
@@ -2186,7 +2262,8 @@ HybridStatus run_qwen4exp_stack(rt::PipelineCache& cache, rt::QueueSet& queues,
                                 const Qwen4expWeights& weights, Qwen4expSession& session,
                                 rt::BufferId res_hc_in, rt::BufferId res_hc_out,
                                 const std::int32_t* token_ids, std::uint32_t tokens,
-                                std::uint32_t pos_start, std::string_view task) {
+                                std::uint32_t pos_start, std::string_view task,
+                                const Qwen4expLayerExport& export_spec) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (hp.block_count <= 0) return invalidArg("block_count", "层数非法", task);
@@ -2196,7 +2273,7 @@ HybridStatus run_qwen4exp_stack(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (tokens == 0) return invalidArg("tokens", "tokens 必须 >= 1", task);
     if (hp.block_count == 1) {
         return run_qwen4exp_layer(cache, queues, pool, plan, weights, 0, session, res_hc_in,
-                                  res_hc_out, token_ids, tokens, pos_start, task);
+                                  res_hc_out, token_ids, tokens, pos_start, task, export_spec);
     }
     const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
     Scratch sc(pool);
@@ -2211,7 +2288,7 @@ HybridStatus run_qwen4exp_stack(rt::PipelineCache& cache, rt::QueueSet& queues,
         const bool last = (il == hp.block_count - 1);
         rt::BufferId dst = last ? res_hc_out : outA;
         st = run_qwen4exp_layer(cache, queues, pool, plan, weights, il, session, in, dst,
-                                token_ids, tokens, pos_start, task);
+                                token_ids, tokens, pos_start, task, export_spec);
         if (!st.ok()) {
             sc.finishError(statusInFlight(st));
             return st;
@@ -2280,7 +2357,8 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      rt::BufferPool& pool, const Qwen4expPlan& plan,
                                      const Qwen4expWeights& weights, Qwen4expSession& session,
                                      const std::int32_t* token_ids, std::uint32_t tokens,
-                                     rt::BufferId logits_out, std::string_view task) {
+                                     rt::BufferId logits_out, std::string_view task,
+                                     const Qwen4expLayerExport& export_spec) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (token_ids == nullptr) return invalidArg("token_ids", "token_ids 不能为空", task);
@@ -2314,7 +2392,7 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
     rt::BufferId a = resA, b = resB;
     for (int il = 0; il < hp.block_count; ++il) {
         st = run_qwen4exp_layer(cache, queues, pool, plan, weights, il, session, a, b, token_ids,
-                                tokens, posStart, task);
+                                tokens, posStart, task, export_spec);
         if (!st.ok()) return st;
         std::swap(a, b);
     }
