@@ -64,6 +64,9 @@ struct VerifyOptions {
     // 本轮最多还能产出多少 token（generate 的 max_tokens - generated，>= 1；默认
     // 不限）。accepted >= emit_budget 时说明已接受草稿就能填满上限，commit 目标取
     // p + emit_budget - 1（照 G10 greedy 在 max_tokens 处不消费最后 emitted token）。
+    // commit target 的统一上界：p + min(advance, accepted, emit_budget, max_ctx-p)，
+    // 且 ≤ p+k（会话 append 后的 position）；预算边界在合法输入下必有
+    // emit_budget ≤ accepted ≤ k ≤ max_ctx-p。
     std::uint32_t emit_budget = 0xFFFFFFFFu;
     // 拷贝验证批量 [k, vocab] logits 到 VerifyResult::draft_logits（逐位对拍用）。
     bool collect_draft_logits = false;
@@ -76,9 +79,11 @@ struct VerifyResult {
     std::uint32_t accepted = 0;        // 接受位数 s ∈ [0, k]（eos 截断后）
     std::uint32_t first_mismatch = 0;  // 首个 argmax != D[i] 的位置 m ∈ [0, k]
     std::int32_t bonus_token = 0;      // 位置 p+s 的主模型 argmax：s<k 纠正 token；s==k bonus
-    std::vector<float> bonus_logits;   // 位置 p+s 的精确 logits（collect_bonus_logits 时）
+    std::vector<float> bonus_logits;   // 位置 p+s 的精确 logits（collect_bonus_logits 时；
+                                       //   budget_stop 时取验证批量行，仅作观测量、调用方不产出）
     bool eos_at_bonus = false;         // bonus_token == eos_id
     bool budget_stop = false;          // accepted >= emit_budget：提交到 p+emit_budget-1
+                                       // （replayed = emit_budget-1；最后 emitted token 不消费）
     bool committed = false;            // 是否做了 branch→append→accept→commit（空块/非法首位=false）
     std::uint32_t committed_position = 0;  // 调用后 session.position
     std::uint32_t replayed = 0;        // commit 滚动重放步数
@@ -103,6 +108,18 @@ struct VerifyResult {
 //   调用方应放弃该会话或从 checkpoint 重来，与 G10 append 失败同口径）。
 //   draft.tokens.size() > kQwen4expVerifyMaxBlock 或 p + size > max_ctx 时拒收
 //   （InvalidArgument / CapacityExceeded）。
+// 时序契约（找茬 N1，给 I03/I04/I05/I07 的直接调用方）：
+//   - 草稿源 `DraftSource::draft(PromptState)` 只能在「上一轮已 commit 落定后的非分支期」
+//     调用（即本函数返回之后、下一次 branch 之前）；本函数内部 branch 活动期间不得调
+//     draft/把候选写进会话历史（I01 契约：活动分支期间 fork/commit 拒收；未验证候选
+//     不得进入 tokens_seen/输出）。generate_qwen4exp_spec 的循环满足该时序。
+//   - `PromptState.last_hidden_ptr` 当前恒传 0（I02 不导出末位 hidden；I04/I05 接入时
+//     再补导出契约与形状）。
+//   - `last_logits` 是调用方持有的宿主 f32 [vocab] 副本（预测位置 p），不依赖会话/池
+//     缓冲；本函数不修改它，accept/discard/commit 也不会使其失效。
+//   - 候选合法性（找茬 N6）：`draft.tokens` 可能含 eos 或越界 id（`<0` / `>=vocab`）：
+//     越界 id 无法送进嵌入表 → 验证器在首个越界位截断合法前缀并视作该位不匹配；
+//     非法 id 永不进入 `bonus_token`/输出。eos 由 `options.eos_id` 统一处理（见上）。
 HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
                           const Qwen4expPlan& plan, const Qwen4expWeights& weights,
                           Qwen4expSession& session, const Qwen4expSession& checkpoint,
@@ -169,7 +186,9 @@ struct Qwen4expSpecConfig {
     std::uint32_t block_len = 4;                         // 请求草稿块长 k
     std::uint32_t max_block_cap = kQwen4expSpecMaxBlock; // 有效 k 上限
     bool collect_step_logits = false;  // 收集每个 emitted token 的预测 logits（逐位对拍用）
-    bool collect_rounds = true;        // 收集每轮观测量（首不匹配、接受数、重放步数）
+    // true：把每轮观测量写入 out.rounds（默认）；false：out.rounds 保持为空，但
+    // out.stats 仍完整累计（rounds/verify_ops/replay_steps 等不受影响）。
+    bool collect_rounds = true;
     bool collect_draft_logits = false; // 额外保留每轮验证批量 logits 行
 };
 
@@ -180,9 +199,11 @@ struct Qwen4expSpecRound {
     std::int32_t correction_token = 0;   // 纠正/bonus token（== 逐步 greedy 的下一步）
     bool correction_emitted = false;     // 是否作为输出 emitted
     bool correction_is_eos = false;      // correction == eos_id
-    bool budget_stop = false;            // 本轮在 accepted 内达到 max_tokens
+    bool budget_stop = false;            // 本轮 accepted >= max_tokens 剩余（预算边界）：
+                                         //   commit 到 p+accepted-1，最后 emitted token 不消费
+                                         //   （同 G10 max_tokens 口径），replayed=accepted-1
     std::uint32_t emitted = 0;           // 本轮 emitted token 数
-    std::uint32_t replayed = 0;          // commit 重放步数
+    std::uint32_t replayed = 0;          // commit 重放步数（budget_stop 时 = accepted-1）
     std::uint32_t position_before = 0;
     std::uint32_t position_after = 0;
     double verify_wall_sec = 0.0;        // 本轮流验证墙钟（观测量）

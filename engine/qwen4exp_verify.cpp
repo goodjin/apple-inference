@@ -325,9 +325,20 @@ HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         }
     }
 
-    // 5) 预算边界：accepted 已能填满本轮 emit 预算 → 提交到 p+budget-1（G10 末 token 不消费）。
+    // 5) 预算边界：accepted 已能填满本轮 emit 预算 → 提交到 p+emit_budget-1（照 G10
+    //    max_tokens 处「最后 emitted token 不消费」）。
+    //    commit target 的统一上界（防御，同时受四个量约束）：
+    //      target = p + advance ≤ p + s          （不越过已接受位置 p+s）
+    //                            ≤ p + k          （不越过验证批量已推进到的 p+k）
+    //                            ≤ max_ctx        （不越过上下文上限；ctxRemaining = max_ctx-p）
+    //    对合法输入，预算边界必有 emit_budget ≤ s ≤ k ≤ max_ctx-p 且 emit_budget-1 < s ≤ k，
+    //    故下面的 min 夹取不改变结果；它把「commit target 永不超过已确认位置与 max_ctx」
+    //    的不变量写进代码，防止将来 emit_budget 来源变化（例如同时受 max_ctx 约束的新调用方）
+    //    时越界。
+    const std::uint32_t ctxRemaining = session.max_ctx - p;
     const bool budgetCase = (s >= options.emit_budget);
-    const std::uint32_t advance = budgetCase ? (options.emit_budget - 1) : s;
+    std::uint32_t advance = budgetCase ? (options.emit_budget - 1) : s;
+    advance = std::min(advance, std::min(s, ctxRemaining));
     out.accepted = s;
     out.budget_stop = budgetCase;
 
@@ -454,6 +465,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
     cap = std::min(cap, kQwen4expVerifyMaxBlock);
 
     std::uint32_t generated = 0;
+    std::uint64_t roundCount = 0;
     std::string finishReason = "length";
     bool cancelled = false;
     while (generated < max_tokens) {
@@ -511,6 +523,10 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         out.stats.verify_ops += 1;
         out.stats.verify_wall_sec += vSec;
         out.stats.replay_steps += vr.replayed;
+        ++roundCount;
+        auto recordRound = [&](const Qwen4expSpecRound& r) {
+            if (config.collect_rounds) out.rounds.push_back(r);
+        };
 
         Qwen4expSpecRound rec;
         rec.draft_len = static_cast<std::uint32_t>(draft.tokens.size());
@@ -547,7 +563,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         }
         if (stopNow) {
             rec.position_after = session.position;
-            out.rounds.push_back(rec);
+            recordRound(rec);
             break;
         }
         // 纠正 / bonus token：eos → 结束（不产出、不消费 eos）；否则产出。
@@ -556,7 +572,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
             if (config.collect_step_logits) out.step_logits.push_back(vr.bonus_logits);
             finishReason = "eos";
             rec.position_after = session.position;
-            out.rounds.push_back(rec);
+            recordRound(rec);
             break;
         }
         if (config.collect_step_logits) out.step_logits.push_back(vr.bonus_logits);
@@ -569,7 +585,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         if (generated >= max_tokens) {
             finishReason = "length";
             rec.position_after = session.position;
-            out.rounds.push_back(rec);
+            recordRound(rec);
             break;
         }
         // 消费纠正 token：T=1 append，拿位置 p+s+1 的 logits 作为下一轮 last_logits。
@@ -580,11 +596,11 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         std::memcpy(last_logits.data(), rowOut.ptr,
                     static_cast<std::size_t>(vocab) * sizeof(float));
         rec.position_after = session.position;
-        out.rounds.push_back(rec);
+        recordRound(rec);
     }
     out.finish_reason = finishReason;
     out.cancelled = cancelled;
-    out.stats.rounds = out.rounds.size();
+    out.stats.rounds = roundCount;
     out.stats.generate_wall_sec = nowSec() - genT0;
     return okStatus(task);
 }

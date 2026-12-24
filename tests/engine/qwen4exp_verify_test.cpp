@@ -25,10 +25,19 @@
 //        == G10；eos 停止同口径；
 //      - spec_boundary_k1_and_txn_timing：k=1 退化单步；验证窗口内 fork/commit 被拒
 //        （I01 契约，先 accept/discard）；accept 后 fork/commit(p+2)；discard 后状态
-//        == 分支点（全缓冲逐位）。
+//        == 分支点（全缓冲逐位）；
+//      - synth_budget_max_ctx_boundary（找茬 B1/B2）：max_tokens 逼近 max_ctx（slack
+//        0/1/2/3、k=2/4/8、预算边界 budget_stop、ctx 满空块单步、超容量拒收）投机 ==
+//        G10 逐步（tokens + step_logits 逐位 + 终态全缓冲含 tokens_seen 末位）；
+//      - synth_all_correct_bonus_chain（找茬 N4）：全对源连续 bonus 链独立长跑（40 步，
+//        k=4；紧 ctx budget 变体；k=8 38 步）== G10/逐步；
+//      - synth_eos_mid_draft_truncation（找茬 N3）：eos 出现在草稿匹配中途 → 中途截断
+//        → 重放末步 argmax 仍为 eos → 二次停止，== G10。
 //   B. 真实主模型（模型 / spec 缺失即 SKIP 门控）：
 //      - real_k_batch_vs_stepwise：k=6/7/8（T=k 批量 vs k 次 T=1，argmax 硬门；
 //        逐位/状态记观测量；k 上限降级条款依据之一）；
+//      - real_all_correct_bonus_chain：真模型全对源连续 bonus 链独立长跑 38 步
+//        （k=4，max_ctx=40 紧上下文：7 轮连续 bonus + 末轮 budget_stop）vs G10 直接 greedy；
 //      - real_128_step_hard_gate：真模型 128 步硬门——确定性测试源（混合全对/部分/
 //        全错注入）驱动的投机循环 vs G10 直接 greedy：token 序列 128/128 逐 id 一致、
 //        step_logits 128 行逐位一致、终态全缓冲逐位一致，每轮纠正/bonus token == G10
@@ -2257,9 +2266,31 @@ void testSynthSwitchAndFallback() {
         engine::release_qwen4exp_session(fx.pool, &gs);
         engine::release_qwen4exp_session(fx.pool, &ge);
     }
+    // (e) collect_rounds=false：out.rounds 为空但 stats 完整累计（tokens/logits/终态仍 == G10）。
+    if (ok) {
+        Qwen4expSession s;
+        engine::ScriptedDraftSource src("scripted/all_correct", chain, k,
+                                        engine::DraftInjection{engine::DraftInjection::Pattern::AllCorrect, 0}, 2);
+        engine::Qwen4expSpecConfig cfg2 = cfg;
+        cfg2.collect_rounds = false;
+        engine::Qwen4expSpecResult out;
+        if (!openFresh(fx, sm.plan, kMaxCtx, s, err) ||
+            !runSpec(fx, sm, s, prompt, kN, eosId, &src, cfg2, out, err)) {
+            ok = false;
+            why = "collect_rounds=false: " + err;
+        } else {
+            if (!out.rounds.empty() || out.stats.rounds == 0 ||
+                out.stats.draft_calls != out.stats.rounds || out.stats.verify_ops != out.stats.rounds) {
+                ok = false;
+                why = "collect_rounds=false: out.rounds 应为空而 stats.rounds 仍累计";
+            }
+            compareG10(out, s, "collect_rounds(false)");
+        }
+        engine::release_qwen4exp_session(fx.pool, &s);
+    }
     if (ok) {
         info = "关态(unset/0)==G10 tokens+逐位 logits+终态（源零调用）；开态 null源/空块逐轮退回单步==G10；"
-               "全对/全错源 tokens+logits 逐位==G10；eos 停止同口径";
+               "全对/全错源 tokens+logits 逐位==G10；eos 停止同口径；collect_rounds=false 时 rounds 空而 stats 完整";
     }
     report(name, ok, why, ok ? info : "");
     engine::release_qwen4exp_session(fx.pool, &gS);
@@ -2466,11 +2497,540 @@ void testSynthBoundaryAndTxnTiming() {
 }
 
 // ---------------------------------------------------------------------------
+// 7c) budget 边界（max_tokens 逼近 max_ctx）：投机 == G10 逐步（tokens / step_logits /
+//     终态全缓冲含 tokens_seen 末位）；覆盖 budget_stop、ctx 满空块单步、超容量拒收
+// ---------------------------------------------------------------------------
+
+void testSynthBudgetMaxCtxBoundary() {
+    const std::string name = "synth_budget_max_ctx_boundary";
+    Fx fx;
+    if (!fx.device.available()) {
+        skip(name, "设备不可用");
+        return;
+    }
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    const auto& hp = sm.plan.hparams();
+    const std::size_t vocab = static_cast<std::size_t>(hp.n_vocab);
+    const std::int32_t eosId = hp.eos_id;
+    const std::vector<std::int32_t> prompt = {3, 17};  // prompt 2 token
+    SpecEnvGuard envGuard;
+    setSpecEnv("1");
+    using P = engine::DraftInjection::Pattern;
+    struct Case {
+        std::uint32_t maxCtx;
+        std::uint32_t maxTokens;
+        std::uint32_t k;
+        std::vector<engine::DraftInjection> schedule;
+        const char* label;
+    };
+    // prompt+maxTokens 与 maxCtx：slack 0/1/2/3；max_tokens 恰好等于容量上限（末轮 ctx
+    // 满 → 空块单步）。k 覆盖 2/4/8。
+    const std::vector<Case> cases = {
+        {12, 10, 4, {{P::AllCorrect, 0}}, "ctx12_tok10_k4_ac"},
+        {12, 10, 4, {{P::Partial, 2}}, "ctx12_tok10_k4_p2"},
+        {12, 10, 4, {{P::AllWrong, 0}}, "ctx12_tok10_k4_aw"},
+        {12, 10, 4, {{P::AllCorrect, 0}, {P::Partial, 2}, {P::AllWrong, 0}, {P::AllCorrect, 0}},
+         "ctx12_tok10_k4_mix"},
+        {12, 10, 8, {{P::AllCorrect, 0}}, "ctx12_tok10_k8_ac"},
+        {12, 10, 2, {{P::Partial, 1}}, "ctx12_tok10_k2_p1"},
+        {12, 9, 4, {{P::AllCorrect, 0}}, "ctx12_tok9_k4_ac"},
+        {12, 8, 4, {{P::AllCorrect, 0}}, "ctx12_tok8_k4_ac"},
+        {12, 8, 2, {{P::Partial, 1}}, "ctx12_tok8_k2_p1"},
+        {13, 11, 4, {{P::AllCorrect, 0}}, "ctx13_tok11_k4_ac"},
+        {16, 14, 4, {{P::AllCorrect, 0}}, "ctx16_tok14_k4_ac"},
+        {16, 13, 4, {{P::Partial, 3}}, "ctx16_tok13_k4_p3"},
+        {20, 18, 8, {{P::AllCorrect, 0}}, "ctx20_tok18_k8_ac"},
+        {20, 18, 8, {{P::Partial, 2}, {P::AllCorrect, 0}}, "ctx20_tok18_k8_mix"},
+        {12, 11, 4, {{P::AllCorrect, 0}}, "ctx12_tok11_k4_ac"},  // maxTokens=maxCtx-prompt+1
+        {12, 11, 4, {{P::Partial, 2}}, "ctx12_tok11_k4_p2"},
+    };
+    bool ok = true;
+    std::string why;
+    std::string info;
+    std::size_t totalBudgetRounds = 0;
+    for (const Case& c : cases) {
+        Qwen4expSession gS, sS;
+        engine::Qwen4expGenerateResult g;
+        if (!openFresh(fx, sm.plan, c.maxCtx, gS, err) ||
+            !openFresh(fx, sm.plan, c.maxCtx, sS, err)) {
+            ok = false;
+            why = err;
+            break;
+        }
+        HybridStatus st = engine::generate_qwen4exp(fx.cache, fx.queues, fx.pool, sm.plan,
+                                                    sm.weights, gS, prompt.data(), 2, eosId,
+                                                    c.maxTokens, true, g);
+        bool caseOk = true;
+        std::string cw;
+        engine::Qwen4expSpecResult out;
+        std::size_t budgetRounds = 0;
+        std::size_t emptyRounds = 0;
+        if (!st.ok()) {
+            caseOk = false;
+            cw = "G10 generate: " + st.message;
+        } else if (g.tokens.size() != c.maxTokens || g.finish_reason != "length") {
+            caseOk = false;
+            cw = "G10 参照异常: tokens=" + std::to_string(g.tokens.size());
+        } else {
+            engine::ScriptedDraftSource src(std::string("scripted/") + c.label, g.tokens, c.k,
+                                            c.schedule, 2);
+            engine::Qwen4expSpecConfig cfg;
+            cfg.block_len = c.k;
+            cfg.collect_step_logits = true;
+            cfg.collect_rounds = true;
+            const HybridStatus sst = engine::generate_qwen4exp_spec(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, sS, prompt.data(), 2, eosId,
+                c.maxTokens, &src, cfg, out);
+            if (!sst.ok()) {
+                caseOk = false;
+                cw = "spec: " + sst.message;
+            } else if (out.tokens != g.tokens) {
+                caseOk = false;
+                cw = "tokens != G10（spec " + std::to_string(out.tokens.size()) + " vs G10 " +
+                     std::to_string(g.tokens.size()) + "）";
+            } else if (out.finish_reason != g.finish_reason) {
+                caseOk = false;
+                cw = "finish_reason";
+            } else if (sS.position != gS.position) {
+                caseOk = false;
+                cw = "position " + std::to_string(sS.position) + " != G10 " +
+                     std::to_string(gS.position);
+            } else if (sS.tokens_seen != gS.tokens_seen) {
+                caseOk = false;
+                cw = "tokens_seen 不同（len " + std::to_string(sS.tokens_seen.size()) + " vs " +
+                     std::to_string(gS.tokens_seen.size()) + "）";
+            } else if (sS.tokens_seen.size() != sS.position ||
+                       sS.tokens_seen.size() != prompt.size() + c.maxTokens - 1) {
+                caseOk = false;
+                cw = "tokens_seen 长度应 = prompt + max_tokens - 1（G10 末 token 不消费）";
+            } else {
+                std::string lw;
+                if (!stepLogitsEqual(out.step_logits, g.step_logits, vocab, lw)) {
+                    caseOk = false;
+                    cw = lw;
+                }
+            }
+            if (caseOk) {
+                std::string sw;
+                if (!sessionStateEqual(sS, gS, sw)) {
+                    caseOk = false;
+                    cw = "终态: " + sw;
+                }
+            }
+            if (caseOk) {
+                std::uint32_t emitted = 0;
+                for (const auto& rec : out.rounds) {
+                    if (rec.budget_stop) ++budgetRounds;
+                    if (rec.draft_len == 0) ++emptyRounds;
+                    if (rec.accepted != rec.first_mismatch ||
+                        rec.replayed != rec.accepted - (rec.budget_stop ? 1u : 0u) ||
+                        rec.emitted != rec.accepted + (rec.correction_emitted ? 1u : 0u) ||
+                        rec.position_before != prompt.size() + emitted) {
+                        caseOk = false;
+                        cw = "round 字段自洽失败（accepted=" + std::to_string(rec.accepted) +
+                             " budget=" + std::to_string(rec.budget_stop) +
+                             " replayed=" + std::to_string(rec.replayed) + " emitted=" +
+                             std::to_string(rec.emitted) + "）";
+                        break;
+                    }
+                    if (rec.budget_stop) {
+                        const std::uint32_t emittedAccepted =
+                            rec.emitted - (rec.correction_emitted ? 1u : 0u);
+                        if (emittedAccepted > rec.accepted) {
+                            caseOk = false;
+                            cw = "budget_stop emitted 超过 accepted";
+                            break;
+                        }
+                    }
+                    emitted += rec.emitted;
+                }
+                if (caseOk && (emitted != c.maxTokens ||
+                               out.stats.accepted_tokens + out.stats.correction_tokens != c.maxTokens ||
+                               out.stats.rounds != out.rounds.size())) {
+                    caseOk = false;
+                    cw = "emitted/stats 合计 != max_tokens";
+                }
+            }
+        }
+        totalBudgetRounds += budgetRounds;
+        if (!caseOk) {
+            ok = false;
+            why = std::string(c.label) + ": " + cw;
+        } else {
+            info += std::string(info.empty() ? "" : "; ") + c.label + "(rounds=" +
+                    std::to_string(out.rounds.size()) + ",budget=" + std::to_string(budgetRounds) +
+                    ",empty=" + std::to_string(emptyRounds) + ",pos=" + std::to_string(sS.position) +
+                    ")";
+        }
+        engine::release_qwen4exp_session(fx.pool, &sS);
+        engine::release_qwen4exp_session(fx.pool, &gS);
+        if (!ok) break;
+    }
+    // 超容量（max_tokens 需要消费超过 max_ctx）：G10 与投机同样 CapacityExceeded；
+    // 失败前 emitted tokens、position、tokens_seen 前缀一致。
+    if (ok) {
+        const std::uint32_t maxCtx = 12, maxTokens = 13;
+        Qwen4expSession gS, sS;
+        engine::Qwen4expGenerateResult g;
+        if (!openFresh(fx, sm.plan, maxCtx, gS, err) || !openFresh(fx, sm.plan, maxCtx, sS, err)) {
+            ok = false;
+            why = err;
+        } else {
+            HybridStatus st = engine::generate_qwen4exp(fx.cache, fx.queues, fx.pool, sm.plan,
+                                                        sm.weights, gS, prompt.data(), 2, eosId,
+                                                        maxTokens, true, g);
+            engine::ScriptedDraftSource src(
+                "scripted/overflow", g.tokens, 4,
+                engine::DraftInjection{engine::DraftInjection::Pattern::AllCorrect, 0}, 2);
+            engine::Qwen4expSpecConfig cfg;
+            cfg.block_len = 4;
+            cfg.collect_step_logits = true;
+            engine::Qwen4expSpecResult out;
+            const HybridStatus sst = engine::generate_qwen4exp_spec(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, sS, prompt.data(), 2, eosId,
+                maxTokens, &src, cfg, out);
+            if (st.code != engine::HybridCode::CapacityExceeded ||
+                sst.code != engine::HybridCode::CapacityExceeded) {
+                ok = false;
+                why = std::string("超容量应双方 CapacityExceeded（G10=") +
+                      engine::to_string(st.code) + " spec=" + engine::to_string(sst.code) + "）";
+            } else if (g.tokens != out.tokens) {
+                ok = false;
+                why = "超容量前 emitted tokens 不同（" + std::to_string(out.tokens.size()) + " vs " +
+                      std::to_string(g.tokens.size()) + "）";
+            } else if (gS.position != sS.position || gS.tokens_seen != sS.tokens_seen) {
+                ok = false;
+                why = "超容量后 position/tokens_seen 不同";
+            } else {
+                info += "; ctx12_tok13_overflow(CapacityExceeded 同点、tokens 前缀一致、pos=" +
+                        std::to_string(sS.position) + ")";
+            }
+        }
+        engine::release_qwen4exp_session(fx.pool, &sS);
+        engine::release_qwen4exp_session(fx.pool, &gS);
+    }
+    if (ok) {
+        info += "；全部 == G10（tokens + step_logits 逐位 + 终态全缓冲含 tokens_seen 逐位），"
+                "budget_stop 轮合计=" + std::to_string(totalBudgetRounds);
+    }
+    report(name, ok, why, ok ? info : "");
+}
+
+// ---------------------------------------------------------------------------
+// 7d) 全对模式连续 bonus 链独立长跑（找茬 N4；scripted 源全对 × 32+ 步）
+// ---------------------------------------------------------------------------
+
+void testSynthAllCorrectBonusChain() {
+    const std::string name = "synth_all_correct_bonus_chain";
+    Fx fx;
+    if (!fx.device.available()) {
+        skip(name, "设备不可用");
+        return;
+    }
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    const auto& hp = sm.plan.hparams();
+    const std::size_t vocab = static_cast<std::size_t>(hp.n_vocab);
+    const std::int32_t eosId = hp.eos_id;
+    const std::vector<std::int32_t> prompt = {3, 17};
+    SpecEnvGuard envGuard;
+    setSpecEnv("1");
+    struct Case {
+        std::uint32_t maxCtx;
+        std::uint32_t steps;
+        std::uint32_t k;
+        const char* label;
+    };
+    // 40 步全对（k=4：8 轮连续 bonus）；紧 ctx（max_ctx=40, steps=38：末轮 budget_stop）；
+    // k=8 38 步（末轮 budget_stop）。
+    const std::vector<Case> cases = {
+        {512, 40, 4, "all_correct_40_k4"},
+        {42, 40, 4, "all_correct_40_k4_ctx42"},
+        {40, 38, 4, "all_correct_38_k4_ctx40_budget"},
+        {512, 38, 8, "all_correct_38_k8_budget"},
+    };
+    bool ok = true;
+    std::string why;
+    std::string info;
+    for (const Case& c : cases) {
+        Qwen4expSession gS, specS, refS;
+        engine::Qwen4expGenerateResult g;
+        StepResult ref;
+        bool caseOk = openFresh(fx, sm.plan, c.maxCtx, gS, err) &&
+                      openFresh(fx, sm.plan, c.maxCtx, specS, err) &&
+                      openFresh(fx, sm.plan, c.maxCtx, refS, err);
+        std::string cw;
+        if (!caseOk) {
+            cw = err.empty() ? "open 失败" : err;
+        }
+        if (caseOk) {
+            HybridStatus st = engine::generate_qwen4exp(fx.cache, fx.queues, fx.pool, sm.plan,
+                                                        sm.weights, gS, prompt.data(), 2, eosId,
+                                                        c.steps, true, g);
+            if (!st.ok() || g.tokens.size() != c.steps) {
+                caseOk = false;
+                cw = "G10 参照失败: " + st.message;
+            }
+        }
+        if (caseOk && !runStepwise(fx, sm, refS, prompt, c.steps, eosId, ref, err)) {
+            caseOk = false;
+            cw = err;
+        }
+        engine::Qwen4expSpecResult out;
+        if (caseOk) {
+            engine::ScriptedDraftSource src("scripted/all_correct", g.tokens, c.k,
+                                            engine::DraftInjection{engine::DraftInjection::Pattern::AllCorrect, 0},
+                                            2);
+            engine::Qwen4expSpecConfig cfg;
+            cfg.block_len = c.k;
+            cfg.collect_step_logits = true;
+            cfg.collect_rounds = true;
+            const HybridStatus sst = engine::generate_qwen4exp_spec(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, specS, prompt.data(), 2, eosId,
+                c.steps, &src, cfg, out);
+            if (!sst.ok()) {
+                caseOk = false;
+                cw = "spec: " + sst.message;
+            }
+        }
+        std::size_t bonusRounds = 0, budgetRounds = 0;
+        if (caseOk) {
+            if (out.tokens != g.tokens || out.tokens != ref.tokens) {
+                caseOk = false;
+                cw = "tokens != G10/逐步";
+            } else if (out.finish_reason != "length") {
+                caseOk = false;
+                cw = "finish_reason";
+            } else {
+                std::string lw;
+                if (!stepLogitsEqual(out.step_logits, g.step_logits, vocab, lw) ||
+                    !stepLogitsEqual(out.step_logits, ref.logits, vocab, lw)) {
+                    caseOk = false;
+                    cw = lw;
+                }
+            }
+            if (caseOk) {
+                std::string sw;
+                if (!sessionStateEqual(specS, gS, sw) || !sessionStateEqual(specS, refS, sw)) {
+                    caseOk = false;
+                    cw = "终态: " + sw;
+                }
+            }
+            if (caseOk) {
+                for (const auto& rec : out.rounds) {
+                    if (rec.budget_stop) ++budgetRounds;
+                    if (rec.accepted != rec.draft_len || rec.first_mismatch != rec.draft_len ||
+                        rec.replayed != rec.accepted - (rec.budget_stop ? 1u : 0u)) {
+                        caseOk = false;
+                        cw = "全对轮应 accepted==first_mismatch==draft_len（round accepted=" +
+                             std::to_string(rec.accepted) + " draft_len=" +
+                             std::to_string(rec.draft_len) + "）";
+                        break;
+                    }
+                    if (rec.correction_emitted) {
+                        ++bonusRounds;
+                        const std::uint32_t idx = rec.position_before - 2 + rec.accepted;
+                        if (idx >= g.tokens.size() || rec.correction_token != g.tokens[idx]) {
+                            caseOk = false;
+                            cw = "bonus 链 token != G10 下一步";
+                            break;
+                        }
+                    }
+                }
+                if (caseOk && out.rounds.size() < 5) {
+                    caseOk = false;
+                    cw = "轮数过少（bonus 链未形成）";
+                }
+                if (caseOk && out.stats.bonus_tokens != bonusRounds) {
+                    caseOk = false;
+                    cw = "stats.bonus_tokens != 实际 bonus 轮数";
+                }
+            }
+        }
+        if (!caseOk) {
+            ok = false;
+            why = std::string(c.label) + ": " + cw;
+        } else {
+            info += std::string(info.empty() ? "" : "; ") + c.label + "(rounds=" +
+                    std::to_string(out.rounds.size()) + ",bonus=" + std::to_string(bonusRounds) +
+                    ",budget=" + std::to_string(budgetRounds) + ",pos=" +
+                    std::to_string(specS.position) + ")";
+        }
+        engine::release_qwen4exp_session(fx.pool, &refS);
+        engine::release_qwen4exp_session(fx.pool, &specS);
+        engine::release_qwen4exp_session(fx.pool, &gS);
+        if (!ok) break;
+    }
+    if (ok) info += "；全对连续 bonus 链 tokens + step_logits 逐位 + 终态全缓冲逐位 == G10/逐步";
+    report(name, ok, why, ok ? info : "");
+}
+
+// ---------------------------------------------------------------------------
+// 7e) eos 复合路径（找茬 N3）：eos 出现在草稿匹配中途 → 中途截断 → 重放末步
+//     argmax 恰为 eos → 二次停止（整体 == G10）
+// ---------------------------------------------------------------------------
+
+void testSynthEosMidDraft() {
+    const std::string name = "synth_eos_mid_draft_truncation";
+    Fx fx;
+    if (!fx.device.available()) {
+        skip(name, "设备不可用");
+        return;
+    }
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    sm.max_ctx = kMaxCtx;
+    const auto& hp = sm.plan.hparams();
+    const std::size_t vocab = static_cast<std::size_t>(hp.n_vocab);
+    const std::int32_t eosNatural = hp.eos_id;
+    const std::vector<std::int32_t> prompt = {3, 17};
+    constexpr std::uint32_t kN = 8;
+    constexpr std::uint32_t k = 4;
+    StepResult ref;
+    Qwen4expSession refS;
+    if (!openFresh(fx, sm.plan, kMaxCtx, refS, err) ||
+        !runStepwise(fx, sm, refS, prompt, kN, eosNatural, ref, err)) {
+        report(name, false, err);
+        return;
+    }
+    SpecEnvGuard envGuard;
+    setSpecEnv("1");
+    bool ok = true;
+    std::string why;
+    std::string info;
+    // eos 取 ref.tokens[2]（第 3 个生成 token）：草稿 D[0..3] 全对，但位置 2 的 argmax 是 eos
+    // → 中途截断 accepted=2（< first_mismatch=4）→ commit 重放 2 步 → 位置 p+2 精确 logits
+    // 的 argmax 仍是同一个 eos → eos_at_bonus → 停（不产出、不消费 eos）。
+    // 另测 eos=ref.tokens[0]：首位置即 eos（s=0，last_logits 的 argmax 恰为 eos）。
+    // eos 位置取「该 token 首次出现的位置」（合成贪心链可能有重复 token，取首次出现处
+    // 才是 G10 会停下的位置）：在 1..k-1 里选一个此前未出现的下标（草稿匹配中途）。
+    std::vector<std::uint32_t> eosIdxs;
+    for (std::uint32_t i = 1; i < k; ++i) {
+        bool unique = true;
+        for (std::uint32_t j = 0; j < i; ++j) {
+            if (ref.tokens[j] == ref.tokens[i]) unique = false;
+        }
+        if (unique) {
+            eosIdxs.push_back(i);
+            break;
+        }
+    }
+    eosIdxs.push_back(0);
+    for (std::uint32_t eosIdx : eosIdxs) {
+        const std::int32_t eosHere = ref.tokens[eosIdx];
+        Qwen4expSession gS, sS;
+        engine::Qwen4expGenerateResult g;
+        bool caseOk = openFresh(fx, sm.plan, kMaxCtx, gS, err) &&
+                      openFresh(fx, sm.plan, kMaxCtx, sS, err);
+        std::string cw;
+        if (!caseOk) cw = err;
+        if (caseOk) {
+            const HybridStatus st = engine::generate_qwen4exp(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, gS, prompt.data(), 2, eosHere,
+                kN, true, g);
+            if (!st.ok()) {
+                caseOk = false;
+                cw = "G10: " + st.message;
+            }
+        }
+        engine::Qwen4expSpecResult out;
+        if (caseOk) {
+            engine::ScriptedDraftSource src(
+                "scripted/eos_mid", ref.tokens, k,
+                engine::DraftInjection{engine::DraftInjection::Pattern::AllCorrect, 0}, 2);
+            engine::Qwen4expSpecConfig cfg;
+            cfg.block_len = k;
+            cfg.collect_step_logits = true;
+            cfg.collect_rounds = true;
+            const HybridStatus sst = engine::generate_qwen4exp_spec(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, sS, prompt.data(), 2, eosHere,
+                kN, &src, cfg, out);
+            if (!sst.ok()) {
+                caseOk = false;
+                cw = "spec: " + sst.message;
+            }
+        }
+        if (caseOk) {
+            if (g.finish_reason != "eos" || g.tokens.size() != eosIdx) {
+                caseOk = false;
+                cw = "G10 eos 参照异常";
+            } else if (out.finish_reason != "eos" || out.tokens != g.tokens) {
+                caseOk = false;
+                cw = "eos: tokens/finish 与 G10 不符";
+            } else {
+                std::string lw;
+                if (!stepLogitsEqual(out.step_logits, g.step_logits, vocab, lw)) {
+                    caseOk = false;
+                    cw = "eos: " + lw;
+                }
+            }
+            if (caseOk) {
+                std::string sw;
+                if (!sessionStateEqual(sS, gS, sw)) {
+                    caseOk = false;
+                    cw = "eos: 终态 != G10: " + sw;
+                }
+            }
+            if (caseOk) {
+                if (out.rounds.size() != 1) {
+                    caseOk = false;
+                    cw = "应恰好 1 轮";
+                } else {
+                    const auto& rec = out.rounds[0];
+                    if (rec.draft_len != k || rec.first_mismatch != k || rec.accepted != eosIdx ||
+                        !rec.correction_is_eos || rec.correction_emitted ||
+                        rec.correction_token != eosHere ||
+                        rec.replayed != eosIdx || rec.emitted != eosIdx ||
+                        rec.position_after != prompt.size() + eosIdx ||
+                        sS.position != prompt.size() + eosIdx) {
+                        caseOk = false;
+                        cw = "eos 轮字段不符（accepted=" + std::to_string(rec.accepted) +
+                             " m=" + std::to_string(rec.first_mismatch) + " replayed=" +
+                             std::to_string(rec.replayed) + " isEos=" +
+                             std::to_string(rec.correction_is_eos) + "）";
+                    }
+                }
+            }
+        }
+        if (ok && !caseOk) {
+            ok = false;
+            why = "eos_idx=" + std::to_string(eosIdx) + ": " + cw;
+        } else if (caseOk) {
+            info += std::string(info.empty() ? "" : "; ") + "eos_idx=" + std::to_string(eosIdx) +
+                    "(tokens=" + std::to_string(out.tokens.size()) + ", step_logits=" +
+                    std::to_string(out.step_logits.size()) + ", accepted=" +
+                    std::to_string(out.rounds[0].accepted) + ", replayed=" +
+                    std::to_string(out.rounds[0].replayed) + ")";
+        }
+        engine::release_qwen4exp_session(fx.pool, &sS);
+        engine::release_qwen4exp_session(fx.pool, &gS);
+        if (!ok) break;
+    }
+    if (ok) info += "；草稿中途 eos 截断 → 重放末步 argmax 仍为 eos → 二次停止，== G10（token + 逐位 logits + 终态）";
+    report(name, ok, why, ok ? info : "");
+    engine::release_qwen4exp_session(fx.pool, &refS);
+}
+
+// ---------------------------------------------------------------------------
 // 8) 真实主模型（门控：模型/spec 缺失即 SKIP）
 // ---------------------------------------------------------------------------
 
 void testReal(const std::string& specPath, const std::string& modelDir) {
-    const char* names[2] = {"real_k_batch_vs_stepwise", "real_128_step_hard_gate"};
+    const char* names[3] = {"real_k_batch_vs_stepwise", "real_all_correct_bonus_chain",
+                            "real_128_step_hard_gate"};
     auto skipAll = [&](const std::string& why) {
         for (const char* n : names) skip(n, why);
     };
@@ -2616,6 +3176,134 @@ void testReal(const std::string& specPath, const std::string& modelDir) {
             info += "; 耗时=" + std::to_string(nowSec() - t0) + "s";
         }
         report(name, ok, why, ok ? info : "");
+    }
+
+    // ---- 1b) real_all_correct_bonus_chain：真模型全对源连续 bonus 链独立长跑
+    //          （38 步 ≥32，k=4；max_ctx=40 紧上下文：7 轮连续 bonus + 末轮 budget_stop，
+    //          覆盖「max_tokens 顶到某轮 accepted 恰好填满预算」的真模型联合边界）----
+    {
+        const std::string name = "real_all_correct_bonus_chain";
+        const std::int32_t promptTok = 14556;  // "hello"
+        constexpr std::uint32_t kN = 38;
+        constexpr std::uint32_t k = 4;
+        constexpr std::uint32_t kRealCtx = 40;  // prompt(1)+kN=39 ≤ 40（slack 1）
+        const double t0 = nowSec();
+        Qwen4expSession gS, sS;
+        engine::Qwen4expGenerateResult g;
+        bool ok = engine::open_qwen4exp_session(fx.pool, plan, kRealCtx, gS).ok() &&
+                  engine::open_qwen4exp_session(fx.pool, plan, kRealCtx, sS).ok();
+        std::string why;
+        if (!ok) why = "open 会话失败";
+        if (ok) {
+            st = engine::generate_qwen4exp(fx.cache, fx.queues, fx.pool, plan, weights, gS,
+                                           &promptTok, 1, eosId, kN, true, g);
+            if (!st.ok()) {
+                ok = false;
+                why = "G10: " + st.message;
+            } else if (g.tokens.size() != kN || g.finish_reason != "length") {
+                ok = false;
+                why = "G10 40 步参照异常";
+            }
+        }
+        const double refSec = nowSec() - t0;
+        std::string info;
+        engine::Qwen4expSpecResult out;
+        if (ok) {
+            engine::ScriptedDraftSource src(
+                "scripted/real40_all_correct", g.tokens, k,
+                engine::DraftInjection{engine::DraftInjection::Pattern::AllCorrect, 0}, 1);
+            engine::Qwen4expSpecConfig cfg;
+            cfg.block_len = k;
+            cfg.collect_step_logits = true;
+            cfg.collect_rounds = true;
+            SpecEnvGuard envGuard;
+            setSpecEnv("1");
+            const double ts0 = nowSec();
+            st = engine::generate_qwen4exp_spec(fx.cache, fx.queues, fx.pool, plan, weights, sS,
+                                                &promptTok, 1, eosId, kN, &src, cfg, out);
+            const double specSec = nowSec() - ts0;
+            if (!st.ok()) {
+                ok = false;
+                why = "spec: " + st.message;
+            } else if (out.tokens != g.tokens || out.finish_reason != "length") {
+                ok = false;
+                why = "40 步 tokens != G10";
+            }
+            std::size_t bonusRounds = 0;
+            if (ok) {
+                std::string lw;
+                if (!stepLogitsEqual(out.step_logits, g.step_logits, vocab, lw)) {
+                    ok = false;
+                    why = "40 步 " + lw;
+                }
+            }
+            if (ok) {
+                std::string sw;
+                if (!sessionStateEqual(sS, gS, sw)) {
+                    ok = false;
+                    why = "终态 != G10: " + sw;
+                }
+            }
+            if (ok) {
+                for (const auto& rec : out.rounds) {
+                    if (rec.accepted != rec.draft_len || rec.first_mismatch != rec.draft_len) {
+                        ok = false;
+                        why = "全对轮应 accepted==first_mismatch==draft_len（accepted=" +
+                              std::to_string(rec.accepted) + " draft_len=" +
+                              std::to_string(rec.draft_len) + "）";
+                        break;
+                    }
+                    if (rec.correction_emitted) {
+                        ++bonusRounds;
+                        const std::uint32_t idx = rec.position_before - 1 + rec.accepted;
+                        if (idx >= g.tokens.size() || rec.correction_token != g.tokens[idx]) {
+                            ok = false;
+                            why = "bonus 链 token != G10 下一步";
+                            break;
+                        }
+                    }
+                }
+                if (ok && bonusRounds < 7) {
+                    ok = false;
+                    why = "bonus 轮数过少: " + std::to_string(bonusRounds);
+                }
+                if (ok && out.stats.bonus_tokens != bonusRounds) {
+                    ok = false;
+                    why = "stats.bonus_tokens 不符";
+                }
+            }
+            if (ok && out.stats.bonus_tokens != bonusRounds) {
+                ok = false;
+                why = "stats.bonus_tokens 不符";
+            }
+            if (ok) {
+                std::size_t budgetRounds = 0;
+                for (const auto& rec : out.rounds) {
+                    if (rec.budget_stop) ++budgetRounds;
+                }
+                if (budgetRounds == 0) {
+                    ok = false;
+                    why = "紧 ctx 末轮应触发 budget_stop";
+                } else if (sS.position != 1 + kN - 1) {
+                    ok = false;
+                    why = "终态 position 应 = prompt+max_tokens-1（实际 " +
+                          std::to_string(sS.position) + "）";
+                } else {
+                    char buf[360];
+                    std::snprintf(buf, sizeof(buf),
+                                  "tokens=38/38，step_logits=38 行逐位一致，终态全缓冲含 tokens_seen 逐位一致"
+                                  "（position=%u）；rounds=%zu，bonus_rounds=%zu，budget_stop=%zu，"
+                                  "replay_steps=%llu；G10_ref=%.1fs spec=%.1fs",
+                                  sS.position, out.rounds.size(), bonusRounds, budgetRounds,
+                                  static_cast<unsigned long long>(out.stats.replay_steps), refSec,
+                                  specSec);
+                    info = buf;
+                }
+            }
+        }
+        report(name, ok, why, ok ? info : "");
+        engine::release_qwen4exp_session(fx.pool, &sS);
+        engine::release_qwen4exp_session(fx.pool, &gS);
     }
 
     // ---- 2) real_128_step_hard_gate：投机循环（混合三模式）vs G10 直接 greedy 128 步 ----
@@ -2774,6 +3462,9 @@ int main(int argc, char** argv) {
     testSynthHardGate128();
     testSynthSwitchAndFallback();
     testSynthBoundaryAndTxnTiming();
+    testSynthBudgetMaxCtxBoundary();
+    testSynthAllCorrectBonusChain();
+    testSynthEosMidDraft();
     std::string specPath, modelDir;
     {
         if (const char* env = std::getenv("I02_SPEC")) specPath = env;
