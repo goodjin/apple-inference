@@ -304,16 +304,19 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
 // ---------------------------------------------------------------------------
 
 // I05 中间层 hidden 导出（设计 I-engine v2 §3.3「特征提取」；旁路读取，零副作用）：
-//   layers[i] 为要导出的层号（< plan.layer_count()）；outs[i] 为调用方持有的
-//   [tokens, n_embd] f32 缓冲。命中 layers[i] == il 时，在 run_qwen4exp_layer 末尾
-//   把该层输出 res_hc_out 用「与 run_qwen4exp_final 同款 output hc_mix（w_inject=0，
-//   weights.output_hc_*）」归约为 mixed hidden [tokens, n_embd] 写进 outs[i]。
-//   导出只读 res_hc_out、不参与层间接力、不改主前向数值（开/关导出 logits 逐位一致）。
-//   count==0（默认）即空导出：现路径零变化、不做任何额外工作。
-//   outs[i] 不得为 0，不得与 res_hc / res_hc_out 别名；权重 output_hc_* 未加载时拒收。
+//   layers[i] 为要导出的层号（< plan.layer_count()）；outs_host[i] 为调用方持有的
+//   [tokens, n_embd] f32 主机数组。命中 layers[i] == il 时，把该层 attention 的输入
+//   hidden（attn 侧 HC mix 读出的单流 mixed [tokens, n_embd] = 该层输入 streams 经
+//   该层 hc_attn_norm/down/up 门控归约）拷进 outs_host[i]。
+//   口径依据（sglang qwen4_exp.py + dflash_worker_v2.py）：DFlash2 的 target 特征
+//   = 目标层 attention 的输入读（`_prepare_attn_stage` 在 `attn_boundary.prepare`
+//   （attn_hyper_connection.mix）之后 capture）；不是层输出、不是 output hc_mix、
+//   也不是 4 流等权均值。导出只读该层 attn 输入、不参与层间接力、不改主前向数值
+//   （开/关导出 logits 逐位一致）。count==0（默认）即空导出：现路径零变化、不做
+//   任何额外工作。layers/outs_host 为空、outs_host[i] 为空或层号越界 → 拒收。
 struct Qwen4expLayerExport {
     const std::uint32_t* layers = nullptr;
-    rt::BufferId* outs = nullptr;
+    float** outs_host = nullptr;  // 每项 [tokens, n_embd] f32 主机数组
     std::uint32_t count = 0;
 };
 

@@ -213,17 +213,21 @@ public:
 
     std::uint32_t context_length() const { return ctx_len_; }
 
-    // 块前向：输入 [anchor, mask×(block_size-1)]，位置 position..position+block_size-1；
-    // 要求 position == context_length()。输出 out_hidden [block_size, hidden]。
+    // 块前向：输入 [anchor, mask×(block_tokens-1)]，位置 position..position+block_tokens-1；
+    // 要求 position == context_length()；block_tokens==0 → block_size，否则 ∈ [2, block_size]
+    // （块内因果 + 2-tap 零填充移位卷积 → 前 block_tokens 行的输出与整块前向的对应行
+    //  逐位相同，尾块截断只算需要的行）。输出 out_hidden [block_tokens, hidden]。
     bool forward_block(std::int32_t anchor_token, std::uint32_t position,
                        const DFlashTargetHooks& hooks, std::vector<float>* out_hidden,
-                       std::string* err = nullptr) const;
+                       std::string* err = nullptr, std::uint32_t block_tokens = 0) const;
 
-    // 完整块预测 → DraftBlock（source="dflash"，block_len=block_size，tokens 长度
-    // block_size：tokens[0]=anchor，tokens[1..]=selector 贪心路径）。要求同上。
+    // 块预测 → DraftBlock（source="dflash"）：tokens[0]=anchor，tokens[1..] = selector
+    // 贪心路径；max_block==0 → block_size，否则 min(max_block, block_size)（≤ block_size）。
+    // block_len = 实际预测位数（含 anchor）；只对需要的 slot 跑 lm_head top-k 与
+    // selector（max_block < block_size 时少算尾 slot，不浪费）。要求同 forward_block。
     bool predict_block(std::int32_t anchor_token, std::uint32_t position,
                        const DFlashTargetHooks& hooks, DraftBlock* out,
-                       std::string* err = nullptr) const;
+                       std::string* err = nullptr, std::uint32_t max_block = 0) const;
 
 private:
     struct LayerTensors {

@@ -130,11 +130,16 @@ void ropeNeox(float* vec, std::uint32_t n_heads, std::uint32_t head_dim, std::ui
     }
 }
 
-// 分组动态深度卷积（sglang `_grouped_conv`）：输入 x [T, H]，proj 为 kernel_projection
-// 的输出 [T, 2, taps, num_groups]（每行 2*taps*num_groups 个值），base 为
-// [2, taps, H]（side=0 用于 prepare，side=1 用于 finish）。
+// 分组动态深度卷积（sglang `dflash.py::_grouped_conv`）：输入 x [T, H]，proj 为
+// kernel_projection 的输出 [T, 2, taps, num_groups]（每行 2*taps*num_groups 个值），
+// base 为 [2, taps, H]（side=0 用于 prepare，side=1 用于 finish）。
 //   out[t, g, j] = Σ_tap (base[side, tap, g*gs+j] + proj[t, side, tap, g]) *
 //                  (t >= tap 且 (t % block_size) >= tap ? x[t-tap, g, j] : 0)
+// 取位口径核对（I05 复核）：sglang `_grouped_conv` 是「零填充移位
+// `F.pad(blocks[:-tap])` + `position = t % block_size >= tap` 掩码」；z-lab
+// `model.py::_grouped_dynamic_convolve` 与 strata `dflash2_ref.py::conv` 是纯零填充
+// 移位（不取模）。草稿前向恒为单块 T == block_size，此时 t % block_size == t，
+// 两种写法逐位等价；本实现按 sglang 形式（T <= block_size 时等价于零填充移位）。
 void groupedConv(const float* x, const float* proj, const DFlashTensor& base, std::uint32_t side,
                  std::uint32_t T, std::uint32_t H, std::uint32_t num_groups,
                  std::uint32_t group_size, std::uint32_t taps, std::uint32_t block_size,
@@ -845,7 +850,7 @@ bool DFlashForward::append_context(const float* concat_features, std::uint32_t t
 
 bool DFlashForward::forward_block(std::int32_t anchor_token, std::uint32_t position,
                                   const DFlashTargetHooks& hooks, std::vector<float>* out_hidden,
-                                  std::string* err) const {
+                                  std::string* err, std::uint32_t block_tokens) const {
     if (!bound_) return fail(err, "DFlashForward 未 init");
     if (hooks.embed_row == nullptr) return fail(err, "hooks.embed_row 未设");
     if (out_hidden == nullptr) return fail(err, "out_hidden 为空");
@@ -856,8 +861,11 @@ bool DFlashForward::forward_block(std::int32_t anchor_token, std::uint32_t posit
         return fail(err, "position(" + std::to_string(position) + ") != 上下文长度(" +
                              std::to_string(ctx_len_) + ")");
     }
+    const std::uint32_t T = block_tokens == 0 ? cfg_.block_size : block_tokens;
+    if (T < 2 || T > cfg_.block_size) {
+        return fail(err, "block_tokens 必须在 [2, block_size]");
+    }
     const std::uint32_t H = cfg_.hidden_size;
-    const std::uint32_t T = cfg_.block_size;
     const std::uint32_t nh = cfg_.num_attention_heads;
     const std::uint32_t nkv = cfg_.num_key_value_heads;
     const std::uint32_t hd = cfg_.head_dim;
@@ -1044,14 +1052,32 @@ bool DFlashForward::forward_block(std::int32_t anchor_token, std::uint32_t posit
 
 bool DFlashForward::predict_block(std::int32_t anchor_token, std::uint32_t position,
                                   const DFlashTargetHooks& hooks, DraftBlock* out,
-                                  std::string* err) const {
+                                  std::string* err, std::uint32_t max_block) const {
     if (!bound_) return fail(err, "DFlashForward 未 init");
     if (out == nullptr) return fail(err, "out 为空");
     if (hooks.lm_head == nullptr) return fail(err, "hooks.lm_head 未设");
+    const std::uint32_t limit =
+        (max_block == 0) ? cfg_.block_size : std::min(max_block, cfg_.block_size);
+    if (limit == 0) return fail(err, "max_block 必须 >= 1");
+    if (anchor_token < 0 || static_cast<std::uint32_t>(anchor_token) >= cfg_.vocab_size) {
+        return fail(err, "anchor token 越界");
+    }
+    if (position != ctx_len_) {
+        return fail(err, "position(" + std::to_string(position) + ") != 上下文长度(" +
+                             std::to_string(ctx_len_) + ")");
+    }
+    if (limit == 1) {  // 只保留 anchor（不跑前向）
+        out->tokens.assign(1, anchor_token);
+        out->confidence.assign(1, 1.0f);
+        out->source = "dflash";
+        out->block_len = 1;
+        if (err != nullptr) err->clear();
+        return true;
+    }
+    const std::uint32_t T = limit;
     std::vector<float> hidden;
-    if (!forward_block(anchor_token, position, hooks, &hidden, err)) return false;
+    if (!forward_block(anchor_token, position, hooks, &hidden, err, T)) return false;
     const std::uint32_t H = cfg_.hidden_size;
-    const std::uint32_t T = cfg_.block_size;
     const std::uint32_t slots = T - 1u;
     const std::uint32_t K = cfg_.selector_top_k;
     const std::uint32_t R = cfg_.selector_rank;
@@ -1236,18 +1262,13 @@ DraftBlock DFlashDraftSource::draft(const PromptState& st, const Qwen4expPlan& p
         return DraftBlock{};
     }
     if (fwd_.context_length() != st.position) return DraftBlock{};
-    DraftBlock full;
+    DraftBlock blk;
     std::string err;
-    if (!fwd_.predict_block(anchor_token_, st.position, hooks_, &full, &err)) return DraftBlock{};
-    const std::uint32_t limit = max_block_ == 0 ? model_cfg_.block_size : max_block_;
-    if (full.tokens.size() <= limit) return full;
-    DraftBlock out;
-    out.tokens.assign(full.tokens.begin(), full.tokens.begin() + static_cast<std::ptrdiff_t>(limit));
-    out.confidence.assign(full.confidence.begin(),
-                          full.confidence.begin() + static_cast<std::ptrdiff_t>(limit));
-    out.source = "dflash";
-    out.block_len = limit;
-    return out;
+    // 尾块截断（max_block < block_size）直接按所需位数前向/预测，不再算满再截前缀。
+    if (!fwd_.predict_block(anchor_token_, st.position, hooks_, &blk, &err, max_block_)) {
+        return DraftBlock{};
+    }
+    return blk;
 }
 
 }  // namespace engine

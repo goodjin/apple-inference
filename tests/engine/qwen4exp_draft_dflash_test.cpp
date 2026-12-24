@@ -19,7 +19,8 @@
 //      - 真实 fc.weight 加载校验（形状 [2048,10240]、BF16、10240=5×2048、81 张量）；
 //      - 目标层号 19/23/27/31/35 对应 spec 层型（本模型均为 ATTN 层）；
 //      - 中间层导出：开/关导出 16 步 logits 逐位一致（零副作用）；导出五层 hidden
-//        与「手工 40 层 + 单独 hc_mix」逐位一致（层号正确）；
+//        = 各目标层 attention 输入读（attn 侧 hc_mix，sglang qwen4_exp capture 口径），
+//        与「手工 40 层 + 单独 attn 侧 hc_mix」逐位一致（层号正确）；
 //      - "hello" 16 步：DFlash 源产候选的观测量（候选数/块长分布/与主模型贪心一致率）；
 //      - 可选 dump（I05_DUMP_DIR）：step0 输入/hidden/lm_head logits 供 Python 参考对拍。
 //
@@ -657,9 +658,12 @@ void testMaskAndTail() {
                 s.set_anchor_token(11, 3);
                 target.requested.clear();
                 engine::DraftBlock b = s.draft(st, plan);
+                // 尾块截断按所需位数前向/预测：输入块 [anchor, mask×(mb-1)]，不再算满再截；
+                // mb==1 只保留 anchor（不跑前向 → embed 请求 0 次）。
+                const std::size_t expectReq = (mb == 1) ? 0u : mb;
                 const bool lenOk = b.block_len == mb && b.tokens.size() == mb &&
                                    b.source == "dflash" && b.confidence.size() == mb &&
-                                   s.max_block() == mb && target.requested.size() == 4;
+                                   s.max_block() == mb && target.requested.size() == expectReq;
                 bool prefixOk = lenOk;
                 for (std::uint32_t j = 0; j < mb && prefixOk; ++j) {
                     prefixOk = b.tokens[j] == fb.tokens[j] &&
@@ -1195,9 +1199,14 @@ void testRealModel() {
             break;
         }
     }
+    // 默认 "hello"（G00-tok → [14556]）；诊断可用 I05_PROMPT 换更长 prompt。
+    const std::string promptText = envOrDefault("I05_PROMPT", "hello");
     std::vector<std::int32_t> promptIds;
-    if (!tokLoaded || !tokenizer.encode("hello", promptIds, &tokErr) || promptIds.size() != 1 ||
-        promptIds[0] != 14556) {
+    const bool encOk = tokLoaded && tokenizer.encode(promptText, promptIds, &tokErr) &&
+                       !promptIds.empty();
+    const bool helloOk = promptText != "hello" ||
+                         (promptIds.size() == 1 && promptIds[0] == 14556);
+    if (!encOk || !helloOk) {
         report("real_model_export_and_draft", false, "分词失败: " + tokErr);
         return;
     }
@@ -1257,28 +1266,44 @@ void testRealModel() {
         cleanup();
         return;
     }
-    std::vector<rt::BufferId> expOut(nTargets, 0);
-    std::vector<void*> expPtr(nTargets, nullptr);
+    // 导出缓冲：调用方持有的主机数组（[tokens, n_embd] f32），每项一个。
+    std::vector<std::vector<float>> exportHost(
+        nTargets, std::vector<float>(static_cast<std::size_t>(promptLen) * dflashH, 0.0f));
+    std::vector<float*> exportHostPtrs(nTargets, nullptr);
+    for (std::uint32_t k = 0; k < nTargets; ++k) exportHostPtrs[k] = exportHost[k].data();
     rt::BufferId logitsBuf = 0;
     void* logitsPtr = nullptr;
-    bool allocOk = allocBuf(fx.pool, static_cast<std::uint64_t>(promptLen) * dflashH * 4u, expOut[0],
-                            expPtr[0], err);
-    for (std::uint32_t k = 1; k < nTargets && allocOk; ++k) {
-        allocOk = allocBuf(fx.pool, static_cast<std::uint64_t>(promptLen) * dflashH * 4u, expOut[k],
-                           expPtr[k], err);
-    }
-    if (allocOk) allocOk = allocBuf(fx.pool, static_cast<std::uint64_t>(vocab) * 4u, logitsBuf,
-                                    logitsPtr, err);
+    const bool allocOk = allocBuf(fx.pool, static_cast<std::uint64_t>(promptLen) * vocab * 4u,
+                                  logitsBuf, logitsPtr, err);
     if (!allocOk) {
-        report("real_model_export_and_draft", false, "导出缓冲分配失败: " + err);
+        report("real_model_export_and_draft", false, "logits 缓冲分配失败: " + err);
         engine::release_qwen4exp_session(fx.pool, &session);
         cleanup();
         return;
     }
     engine::Qwen4expLayerExport expSpec;
     expSpec.layers = targets.data();
-    expSpec.outs = expOut.data();
+    expSpec.outs_host = exportHostPtrs.data();
     expSpec.count = nTargets;
+
+    // 导出参数拒收（outs_host 为空）——先于真跑验证入口校验。
+    {
+        engine::Qwen4expSession sBad;
+        const engine::HybridStatus ost = engine::open_qwen4exp_session(fx.pool, plan, 64, sBad);
+        engine::Qwen4expLayerExport bad{targets.data(), nullptr, 1};
+        rt::BufferId lb = 0;
+        void* lp = nullptr;
+        bool rejected = false;
+        if (ost.ok() && allocBuf(fx.pool, static_cast<std::uint64_t>(promptLen) * vocab * 4u, lb,
+                                 lp, err)) {
+            const engine::HybridStatus bst = engine::append_qwen4exp_session(
+                fx.cache, fx.queues, fx.pool, plan, weights, sBad, promptIds.data(), promptLen, lb,
+                "i05.bad", bad);
+            rejected = !bst.ok() && bst.code == engine::HybridCode::InvalidArgument;
+        }
+        if (ost.ok()) engine::release_qwen4exp_session(fx.pool, &sBad);
+        report("real_export_spec_rejected", rejected, "非法导出参数未被拒收");
+    }
 
     st = engine::append_qwen4exp_session(fx.cache, fx.queues, fx.pool, plan, weights, session,
                                          promptIds.data(), promptLen, logitsBuf, "i05.real",
@@ -1292,9 +1317,7 @@ void testRealModel() {
     std::vector<std::vector<float>> promptExports(nTargets);
     std::vector<float> concat(static_cast<std::size_t>(promptLen) * nTargets * dflashH);
     for (std::uint32_t k = 0; k < nTargets; ++k) {
-        promptExports[k].assign(static_cast<const float*>(expPtr[k]),
-                                static_cast<const float*>(expPtr[k]) +
-                                    static_cast<std::size_t>(promptLen) * dflashH);
+        promptExports[k] = exportHost[k];
         for (std::uint32_t t = 0; t < promptLen; ++t) {
             std::copy(promptExports[k].begin() + static_cast<std::ptrdiff_t>(t) * dflashH,
                       promptExports[k].begin() + static_cast<std::ptrdiff_t>(t + 1) * dflashH,
@@ -1337,7 +1360,12 @@ void testRealModel() {
     double logitsMaxAbs = 0.0;
     double draftWallSec = 0.0;
     for (std::uint32_t i = 0; i < kSteps; ++i) {
-        const float* lg = static_cast<const float*>(logitsPtr);
+        // prompt prefill 产 [promptLen, vocab]，取最后一行（预测位置 promptLen）；
+        // 之后每步 T=1 append 覆盖第 0 行。
+        const float* lg = (i == 0)
+                              ? static_cast<const float*>(logitsPtr) +
+                                    static_cast<std::size_t>(promptLen - 1) * vocab
+                              : static_cast<const float*>(logitsPtr);
         const std::int32_t anchor = argmaxRow(lg, vocab);
         if (anchor != base.tokens[i]) tokenMatch = false;
         if (std::memcmp(lg, base.step_logits[i].data(), vocab * sizeof(float)) != 0) {
@@ -1375,8 +1403,8 @@ void testRealModel() {
             }
             std::vector<float> c2(static_cast<std::size_t>(nTargets) * dflashH);
             for (std::uint32_t k = 0; k < nTargets; ++k) {
-                const float* ep = static_cast<const float*>(expPtr[k]);
-                std::copy(ep, ep + dflashH, c2.begin() + static_cast<std::ptrdiff_t>(k) * dflashH);
+                std::copy(exportHost[k].begin(), exportHost[k].begin() + dflashH,
+                          c2.begin() + static_cast<std::ptrdiff_t>(k) * dflashH);
             }
             if (!src.append_context_features(c2.data(), 1, p, &err)) {
                 report("real_model_export_and_draft", false, "特征追加失败: " + err);
@@ -1392,7 +1420,9 @@ void testRealModel() {
            "开/关导出 16 步 token 或 logits 不一致 max_abs=" + std::to_string(logitsMaxAbs));
     if (logitsBitwise) info("real_export: 开/关导出 16 步 logits 逐位相同（max_abs=0）");
 
-    // ---- C) 导出层号正确：手工 40 层 + 单独 hc_mix 对照（prompt 位置 0，五层逐位） ----
+    // ---- C) 导出层号/口径正确：手工 40 层，在目标层对「该层输入 streams」单独调该层
+    //    attn 侧 hc_mix（层自身 hc_attn_* 权重，w_inject=0）→ 与导出逐位一致。
+    //    （= sglang qwen4_exp 的 DFlash2 target capture 口径：layer i 的 attention 输入读）
     {
         engine::Qwen4expSession sC;
         st = engine::open_qwen4exp_session(fx.pool, plan, 4096, sC);
@@ -1402,12 +1432,15 @@ void testRealModel() {
         void* resAP = nullptr;
         void* resBP = nullptr;
         void* mixedP = nullptr;
-        const std::uint64_t resBytes = static_cast<std::uint64_t>(hp.hc_dim) * 4u;
+        const std::uint64_t resBytes = static_cast<std::uint64_t>(promptLen) * hp.hc_dim * 4u;
         if (okC) okC = allocBuf(fx.pool, resBytes, resA, resAP, why);
         if (okC) okC = allocBuf(fx.pool, resBytes, resB, resBP, why);
-        if (okC) okC = allocBuf(fx.pool, static_cast<std::uint64_t>(dflashH) * 4u, mixed, mixedP, why);
         if (okC) {
-            std::vector<float> resHost(static_cast<std::size_t>(hp.hc_dim));
+            okC = allocBuf(fx.pool, static_cast<std::uint64_t>(promptLen) * dflashH * 4u, mixed,
+                           mixedP, why);
+        }
+        if (okC) {
+            std::vector<float> resHost(static_cast<std::size_t>(promptLen) * hp.hc_dim);
             st = engine::qwen4exp_embed_tokens(plan, weights, promptIds.data(), promptLen,
                                                resHost.data());
             okC = st.ok();
@@ -1415,8 +1448,44 @@ void testRealModel() {
             if (okC) std::memcpy(resAP, resHost.data(), resHost.size() * sizeof(float));
         }
         std::vector<std::vector<float>> manualExports(nTargets);
+        std::vector<std::vector<float>> allAttnMix(static_cast<std::size_t>(hp.block_count));
+        // 诊断用（I05_DIAG_VARIANTS）：同一手工前向里顺带算出另外两种候选归约，
+        // 供 step0 对照（不改产品口径）。
+        std::vector<std::vector<float>> outMixTargets(nTargets);
+        std::vector<std::vector<float>> meanOutTargets(nTargets);
         rt::BufferId a = resA, b = resB;
+        void* aP = resAP;
+        void* bP = resBP;
         for (int il = 0; il < hp.block_count && okC; ++il) {
+            const engine::Qwen4expLayerWeights& lw = weights.layers[static_cast<std::size_t>(il)];
+            engine::HcMixParams mp;
+            mp.n_embd = static_cast<std::uint32_t>(hp.n_embd);
+            mp.hc = static_cast<std::uint32_t>(hp.hc);
+            mp.hc_lr = static_cast<std::uint32_t>(hp.hc_lr);
+            mp.tokens = promptLen;
+            mp.eps = static_cast<float>(hp.rms_eps);
+            engine::HcMixWeights mw;
+            mw.w_norm = lw.hc_attn_norm;
+            mw.w_down = lw.hc_attn_down;
+            mw.w_up = lw.hc_attn_up;
+            mw.w_inject = 0;
+            mw.down_dtype = lw.hc_attn_down_dtype;
+            mw.up_dtype = lw.hc_attn_up_dtype;
+            const engine::Qwen4expStatus hs = engine::hc_mix(fx.cache, fx.queues, fx.pool, mp, a,
+                                                             mw, mixed, 0, nullptr, "i05.manual");
+            if (!hs.ok()) {
+                okC = false;
+                why = "单独 attn 侧 hc_mix 失败: " + hs.message;
+                break;
+            }
+            allAttnMix[static_cast<std::size_t>(il)].assign(
+                static_cast<const float*>(mixedP),
+                static_cast<const float*>(mixedP) + static_cast<std::size_t>(promptLen) * dflashH);
+            for (std::uint32_t k = 0; k < nTargets; ++k) {
+                if (targets[k] == static_cast<std::uint32_t>(il)) {
+                    manualExports[k] = allAttnMix[static_cast<std::size_t>(il)];
+                }
+            }
             st = engine::run_qwen4exp_layer(fx.cache, fx.queues, fx.pool, plan, weights, il, sC, a,
                                             b, promptIds.data(), promptLen, 0, "i05.manual");
             if (!st.ok()) {
@@ -1424,45 +1493,127 @@ void testRealModel() {
                 why = "手工层 " + std::to_string(il) + " 失败: " + st.message;
                 break;
             }
-            std::swap(a, b);
+            // 诊断：层输出 streams 的 (a) output hc_mix（旧口径）、(b) 4 流等权均值（strata 口径）。
             for (std::uint32_t k = 0; k < nTargets; ++k) {
                 if (targets[k] != static_cast<std::uint32_t>(il)) continue;
-                engine::HcMixParams mp;
-                mp.n_embd = static_cast<std::uint32_t>(hp.n_embd);
-                mp.hc = static_cast<std::uint32_t>(hp.hc);
-                mp.hc_lr = static_cast<std::uint32_t>(hp.hc_lr);
-                mp.tokens = promptLen;
-                mp.eps = static_cast<float>(hp.rms_eps);
-                engine::HcMixWeights mw;
-                mw.w_norm = weights.output_hc_norm;
-                mw.w_down = weights.output_hc_down;
-                mw.w_up = weights.output_hc_up;
-                mw.w_inject = 0;
-                mw.down_dtype = weights.output_hc_down_dtype;
-                mw.up_dtype = weights.output_hc_up_dtype;
-                const engine::Qwen4expStatus hs = engine::hc_mix(fx.cache, fx.queues, fx.pool, mp, a,
-                                                                 mw, mixed, 0, nullptr, "i05.manual");
-                if (!hs.ok()) {
+                engine::HcMixParams omp;
+                omp.n_embd = static_cast<std::uint32_t>(hp.n_embd);
+                omp.hc = static_cast<std::uint32_t>(hp.hc);
+                omp.hc_lr = static_cast<std::uint32_t>(hp.hc_lr);
+                omp.tokens = promptLen;
+                omp.eps = static_cast<float>(hp.rms_eps);
+                engine::HcMixWeights omw;
+                omw.w_norm = weights.output_hc_norm;
+                omw.w_down = weights.output_hc_down;
+                omw.w_up = weights.output_hc_up;
+                omw.w_inject = 0;
+                omw.down_dtype = weights.output_hc_down_dtype;
+                omw.up_dtype = weights.output_hc_up_dtype;
+                const engine::Qwen4expStatus ohs = engine::hc_mix(fx.cache, fx.queues, fx.pool, omp,
+                                                                  b, omw, mixed, 0, nullptr,
+                                                                  "i05.manual");
+                if (!ohs.ok()) {
                     okC = false;
-                    why = "单独 hc_mix 失败: " + hs.message;
+                    why = "诊断 output hc_mix 失败: " + ohs.message;
                     break;
                 }
-                manualExports[k].assign(static_cast<const float*>(mixedP),
-                                        static_cast<const float*>(mixedP) + dflashH);
+                outMixTargets[k].assign(static_cast<const float*>(mixedP),
+                                        static_cast<const float*>(mixedP) +
+                                            static_cast<std::size_t>(promptLen) * dflashH);
+                meanOutTargets[k].assign(static_cast<std::size_t>(promptLen) * dflashH, 0.0f);
+                const float* src = static_cast<const float*>(bP);
+                const std::uint32_t hcN = static_cast<std::uint32_t>(hp.hc);
+                for (std::uint32_t t = 0; t < promptLen; ++t) {
+                    for (std::uint32_t e = 0; e < dflashH; ++e) {
+                        float acc = 0.0f;
+                        for (std::uint32_t c = 0; c < hcN; ++c) {
+                            acc += src[(static_cast<std::size_t>(t) * hcN + c) * dflashH + e];
+                        }
+                        meanOutTargets[k][static_cast<std::size_t>(t) * dflashH + e] =
+                            acc / static_cast<float>(hcN);
+                    }
+                }
             }
+            if (!okC) break;
+            std::swap(a, b);
+            std::swap(aP, bP);
         }
+        (void)aP;
         if (okC) {
             for (std::uint32_t k = 0; k < nTargets; ++k) {
                 if (!isBitwiseEqual(manualExports[k], promptExports[k])) {
                     okC = false;
-                    why = "层 " + std::to_string(targets[k]) + " 导出与单独 hc_mix 不逐位";
+                    double maxd = 0.0;
+                    std::size_t ndiff = 0;
+                    for (std::size_t i = 0; i < manualExports[k].size(); ++i) {
+                        if (std::memcmp(&manualExports[k][i], &promptExports[k][i], sizeof(float)) != 0) {
+                            ++ndiff;
+                            maxd = std::max(maxd, std::fabs(static_cast<double>(manualExports[k][i]) -
+                                                            static_cast<double>(promptExports[k][i])));
+                        }
+                    }
+                    std::string match;
+                    for (int il = 0; il < hp.block_count; ++il) {
+                        if (isBitwiseEqual(allAttnMix[static_cast<std::size_t>(il)], promptExports[k])) {
+                            match += " il=" + std::to_string(il);
+                        }
+                    }
+                    why = "层 " + std::to_string(targets[k]) + " 导出与单独 attn 侧 hc_mix 不逐位: ndiff=" +
+                          std::to_string(ndiff) + "/" + std::to_string(manualExports[k].size()) +
+                          " max_abs=" + std::to_string(maxd) + " 匹配层:" + match;
                     break;
                 }
             }
         }
-        report("real_export_matches_manual_hc_mix", okC, why);
-        if (okC) info("real_export: 五层 [19,23,27,31,35] 导出与手工 40 层 + 单独 output hc_mix 逐位一致");
+        report("real_export_matches_manual_attn_mix", okC, why);
+        if (okC) {
+            info("real_export: 五层 [19,23,27,31,35] 导出与手工 40 层 + 该层输入 streams 的 attn 侧 "
+                 "hc_mix 逐位一致（sglang qwen4_exp capture 口径）");
+        }
         engine::release_qwen4exp_session(fx.pool, &sC);
+
+        // 可选诊断（I05_DIAG_VARIANTS）：同一 prompt、同一 anchor 下，三种 target hidden
+        // 归约的 step0 预测与主模型 greedy 的逐位一致数（slot1..7）。
+        if (okC && std::getenv("I05_DIAG_VARIANTS") != nullptr) {
+            auto evalVariant = [&](const char* name,
+                                   const std::vector<std::vector<float>>& perLayer) {
+                std::vector<float> cf(static_cast<std::size_t>(promptLen) * nTargets * dflashH);
+                for (std::uint32_t t = 0; t < promptLen; ++t) {
+                    for (std::uint32_t k = 0; k < nTargets; ++k) {
+                        std::copy(perLayer[k].begin() + static_cast<std::ptrdiff_t>(t) * dflashH,
+                                  perLayer[k].begin() + static_cast<std::ptrdiff_t>(t + 1) * dflashH,
+                                  cf.begin() + (static_cast<std::size_t>(t) * nTargets + k) * dflashH);
+                    }
+                }
+                engine::DFlashDraftSource sv(engine::DFlashDraftConfig{paths.dflashDir, 0, false});
+                std::string e;
+                bool okv = sv.attach_weights(dcfg, &dw, &e);
+                if (okv) {
+                    sv.set_target_hooks(hooks);
+                    okv = sv.append_context_features(cf.data(), promptLen, 0, &e);
+                }
+                std::int32_t matched = 0, known = 0;
+                std::vector<std::int32_t> toks;
+                if (okv) {
+                    std::vector<std::int32_t> seen = promptIds;
+                    sv.set_anchor_token(gen[0], promptLen);
+                    engine::PromptState stv{seen, 0, promptLen};
+                    engine::DraftBlock blk = sv.draft(stv, plan);
+                    toks = blk.tokens;
+                    for (std::size_t j = 1; j < blk.tokens.size() && j < kSteps; ++j) {
+                        ++known;
+                        if (blk.tokens[j] == gen[j]) ++matched;
+                    }
+                }
+                std::string ts;
+                for (std::int32_t t : toks) ts += " " + std::to_string(t);
+                info(std::string("diag_variant ") + name + ": step0 matched=" +
+                     std::to_string(matched) + "/" + std::to_string(known) + " tokens=" + ts);
+            };
+            evalVariant("attn_read(sglang)", manualExports);
+            evalVariant("output_mix(old)", outMixTargets);
+            evalVariant("mean_streams(strata)", meanOutTargets);
+        }
     }
 
     // ---- D) 观测量：候选数 / 块长分布 / 与主模型贪心一致率 ----
@@ -1603,6 +1754,7 @@ void testRealModel() {
             std::ofstream meta(dumpDir + "/step0_meta.json");
             if (meta) {
                 meta << "{\n  \"anchor\": " << gen[0] << ",\n  \"position\": " << promptLen
+                     << ",\n  \"prompt_len\": " << promptLen
                      << ",\n  \"block_size\": " << dcfg.block_size << ",\n  \"tokens\": [";
                 for (std::size_t i = 0; i < blk0.tokens.size(); ++i) {
                     if (i) meta << ", ";

@@ -1931,23 +1931,16 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
         return invalidArg("il", "层号越界", task);
     }
     if (export_spec.count > 0) {
-        if (export_spec.layers == nullptr || export_spec.outs == nullptr) {
-            return invalidArg("export", "export_layers / export_outs 为空", task);
+        if (export_spec.layers == nullptr || export_spec.outs_host == nullptr) {
+            return invalidArg("export", "export_layers / export_outs_host 为空", task);
         }
         for (std::uint32_t ei = 0; ei < export_spec.count; ++ei) {
             if (export_spec.layers[ei] >= static_cast<std::uint32_t>(plan.layer_count())) {
                 return invalidArg("export_layers", "导出层号越界", task);
             }
-            if (export_spec.outs[ei] == 0) {
-                return invalidArg("export_outs", "导出缓冲为 0", task);
+            if (export_spec.outs_host[ei] == nullptr) {
+                return invalidArg("export_outs_host", "导出主机数组为空", task);
             }
-            if (export_spec.outs[ei] == res_hc || export_spec.outs[ei] == res_hc_out) {
-                return invalidArg("export_outs", "导出缓冲与残差流缓冲别名", task);
-            }
-        }
-        if (weights.output_hc_norm == 0 || weights.output_hc_down == 0 ||
-            weights.output_hc_up == 0) {
-            return invalidArg("export", "output hc_mix 权重未加载", task);
         }
     }
     if (weights.layers.size() != static_cast<std::size_t>(plan.layer_count())) {
@@ -2093,8 +2086,9 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
 
     // 2) attn 侧 HC mix
     rt::BufferId cur = 0, injectAttn = 0;
+    void* curP = nullptr;
     HybridStatus st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.n_embd),
-                               "hc.cur", task, &cur, nullptr);
+                               "hc.cur", task, &cur, &curP);
     if (!st.ok()) return st;
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.hc), "hc.inject_attn", task,
                   &injectAttn, nullptr);
@@ -2132,6 +2126,16 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
                  injectAttn, "attn");
     }
     if (!st.ok()) return st;
+
+    // I05 中间层 hidden 导出（旁路读取，零副作用）：命中导出层时把本层 attention 的
+    // 输入读（attn 侧 HC mix 的 mixed [T, n_embd]，即 sglang qwen4_exp 在 DFlash2
+    // target capture 点拿到的单流 hidden）拷进调用方主机数组。不改 cur / 层间接力。
+    for (std::uint32_t ei = 0; ei < export_spec.count; ++ei) {
+        if (export_spec.layers[ei] != static_cast<std::uint32_t>(il)) continue;
+        RT_PROFILE_SCOPE("layer.export_copy");
+        std::memcpy(export_spec.outs_host[ei], curP,
+                    static_cast<std::size_t>(tokens) * g.n_embd * sizeof(float));
+    }
 
     // 3) attn / linear 子块
     rt::BufferId blockOut = 0;
@@ -2204,35 +2208,6 @@ HybridStatus run_qwen4exp_layer(rt::PipelineCache& cache, rt::QueueSet& queues,
         return fromHc(cs, task);
     }
 
-    // 8) I05 中间层 hidden 导出（旁路读取，零副作用）：命中导出层时把本层 res_hc_out
-    //    经 output hc_mix（与 run_qwen4exp_final 同款，w_inject=0）归约为
-    //    mixed [T, n_embd] 写进调用方缓冲。不参与层间接力、不改 res_hc_out。
-    for (std::uint32_t ei = 0; ei < export_spec.count; ++ei) {
-        if (export_spec.layers[ei] != static_cast<std::uint32_t>(il)) continue;
-        HcMixParams xmp;
-        xmp.n_embd = static_cast<std::uint32_t>(g.n_embd);
-        xmp.hc = static_cast<std::uint32_t>(g.hc);
-        xmp.hc_lr = static_cast<std::uint32_t>(g.hc_lr);
-        xmp.tokens = tokens;
-        xmp.eps = static_cast<float>(g.eps);
-        HcMixWeights xmw;
-        xmw.w_norm = weights.output_hc_norm;
-        xmw.w_down = weights.output_hc_down;
-        xmw.w_up = weights.output_hc_up;
-        xmw.w_inject = 0;
-        xmw.down_dtype = weights.output_hc_down_dtype;
-        xmw.up_dtype = weights.output_hc_up_dtype;
-        Qwen4expStatus xs;
-        {
-            RT_PROFILE_SCOPE("layer.export_mix");
-            xs = hc_mix(cache, queues, pool, xmp, res_hc_out, xmw, export_spec.outs[ei], 0,
-                        nullptr, task);
-        }
-        if (!xs.ok()) {
-            sc.finishError(statusInFlight(fromHc(xs, task)));
-            return fromHc(xs, task);
-        }
-    }
     return okStatus(task);
 }
 
