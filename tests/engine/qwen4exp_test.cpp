@@ -715,7 +715,7 @@ bool buildSynthWeights(rt::BufferPool& pool, const Qwen4expPlan& plan, engine::Q
             return uploadTensor(desc.find(slot), dst, ptr);
         };
         auto upSplit = [&](const char* slot, engine::WeightDtype* dt, rt::BufferId* down,
-                           rt::BufferId* inject) -> bool {
+                           rt::BufferId* inject, rt::BufferId* fused) -> bool {
             const Qwen4expTensor* t = desc.find(slot);
             if (t == nullptr) {
                 err = "缺 fused 张量";
@@ -733,19 +733,26 @@ bool buildSynthWeights(rt::BufferPool& pool, const Qwen4expPlan& plan, engine::Q
             };
             if (!put(0, hp.hc_lr * rowBytes, down)) return false;
             if (!put(hp.hc_lr * rowBytes, hp.hc * rowBytes, inject)) return false;
+            // H03 ①：额外上传整张融合张量（[hc_lr+hc, hc_dim] 行连续），供 FUSE_HC 对拍；
+            // 关态不读它（off 路径仍用 down/inject 两块）。
+            if (fused != nullptr) {
+                void* p = nullptr;
+                if (!allocBuf(pool, bytes.size(), *fused, p, err)) return false;
+                std::memcpy(p, bytes.data(), bytes.size());
+            }
             return true;
         };
 
         if (!up("hc_attn_norm", &lw.hc_attn_norm)) return false;
         if (!upSplit("hc_attn_down_inject", &lw.hc_attn_down_dtype, &lw.hc_attn_down,
-                     &lw.hc_attn_inject))
+                     &lw.hc_attn_inject, &lw.hc_attn_down_inject_fused))
             return false;
         lw.hc_attn_inject_dtype = lw.hc_attn_down_dtype;
         if (!up("hc_attn_up", &lw.hc_attn_up)) return false;
         mapDtype(desc.find("hc_attn_up")->dtype, &lw.hc_attn_up_dtype);
         if (!up("hc_ffn_norm", &lw.hc_ffn_norm)) return false;
         if (!upSplit("hc_ffn_down_inject", &lw.hc_ffn_down_dtype, &lw.hc_ffn_down,
-                     &lw.hc_ffn_inject))
+                     &lw.hc_ffn_inject, &lw.hc_ffn_down_inject_fused))
             return false;
         lw.hc_ffn_inject_dtype = lw.hc_ffn_down_dtype;
         if (!up("hc_ffn_up", &lw.hc_ffn_up)) return false;
@@ -2502,6 +2509,364 @@ void testRealModel() {
     engine::release_qwen4exp_weights(fx.pool, &weights);
 }
 
+
+// ===========================================================================
+// H03 fusion 合成用例（不依赖 oracle；逐位对拍：开关关 = 原路径 vs 开 = 融合路径）
+//   - FUSE_HC / FUSE_GATE / FUSE_RESNORM：T=1 append 16 步，逐步 logits 逐位相同；
+//   - FUSE_ROPE_CACHE：同 16 步（覆盖 ratio=4 的 4 个池化块）+ 切块 append；
+//     「位置漂移」硬门 = 缓存命中运行与每步全量重算运行逐位相同（on == off 每步）；
+//   - FUSE_OUTARGMAX：generate（collect_logits=false）token 序列与基线一致
+//     （prompt T=1 走融合、T=2 走 logits 预填 + 融合解码）。
+// ===========================================================================
+// H03 纵深对拍：xn 观察器（逐层记录 hc_mix 实际使用的 xn 与 hc_combine_norm 写出的 xn）。
+struct H03XnCapture {
+    struct Rec {
+        int layer = 0;
+        engine::H03ObsKind kind = engine::H03ObsKind::MixAttnXn;
+        std::vector<float> data;
+    };
+    std::vector<Rec> recs;
+};
+
+void h03XnObserver(void* ctx, int layer, engine::H03ObsKind kind, const float* data,
+                   std::uint32_t count) {
+    H03XnCapture* cap = static_cast<H03XnCapture*>(ctx);
+    H03XnCapture::Rec r;
+    r.layer = layer;
+    r.kind = kind;
+    r.data.assign(data, data + count);
+    cap->recs.push_back(std::move(r));
+}
+
+void testH03Synth() {
+    Fx fx;
+    if (!fx.device.available()) {
+        skip("h03_synth", "设备不可用");
+        return;
+    }
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report("h03_synth", false, err);
+        return;
+    }
+    const auto& hp = sm.plan.hparams();
+    const std::uint32_t vocab = static_cast<std::uint32_t>(hp.n_vocab);
+    const std::uint32_t N = 16;  // 位置 0..15：ATTN 层 n_kv=16 → 4 个池化块（ratio=4）
+    std::vector<std::int32_t> seq(N);
+    for (std::uint32_t i = 0; i < N; ++i) {
+        seq[i] = static_cast<std::int32_t>((i * 7u + 3u) % vocab);
+    }
+    auto resetSwitches = []() {
+        engine::h03_set_switch(engine::H03Switch::FuseHc, 0);
+        engine::h03_set_switch(engine::H03Switch::FuseResnorm, 0);
+        engine::h03_set_switch(engine::H03Switch::FuseGate, 0);
+        engine::h03_set_switch(engine::H03Switch::RopeCache, 0);
+        engine::h03_set_switch(engine::H03Switch::OutArgmax, 0);
+    };
+    auto restoreSwitches = []() {
+        engine::h03_set_switch(engine::H03Switch::FuseHc, -1);
+        engine::h03_set_switch(engine::H03Switch::FuseResnorm, -1);
+        engine::h03_set_switch(engine::H03Switch::FuseGate, -1);
+        engine::h03_set_switch(engine::H03Switch::RopeCache, -1);
+        engine::h03_set_switch(engine::H03Switch::OutArgmax, -1);
+    };
+    auto runRows = [&](std::uint32_t chunk, std::vector<float>& outRows, std::string& why) -> bool {
+        engine::Qwen4expSession s;
+        engine::HybridStatus st =
+            engine::open_qwen4exp_session(fx.pool, sm.plan, sm.max_ctx, s, "h03.test");
+        if (!st.ok()) {
+            why = "open: " + st.message;
+            return false;
+        }
+        rt::BufferId lb = 0;
+        void* lp = nullptr;
+        if (!allocBuf(fx.pool, static_cast<std::uint64_t>(vocab) * chunk * sizeof(float), lb, lp,
+                      why)) {
+            engine::release_qwen4exp_session(fx.pool, &s);
+            return false;
+        }
+        outRows.clear();
+        bool ok = true;
+        for (std::uint32_t off = 0; off < N && ok; off += chunk) {
+            const std::uint32_t t = std::min(chunk, N - off);
+            st = engine::append_qwen4exp_session(fx.cache, fx.queues, fx.pool, sm.plan,
+                                                 sm.weights, s, seq.data() + off, t, lb, "h03.test");
+            if (!st.ok()) {
+                why = "append: " + st.message;
+                ok = false;
+                break;
+            }
+            const float* p = static_cast<const float*>(lp);
+            outRows.insert(outRows.end(), p, p + static_cast<std::size_t>(t) * vocab);
+        }
+        fx.pool.release(lb, "h03.test");
+        engine::release_qwen4exp_session(fx.pool, &s);
+        return ok;
+    };
+    auto rowsBitwiseEqual = [](const std::vector<float>& a, const std::vector<float>& b,
+                               std::string& why) -> bool {
+        if (a.size() != b.size()) {
+            why = "行数不同 " + std::to_string(a.size()) + " vs " + std::to_string(b.size());
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                why = "logits 不逐位相同 idx=" + std::to_string(i) + " got=" +
+                      std::to_string(a[i]) + " want=" + std::to_string(b[i]);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    resetSwitches();
+    std::vector<float> baseRows;
+    std::string why;
+    bool ok = runRows(1, baseRows, why);
+    std::vector<float> baseRowsChunk;
+    if (ok) ok = runRows(4, baseRowsChunk, why);
+    if (ok) ok = rowsBitwiseEqual(baseRowsChunk, baseRows, why);
+    if (!ok) why = "baseline: " + why;
+
+    struct Case {
+        const char* name;
+        engine::H03Switch sw;
+        bool chunked;
+    };
+    const Case cases[] = {
+        {"h03_synth_fuse_hc", engine::H03Switch::FuseHc, false},
+        {"h03_synth_fuse_gate", engine::H03Switch::FuseGate, false},
+        {"h03_synth_fuse_resnorm", engine::H03Switch::FuseResnorm, false},
+        {"h03_synth_fuse_resnorm_chunked", engine::H03Switch::FuseResnorm, true},
+        {"h03_synth_rope_cache", engine::H03Switch::RopeCache, false},
+        {"h03_synth_rope_cache_chunked", engine::H03Switch::RopeCache, true},
+    };
+    for (const Case& c : cases) {
+        resetSwitches();
+        engine::h03_set_switch(c.sw, 1);
+        std::vector<float> onRows;
+        std::string cwhy;
+        bool cok = runRows(c.chunked ? 4u : 1u, onRows, cwhy);
+        if (cok) cok = rowsBitwiseEqual(onRows, baseRows, cwhy);
+        const std::string info =
+            cok ? (c.chunked ? "切块 append T=4：logits 与 baseline 逐位相同（位置漂移硬门）"
+                             : "T=1 append 16 步：logits 与 baseline 逐位相同")
+                : "";
+        report(c.name, cok, cwhy, info);
+        resetSwitches();
+    }
+
+    // ---- H03 ② 纵深：RESNORM 逐层 xn 中间量对拍（评审③-1）----
+    //   关态：hc_mix 内部 grouped_rmsnorm 得到的 xn（= 逐层算的 prenorm 输入）；
+    //   开态：hc_combine_norm 写出的 xn（CombineAttnXn / CombineFfnXn）+ hc_mix 实际消费的 xn
+    //         （MixAttnXn / MixFfnXn）。断言（逐 step、逐层、逐元素逐位）：
+    //     ① 开态 Mix xn == 关态 Mix xn（同层同侧）；
+    //     ② 开态 CombineAttnXn(il) == 关态 MixFfnXn(il)（融合输出 == 逐层算的 ffn prenorm）；
+    //     ③ 开态 CombineFfnXn(il) == 开态 MixAttnXn(il+1) == 关态 MixAttnXn(il+1)；
+    //     ④ 开态 CombineAttnXn(il) == 开态 MixFfnXn(il)（融合输出 == 消费的 prenorm）。
+    {
+        auto filter = [](const H03XnCapture& cap, engine::H03ObsKind kind, int layer) {
+            std::vector<const H03XnCapture::Rec*> out;
+            for (const auto& r : cap.recs) {
+                if (r.kind == kind && (layer < 0 || r.layer == layer)) out.push_back(&r);
+            }
+            return out;
+        };
+        auto bitwiseSame = [](const std::vector<float>& a, const std::vector<float>& b,
+                              std::string* why) -> bool {
+            if (a.size() != b.size()) {
+                *why = "长度不同 " + std::to_string(a.size()) + " vs " + std::to_string(b.size());
+                return false;
+            }
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                    *why = "idx=" + std::to_string(i) + " got=" + std::to_string(a[i]) +
+                           " want=" + std::to_string(b[i]);
+                    return false;
+                }
+            }
+            return true;
+        };
+        std::string xwhy;
+        bool xok = runRows(1, baseRows, xwhy);  // 关态基线（开关全 0）仍成立
+        if (!xok) xwhy = "baseline: " + xwhy;
+        H03XnCapture offCap;
+        if (xok) {
+            resetSwitches();
+            engine::h03_set_observer(&h03XnObserver, &offCap);
+            std::vector<float> rows;
+            xok = runRows(1, rows, xwhy);
+            engine::h03_set_observer(nullptr, nullptr);
+            if (xok) xok = rowsBitwiseEqual(rows, baseRows, xwhy);
+        }
+        H03XnCapture onCap;
+        if (xok) {
+            resetSwitches();
+            engine::h03_set_switch(engine::H03Switch::FuseResnorm, 1);
+            engine::h03_set_observer(&h03XnObserver, &onCap);
+            std::vector<float> rows;
+            xok = runRows(1, rows, xwhy);
+            engine::h03_set_observer(nullptr, nullptr);
+            resetSwitches();
+            if (xok) xok = rowsBitwiseEqual(rows, baseRows, xwhy);
+        }
+        std::size_t checked = 0;
+        int combFfnCount = 0;
+        if (xok) {
+            const int layers = static_cast<int>(hp.block_count);
+            for (int kind = 0; kind < 2; ++kind) {
+                const engine::H03ObsKind k = kind == 0 ? engine::H03ObsKind::MixAttnXn
+                                                       : engine::H03ObsKind::MixFfnXn;
+                for (int il = 0; il < layers && xok; ++il) {
+                    auto a = filter(offCap, k, il);
+                    auto b = filter(onCap, k, il);
+                    if (a.size() != b.size() || a.empty()) {
+                        xok = false;
+                        xwhy = "层 " + std::to_string(il) + " kind " + std::to_string(kind) +
+                               " 记录数不同 off=" + std::to_string(a.size()) +
+                               " on=" + std::to_string(b.size());
+                        break;
+                    }
+                    if (a.size() != N) {
+                        xok = false;
+                        xwhy = "层 " + std::to_string(il) + " kind " + std::to_string(kind) +
+                               " 每步记录数不符 n=" + std::to_string(a.size());
+                        break;
+                    }
+                    for (std::size_t i = 0; i < a.size() && xok; ++i) {
+                        xok = bitwiseSame(b[i]->data, a[i]->data, &xwhy);
+                        if (!xok) xwhy = "Mix xn 开/关不同 layer=" + std::to_string(il) +
+                                         " kind=" + std::to_string(kind) + " step=" +
+                                         std::to_string(i) + ": " + xwhy;
+                        ++checked;
+                    }
+                }
+            }
+        }
+        if (xok) {
+            const int layers = static_cast<int>(hp.block_count);
+            for (int il = 0; il < layers && xok; ++il) {
+                auto combAttn = filter(onCap, engine::H03ObsKind::CombineAttnXn, il);
+                auto onFfn = filter(onCap, engine::H03ObsKind::MixFfnXn, il);
+                auto offFfn = filter(offCap, engine::H03ObsKind::MixFfnXn, il);
+                if (combAttn.size() != N || onFfn.size() != N || offFfn.size() != N) {
+                    xok = false;
+                    xwhy = "CombineAttnXn 记录数不符 layer=" + std::to_string(il);
+                    break;
+                }
+                for (std::size_t i = 0; i < N && xok; ++i) {
+                    xok = bitwiseSame(combAttn[i]->data, onFfn[i]->data, &xwhy);
+                    if (!xok) xwhy = "CombineAttn != on MixFfn layer=" + std::to_string(il) +
+                                     " step=" + std::to_string(i) + ": " + xwhy;
+                    if (xok) xok = bitwiseSame(combAttn[i]->data, offFfn[i]->data, &xwhy);
+                    if (!xok) xwhy = "CombineAttn != off MixFfn(逐层算的 prenorm) layer=" +
+                                     std::to_string(il) + " step=" + std::to_string(i) + ": " +
+                                     xwhy;
+                    ++checked;
+                }
+            }
+        }
+        if (xok) {
+            const int layers = static_cast<int>(hp.block_count);
+            for (int il = 0; il + 1 < layers && xok; ++il) {
+                auto combFfn = filter(onCap, engine::H03ObsKind::CombineFfnXn, il);
+                // 跨层融合只在下一层不是 PLE 层时接线（PLE 层的 attn mix 输入是 pleOut）。
+                const bool expectFused =
+                    sm.plan.layer_kind(il + 1) != engine::Qwen4expLayerKind::Ple;
+                if (!expectFused) {
+                    if (!combFfn.empty()) {
+                        xok = false;
+                        xwhy = "下一层是 PLE 层却出现 CombineFfnXn layer=" + std::to_string(il);
+                    }
+                    continue;
+                }
+                auto onNextAttn = filter(onCap, engine::H03ObsKind::MixAttnXn, il + 1);
+                auto offNextAttn = filter(offCap, engine::H03ObsKind::MixAttnXn, il + 1);
+                if (combFfn.size() != N || onNextAttn.size() != N || offNextAttn.size() != N) {
+                    xok = false;
+                    xwhy = "CombineFfnXn / 下层 MixAttnXn 记录数不符 layer=" + std::to_string(il);
+                    break;
+                }
+                for (std::size_t i = 0; i < N && xok; ++i) {
+                    xok = bitwiseSame(combFfn[i]->data, onNextAttn[i]->data, &xwhy);
+                    if (!xok) xwhy = "CombineFfn != 下层 on MixAttn layer=" + std::to_string(il) +
+                                     " step=" + std::to_string(i) + ": " + xwhy;
+                    if (xok) xok = bitwiseSame(combFfn[i]->data, offNextAttn[i]->data, &xwhy);
+                    if (!xok) xwhy = "CombineFfn != 下层 off MixAttn(逐层算的 prenorm) layer=" +
+                                     std::to_string(il) + " step=" + std::to_string(i) + ": " +
+                                     xwhy;
+                    ++checked;
+                    ++combFfnCount;
+                }
+            }
+        }
+        const std::string xinfo =
+            xok ? ("逐层 xn 逐位一致：checked=" + std::to_string(checked) +
+                   " 次比较（CombineFfn 跨层 " + std::to_string(combFfnCount) +
+                   " 步；off 记录 " + std::to_string(offCap.recs.size()) + " 条 / on " +
+                   std::to_string(onCap.recs.size()) + " 条）")
+                : "";
+        report("h03_synth_resnorm_xn_layers", xok, xwhy, xinfo);
+    }
+
+    // ---- H03 ⑤：输出头 argmax 融合（generate，collect_logits=false）----
+    {
+        std::string gwhy;
+        auto runGen = [&](const std::int32_t* prompt, std::uint32_t pt, bool collect,
+                          bool useArgmax, std::vector<std::int32_t>& tokens,
+                          std::vector<std::vector<float>>* logits) -> bool {
+            resetSwitches();
+            if (useArgmax) engine::h03_set_switch(engine::H03Switch::OutArgmax, 1);
+            engine::Qwen4expSession s;
+            engine::HybridStatus st =
+                engine::open_qwen4exp_session(fx.pool, sm.plan, sm.max_ctx, s, "h03.test");
+            if (!st.ok()) {
+                gwhy = "open: " + st.message;
+                return false;
+            }
+            engine::Qwen4expGenerateResult r;
+            st = engine::generate_qwen4exp(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s,
+                                           prompt, pt, 999999, 6, collect, r, {}, "h03.test");
+            engine::release_qwen4exp_session(fx.pool, &s);
+            resetSwitches();
+            if (!st.ok()) {
+                gwhy = "generate: " + st.message;
+                return false;
+            }
+            tokens = r.tokens;
+            if (logits != nullptr) *logits = r.step_logits;
+            return true;
+        };
+        const std::int32_t p1[1] = {1};
+        const std::int32_t p2[2] = {1, 2};
+        std::vector<std::int32_t> tokBase1, tokBase2, tokBaseP2;
+        std::vector<std::vector<float>> lg;
+        bool gok = runGen(p1, 1, true, false, tokBase1, &lg);
+        if (gok) gok = runGen(p2, 2, true, false, tokBase2, &lg);
+        if (gok) gok = runGen(p2, 2, false, false, tokBaseP2, nullptr);
+        if (gok && tokBase2 != tokBaseP2) {
+            gok = false;
+            gwhy = "collect_logits=true/false 基线 token 序列不一致（同 prompt T=2）";
+        }
+        std::vector<std::int32_t> tokOn1, tokOn2;
+        if (gok) gok = runGen(p1, 1, false, true, tokOn1, nullptr);
+        if (gok) gok = runGen(p2, 2, false, true, tokOn2, nullptr);
+        if (gok && tokOn1 != tokBase1) {
+            gok = false;
+            gwhy = "T=1 prompt（预填融合）token 序列不一致";
+        }
+        if (gok && tokOn2 != tokBase2) {
+            gok = false;
+            gwhy = "T=2 prompt（解码融合）token 序列不一致";
+        }
+        report("h03_synth_outargmax", gok, gwhy,
+               gok ? "prompt T=1/T=2：融合 argmax token 序列与 logits 基线逐 id 一致" : "");
+    }
+    restoreSwitches();
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2514,6 +2879,7 @@ int main(int argc, char** argv) {
     testLayerCase("synth_attn_layer_wiring", cfg3(), 2, 5, false);
     testStackFinalAppend();
     testGenerateSynth();
+    testH03Synth();
     testRejectPaths();
     testRealModel();
     std::printf("[qwen4exp_selftest] summary: ran=%d failures=%d skipped=%d\n", g_ran, g_failures,

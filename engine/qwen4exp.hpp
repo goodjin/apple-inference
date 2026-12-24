@@ -120,6 +120,9 @@ struct Qwen4expLayerWeights {
     rt::BufferId hc_attn_norm = 0;    // F32 [hc_dim]
     rt::BufferId hc_attn_down = 0;    // [hc_lr, hc_dim]
     rt::BufferId hc_attn_inject = 0;  // [hc, hc_dim]
+    // H03 ①（QWEN4EXP_H03_FUSE_HC）：未拆分的融合张量 [hc_lr+hc, hc_dim]；
+    // 开关开时加载器只分配这一块（hc_attn_down/inject 为 0），关时为 0。
+    rt::BufferId hc_attn_down_inject_fused = 0;
     rt::BufferId hc_attn_up = 0;      // [hc_dim, hc_lr]
     WeightDtype hc_attn_down_dtype = WeightDtype::F32;
     WeightDtype hc_attn_inject_dtype = WeightDtype::F32;
@@ -127,6 +130,7 @@ struct Qwen4expLayerWeights {
     rt::BufferId hc_ffn_norm = 0;
     rt::BufferId hc_ffn_down = 0;
     rt::BufferId hc_ffn_inject = 0;
+    rt::BufferId hc_ffn_down_inject_fused = 0;  // H03 ①：同 attn 侧
     rt::BufferId hc_ffn_up = 0;
     WeightDtype hc_ffn_down_dtype = WeightDtype::F32;
     WeightDtype hc_ffn_inject_dtype = WeightDtype::F32;
@@ -244,6 +248,12 @@ struct Qwen4expSession {
     std::vector<rt::BufferId> ple_hist_a;
     std::vector<rt::BufferId> ple_hist_b;
     std::vector<std::uint8_t> ple_hist_cur;
+    // H03 ④（QWEN4EXP_H03_FUSE_ROPE_CACHE）：ATTN 层 qsa pooled rope 的按块位置缓存
+    //（每层 [cap, idx_dim] f32；仅开关开时分配，关时全 0 且不占内存）。
+    std::vector<rt::BufferId> h03_pooled_rope;
+    std::vector<void*> h03_pooled_rope_cpu;
+    std::vector<std::uint32_t> h03_pooled_rope_blocks;  // 已缓存块数（<= cap）
+    std::vector<std::uint32_t> h03_pooled_rope_cap;     // 该层最大块数 = max_ctx / ratio
     // 已消费 token 历史（PLE n-gram 前驱窗口，位置 0..position-1）
     std::vector<std::int32_t> tokens_seen;
 
