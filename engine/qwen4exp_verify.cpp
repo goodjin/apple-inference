@@ -6,6 +6,8 @@
 //   不新增会话状态类型、不改 G 冻结层语义、不改 I01 事务实现。
 #include "qwen4exp_verify.hpp"
 
+#include "qwen4exp_sampling.hpp"
+
 #include "buffer.hpp"
 #include "pipeline.hpp"
 #include "queue.hpp"
@@ -118,6 +120,211 @@ std::int32_t wrongTokenOf(std::int32_t t, std::uint32_t vocab) {
     return static_cast<std::int32_t>(w);
 }
 
+// ---------------------------------------------------------------------------
+// I06 采样验证（verify_draft 的 VerifyMode::Sampling 路径；口径见头注释与
+// qwen4exp_sampling.hpp 文件头）。状态推进与贪心同口径：branch(All) → T=k 批量
+// append → 逐位耦合拒绝校正 → accept(All) → commit 滚动重放到 p+accepted。
+// ---------------------------------------------------------------------------
+
+HybridStatus verifyDraftSampling(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                 rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                 const Qwen4expWeights& weights, Qwen4expSession& session,
+                                 const Qwen4expSession& checkpoint, const DraftBlock& draft,
+                                 const float* last_logits, VerifyResult& out,
+                                 const VerifyOptions& options, std::string_view task) {
+    const double t0 = nowSec();
+    auto finish = [&]() { out.verify_wall_sec = nowSec() - t0; };
+    out = VerifyResult{};
+    out.mode = VerifyMode::Sampling;
+    const Qwen4expHparams& hp = plan.hparams();
+    const std::uint32_t vocab = static_cast<std::uint32_t>(hp.n_vocab);
+    if (options.pipeline == nullptr) {
+        return invalidArg("pipeline", "采样模式需要 options.pipeline 非空", task);
+    }
+    SamplingPipeline& pipe = *options.pipeline;
+    if (last_logits == nullptr) {
+        return invalidArg("last_logits", "last_logits 不能为空", task);
+    }
+    if (vocab == 0) return invalidArg("plan", "plan.n_vocab 为 0", task);
+    if (session.max_ctx == 0 || session.n_layer != plan.layer_count()) {
+        return invalidArg("session", "会话未 open 或与 plan 不匹配", task);
+    }
+    if (session.txn.mask != 0) {
+        return invalidArg("session", "会话有活动分支（先 accept/discard）", task);
+    }
+    if (session.tokens_seen.size() != session.position) {
+        return invalidArg("session", "tokens_seen 与 position 不一致", task);
+    }
+    const std::uint32_t p = session.position;
+    // 单步采样（空块 / 首位非法）：从 last_logits 的 p_t 采样 1 个 token（恰 1 个随机数；
+    // 分布退化 → 贪心 argmax 且不消费随机数）。不改会话，等价 G10 单步的采样版。
+    auto fillSingleStep = [&](const float* logits) {
+        std::int32_t tok = 0;
+        if (!pipe.samplePlain(logits, vocab, tok)) ++out.sampling_fallbacks;
+        out.accepted = 0;
+        out.first_mismatch = 0;
+        out.accepted_token.clear();
+        out.bonus_token = tok;
+        if (options.collect_bonus_logits) out.bonus_logits.assign(logits, logits + vocab);
+        out.eos_at_bonus = (options.eos_id >= 0 && tok == options.eos_id);
+        out.budget_stop = false;
+        out.committed = false;
+        out.committed_position = p;
+        out.replayed = 0;
+        finish();
+    };
+
+    const std::size_t nRequested = draft.tokens.size();
+    if (nRequested == 0) {
+        out.draft_len = 0;
+        fillSingleStep(last_logits);
+        return okStatus(task);
+    }
+    if (nRequested > kQwen4expVerifyMaxBlock) {
+        return invalidArg("draft", "草稿块长度 " + std::to_string(nRequested) + " 超过上限 " +
+                                      std::to_string(kQwen4expVerifyMaxBlock),
+                          task);
+    }
+    if (options.emit_budget == 0) {
+        return invalidArg("emit_budget", "emit_budget 必须 >= 1", task);
+    }
+    if (static_cast<std::uint64_t>(p) + nRequested > session.max_ctx) {
+        return capacity("position", "position + draft.tokens.size() 超过 max_ctx", task);
+    }
+    if (checkpoint.max_ctx != session.max_ctx || checkpoint.n_layer != session.n_layer ||
+        checkpoint.position != p ||
+        checkpoint.tokens_seen.size() != static_cast<std::size_t>(p)) {
+        return invalidArg("checkpoint", "checkpoint 必须是 session 在当前位置的 fork", task);
+    }
+    if (checkpoint.txn.mask != 0) {
+        return invalidArg("checkpoint", "检查点有活动分支（先 accept/discard）", task);
+    }
+
+    // 合法 token 前缀 k（与贪心同口径：越界 id 在首个越界位截断，视作该位不匹配）。
+    std::size_t k = 0;
+    while (k < nRequested) {
+        const std::int64_t t = draft.tokens[k];
+        if (t < 0 || t >= static_cast<std::int64_t>(vocab)) break;
+        ++k;
+    }
+    out.draft_len = static_cast<std::uint32_t>(k);
+    if (k == 0) {
+        fillSingleStep(last_logits);
+        return okStatus(task);
+    }
+
+    // 1) branch(All)：验证期间活动分支（fork/commit 被 I01 契约拒收）。
+    HybridStatus st = branch_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+    if (!st.ok()) return st;
+
+    // 2) 临时缓冲：验证批量 logits [k, vocab] + 位置 p+s 的精确 logits [1, vocab]。
+    BufLease batch;
+    BufLease next;
+    st = leaseBuffer(&pool, static_cast<std::uint64_t>(k) * vocab * sizeof(float),
+                     "i06.batch_logits", task, batch);
+    if (!st.ok()) {
+        (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+        return st;
+    }
+    st = leaseBuffer(&pool, static_cast<std::uint64_t>(vocab) * sizeof(float), "i06.next_logits",
+                     task, next);
+    if (!st.ok()) {
+        (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+        return st;
+    }
+
+    // 3) 因果块一次批量前向：T=k append。
+    st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, draft.tokens.data(),
+                                 static_cast<std::uint32_t>(k), batch.id, task);
+    if (!st.ok()) {
+        (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+        return st;
+    }
+    const float* rows = static_cast<const float*>(batch.ptr);
+
+    // 4) 逐位耦合拒绝校正（q_d = δ_草稿 token）：抽 1 个 u → y = inverseCdf(p_t, u)；
+    //    y == draft.tokens[i] → 接受；y != draft → 拒绝（bonus = y，重采样自
+    //    max(p_t − q_d, 0) 归一 = p_t 条件于 != 草稿 token）；y == eos → 在该位停止。
+    std::uint32_t s = 0;
+    bool rejected = false;
+    bool eosStop = false;
+    std::int32_t sampledToken = 0;
+    out.accepted_token.clear();
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(k); ++i) {
+        const float* logits_i = (i == 0) ? last_logits : rows + (i - 1) * vocab;
+        const SpecRejectSampler::StepResult d = pipe.coupledStep(logits_i, vocab, draft.tokens[i]);
+        if (d.fallback) ++out.sampling_fallbacks;
+        if (options.eos_id >= 0 && d.token == options.eos_id) {
+            eosStop = true;
+            sampledToken = d.token;
+            break;
+        }
+        if (d.accepted) {
+            out.accepted_token.push_back(d.token);
+            ++s;
+            continue;
+        }
+        sampledToken = d.token;
+        rejected = true;
+        break;
+    }
+    out.accepted = s;
+    out.first_mismatch = s;
+
+    // 5) 预算边界与 commit target 统一上界（与贪心同口径：target = p + min(advance, s,
+    //    max_ctx-p)，天然 <= p+k）。全接受且 s >= emit_budget → budgetCase。
+    const std::uint32_t ctxRemaining = session.max_ctx - p;
+    const bool budgetCase = (!rejected && !eosStop && s >= options.emit_budget);
+    std::uint32_t advance = budgetCase ? (options.emit_budget - 1) : s;
+    advance = std::min(advance, std::min(s, ctxRemaining));
+    out.budget_stop = budgetCase;
+
+    if (options.collect_draft_logits) {
+        out.draft_logits.resize(k);
+        for (std::size_t i = 0; i < k; ++i) {
+            out.draft_logits[i].assign(rows + i * vocab, rows + (i + 1) * vocab);
+        }
+    }
+
+    // 6) accept(All)：收分支并保留推进后的状态。
+    st = accept_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+    if (!st.ok()) return st;
+
+    // 7) commit 滚动重放到 target = p+advance（重放末步写出位置 target 的精确 logits）。
+    const std::uint32_t target = p + advance;
+    std::uint32_t replayed = 0;
+    st = commit_qwen4exp_session(cache, queues, pool, plan, weights, session, checkpoint, target,
+                                 &replayed, advance > 0 ? next.id : 0, task);
+    if (!st.ok()) return st;
+    out.replayed = replayed;
+    out.committed = true;
+    out.committed_position = session.position;
+
+    // 8) 拒绝位 / eos 位 / 全对 bonus：
+    if (rejected || eosStop) {
+        // bonus_token 已在位置 p+s 的验证行上采样（与精确 logits 逐位一致，I02 §5）；
+        // bonus_logits 给位置 p+s 的精确 logits（s==0 取 last_logits，否则重放末步）。
+        const float* exact = (s == 0) ? last_logits : static_cast<const float*>(next.ptr);
+        out.bonus_token = sampledToken;
+        if (options.collect_bonus_logits) out.bonus_logits.assign(exact, exact + vocab);
+        out.eos_at_bonus = eosStop;
+    } else if (!budgetCase) {
+        // 全对：bonus 从位置 p+k 的精确 logits（commit 重放末步 next）采样（1 个 u）。
+        const float* exact = static_cast<const float*>(next.ptr);
+        std::int32_t y = 0;
+        if (!pipe.samplePlain(exact, vocab, y)) ++out.sampling_fallbacks;
+        out.bonus_token = y;
+        if (options.collect_bonus_logits) out.bonus_logits.assign(exact, exact + vocab);
+        out.eos_at_bonus = (options.eos_id >= 0 && y == options.eos_id);
+    } else {
+        // 预算边界：不采样 bonus、不消费随机数（保持与逐步采样随机序列对齐）。
+        out.bonus_token = -1;
+        out.eos_at_bonus = false;
+    }
+    finish();
+    return okStatus(task);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -193,11 +400,26 @@ DraftBlock ScriptedDraftSource::draft(const PromptState& st, const Qwen4expPlan&
 // verify_draft
 // ---------------------------------------------------------------------------
 
+// I02 原签名（Greedy 默认路径）：委托到带 mode 的实现，行为与 I02 逐位不变。
 HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
                           const Qwen4expPlan& plan, const Qwen4expWeights& weights,
                           Qwen4expSession& session, const Qwen4expSession& checkpoint,
                           const DraftBlock& draft, const float* last_logits, VerifyResult& out,
                           const VerifyOptions& options, std::string_view task) {
+    return verify_draft(cache, queues, pool, plan, weights, session, checkpoint, draft, last_logits,
+                        out, VerifyMode::Greedy, options, task);
+}
+
+// I06：带 mode 的入口（Greedy 走 I02 原实现；Sampling 走 verifyDraftSampling）。
+HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                          const Qwen4expPlan& plan, const Qwen4expWeights& weights,
+                          Qwen4expSession& session, const Qwen4expSession& checkpoint,
+                          const DraftBlock& draft, const float* last_logits, VerifyResult& out,
+                          VerifyMode mode, const VerifyOptions& options, std::string_view task) {
+    if (mode == VerifyMode::Sampling) {
+        return verifyDraftSampling(cache, queues, pool, plan, weights, session, checkpoint, draft,
+                                   last_logits, out, options, task);
+    }
     const double t0 = nowSec();
     out = VerifyResult{};
     auto finish = [&]() { out.verify_wall_sec = nowSec() - t0; };
@@ -413,6 +635,13 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         if (config.collect_step_logits) out.step_logits = std::move(g.step_logits);
         out.stats.generate_wall_sec = nowSec() - genT0;
         return st;
+    }
+
+    // I06 采样分发（QWEN4EXP_SAMPLING=1 才走；默认 0 = 下面的 I02 贪心循环逐位不变）。
+    if (qwen4exp_sampling_enabled()) {
+        return generate_qwen4exp_spec_sampling(cache, queues, pool, plan, weights, session,
+                                               prompt_ids, prompt_tokens, eos_id, max_tokens, source,
+                                               config, out, should_cancel, task);
     }
 
     const Qwen4expHparams& hp = plan.hparams();

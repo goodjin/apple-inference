@@ -2313,6 +2313,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_verify_test.cpp")
   add_executable(qwen4exp_verify_selftest
     tests/engine/qwen4exp_verify_test.cpp
     engine/qwen4exp_verify.cpp
+    engine/qwen4exp_sampling.cpp
     engine/qwen4exp.cpp
     engine/qwen4exp_plan.cpp
     engine/qwen4exp_hc.cpp
@@ -2343,4 +2344,61 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_verify_test.cpp")
     I02_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
     I02_MODEL_DIR_DEFAULT="${I02_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_verify_selftest COMMAND qwen4exp_verify_selftest)
+endif()
+
+# --- I06.sampling : 采样策略（温度/top-k/top-p/随机源）与投机拒绝校正（C++ 测试卡）---
+# 任务卡 tasks/I.md I06：分别接温度、top-k、top-p、随机源与投机拒绝校正；验收 =
+# 每策略一实例；校验概率、零概率和拒绝分布，证明不足回普通采样。
+# engine/qwen4exp_sampling.{hpp,cpp} : TemperatureSampler / TopKSampler / TopPSampler /
+#   RandomSource / SpecRejectSampler / SamplingPipeline + 逐步采样参照
+#   generate_qwen4exp_sample + 投机采样 generate_qwen4exp_spec_sampling；
+#   QWEN4EXP_SAMPLING 开关（默认 0 = 贪心路径零变化）。
+# engine/qwen4exp_verify.{hpp,cpp} : VerifyMode（Greedy 默认 / Sampling）+ VerifyResult
+#   纯追加字段 + verify_draft mode 重载。
+# qwen4exp_sampling_selftest : acceptance suite in tests/engine/qwen4exp_sampling_test.cpp
+#   （合成 logits 分布校验/随机源可复现/零概率/拒绝校正蒙特卡洛/不足回退负例；合成栈
+#   投机采样 vs 逐步采样同 seed 同策略逐位一致；真模型同口径；模型/spec 缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i06_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i06_home "$ENV{USERPROFILE}")
+endif()
+set(I06_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i06_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I06_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_sampling_test.cpp")
+  add_executable(qwen4exp_sampling_selftest
+    tests/engine/qwen4exp_sampling_test.cpp
+    engine/qwen4exp_sampling.cpp
+    engine/qwen4exp_verify.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_sampling_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_sampling_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_sampling_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_sampling_selftest PRIVATE
+    I06_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I06_MODEL_DIR_DEFAULT="${I06_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_sampling_selftest COMMAND qwen4exp_sampling_selftest)
 endif()
