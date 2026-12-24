@@ -1,7 +1,8 @@
 // engine/qwen4exp_draft_lookup.cpp —— I03 lookupdraft 实现（纯 CPU、只用标准库）。
 //
-// 权威设计：docs/engine/design/I-engine.md v1 §3.1；接口与算法口径见
+// 权威设计：docs/engine/design/I-engine.md v3 §3.0/§3.1；接口与算法口径见
 // engine/qwen4exp_draft_lookup.hpp 文件头。无 rt 调用、无模型/权重依赖、无输出/日志。
+// 候选是未验证的（可能含 eos/越界 id，lookup 不判）：验证器（I02）逐位判合法（v3 §3.0 ①）。
 #include "qwen4exp_draft_lookup.hpp"
 
 #include <cstddef>
@@ -45,7 +46,8 @@ bool LookupDraftSource::available() const {
 
 DraftBlock LookupDraftSource::draft(const PromptState& st, const Qwen4expPlan& plan,
                                     std::string_view task) {
-    // lookup 源不读 plan（纯 CPU n-gram）、不报错（task 仅透传占位）。
+    // plan 是 I04/I05 的输入（层数/hparams/导出层配置，v3 §3.0 ⑤ / I03 findings N6）；
+    // lookup 纯 CPU n-gram 不读 plan；不报错（task 仅透传占位）。
     (void)plan;
     (void)task;
     // 关态/配置非法：首行返回空块，不扫描历史（零代码路径）。
@@ -98,6 +100,7 @@ DraftBlock LookupDraftSource::draft(const PromptState& st, const Qwen4expPlan& p
     out.tokens.assign(h.begin() + static_cast<std::ptrdiff_t>(contStart),
                       h.begin() + static_cast<std::ptrdiff_t>(contStart + k));
     // confidence = 命中频次归一 hits/(hits+1) ∈ [0.5, 1)；块内各位同值。
+    // 占位公式（v3 §3.0 ④ / I03 findings N2）：语义待 I06/I07 消费后定稿（I02 贪心不读）。
     const float conf = static_cast<float>(hits) / static_cast<float>(hits + 1u);
     out.confidence.assign(k, conf);
     out.source = name();

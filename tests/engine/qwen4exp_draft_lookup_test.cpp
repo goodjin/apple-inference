@@ -24,7 +24,9 @@
 //   I. 开关 QWEN4EXP_DRAFT_LOOKUP：默认关（未设置/"0"/"true"/"10"/" 1" → 关；"1" → 开）；
 //      关态 draft 空块；require_env=false 显式开启；同进程切换两态；
 //   J. 与穷举参考（枚举全部 (p,ℓ)）随机对拍 3000 例（长度 0..40、字母表 1..32、
-//      n∈{1,2,3,4}、max_block∈{1,2,3,5,8}、含周期/复制/全同结构）+ L=4096 长历史。
+//      n∈{1,2,3,4}、max_block∈{1,2,3,5,8}、含周期/复制/全同结构）+ L=4096 长历史；
+//   K. 多轮连贯（I03 findings N5）：截断到 8 后把候选当作已确认 token 追加进历史，下一轮
+//      draft 从新尾部再匹配，锚点衔接正确（5 轮逐轮对显式期望 + 穷举参考）。
 //
 // 退出码：0 全过、4 有失败、5 无用例（src/exit_codes.h）。
 #include "qwen4exp_draft.hpp"
@@ -1130,6 +1132,57 @@ void testAgainstReference() {
            okStruct ? ("cases=" + std::to_string(structCases)) : std::string());
 }
 
+// ---------------------------------------------------------------------------
+// K. 多轮连贯（I03 findings N5）：截断到 8 后下一轮从截断处再匹配
+// ---------------------------------------------------------------------------
+void testMultiRoundTruncationContinuity() {
+    const Fixture fx(explicitCfg());
+    // 历史 = [1,2,3,4] + 20 个后续 token（10..29）+ 尾部锚 [1,2,3,4]。后续 20 个 token 超过
+    // max_block=8，须分 3 轮取完（8+8+4）；第 4/5 轮进入下一周期（锚出现 2 次 → conf 2/3）。
+    std::vector<std::int32_t> h = {1, 2, 3, 4};
+    for (std::int32_t v = 10; v <= 29; ++v) h.push_back(v);
+    h.insert(h.end(), {1, 2, 3, 4});
+
+    struct Round {
+        std::vector<std::int32_t> tokens;
+        float conf;
+    };
+    const std::vector<Round> expect = {
+        {{10, 11, 12, 13, 14, 15, 16, 17}, 0.5f},         // 第 1 轮：锚 [1,2,3,4]，截断到 8
+        {{18, 19, 20, 21, 22, 23, 24, 25}, 0.5f},         // 第 2 轮：锚 [14,15,16,17] 左延伸 ℓ=12
+        {{26, 27, 28, 29, 1, 2, 3, 4}, 0.5f},             // 第 3 轮：ℓ=20，取完 20 个后续
+        {{10, 11, 12, 13, 14, 15, 16, 17}, 2.0f / 3.0f},  // 第 4 轮：周期续接，锚出现 2 次
+        {{18, 19, 20, 21, 22, 23, 24, 25}, 2.0f / 3.0f},  // 第 5 轮：ℓ=36
+    };
+
+    bool ok = true;
+    std::string why;
+    std::string trace;
+    for (std::size_t r = 0; r < expect.size() && ok; ++r) {
+        const DraftBlock got = fx.draft(h);
+        // (a) 显式期望（候选切片 + confidence + source/block_len）。
+        const std::string err = checkBlock(got, expect[r].tokens, expect[r].conf);
+        if (!err.empty()) {
+            ok = false;
+            why = "第 " + std::to_string(r + 1) + " 轮：" + err;
+            break;
+        }
+        // (b) 与穷举参考对拍（同一历史）。
+        const std::string errRef = compareWithReference(got, referenceLookup(h, 4, 8));
+        if (!errRef.empty()) {
+            ok = false;
+            why = "第 " + std::to_string(r + 1) + " 轮参考对拍：" + errRef;
+            break;
+        }
+        // (c) 模拟引擎：验证确认后把候选追加进已确认历史，下一轮从新尾部再匹配。
+        h.insert(h.end(), got.tokens.begin(), got.tokens.end());
+        trace += "r" + std::to_string(r + 1) + "=k" + std::to_string(got.block_len) + " L=" +
+                 std::to_string(h.size()) + "；";
+    }
+    report("multiround_truncation_then_next_draft_continues", ok, why,
+           ok ? ("5 轮：" + trace) : std::string());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1147,6 +1200,7 @@ int main(int argc, char** argv) {
     testInvalidArgumentsRejected();
     testEnvSwitchAndInterface();
     testAgainstReference();
+    testMultiRoundTruncationContinuity();
     std::printf("[qwen4exp_draft_lookup_selftest] summary: ran=%d failures=%d skipped=0\n", g_ran,
                 g_failures);
     if (g_ran == 0) return a04::kExitNoTestsRun;
