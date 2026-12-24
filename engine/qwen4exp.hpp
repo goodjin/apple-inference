@@ -471,6 +471,12 @@ struct Qwen4expGenerateResult {
     bool cancelled = false;
 };
 
+// I02 投机开关（环境变量 QWEN4EXP_SPEC；默认 0 = 关，零行为变化）。
+// 取值 "1" 为开，未设/"0"/其他为关；每次调用现读环境（测试可切换）。
+// 开态由 engine/qwen4exp_verify.cpp 的 generate_qwen4exp_spec 消费；关态该入口
+// 直接委托下面的 generate_qwen4exp，本文件原路径（G10/I01）零变化。
+bool qwen4exp_spec_enabled();
+
 // 贪心生成：由 prompt_ids 起步（调用方先 open session），逐 token argmax，
 // 遇 eos_id 停止；max_tokens 上限；collect_logits=true 时保留每步 logits
 // （用于 16 步 logits 对拍）。返回生成结果。should_cancel 可为空。

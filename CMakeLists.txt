@@ -2521,3 +2521,57 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_txn_test.cpp")
     I01_MODEL_DIR_DEFAULT="${I01_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_txn_selftest COMMAND qwen4exp_txn_selftest)
 endif()
+
+# --- I02.verifier : 因果块验证与首个不匹配纠正（C++ 测试卡） -------------------
+# 任务卡 tasks/I.md I02：实现因果块验证与首个不匹配纠正，先做贪心；验收 =
+# 候选全错、部分正确、全对与逐步生成相同。
+# engine/qwen4exp_verify.{hpp,cpp} : verify_draft（branch(All) → T=k 批量 append →
+#   逐位 argmax 对拍 → accept(All) → commit 滚动重放到 p+accepted）、
+#   ScriptedDraftSource（确定性测试源，实现共享头 engine/qwen4exp_draft.hpp 的
+#   DraftSource）、generate_qwen4exp_spec（QWEN4EXP_SPEC 开关，默认 0 = G10 原路径）。
+# qwen4exp_verify_selftest : acceptance suite in
+#   tests/engine/qwen4exp_verify_test.cpp（合成栈三模式/128 步硬门/k=2..8 批量口径/
+#   开关与边界；真模型 k=6..8 批量口径 + 128 步硬门；模型/spec 缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i02_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i02_home "$ENV{USERPROFILE}")
+endif()
+set(I02_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i02_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env I02_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_verify_test.cpp")
+  add_executable(qwen4exp_verify_selftest
+    tests/engine/qwen4exp_verify_test.cpp
+    engine/qwen4exp_verify.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_verify_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_verify_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_verify_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_verify_selftest PRIVATE
+    I02_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I02_MODEL_DIR_DEFAULT="${I02_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_verify_selftest COMMAND qwen4exp_verify_selftest)
+endif()
