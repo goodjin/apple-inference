@@ -19,9 +19,13 @@
 //
 // 线程模型（§6.3，与 J04 §11 N7/N8 对齐）：
 //   - accept 线程（1）：poll 监听 127.0.0.1:PORT，把已连接 fd 交给工作线程池；
-//   - HTTP 工作线程（N，默认 4）：解析请求、tokenize、入队；SSE 由工作线程写
-//     （从请求状态的已确认 token 列表读，与调度线程解耦）；断连检测（写失败 /
-//     poll EOF）→ 取消。
+//   - HTTP 工作线程（N；**实际数 = max(workers, max_queue + 2)**）：解析请求、
+//     tokenize、入队；SSE 由工作线程写（从请求状态的已确认 token 列表读，与调度
+//     线程解耦；空闲 heartbeat_ms 发注释帧 ": keepalive\n\n"）；断连检测（写
+//     失败 / poll EOF/RST）→ 取消。工作线程下限绑定 max_queue + 2（控制余量）：
+//     长生成请求最多占 max_queue 个 worker，余下 2 个保证 /health、/v1/models、
+//     /v1/cancel 等控制端点与会触发 429 的超限请求总能在 worker 池里得到处理
+//     （找茬 B1：控制/观测端点不被生成请求饿死；选方案 ②，理由见报告）。
 //   - 调度线程（1）：等待 J05 线程安全请求队列（mutex + cv；**选 J04 §11 N7 的
 //     方案 (a)**：不改调度器、不给调度器加锁——HTTP 线程只把请求放进 J05 自己的
 //     队列，调度线程出队后调 `Qwen4expScheduler::submit`，即「同一队列两端」），
@@ -70,9 +74,10 @@ struct TokenizerHooks {
 struct ServeConfig {
     std::uint16_t port = 8317;           // 监听 127.0.0.1:port；0 = 临时端口（测试）
     std::uint32_t max_ctx = 4096;        // 每请求会话 max_ctx
-    std::uint32_t workers = 4;           // HTTP 工作线程数（2–4 量级）
-    std::uint32_t max_queue = 8;         // 未结束请求上限（排队 + 运行）；超出 429
+    std::uint32_t workers = 4;           // HTTP 工作线程数（下限）；实际 = max(workers, max_queue + 2)
+    std::uint32_t max_queue = 8;         // 未结束请求上限（排队 + 运行），1..64；超出 429
     std::uint32_t max_concurrent = 2;    // 同时打开的会话上限；其余排队
+    std::uint32_t heartbeat_ms = 10000;  // SSE 空闲心跳间隔（ms；0 = 关）；空闲时发注释帧 ": keepalive\n\n"
     std::uint32_t default_max_tokens = 32;
     std::uint32_t max_max_tokens = 4096;
     std::size_t max_header_bytes = 16 * 1024;   // 请求行 + 头字节上限（超出 431）

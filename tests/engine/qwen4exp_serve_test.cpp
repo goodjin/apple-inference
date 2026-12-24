@@ -1572,8 +1572,17 @@ struct SseReader {
                     const std::size_t eol = block.find('\n', pos);
                     std::string line = block.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
                     if (!line.empty() && line.back() == '\r') line.pop_back();
-                    if (line.rfind("event: ", 0) == 0) *event = line.substr(7);
-                    else if (line.rfind("data: ", 0) == 0) *data = line.substr(6);
+                    if (line.rfind("event: ", 0) == 0) {
+                        *event = line.substr(7);
+                    } else if (line.rfind("data: ", 0) == 0) {
+                        *data = line.substr(6);
+                    } else if (!line.empty() && line[0] == ':') {
+                        // SSE 注释帧（心跳 ": keepalive"）：不进 data 语义，单独报告
+                        std::string c = line.substr(1);
+                        while (!c.empty() && (c[0] == ' ' || c[0] == '\t')) c.erase(0, 1);
+                        *event = "comment";
+                        *data = c;
+                    }
                     if (eol == std::string::npos) break;
                     pos = eol + 1;
                 }
@@ -1801,6 +1810,10 @@ void testBindEndpoints(Fx& fx, Synth& sm) {
     expect(tjInt(j.get("active")) == 0, "/health.active 应 0");
     expect(tjInt(j.get("max_ctx")) == 64, "/health.max_ctx 应 64");
     expect(tjInt(j.get("max_queue")) == 8, "/health.max_queue 应 8");
+    // B1：worker 实际数 = max(workers=4, max_queue+2=10) = 10
+    expect(tjInt(j.get("workers")) == 10, "/health.workers 应为 max(4, 8+2)=10，实际 " +
+                                              std::to_string(tjInt(j.get("workers"))));
+    expect(tjInt(j.get("heartbeat_ms")) == 10000, "/health.heartbeat_ms 应 10000");
     expect(r.header("content-type") != nullptr &&
                r.header("content-type")->rfind("application/json", 0) == 0,
            "/health Content-Type 应 application/json");
@@ -1918,9 +1931,11 @@ void testErrors(Fx& fx, Synth& sm) {
     const std::string big(100, 'a');
     expectErr(post("{\"messages\":[{\"role\":\"user\",\"content\":\"" + big + "\"}]}"), 400,
               "capacity_exceeded", "prompt 超容量");
-    // request_id 非法
+    // request_id 非法 / 保留前缀 srv-（N6：客户端不得与服务端自动生成 id 相撞）
     expectErr(post("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"request_id\":\"bad id!\"}"),
               400, "invalid_request", "非法 request_id");
+    expectErr(post("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"request_id\":\"srv-1\"}"),
+              400, "invalid_request", "保留前缀 srv- 的 request_id");
     // Content-Type
     expectErr(httpDo(port, "POST", "/v1/chat/completions", chatBody("hi", 1, false, ""),
                      "Content-Type: text/plain\r\n"),
@@ -1985,6 +2000,29 @@ void testErrors(Fx& fx, Synth& sm) {
             const HttpResponse m = httpDo(p2, "GET", "/v1/models", "");
             expect(m.status == 200, "setReady 后 /v1/models 应 200");
             srv2.stop();
+        }
+    }
+    // Q3：start_ready=false → setReady(false, 失败) → stop()：线程干净回收、池回基线
+    {
+        const std::uint64_t baselineQ3 = liveBytes(fx);
+        a04::serve::ServeConfig c3 = baseCfg();
+        c3.start_ready = false;
+        a04::serve::Server srv3(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, c3,
+                                fakeHooks());
+        std::string err3;
+        if (!srv3.start(&err3)) {
+            expect(false, "srv3 start 失败: " + err3);
+        } else {
+            srv3.setReady(false, "weights load failed (injected)");
+            const HttpResponse h3 = httpDo(srv3.port(), "GET", "/health", "");
+            TJ hj3;
+            std::string jerr3;
+            expect(h3.status == 200 && tparse(h3.body, &hj3, &jerr3) &&
+                       tjStr(hj3.get("status")) == "error",
+                   "setReady(false) 后 /health 应 200 + status=error");
+            srv3.stop();
+            expect(!srv3.running(), "srv3 stop 后 running=false");
+            expect(liveBytes(fx) == baselineQ3, "srv3 stop 后池水位回基线");
         }
     }
     srv.stop();
@@ -2099,6 +2137,57 @@ void testChatAndIdempotency(Fx& fx, Synth& sm) {
     expect(r5.status == 200 && tparse(r5.body, &j5, &jerr5), "X-Request-Id 响应");
     expect(tjStr(j5.get("request_id")) == "hdr-1", "X-Request-Id 生效");
 
+    // N6：缺省 request_id 由服务端生成 srv-<n>（保留前缀；客户端传 srv-* 被 400 拒，见 serve_errors）
+    {
+        const HttpResponse ra =
+            httpDo(port, "POST", "/v1/chat/completions", chatBody("hello", 1, false, ""));
+        TJ ja;
+        std::string jaerr;
+        expect(ra.status == 200 && tparse(ra.body, &ja, &jaerr), "缺省 request_id 响应");
+        const std::string autoId = tjStr(ja.get("request_id"));
+        expect(autoId.rfind("srv-", 0) == 0 && autoId.size() > 4,
+               "缺省 request_id 应为 srv-<n>，实际 " + autoId);
+    }
+
+    // N2：同 id 同 payload 并发附着——SSE 运行中，第二个连接（非流式）附着同一请求：
+    // 只跑一个 job；两边拿到同一 token_ids；SSE 从 index 0 重放完整序列 + 唯一 done。
+    {
+        std::vector<std::int32_t> refAttach;
+        if (referenceTokens(fx, sm, "attach", 8, &refAttach, rwhy)) {
+            const std::uint64_t jobsBeforeAttach = srv.jobsSubmitted();
+            SseReader attachSse;
+            expect(attachSse.open(port, chatBody("attach", 8, true, "attach-1")), "attach SSE open");
+            const HttpResponse attachJson = httpDo(port, "POST", "/v1/chat/completions",
+                                                   chatBody("attach", 8, false, "attach-1"));
+            expect(attachJson.status == 200, "运行中同 id 非流式附着应 200，实际 " +
+                                                 std::to_string(attachJson.status));
+            TJ aj;
+            std::string ajerr;
+            expect(tparse(attachJson.body, &aj, &ajerr) &&
+                       tjTokenIds(aj.get("token_ids")) == refAttach,
+                   "附着返回同一 token_ids（与直通 generate 逐位一致）");
+            std::vector<std::int32_t> sseToks;
+            bool sseDone = false;
+            int sseDeltas = 0;
+            std::string ev2;
+            std::string data2;
+            while (attachSse.nextEvent(&ev2, &data2)) {
+                if (ev2 == "delta") ++sseDeltas;
+                if (ev2 == "done") {
+                    TJ dj;
+                    std::string djerr;
+                    if (tparse(data2, &dj, &djerr)) sseToks = tjTokenIds(dj.get("token_ids"));
+                    sseDone = true;
+                }
+            }
+            expect(sseDone && sseToks == refAttach, "附着 SSE 终态 token_ids 一致");
+            expect(sseDeltas > 0, "附着 SSE 从 index 0 重放 delta");
+            expect(srv.jobsSubmitted() == jobsBeforeAttach + 1, "并发附着只跑一个 job");
+        } else {
+            expect(false, "refAttach: " + rwhy);
+        }
+    }
+
     // 回收后池水位回基线
     a04::serve::RequestSnapshot snap;
     expect(waitSnapshot(srv, "chat-1", "done", 5000, &snap), "chat-1 应到达 done");
@@ -2174,7 +2263,12 @@ void testSseUtf8(Fx& fx, Synth& sm) {
     expect(ct != nullptr && *ct == "text/event-stream; charset=utf-8",
            "SSE Content-Type 应为 text/event-stream; charset=utf-8，实际 " +
                (ct != nullptr ? *ct : std::string("(null)")));
-    expect(sse.head.header("cache-control") != nullptr, "SSE 应带 Cache-Control");
+    expect(sse.head.header("cache-control") != nullptr &&
+               *sse.head.header("cache-control") == "no-cache",
+           "SSE 应带 Cache-Control: no-cache");
+    expect(sse.head.header("x-accel-buffering") != nullptr &&
+               *sse.head.header("x-accel-buffering") == "no",
+           "SSE 应带 X-Accel-Buffering: no（B2：禁止代理缓冲）");
 
     std::vector<std::string> deltaTexts;
     std::vector<std::int32_t> deltaTokens;
@@ -2626,8 +2720,34 @@ void testConcurrency(Fx& fx, Synth& sm) {
                     break;
                 }
             }
-            expect(maxRun <= 2, "两会话块应交替（同会话连续块 <= 2），实际 maxRun=" +
-                                    std::to_string(maxRun));
+            // 两会话同时在就绪队列之后必须块粒度严格交替：出现同 job 连续两块时，
+            // 另一 job 必须已经跑完全部块（收尾段）。不约束「第二个请求提交前」首
+            // 会话已跑了几块（到达时序决定）。
+            bool strictAlt = true;
+            std::uint32_t count0 = 0;
+            std::uint32_t countOther = 0;
+            for (std::uint32_t j : jobs) {
+                if (j == jobs[0]) ++count0;
+                else ++countOther;
+            }
+            std::uint32_t seen0 = 0;
+            std::uint32_t seenOther = 0;
+            for (std::size_t i = 0; i < jobs.size(); ++i) {
+                if (jobs[i] == jobs[0]) {
+                    ++seen0;
+                } else {
+                    ++seenOther;
+                }
+                if (i > firstOther && jobs[i] == jobs[i - 1]) {
+                    if (jobs[i] == jobs[0]) {
+                        if (seenOther < countOther) strictAlt = false;
+                    } else {
+                        if (seen0 < count0) strictAlt = false;
+                    }
+                }
+            }
+            expect(strictAlt, "两会话同时在就绪队列后块应严格交替（同会话连续块只允许在另一"
+                              "会话已完成之后）");
             expect(firstOther < last0, "两会话块应交错（后到者首块应先于先到者末块），实际 "
                                        "firstOther=" + std::to_string(firstOther) +
                                        " last0=" + std::to_string(last0));
@@ -2743,6 +2863,428 @@ void testShutdown(Fx& fx, Synth& sm) {
         }
     };
     const std::uint64_t baseline = liveBytes(fx);
+    // 慢 decode（15 ms/token）让 3 个请求在关停时分别处于 running/running/queued。
+    a04::serve::TokenizerHooks slowHooks = fakeHooks();
+    slowHooks.decode = [](std::int32_t id, std::string* bytes, std::string* derr) {
+        (void)derr;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        *bytes = fakeDecode(id);
+        return true;
+    };
+    a04::serve::ServeConfig cfg = baseCfg();
+    cfg.max_concurrent = 2;
+    cfg.max_queue = 4;
+    cfg.workers = 2;  // 实际 = max(2, 4+2) = 6
+    a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg, slowHooks);
+    std::string err;
+    if (!srv.start(&err)) {
+        report(name, false, "start 失败: " + err);
+        return;
+    }
+    const std::uint16_t port = srv.port();
+    const char* contents[3] = {"shut-1", "shut-2", "shut-3"};
+    const char* ids[3] = {"shut-1", "shut-2", "shut-3"};
+    std::vector<std::vector<std::int32_t>> refs(3);
+    std::uint32_t prompts[3] = {0, 0, 0};
+    std::string rwhy;
+    for (int i = 0; i < 3; ++i) {
+        prompts[i] = static_cast<std::uint32_t>(fakeEncode(promptTextOf(contents[i])).size());
+        if (!referenceTokens(fx, sm, contents[i], 24, &refs[i], rwhy)) {
+            srv.stop();
+            report(name, false, "reference 失败: " + rwhy);
+            return;
+        }
+    }
+    SseReader readers[3];
+    for (int i = 0; i < 3; ++i) {
+        expect(readers[i].open(port, chatBody(contents[i], 24, true, ids[i])), "SSE 连接失败");
+    }
+    if (!ok) {
+        for (auto& r : readers) r.closeNow();
+        srv.stop();
+        report(name, false, why);
+        return;
+    }
+    // 读到第一个 delta（证明 shut-1 已在跑）后，确认 shut-3 在排队（未开会话）
+    std::string ev;
+    std::string data;
+    bool gotDelta = false;
+    while (readers[0].nextEvent(&ev, &data)) {
+        if (ev == "delta") {
+            gotDelta = true;
+            break;
+        }
+    }
+    expect(gotDelta, "关停前 shut-1 应收到至少一个 delta 事件");
+    a04::serve::RequestSnapshot s3;
+    const bool queued3 = waitSnapshot(srv, "shut-3", "queued", 2000, &s3);
+    expect(queued3, "关停前 shut-3 应在 queued（max_concurrent=2 排队），实际 state=" + s3.state);
+    const auto t0 = std::chrono::steady_clock::now();
+    srv.stop();
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    expect(elapsedMs < 10000, "优雅关停应在 10s 内完成，实际 " + std::to_string(elapsedMs) + " ms");
+    expect(!srv.running(), "stop 后 running=false");
+
+    // 三个客户端都应收到唯一 done（cancelled）；shut-1/2 已输出保留为串行前缀，shut-3 无输出
+    std::vector<std::int32_t> toks[3];
+    for (int i = 0; i < 3; ++i) {
+        bool gotDone = false;
+        std::string doneData;
+        while (readers[i].nextEvent(&ev, &data)) {
+            if (ev == "done") {
+                gotDone = true;
+                doneData = data;
+            }
+        }
+        expect(gotDone, std::string(ids[i]) + " 关停时应收到 done 终止事件");
+        TJ dj;
+        std::string djerr;
+        expect(tparse(doneData, &dj, &djerr), std::string(ids[i]) + " done data JSON");
+        expect(tjStr(dj.get("finish_reason")) == "cancelled",
+               std::string(ids[i]) + " done.finish_reason=cancelled，实际 " +
+                   tjStr(dj.get("finish_reason")));
+        expect(dj.get("cancelled") != nullptr && dj.get("cancelled")->b,
+               std::string(ids[i]) + " done.cancelled=true");
+        toks[i] = tjTokenIds(dj.get("token_ids"));
+        expect(isPrefix(toks[i], refs[i]), std::string(ids[i]) + " token_ids 为串行前缀");
+    }
+    expect(!toks[0].empty() && toks[0].size() < 24, "shut-1 关停取消保留已输出部分");
+    // shut-2 在关停时可能正处于预填块（尚未消费 logits）→ 允许 0 个已输出 token
+    expect(toks[1].size() < 24, "shut-2 关停取消保留已输出部分（0..23）");
+    expect(toks[2].empty(), "shut-3 在排队未开会话：无输出 token");
+
+    for (int i = 0; i < 2; ++i) {
+        a04::serve::RequestSnapshot snap;
+        expect(srv.snapshot(ids[i], &snap), std::string(ids[i]) + " snapshot 可取");
+        expect(snap.state == "cancelled", std::string(ids[i]) + " 关停后状态 cancelled");
+        expect(snap.session_position == prompts[i] + static_cast<std::uint32_t>(toks[i].size()),
+               std::string(ids[i]) + " 关停取消 J04 不变量 position");
+        expect(snap.tokens_seen == snap.session_position,
+               std::string(ids[i]) + " 关停取消 J04 不变量 tokens_seen");
+    }
+    {
+        a04::serve::RequestSnapshot snap3;
+        expect(srv.snapshot("shut-3", &snap3) && snap3.state == "cancelled",
+               "shut-3（排队未提交）关停后状态 cancelled");
+        expect(snap3.session_position == 0 && snap3.tokens_seen == 0,
+               "shut-3 未开会话：position/tokens_seen 为 0");
+    }
+    // Q2 注入断言：2 个已提交 job 全部收尾（无泄漏）、排队请求未提交；会话缓冲全回池
+    expect(srv.jobsSubmitted() == 2 && srv.jobsCompleted() == 2,
+           "关停 drain：jobsSubmitted=2、jobsCompleted=2（无未回收 job），实际 " +
+               std::to_string(srv.jobsSubmitted()) + "/" + std::to_string(srv.jobsCompleted()));
+    expect(srv.activeRequests() == 0, "关停后 activeRequests=0");
+    expect(liveBytes(fx) == baseline, "关停后池水位回基线（3 个请求的会话/Scratch 全回收）");
+    srv.stop();  // 幂等
+    const int fd = connectLoopback(port, 300);
+    expect(fd < 0, "关停后端口应不可连");
+    if (fd >= 0) ::close(fd);
+    info = "stop 用时 " + std::to_string(elapsedMs) + " ms；shut-1/2 running 各保留 " +
+           std::to_string(toks[0].size()) + "/" + std::to_string(toks[1].size()) +
+           " tokens、shut-3 queued 无输出 → 全部 done(cancelled) → jobs 2/2 → 池回基线";
+    report(name, ok, why, info);
+}
+
+// ---------------------------------------------------------------------------
+// 找茬修复用例：B1（控制端点不被长连接饿死 + 429 仍可触发）、B2（SSE 心跳）、
+// N1（幂等两表同窗口）
+// ---------------------------------------------------------------------------
+
+void testControlUnderLoad(Fx& fx, Synth& sm) {
+    const std::string name = "serve_control_under_load";
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    // 慢 decode（25 ms/token）：4 个 SSE 长连接会占住 4 个 worker 约 1–2 s。
+    a04::serve::TokenizerHooks slowHooks = fakeHooks();
+    slowHooks.decode = [](std::int32_t id, std::string* bytes, std::string* derr) {
+        (void)derr;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        *bytes = fakeDecode(id);
+        return true;
+    };
+    a04::serve::ServeConfig cfg = baseCfg();
+    cfg.workers = 2;       // 配置很小；实际 = max(2, max_queue 4 + 2) = 6
+    cfg.max_queue = 4;
+    cfg.max_concurrent = 2;
+    a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg, slowHooks);
+    std::string err;
+    if (!srv.start(&err)) {
+        report(name, false, "start 失败: " + err);
+        return;
+    }
+    const std::uint16_t port = srv.port();
+    {
+        const HttpResponse h0 = httpDo(port, "GET", "/health", "");
+        TJ hj;
+        std::string jerr;
+        expect(h0.status == 200 && tparse(h0.body, &hj, &jerr), "初始 /health 200");
+        expect(tjInt(hj.get("workers")) == 6, "/health.workers 应为 max(2, 4+2)=6，实际 " +
+                                                  std::to_string(tjInt(hj.get("workers"))));
+    }
+    // 4 个并发 SSE 长连接（占满 max_queue；2 个 running + 2 个 queued）
+    SseReader readers[4];
+    for (int i = 0; i < 4; ++i) {
+        const std::string id = "load-" + std::to_string(i + 1);
+        expect(readers[i].open(port, chatBody("load" + std::to_string(i + 1), 16, true, id)),
+               "SSE " + id + " 连接失败");
+    }
+    if (!ok) {
+        for (auto& r : readers) r.closeNow();
+        srv.stop();
+        report(name, false, why);
+        return;
+    }
+    // 确认 4 个请求都已登记且未结束（outstanding=4）
+    bool allOutstanding = false;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const HttpResponse h = httpDo(port, "GET", "/health", "");
+            TJ hj;
+            std::string jerr;
+            if (h.status == 200 && tparse(h.body, &hj, &jerr) && tjInt(hj.get("outstanding")) == 4) {
+                allOutstanding = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    expect(allOutstanding, "4 个 SSE 应同时在册（outstanding=4）");
+
+    // B1 场景：4 个 SSE 占住 4 个 worker 时，控制端点仍须及时 200
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const HttpResponse h = httpDo(port, "GET", "/health", "");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        TJ hj;
+        std::string jerr;
+        expect(h.status == 200 && tparse(h.body, &hj, &jerr), "/health 在 4 SSE 下应 200");
+        expect(ms < 500, "/health 应及时返回（<500ms），实际 " + std::to_string(ms) + " ms");
+        expect(tjInt(hj.get("outstanding")) == 4, "health.outstanding 应仍为 4");
+        expect(tjInt(hj.get("active")) >= 1 && tjInt(hj.get("active")) <= 2,
+               "health.active 应在 1..2（max_concurrent=2；刚入队瞬间可为 1），实际 " +
+                   std::to_string(tjInt(hj.get("active"))));
+        expect(tjInt(hj.get("workers")) == 6, "health.workers=6");
+    }
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const HttpResponse m = httpDo(port, "GET", "/v1/models", "");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        expect(m.status == 200 && ms < 500,
+               "/v1/models 在 4 SSE 下应 200 且 <500ms，实际 status=" + std::to_string(m.status) +
+                   " " + std::to_string(ms) + " ms");
+    }
+    // 429 在 queue 满时正确触发（第 5 个聊天请求要拿到 worker 才能被 429 拒绝）
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const HttpResponse r5 = httpDo(port, "POST", "/v1/chat/completions",
+                                       chatBody("load5", 2, false, "load-5"));
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        expect(r5.status == 429, "queue 满时第 5 个请求应 429，实际 " + std::to_string(r5.status));
+        expect(errorCode(r5.body) == "queue_full", "429 error.code=queue_full");
+        expect(ms < 500, "429 应及时返回（<500ms），实际 " + std::to_string(ms) + " ms");
+    }
+    // 取消一个在途请求（控制端点 /v1/cancel 在 4 SSE 下仍可用）
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const HttpResponse c = httpDo(port, "POST", "/v1/cancel", "{\"request_id\":\"load-1\"}");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        TJ cj;
+        std::string cjerr;
+        expect(c.status == 200 && tparse(c.body, &cj, &cjerr) && cj.get("cancelled") != nullptr &&
+                   cj.get("cancelled")->b,
+               "/v1/cancel 在 4 SSE 下应 200 cancelled:true");
+        expect(ms < 500, "/v1/cancel 应及时返回（<500ms），实际 " + std::to_string(ms) + " ms");
+    }
+    // 排空 4 个 SSE：都应收到唯一 done（load-1 cancelled，其余 length/cancelled）
+    int doneCount = 0;
+    bool load1Cancelled = false;
+    for (int i = 0; i < 4; ++i) {
+        std::string ev;
+        std::string data;
+        bool gotDone = false;
+        while (readers[i].nextEvent(&ev, &data)) {
+            if (ev == "done") {
+                gotDone = true;
+                TJ dj;
+                std::string djerr;
+                if (tparse(data, &dj, &djerr)) {
+                    const std::string fr = tjStr(dj.get("finish_reason"));
+                    if (i == 0 && fr == "cancelled") load1Cancelled = true;
+                    expect(fr == "length" || fr == "cancelled", "done.finish_reason 合法");
+                }
+            }
+        }
+        if (gotDone) ++doneCount;
+    }
+    expect(doneCount == 4, "4 个 SSE 都应收到 done，实际 " + std::to_string(doneCount));
+    expect(load1Cancelled, "load-1 取消后 done.finish_reason=cancelled");
+    expect(waitActiveZero(srv, 5000), "排空后 activeRequests=0");
+    expect(liveBytes(fx) == baseline, "排空后池水位回基线");
+    // 队列释放后新请求 200
+    {
+        const HttpResponse r6 = httpDo(port, "POST", "/v1/chat/completions",
+                                       chatBody("load6", 2, false, "load-6"));
+        expect(r6.status == 200, "队列释放后新请求应 200，实际 " + std::to_string(r6.status));
+        expect(waitSnapshot(srv, "load-6", "done", 5000, nullptr), "load-6 done");
+    }
+    expect(waitActiveZero(srv, 5000) && liveBytes(fx) == baseline, "结束后池水位回基线");
+    info = "workers=max(2,4+2)=6；4 SSE 占用时 /health、/v1/models、/v1/cancel 均 <500ms 200；"
+           "第 5 个聊天请求 429 queue_full <500ms；4 SSE 全部 done；池回基线";
+    srv.stop();
+    report(name, ok, why, info);
+}
+
+void testSseHeartbeat(Fx& fx, Synth& sm) {
+    const std::string name = "serve_sse_heartbeat";
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    // 合成 31 s 无 delta 的慢生成：首个 token 的 decode 睡 31 s（调度线程发布被推迟），
+    // 期间 SSE 无任何 delta；默认 heartbeat_ms=10000 → 应收到 ≥2 个 ": keepalive" 注释帧。
+    auto decodeCount = std::make_shared<std::atomic<int>>(0);
+    a04::serve::TokenizerHooks slowHooks = fakeHooks();
+    slowHooks.decode = [decodeCount](std::int32_t id, std::string* bytes, std::string* derr) {
+        (void)derr;
+        if (decodeCount->fetch_add(1, std::memory_order_relaxed) == 0) {
+            std::this_thread::sleep_for(std::chrono::seconds(31));
+        }
+        *bytes = fakeDecode(id);
+        return true;
+    };
+    a04::serve::ServeConfig cfg = baseCfg();  // heartbeat_ms = 10000（默认）
+    a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg, slowHooks);
+    std::string err;
+    if (!srv.start(&err)) {
+        report(name, false, "start 失败: " + err);
+        return;
+    }
+    const std::uint16_t port = srv.port();
+    const std::string content = "heartbeat";
+    std::vector<std::int32_t> ref;
+    std::string rwhy;
+    if (!referenceTokens(fx, sm, content, 2, &ref, rwhy)) {
+        srv.stop();
+        report(name, false, "reference 失败: " + rwhy);
+        return;
+    }
+    SseReader sse;
+    expect(sse.open(port, chatBody(content, 2, true, "hb-1"), 60000), "SSE 连接失败");
+    if (!ok) {
+        srv.stop();
+        report(name, false, why);
+        return;
+    }
+    expect(sse.head.status == 200, "SSE 状态应 200");
+    expect(sse.head.header("cache-control") != nullptr &&
+               *sse.head.header("cache-control") == "no-cache",
+           "SSE 应带 Cache-Control: no-cache");
+    expect(sse.head.header("x-accel-buffering") != nullptr &&
+               *sse.head.header("x-accel-buffering") == "no",
+           "SSE 应带 X-Accel-Buffering: no");
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<double> commentTimes;
+    std::vector<std::string> deltaTexts;
+    std::vector<std::int32_t> deltaToks;
+    double firstDeltaAt = -1;
+    bool gotDone = false;
+    std::string doneData;
+    std::string ev;
+    std::string data;
+    while (sse.nextEvent(&ev, &data)) {
+        const double at = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (ev == "comment") {
+            expect(data == "keepalive", "注释帧内容应为 keepalive，实际 '" + data + "'");
+            expect(!gotDone, "done 之后不应再有注释帧");
+            commentTimes.push_back(at);
+        } else if (ev == "delta") {
+            if (firstDeltaAt < 0) firstDeltaAt = at;
+            TJ d;
+            std::string jerr;
+            expect(tparse(data, &d, &jerr), "delta data JSON");
+            const std::string text = tjStr(d.get("text"));
+            expect(validUtf8(text) && !text.empty(), "delta.text 应为非空合法 UTF-8");
+            deltaTexts.push_back(text);
+            deltaToks.push_back(static_cast<std::int32_t>(tjInt(d.get("token_id"))));
+        } else if (ev == "done") {
+            expect(!gotDone, "终止事件唯一");
+            gotDone = true;
+            doneData = data;
+        } else {
+            expect(false, "未知事件类型: " + ev);
+        }
+    }
+    expect(commentTimes.size() >= 2, "31 s 无 delta 应至少收到 2 个心跳注释帧，实际 " +
+                                         std::to_string(commentTimes.size()));
+    if (commentTimes.size() >= 2) {
+        const double gap = commentTimes[1] - commentTimes[0];
+        expect(gap >= 9.0 && gap <= 12.0,
+               "心跳间隔应约 10 s，实际 " + std::to_string(gap) + " s");
+        expect(commentTimes[0] >= 9.0 && commentTimes[0] <= 12.0,
+               "首个心跳应约 10 s 到达，实际 " + std::to_string(commentTimes[0]) + " s");
+    }
+    expect(firstDeltaAt >= 30.0, "首个 delta 应在慢生成结束后（≥30 s）才到，实际 " +
+                                     std::to_string(firstDeltaAt) + " s");
+    expect(gotDone, "应收到 done 事件");
+    TJ dj;
+    std::string djerr;
+    expect(tparse(doneData, &dj, &djerr), "done data JSON");
+    expect(tjStr(dj.get("finish_reason")) == "length", "done.finish_reason=length");
+    expect(tjTokenIds(dj.get("token_ids")) == ref, "done.token_ids 与直通 generate 逐位一致");
+    std::string joined;
+    for (const auto& t : deltaTexts) joined += t;
+    expect(joined == expectedContent(ref), "delta 文本拼接等于全量内容（心跳不污染 data 语义）");
+    expect(waitSnapshot(srv, "hb-1", "done", 5000, nullptr), "hb-1 done");
+    expect(waitActiveZero(srv, 5000) && liveBytes(fx) == baseline, "结束后池水位回基线");
+    info = "31 s 无 delta：心跳注释帧 " + std::to_string(commentTimes.size()) + " 个";
+    if (commentTimes.size() >= 2) {
+        info += "（到达时刻 " + std::to_string(commentTimes[0]) + " s / " +
+                std::to_string(commentTimes[1]) + " s，间隔 " +
+                std::to_string(commentTimes[1] - commentTimes[0]) + " s）";
+    }
+    info += "；首个 delta " + std::to_string(firstDeltaAt) + " s；delta 数 " +
+            std::to_string(deltaTexts.size()) + "；done length；池回基线";
+    srv.stop();
+    report(name, ok, why, info);
+}
+
+void testIdempotencyWindow(Fx& fx, Synth& sm) {
+    const std::string name = "serve_idempotency_window";
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
     a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, baseCfg(),
                            fakeHooks());
     std::string err;
@@ -2751,70 +3293,53 @@ void testShutdown(Fx& fx, Synth& sm) {
         return;
     }
     const std::uint16_t port = srv.port();
-    const std::string content = "shutdown";
-    const std::uint32_t promptTokens =
-        static_cast<std::uint32_t>(fakeEncode(promptTextOf(content)).size());
-    std::vector<std::int32_t> ref;
-    std::string rwhy;
-    if (!referenceTokens(fx, sm, content, 24, &ref, rwhy)) {
-        srv.stop();
-        report(name, false, "reference 失败: " + rwhy);
-        return;
-    }
-    SseReader sse;
-    expect(sse.open(port, chatBody(content, 24, true, "shut-1")), "SSE 连接失败");
-    if (!ok) {
-        srv.stop();
-        report(name, false, why);
-        return;
-    }
-    std::string ev;
-    std::string data;
-    bool gotDelta = false;
-    while (sse.nextEvent(&ev, &data)) {
-        if (ev == "delta") {
-            gotDelta = true;
+    auto idOf = [](int i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "win-%03d", i);
+        return std::string(buf);
+    };
+    bool allOk = true;
+    for (int i = 0; i < 66; ++i) {
+        const HttpResponse r =
+            httpDo(port, "POST", "/v1/chat/completions", chatBody("w", 1, false, idOf(i)));
+        if (r.status != 200) {
+            allOk = false;
+            expect(false, "第 " + std::to_string(i) + " 个请求应 200，实际 " + std::to_string(r.status));
             break;
         }
     }
-    expect(gotDelta, "关停前应收到至少一个 delta 事件");
-    const auto t0 = std::chrono::steady_clock::now();
-    srv.stop();
-    const auto elapsedMs =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
-            .count();
-    expect(elapsedMs < 10000, "优雅关停应在 10s 内完成，实际 " + std::to_string(elapsedMs) + " ms");
-    expect(!srv.running(), "stop 后 running=false");
-    bool gotDone = false;
-    std::string doneData;
-    while (sse.nextEvent(&ev, &data)) {
-        if (ev == "done") {
-            gotDone = true;
-            doneData = data;
-        }
-    }
-    expect(gotDone, "关停时应向在途 SSE 客户端写出 done 终止事件");
-    TJ dj;
-    std::string djerr;
-    expect(tparse(doneData, &dj, &djerr), "done data JSON");
-    expect(tjStr(dj.get("finish_reason")) == "cancelled", "关停取消 done.finish_reason=cancelled");
-    expect(dj.get("cancelled") != nullptr && dj.get("cancelled")->b, "关停 done.cancelled=true");
-    const std::vector<std::int32_t> toks = tjTokenIds(dj.get("token_ids"));
-    expect(!toks.empty() && toks.size() < 24, "关停取消保留已输出部分");
-    expect(isPrefix(toks, ref), "关停取消 token_ids 为串行前缀");
+    expect(allOk, "66 个请求应全部 200");
+    expect(srv.jobsSubmitted() == 66, "66 个请求应各跑 1 个 job，实际 " +
+                                          std::to_string(srv.jobsSubmitted()));
+    expect(waitActiveZero(srv, 5000) && liveBytes(fx) == baseline, "66 请求后池回基线");
+    // 同窗口淘汰（kCompletedRetention=64）：win-000/win-001 已被淘汰（registry 与快照表同时清）
     a04::serve::RequestSnapshot snap;
-    expect(srv.snapshot("shut-1", &snap), "关停后 snapshot 可取");
-    expect(snap.state == "cancelled", "关停后请求状态 cancelled");
-    expect(snap.session_position == promptTokens + static_cast<std::uint32_t>(toks.size()),
-           "关停取消 J04 不变量 position");
-    expect(snap.tokens_seen == snap.session_position, "关停取消 J04 不变量 tokens_seen");
-    expect(liveBytes(fx) == baseline, "关停后池水位回基线");
-    srv.stop();  // 幂等
-    const int fd = connectLoopback(port, 300);
-    expect(fd < 0, "关停后端口应不可连");
-    if (fd >= 0) ::close(fd);
-    info = "stop 用时 " + std::to_string(elapsedMs) + " ms；已输出 " + std::to_string(toks.size()) +
-           "/24 tokens → done(cancelled) → 池回基线";
+    expect(!srv.snapshot("win-000", &snap), "win-000 已淘汰：snapshot 应返回 false（与可重放窗口一致）");
+    expect(!srv.snapshot("win-001", &snap), "win-001 已淘汰：snapshot 应返回 false");
+    expect(srv.snapshot("win-002", &snap) && snap.state == "done", "win-002 仍在窗口内：snapshot done");
+    expect(srv.snapshot("win-065", &snap) && snap.state == "done", "win-065 仍在窗口内：snapshot done");
+    // 已淘汰 id 再次提交视为新请求（新 job）
+    {
+        const std::uint64_t before = srv.jobsSubmitted();
+        const HttpResponse r = httpDo(port, "POST", "/v1/chat/completions",
+                                      chatBody("w", 1, false, "win-000"));
+        expect(r.status == 200, "淘汰后重提 win-000 应 200");
+        expect(srv.jobsSubmitted() == before + 1, "淘汰后重提 win-000 应新建 job（+1），实际 +" +
+                                                     std::to_string(srv.jobsSubmitted() - before));
+        expect(srv.snapshot("win-000", &snap) && snap.state == "done", "重提后 win-000 新快照可查");
+    }
+    // 仍在窗口内的 id 重放：同一结果、不新建 job
+    {
+        const std::uint64_t before = srv.jobsSubmitted();
+        const HttpResponse r = httpDo(port, "POST", "/v1/chat/completions",
+                                      chatBody("w", 1, false, "win-065"));
+        expect(r.status == 200, "窗口内重提 win-065 应 200");
+        expect(srv.jobsSubmitted() == before, "窗口内重提 win-065 应重放、不新建 job");
+    }
+    expect(waitActiveZero(srv, 5000) && liveBytes(fx) == baseline, "结束后池水位回基线");
+    info = "66 个完成请求：win-000/001 淘汰（snapshot=false + 重提新建 job）；win-002/065 在窗口内"
+           "（snapshot=done + 重放不新建 job）；两表同窗口 64";
+    srv.stop();
     report(name, ok, why, info);
 }
 
@@ -2827,7 +3352,9 @@ int main() {
         const char* deviceCases[] = {"serve_bind_endpoints", "serve_errors",
                                      "serve_chat_idempotency", "serve_sse_utf8",
                                      "serve_cancel", "serve_disconnect_reclaim",
-                                     "serve_concurrency_queue", "serve_graceful_shutdown"};
+                                     "serve_concurrency_queue", "serve_graceful_shutdown",
+                                     "serve_control_under_load", "serve_sse_heartbeat",
+                                     "serve_idempotency_window"};
         if (!fx.device.available()) {
             for (const char* n : deviceCases) skip(n, "设备不可用");
         } else {
@@ -2844,6 +3371,9 @@ int main() {
                 testDisconnectReclaim(fx, sm);
                 testConcurrency(fx, sm);
                 testShutdown(fx, sm);
+                testControlUnderLoad(fx, sm);
+                testSseHeartbeat(fx, sm);
+                testIdempotencyWindow(fx, sm);
             }
         }
     }

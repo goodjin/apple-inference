@@ -604,6 +604,10 @@ struct Server::Impl {
     std::mutex conn_mu;
     std::condition_variable conn_cv;
     std::deque<int> conn_queue;
+    // 已 accept、尚未关闭的连接 fd（找茬 N5：关停时把它们的写超时调短，避免
+    // 「半开不读的 SSE 客户端」让 join 串行等 workers×5s）。
+    std::mutex fd_mu;
+    std::vector<int> open_fds;
 
     // HTTP 线程 → 调度线程：J05 自己的线程安全请求队列（J04 §11 N7 方案 (a)）。
     std::mutex q_mu;
@@ -618,6 +622,7 @@ struct Server::Impl {
 
     struct Req {
         std::string id;
+        std::uint64_t serial = 0;  // 进程内唯一序号（登记表/快照表同窗口淘汰用）
         std::string payload_key;
         std::vector<std::int32_t> prompt_ids;
         std::uint32_t max_tokens = 0;
@@ -641,12 +646,22 @@ struct Server::Impl {
         std::uint64_t tokens_seen = 0;
     };
 
-    // 请求登记表（线程安全）：活动 + 最近完成的（幂等重放）；完成快照单独保留。
+    // 请求登记表（线程安全）：活动 + 最近完成的（幂等重放）；完成快照与登记表**同窗口
+    // 同淘汰**（最近 kCompletedRetention 条，找茬 N1）：id 被淘汰后既不可重放、
+    // snapshot() 也返回 false，不存在「旧快照还在、执行却新建请求」的错位。
+    static constexpr std::size_t kCompletedRetention = 64;
+    struct DoneEntry {
+        std::string id;
+        std::uint64_t serial = 0;
+    };
+    struct SnapEntry {
+        std::uint64_t serial = 0;
+        RequestSnapshot snap;
+    };
     mutable std::mutex reg_mu;
     std::unordered_map<std::string, ReqPtr> registry;
-    std::deque<std::string> completed_order;
-    std::unordered_map<std::string, RequestSnapshot> completed_snaps;
-    std::deque<std::string> snap_order;
+    std::deque<DoneEntry> completed_order;
+    std::unordered_map<std::string, SnapEntry> completed_snaps;
     std::uint64_t outstanding_count = 0;
     std::atomic<std::uint64_t> outstanding_atomic{0};
     std::atomic<std::uint32_t> active_count{0};
@@ -654,6 +669,7 @@ struct Server::Impl {
     std::atomic<std::uint64_t> jobs_completed{0};
     std::atomic<std::uint64_t> rejected_count{0};
     std::atomic<std::uint64_t> id_seq{0};
+    std::atomic<std::uint64_t> serial_seq{0};
 
     engine::Qwen4expScheduler sched;
 
@@ -678,9 +694,15 @@ struct Server::Impl {
           hooks(std::move(h)),
           sched(c, q, p, pl, w) {
         ready_state.store(config.start_ready ? 1 : 0, std::memory_order_release);
-        if (config.workers < 1) config.workers = 1;
         if (config.max_concurrent < 1) config.max_concurrent = 1;
         if (config.max_queue < 1) config.max_queue = 1;
+        if (config.max_queue > 64) config.max_queue = 64;
+        // 找茬 B1：worker 数下限 = max_queue + 2（控制余量）。长生成请求最多占
+        // max_queue 个 worker；余下 2 个保证控制端点（/health、/v1/models、
+        // /v1/cancel、DELETE）与第 max_queue+1 个（应 429 的）聊天请求总能拿到
+        // worker 被解析与应答，不会被长连接饿死。
+        if (config.workers < config.max_queue + 2) config.workers = config.max_queue + 2;
+        if (config.workers < 1) config.workers = 1;
     }
 
     ~Impl() { stop(); }
@@ -939,6 +961,10 @@ struct Server::Impl {
             ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             {
+                std::lock_guard<std::mutex> lk(fd_mu);
+                open_fds.push_back(cfd);
+            }
+            {
                 std::lock_guard<std::mutex> lk(conn_mu);
                 if (stopping.load(std::memory_order_acquire)) {
                     ::close(cfd);
@@ -970,7 +996,11 @@ struct Server::Impl {
                 return;
             }
             serveConn(fd);
-            ::close(fd);
+            {
+                std::lock_guard<std::mutex> lk(fd_mu);
+                open_fds.erase(std::remove(open_fds.begin(), open_fds.end(), fd), open_fds.end());
+                ::close(fd);
+            }
         }
     }
 
@@ -996,7 +1026,33 @@ struct Server::Impl {
                 while (!active.empty()) {
                     const bool s = sched.step();
                     publishAndFinalize();
-                    if (!s && !active.empty()) break;  // 不应发生：就绪队列空即全部终态
+                    if (!s && !active.empty()) {
+                        // 不应发生（step() 返回 false 表示就绪队列空 → 所有 active 应已
+                        // 终态并被 publishAndFinalize 移出）。防御：若调度器不变量被
+                        // 破坏，残留 active 的 job 已不在就绪队列、不会再被调度器跑块；
+                        // 这里强制按 failed 收尾并 prune→release 会话，绝不泄漏会话缓冲。
+                        for (const Active& a : active) {
+                            sched.prune(a.job);
+                            engine::release_qwen4exp_session(pool, a.session);
+                            delete a.session;
+                            jobs_completed.fetch_add(1, std::memory_order_relaxed);
+                            RequestSnapshot snap;
+                            {
+                                std::lock_guard<std::mutex> lk(a.req->m);
+                                a.req->state = ReqState::Failed;
+                                a.req->finish_reason = "error";
+                                a.req->cancelled = false;
+                                a.req->error_code = "shutdown_drain_stuck";
+                                a.req->error_message = "shutdown drain left an active job";
+                                snap = snapshotLocked(*a.req);
+                                a.req->cv.notify_all();
+                            }
+                            completedRecord(a.req, snap);
+                        }
+                        active.clear();
+                        active_count.store(0, std::memory_order_release);
+                        break;
+                    }
                 }
                 break;
             }
@@ -1147,7 +1203,7 @@ struct Server::Impl {
             snap = snapshotLocked(*req);
             req->cv.notify_all();
         }
-        completedRecord(req->id, snap);
+        completedRecord(req, snap);
     }
 
     // 终态收尾（调度线程）：prune(job) → release 会话（J04 §11 N2 结束顺序）。
@@ -1181,10 +1237,21 @@ struct Server::Impl {
         RequestSnapshot snap;
         {
             std::lock_guard<std::mutex> lk(req->m);
-            req->state = st == engine::Qwen4expSchedState::Done
-                             ? ReqState::Done
-                             : (st == engine::Qwen4expSchedState::Cancelled ? ReqState::Cancelled
-                                                                           : ReqState::Failed);
+            ReqState finalState = st == engine::Qwen4expSchedState::Done
+                                      ? ReqState::Done
+                                      : (st == engine::Qwen4expSchedState::Cancelled
+                                             ? ReqState::Cancelled
+                                             : ReqState::Failed);
+            // 找茬 N3：取消与「job 正常完成」竞态时以取消为准——只要取消确认
+            // （cancel_requested 置位）发生在终态写入之前，终态一律 cancelled，
+            // 保证「取消确认 cancelled:true」与 SSE/JSON 终态口径一致（已输出保留、
+            // 不再输出）。执行失败仍报 error（不被取消掩盖）。
+            if (req->cancel_requested && finalState == ReqState::Done) {
+                finalState = ReqState::Cancelled;
+                finish = "cancelled";
+                cancelled = true;
+            }
+            req->state = finalState;
             req->finish_reason = finish;
             req->cancelled = cancelled;
             req->blocks_run = blocks;
@@ -1195,21 +1262,20 @@ struct Server::Impl {
             snap = snapshotLocked(*req);
             req->cv.notify_all();
         }
-        completedRecord(req->id, snap);
+        completedRecord(req, snap);
     }
 
-    void completedRecord(const std::string& id, const RequestSnapshot& snap) {
+    void completedRecord(const ReqPtr& req, const RequestSnapshot& snap) {
         std::lock_guard<std::mutex> lk(reg_mu);
         if (outstanding_count > 0) --outstanding_count;
         outstanding_atomic.store(outstanding_count, std::memory_order_release);
-        completed_order.push_back(id);
-        completed_snaps[id] = snap;
-        snap_order.push_back(id);
-        while (completed_order.size() > 64) {
-            const std::string old = completed_order.front();
+        completed_order.push_back(DoneEntry{req->id, req->serial});
+        completed_snaps[req->id] = SnapEntry{req->serial, snap};
+        while (completed_order.size() > kCompletedRetention) {
+            const DoneEntry old = completed_order.front();
             completed_order.pop_front();
-            auto it = registry.find(old);
-            if (it != registry.end()) {
+            auto it = registry.find(old.id);
+            if (it != registry.end() && it->second->serial == old.serial) {
                 bool term = false;
                 {
                     std::lock_guard<std::mutex> rl(it->second->m);
@@ -1217,10 +1283,10 @@ struct Server::Impl {
                 }
                 if (term) registry.erase(it);
             }
-        }
-        while (snap_order.size() > 256) {
-            completed_snaps.erase(snap_order.front());
-            snap_order.pop_front();
+            auto sit = completed_snaps.find(old.id);
+            if (sit != completed_snaps.end() && sit->second.serial == old.serial) {
+                completed_snaps.erase(sit);
+            }
         }
     }
 
@@ -1323,6 +1389,8 @@ struct Server::Impl {
                            ",\"max_queue\":" + std::to_string(config.max_queue) +
                            ",\"max_concurrent\":" + std::to_string(config.max_concurrent) +
                            ",\"max_ctx\":" + std::to_string(config.max_ctx) +
+                           ",\"workers\":" + std::to_string(config.workers) +
+                           ",\"heartbeat_ms\":" + std::to_string(config.heartbeat_ms) +
                            ",\"jobs_submitted\":" +
                            std::to_string(jobs_submitted.load(std::memory_order_relaxed)) +
                            ",\"jobs_completed\":" +
@@ -1377,14 +1445,23 @@ struct Server::Impl {
             sendError(fd, 404, "request_not_found", "unknown request_id: " + id);
             return;
         }
+        // 找茬 N3：终态判定与置位在同一临界区完成——若此刻已是终态 → already_finished；
+        // 否则置 cancel_requested 后终态一律为 cancelled（finalizeTerminal 对
+        // Done×cancel 竞态以取消为准），所以 cancelled:true 的确认与 SSE/JSON 终态一致。
         RequestSnapshot snap;
+        bool already = false;
+        engine::Qwen4expSchedJobId job = engine::kQwen4expSchedInvalidJob;
         {
             std::lock_guard<std::mutex> lk(req->m);
-            snap = snapshotLocked(*req);
+            if (terminal(req->state)) {
+                already = true;
+                snap = snapshotLocked(*req);
+            } else {
+                req->cancel_requested = true;
+                job = req->job_id;
+            }
         }
-        const bool term = snap.state == "done" || snap.state == "cancelled" ||
-                          snap.state == "failed";
-        if (term) {
+        if (already) {
             const std::string body = "{\"request_id\":" + jsonStr(id) +
                                      ",\"cancelled\":false,\"accepted\":false,"
                                      "\"already_finished\":true,\"state\":" + jsonStr(snap.state) +
@@ -1392,7 +1469,8 @@ struct Server::Impl {
             sendResponse(fd, 200, "application/json; charset=utf-8", body);
             return;
         }
-        cancelReq(req);
+        if (job != engine::kQwen4expSchedInvalidJob) sched.request_cancel(job);
+        q_cv.notify_all();  // 若还在 J05 队列里（未提交），唤醒调度线程按取消收尾
         {
             std::lock_guard<std::mutex> lk(req->m);
             snap = snapshotLocked(*req);
@@ -1414,6 +1492,9 @@ struct Server::Impl {
 
     static bool validRequestId(const std::string& s) {
         if (s.empty() || s.size() > 128) return false;
+        // 服务端自动生成的 id 用 "srv-" 前缀（保留命名空间）：客户端不得使用该前缀，
+        // 避免与自动生成的 id 相撞（找茬 N6）。
+        if (s.rfind("srv-", 0) == 0) return false;
         for (unsigned char c : s) {
             const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                             (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':';
@@ -1549,11 +1630,12 @@ struct Server::Impl {
         if (!requestId.empty()) {
             if (!validRequestId(requestId)) {
                 sendError(fd, 400, "invalid_request",
-                          "request_id must be 1..128 chars of [A-Za-z0-9._:-]");
+                          "request_id must be 1..128 chars of [A-Za-z0-9._:-] and must not "
+                          "start with reserved prefix 'srv-'");
                 return;
             }
         } else {
-            requestId = "req-" + std::to_string(id_seq.fetch_add(1, std::memory_order_relaxed) + 1);
+            requestId = "srv-" + std::to_string(id_seq.fetch_add(1, std::memory_order_relaxed) + 1);
         }
         // tokenize（钩子互斥）
         std::vector<std::int32_t> ids;
@@ -1632,6 +1714,7 @@ struct Server::Impl {
         }
         auto req = std::make_shared<Req>();
         req->id = p.id;
+        req->serial = serial_seq.fetch_add(1, std::memory_order_relaxed) + 1;
         req->payload_key = p.payload_key;
         req->prompt_ids = p.ids;
         req->max_tokens = p.max_tokens;
@@ -1739,12 +1822,15 @@ struct Server::Impl {
         std::string head = "HTTP/1.1 200 OK\r\n";
         head += "Content-Type: text/event-stream; charset=utf-8\r\n";
         head += "Cache-Control: no-cache\r\n";
+        head += "X-Accel-Buffering: no\r\n";
         head += "X-Request-Id: " + req->id + "\r\n";
         head += "Connection: close\r\n\r\n";
         if (!sendAll(fd, head)) {
             cancelReq(req);
             return;
         }
+        auto lastWrite = std::chrono::steady_clock::now();
+        const std::chrono::milliseconds heartbeat(config.heartbeat_ms);
         std::string pending;
         std::size_t sentTokens = 0;
         std::uint64_t eventIndex = 0;
@@ -1778,6 +1864,7 @@ struct Server::Impl {
                         cancelReq(req);
                         return;
                     }
+                    lastWrite = std::chrono::steady_clock::now();
                     ++eventIndex;
                 }
             }
@@ -1791,6 +1878,7 @@ struct Server::Impl {
                         cancelReq(req);
                         return;
                     }
+                    lastWrite = std::chrono::steady_clock::now();
                     ++eventIndex;
                 }
                 const std::size_t completion = snap.token_ids.size();
@@ -1816,9 +1904,22 @@ struct Server::Impl {
                 sseEvent(fd, "done", data);
                 return;
             }
-            if (newBytes.empty() && peerClosed(fd)) {
-                cancelReq(req);
-                return;
+            if (newBytes.empty()) {
+                if (peerClosed(fd)) {
+                    cancelReq(req);
+                    return;
+                }
+                // 找茬 B2：空闲（无 delta）超过 heartbeat_ms 发一行 SSE 注释帧
+                // ": keepalive\n\n"——注释行不进入 data 帧语义（不产生事件），只保活；
+                // 同时让半开连接最迟在一个心跳周期内撞上写失败被回收。
+                if (config.heartbeat_ms > 0 &&
+                    std::chrono::steady_clock::now() - lastWrite >= heartbeat) {
+                    if (!sendAll(fd, ": keepalive\n\n")) {
+                        cancelReq(req);
+                        return;
+                    }
+                    lastWrite = std::chrono::steady_clock::now();
+                }
             }
         }
     }
@@ -1891,6 +1992,15 @@ struct Server::Impl {
         }
         q_cv.notify_all();
         if (sched_thread.joinable()) sched_thread.join();
+        // 找茬 N5：关停时把仍在途连接的写超时调短（200 ms），半开不读的 SSE 客户端
+        // 最多让 worker 多等 200 ms，而不是 SO_SNDTIMEO 5 s × workers。
+        {
+            std::lock_guard<std::mutex> lk(fd_mu);
+            timeval shortTv{0, 200 * 1000};
+            for (int fd : open_fds) {
+                ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &shortTv, sizeof(shortTv));
+            }
+        }
         conn_cv.notify_all();
         for (auto& t : workers) {
             if (t.joinable()) t.join();
@@ -1937,7 +2047,7 @@ bool Server::snapshot(const std::string& request_id, RequestSnapshot* out) const
         else {
             auto sit = impl_->completed_snaps.find(request_id);
             if (sit != impl_->completed_snaps.end()) {
-                if (out != nullptr) *out = sit->second;
+                if (out != nullptr) *out = sit->second.snap;
                 return true;
             }
             return false;
@@ -1990,9 +2100,11 @@ void printServeUsage(const char* program) {
                  "usage: %s serve --model <dir> [--spec <spec.json>] [--port <N>]\n"
                  "        [--max-ctx <N>] [--workers <N>] [--max-queue <N>]\n"
                  "        [--max-concurrent <N>] [--eos-id <id>]\n"
-                 "  env: QWEN4EXP_SERVE_PORT (default 8317), QWEN4EXP_SERVE_WORKERS,\n"
-                 "       QWEN4EXP_SERVE_MAX_QUEUE, QWEN4EXP_SERVE_MAX_CONCURRENT,\n"
-                 "       QWEN4EXP_SERVE_MAX_BODY, QWEN4EXP_SERVE_HOST (only 127.0.0.1)\n",
+                 "  env: QWEN4EXP_SERVE_PORT (default 8317), QWEN4EXP_SERVE_WORKERS\n"
+                 "       (effective = max(workers, max_queue + 2)), QWEN4EXP_SERVE_MAX_QUEUE (1..64),\n"
+                 "       QWEN4EXP_SERVE_MAX_CONCURRENT, QWEN4EXP_SERVE_MAX_BODY,\n"
+                 "       QWEN4EXP_SERVE_HEARTBEAT_MS (default 10000; 0 = off),\n"
+                 "       QWEN4EXP_SERVE_HOST (only 127.0.0.1)\n",
                  program);
 }
 
@@ -2036,8 +2148,10 @@ int serveMain(int argc, char** argv) {
         if (v != 0) cfg.max_ctx = static_cast<std::uint32_t>(v);
         if (!envUint("QWEN4EXP_SERVE_WORKERS", 64, &v)) return a04::kExitInvalidUsage;
         if (v != 0) cfg.workers = static_cast<std::uint32_t>(v);
-        if (!envUint("QWEN4EXP_SERVE_MAX_QUEUE", 4096, &v)) return a04::kExitInvalidUsage;
+        if (!envUint("QWEN4EXP_SERVE_MAX_QUEUE", 64, &v)) return a04::kExitInvalidUsage;
         if (v != 0) cfg.max_queue = static_cast<std::uint32_t>(v);
+        if (!envUint("QWEN4EXP_SERVE_HEARTBEAT_MS", 600000, &v)) return a04::kExitInvalidUsage;
+        if (v != 0) cfg.heartbeat_ms = static_cast<std::uint32_t>(v);
         if (!envUint("QWEN4EXP_SERVE_MAX_CONCURRENT", 64, &v)) return a04::kExitInvalidUsage;
         if (v != 0) cfg.max_concurrent = static_cast<std::uint32_t>(v);
         if (!envUint("QWEN4EXP_SERVE_MAX_BODY", 64u * 1024u * 1024u, &v))
@@ -2088,7 +2202,7 @@ int serveMain(int argc, char** argv) {
         } else if (a == "--max-queue") {
             if (!need(&val, "--max-queue")) return a04::kExitInvalidUsage;
             std::int64_t v = 0;
-            if (!parseI64(val, &v) || v < 1 || v > 4096) {
+            if (!parseI64(val, &v) || v < 1 || v > 64) {
                 std::fprintf(stderr, "a04 serve: --max-queue 非法: '%s'\n", val.c_str());
                 return a04::kExitInvalidUsage;
             }
