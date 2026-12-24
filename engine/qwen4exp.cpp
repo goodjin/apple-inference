@@ -38,6 +38,7 @@
 #include "q4_1_cpu.hpp"
 #include "qwen4exp_kernels_hc.hpp"
 #include "qwen4exp_kernels_qsa.hpp"
+#include "qwen4exp_scheduler.hpp"  // J04a：generate 的 QWEN4EXP_SCHEDULER=1 路径
 #include "profile.hpp"
 #include "queue.hpp"
 #include "runtime.hpp"
@@ -2634,11 +2635,19 @@ HybridStatus run_qwen4exp_final(rt::PipelineCache& cache, rt::QueueSet& queues,
 // 追加 / 生成
 // ---------------------------------------------------------------------------
 
-HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
-                                     rt::BufferPool& pool, const Qwen4expPlan& plan,
-                                     const Qwen4expWeights& weights, Qwen4expSession& session,
-                                     const std::int32_t* token_ids, std::uint32_t tokens,
-                                     rt::BufferId logits_out, std::string_view task) {
+namespace {
+
+// J04a：append 的共享核心（校验 + 嵌入 + 40 层 + 输出头 + 记账）。
+// resA/resB 是 [tokens, hc_dim] f32 的 ping-pong 残差缓冲（a=resA, b=resB 起步），
+// resAP 是 resA 的 CPU 指针（嵌入写入口）；缓冲由调用方给出：
+//   - append_qwen4exp_session（现路径）：本次调用的局部 Scratch（借还语义不变）；
+//   - qwen4exp_run_block（J04a 块步骤）：会话级执行器的跨块 Scratch（块间不释放）。
+// 除缓冲来源外逐行等同原 append 函数体（关态等价：同一段代码、同一顺序）。
+HybridStatus appendCore(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                        const Qwen4expPlan& plan, const Qwen4expWeights& weights,
+                        Qwen4expSession& session, const std::int32_t* token_ids,
+                        std::uint32_t tokens, rt::BufferId logits_out, rt::BufferId resA,
+                        void* resAP, rt::BufferId resB, std::string_view task) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (token_ids == nullptr) return invalidArg("token_ids", "token_ids 不能为空", task);
@@ -2652,15 +2661,10 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
     if (session.tokens_seen.size() != posStart) {
         return invalidArg("session", "tokens_seen 与 position 不一致", task);
     }
-    Scratch sc(pool);
-    const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
-    rt::BufferId resA = 0, resB = 0;
-    void* resAP = nullptr;
-    HybridStatus st = sc.alloc(bytes, "append.res_a", task, &resA, &resAP);
-    if (!st.ok()) return st;
-    st = sc.alloc(bytes, "append.res_b", task, &resB, nullptr);
-    if (!st.ok()) return st;
-
+    if (resA == 0 || resB == 0 || resA == resB || resAP == nullptr) {
+        return invalidArg("res", "块残差缓冲非法（resA/resB 为空或相同）", task);
+    }
+    HybridStatus st;
     {
         RT_PROFILE_SCOPE("append.embed_cpu");
         std::vector<float> resHost(static_cast<std::size_t>(tokens) * g.hc_dim);
@@ -2692,6 +2696,221 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
     return okStatus(task);
 }
 
+}  // namespace
+
+HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                     rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     const Qwen4expWeights& weights, Qwen4expSession& session,
+                                     const std::int32_t* token_ids, std::uint32_t tokens,
+                                     rt::BufferId logits_out, std::string_view task) {
+    const Qwen4expHparams& hp = plan.hparams();
+    const Geom g = geomFromHparams(hp);
+    if (token_ids == nullptr) return invalidArg("token_ids", "token_ids 不能为空", task);
+    if (tokens == 0) return invalidArg("tokens", "tokens 必须 >= 1", task);
+    if (logits_out == 0) return invalidArg("logits_out", "logits_out 不能为 0", task);
+    if (session.max_ctx == 0) return invalidArg("session", "会话未 open", task);
+    const std::uint32_t posStart = session.position;
+    if (static_cast<std::uint64_t>(posStart) + tokens > session.max_ctx) {
+        return capacity("position", "position + tokens 超过 max_ctx", task);
+    }
+    if (session.tokens_seen.size() != posStart) {
+        return invalidArg("session", "tokens_seen 与 position 不一致", task);
+    }
+    Scratch sc(pool);
+    const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
+    rt::BufferId resA = 0, resB = 0;
+    void* resAP = nullptr;
+    HybridStatus st = sc.alloc(bytes, "append.res_a", task, &resA, &resAP);
+    if (!st.ok()) return st;
+    st = sc.alloc(bytes, "append.res_b", task, &resB, nullptr);
+    if (!st.ok()) return st;
+    return appendCore(cache, queues, pool, plan, weights, session, token_ids, tokens, logits_out,
+                      resA, resAP, resB, task);
+}
+
+// ---------------------------------------------------------------------------
+// J04a：会话级块执行器（跨块 Scratch）+ 块步骤入口
+// ---------------------------------------------------------------------------
+
+struct Qwen4expBlockExecutor {
+    rt::BufferPool* pool = nullptr;
+    std::uint32_t block_tokens = 0;  // 当前容量（token 数）
+    std::uint32_t vocab = 0;
+    std::uint32_t hc_dim = 0;
+    rt::BufferId resA = 0;
+    rt::BufferId resB = 0;
+    void* resAP = nullptr;
+    rt::BufferId logits = 0;
+    void* logitsP = nullptr;
+    std::uint64_t res_bytes = 0;
+    std::uint64_t logits_bytes = 0;
+    std::uint64_t pool_allocs = 0;   // 实际从池分配次数（create/扩容）
+    std::uint64_t blocks_run = 0;
+    std::uint32_t last_tokens = 0;
+};
+
+const char* to_string(Qwen4expBlockKind kind) {
+    switch (kind) {
+        case Qwen4expBlockKind::PrefillChunk:
+            return "prefill_chunk";
+        case Qwen4expBlockKind::DecodeStep:
+            return "decode_step";
+        case Qwen4expBlockKind::SpecVerify:
+            return "spec_verify";
+    }
+    return "unknown";
+}
+
+namespace {
+
+HybridStatus allocExecBuffer(rt::BufferPool& pool, std::uint64_t bytes, rt::BufferId* id,
+                             void** ptr, const char* name, std::string_view task) {
+    rt::BufferDesc desc;
+    desc.bytes = bytes;
+    desc.access = rt::Access::ReadWrite;
+    rt::Bytes outBytes = 0;
+    void* dummy = nullptr;
+    void** dst = ptr != nullptr ? ptr : &dummy;
+    const rt::Status st = pool.allocate(desc, *id, *dst, outBytes, task);
+    if (st.code != rt::Status::Code::Ok) return runtimeError(st, name, task);
+    return okStatus(task);
+}
+
+// 保证执行器容量 ≥ tokens：容量已够 → 原样复用（不分配、不释放）；
+// 不够 → 先按新容量分配三块（任一失败则归还已分配的新块、保留旧缓冲原样返回错误），
+// 全部成功后才释放旧缓冲并换新。
+HybridStatus ensureExecCapacity(Qwen4expBlockExecutor& ex, std::uint32_t tokens,
+                                std::string_view task) {
+    if (tokens <= ex.block_tokens) return okStatus(task);
+    const std::uint64_t resBytes = static_cast<std::uint64_t>(tokens) * ex.hc_dim * sizeof(float);
+    const std::uint64_t logitsBytes =
+        static_cast<std::uint64_t>(tokens) * ex.vocab * sizeof(float);
+    rt::BufferId newA = 0, newB = 0, newL = 0;
+    void* pA = nullptr;
+    void* pL = nullptr;
+    HybridStatus st = allocExecBuffer(*ex.pool, resBytes, &newA, &pA, "block.res_a", task);
+    if (!st.ok()) return st;
+    st = allocExecBuffer(*ex.pool, resBytes, &newB, nullptr, "block.res_b", task);
+    if (!st.ok()) {
+        ex.pool->release(newA, "j04.scheduler");
+        return st;
+    }
+    st = allocExecBuffer(*ex.pool, logitsBytes, &newL, &pL, "block.logits", task);
+    if (!st.ok()) {
+        ex.pool->release(newA, "j04.scheduler");
+        ex.pool->release(newB, "j04.scheduler");
+        return st;
+    }
+    if (ex.resA != 0) ex.pool->release(ex.resA, "j04.scheduler");
+    if (ex.resB != 0) ex.pool->release(ex.resB, "j04.scheduler");
+    if (ex.logits != 0) ex.pool->release(ex.logits, "j04.scheduler");
+    ex.resA = newA;
+    ex.resAP = pA;
+    ex.resB = newB;
+    ex.logits = newL;
+    ex.logitsP = pL;
+    ex.block_tokens = tokens;
+    ex.res_bytes = resBytes;
+    ex.logits_bytes = logitsBytes;
+    ex.pool_allocs += 3;
+    return okStatus(task);
+}
+
+}  // namespace
+
+HybridStatus qwen4exp_block_executor_create(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                            std::uint32_t block_tokens,
+                                            Qwen4expBlockExecutor** out,
+                                            std::string_view task) {
+    if (out == nullptr) return invalidArg("out", "out 不能为空", task);
+    *out = nullptr;
+    if (block_tokens == 0) return invalidArg("block_tokens", "block_tokens 必须 >= 1", task);
+    const Qwen4expHparams& hp = plan.hparams();
+    const Geom g = geomFromHparams(hp);
+    if (g.vocab <= 0 || g.hc_dim <= 0) return invalidArg("plan", "plan 几何非法", task);
+    auto ex = std::make_unique<Qwen4expBlockExecutor>();
+    ex->pool = &pool;
+    ex->vocab = static_cast<std::uint32_t>(g.vocab);
+    ex->hc_dim = static_cast<std::uint32_t>(g.hc_dim);
+    HybridStatus st = ensureExecCapacity(*ex, block_tokens, task);
+    if (!st.ok()) return st;
+    *out = ex.release();
+    return okStatus(task);
+}
+
+void qwen4exp_block_executor_release(rt::BufferPool& pool, Qwen4expBlockExecutor** exec) {
+    if (exec == nullptr || *exec == nullptr) return;
+    Qwen4expBlockExecutor* ex = *exec;
+    if (ex->resA != 0) pool.release(ex->resA, "j04.scheduler");
+    if (ex->resB != 0) pool.release(ex->resB, "j04.scheduler");
+    if (ex->logits != 0) pool.release(ex->logits, "j04.scheduler");
+    delete ex;
+    *exec = nullptr;
+}
+
+HybridStatus qwen4exp_block_executor_stats(const Qwen4expBlockExecutor& exec,
+                                           Qwen4expBlockExecutorStats* out,
+                                           std::string_view task) {
+    if (out == nullptr) return invalidArg("out", "out 不能为空", task);
+    out->block_tokens = exec.block_tokens;
+    out->res_bytes = exec.res_bytes;
+    out->logits_bytes = exec.logits_bytes;
+    out->pool_allocs = exec.pool_allocs;
+    out->blocks_run = exec.blocks_run;
+    out->last_tokens = exec.last_tokens;
+    return okStatus(task);
+}
+
+rt::BufferId qwen4exp_block_executor_logits_id(const Qwen4expBlockExecutor& exec) {
+    return exec.logits;
+}
+
+const float* qwen4exp_block_executor_logits_host(const Qwen4expBlockExecutor& exec) {
+    return static_cast<const float*>(exec.logitsP);
+}
+
+HybridStatus qwen4exp_run_block(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                const Qwen4expWeights& weights, Qwen4expBlockExecutor& exec,
+                                Qwen4expSession& session, Qwen4expBlockKind kind,
+                                const std::int32_t* token_ids, std::uint32_t tokens,
+                                std::string_view task) {
+    if (exec.pool != &pool) return invalidArg("exec", "块执行器与 BufferPool 不匹配", task);
+    if (token_ids == nullptr) return invalidArg("token_ids", "token_ids 不能为空", task);
+    if (tokens == 0) return invalidArg("tokens", "tokens 必须 >= 1", task);
+    switch (kind) {
+        case Qwen4expBlockKind::PrefillChunk:
+        case Qwen4expBlockKind::DecodeStep:
+        case Qwen4expBlockKind::SpecVerify:
+            break;
+        default:
+            return invalidArg("kind", "块类型非法", task);
+    }
+    if (kind == Qwen4expBlockKind::DecodeStep && tokens != 1u) {
+        return invalidArg("tokens", "DecodeStep 块必须 tokens == 1", task);
+    }
+    {
+        const Qwen4expHparams& hp = plan.hparams();
+        const Geom g = geomFromHparams(hp);
+        if (static_cast<std::uint32_t>(g.vocab) != exec.vocab ||
+            static_cast<std::uint32_t>(g.hc_dim) != exec.hc_dim) {
+            return invalidArg("exec", "块执行器与 plan 几何不匹配（vocab/hc_dim）", task);
+        }
+        if (session.max_ctx == 0) return invalidArg("session", "会话未 open", task);
+        if (static_cast<std::uint64_t>(session.position) + tokens > session.max_ctx) {
+            return capacity("position", "position + tokens 超过 max_ctx", task);
+        }
+    }
+    HybridStatus st = ensureExecCapacity(exec, tokens, task);
+    if (!st.ok()) return st;
+    st = appendCore(cache, queues, pool, plan, weights, session, token_ids, tokens, exec.logits,
+                    exec.resA, exec.resAP, exec.resB, task);
+    if (!st.ok()) return st;
+    ++exec.blocks_run;
+    exec.last_tokens = tokens;
+    return okStatus(task);
+}
+
 HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
                                rt::BufferPool& pool, const Qwen4expPlan& plan,
                                const Qwen4expWeights& weights, Qwen4expSession& session,
@@ -2712,6 +2931,33 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
     out.prompt_tokens = prompt_tokens;
     out.prompt_ids.assign(prompt_ids, prompt_ids + prompt_tokens);
     out.step_logits.clear();
+
+    // J04a：开关 QWEN4EXP_SCHEDULER=1 → 同一个请求交给调度器（单 job、块步骤驱动）；
+    // 默认关 → 下面的直通循环一行未变（关态等价）。
+    bool schedulerOn = false;
+    {
+        HybridStatus envSt = qwen4exp_scheduler_enabled(&schedulerOn, task);
+        if (!envSt.ok()) return envSt;
+    }
+    if (schedulerOn) {
+        Qwen4expScheduler sched(cache, queues, pool, plan, weights);
+        Qwen4expSchedJobId job = 0;
+        HybridStatus st = sched.submit(session, prompt_ids, prompt_tokens, eos_id, max_tokens,
+                                       collect_logits, &job, should_cancel, 1u, task);
+        if (!st.ok()) return st;
+        st = sched.run(task);
+        const Qwen4expGenerateResult* res = sched.job_result(job);
+        const HybridStatus* jst = sched.job_status(job);
+        if (res != nullptr) out = *res;
+        HybridStatus finalSt = okStatus(task);
+        if (jst != nullptr && !jst->ok()) {
+            finalSt = *jst;
+        } else if (!st.ok()) {
+            finalSt = st;
+        }
+        sched.prune(job);
+        return finalSt;
+    }
 
     Scratch sc(pool);
     // append 的 logits 输出是 [T, vocab]：多 token prompt 的 prefill 需要

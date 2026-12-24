@@ -1,0 +1,2608 @@
+// tests/engine/qwen4exp_scheduler_test.cpp —— J04a scheduler 自测（qwen4exp_scheduler_selftest）。
+//
+// 权威设计：docs/engine/design/J-engine.md v2 §5（并发模型：单调度线程 + 单一
+// QueueSet + 块粒度交替；§5.2 策略；§5.3 公平性口径；§5.4 与 I02 关系）。
+// 任务卡：docs/engine/tasks/J.md J04「实现同模型分批、分块预填与轮转调度，分三卡」。
+// 本卡 J04a：可重入块步骤拆分 + 调度骨架（策略细化 J04b、预填分块 J04c 留后两卡）。
+//
+// 覆盖：
+//   A. 离线（不需权重/设备）：
+//      - sched_env_contract：开关 QWEN4EXP_SCHEDULER 默认 0；1/true/on 开；非法值拒收；
+//   B. GPU 合成小模型（3 层 SSM/PLE/ATTN；不依赖真模型）：
+//      - sched_block_step_api：块执行器契约（create/stats/自动扩容/release）、
+//        会话级 Scratch 跨块保持（块间 pool liveBytes 不变、pool_allocs 不增）、
+//        PrefillChunk / DecodeStep / SpecVerify 三种块走同一 append 路径且 logits 与
+//        append_qwen4exp_session 逐位一致（SpecVerify = I02 接口预留：T=k append 当一块）；
+//        非法参数拒收且会话状态不变；
+//      - sched_synth_two_sessions_alternating：两会话交替块执行——各自 token 序列 +
+//        step_logits 与「独占串行跑（直通 generate）」逐位一致；块次序严格交替
+//        A P / B P / A D / B D / ...；会话终态 position/tokens_seen 一致；
+//      - sched_synth_cancel_isolation：取消 A 时同批 B 的块序列与结果不受扰动（B 与
+//        串行逐位一致、块序列与无取消对照一致）；A 的块在取消后不再出现；A 的 job
+//        记录可清理（prune 归还 Scratch、id 失效）、会话状态一致且可 clear 重用；
+//        should_cancel 路径 = 块跑完即停（位置已推进、本块 logits 不消费）；
+//      - sched_synth_three_session_fairness：三会话压力（长/中/短混合）块次序公平
+//        （无饿死：任一会话相邻两块之间至多 N-1 个其他会话块；无连续霸占）；
+//        各自结果与串行逐位一致；weight != 1 拒收（J04b 钩子）；
+//      - sched_synth_env_switch：QWEN4EXP_SCHEDULER=1 时 generate_qwen4exp 走调度器
+//        （单 job）与 =0 直通路径逐位一致（length / eos / cancel / collect_logits=false /
+//        max_tokens=0）；非法 env 值拒收；
+//      - sched_synth_threaded_cancel：另一线程在块执行中置取消（原子标记）——在途块
+//        跑完即停、A 输出为串行结果的前缀且会话状态一致、B 不受扰；
+//      - sched_synth_failure_isolation：A 的块失败（超 max_ctx）→ job Failed + run 传播
+//        CapacityExceeded；B 照常完成且与串行逐位一致。
+//   C. 真实主模型（模型 / spec 缺失或 J04_SKIP_REAL=1 即 SKIP）：
+//      - real_two_sessions_alternating：真模型两会话交替块执行 vs 各自串行逐位
+//        （token 序列 + step_logits memcmp==0）；
+//      - real_cancel_in_flight：真模型上另一线程在 decode 块执行中取消 A——块跑完
+//        （position 推进）后停止、B 与串行逐位一致。
+//
+// 退出码：0 全过、2 用法错误、4 有失败、5 无用例（src/exit_codes.h）。
+#include "qwen4exp.hpp"
+#include "qwen4exp_scheduler.hpp"
+
+#include "attention.hpp"
+#include "buffer.hpp"
+#include "device.hpp"
+#include "gemm.hpp"
+#include "gemv.hpp"
+#include "kernels.hpp"
+#include "pipeline.hpp"
+#include "q4_1_cpu.hpp"
+#include "queue.hpp"
+#include "qwen4exp_kernels_gdn.hpp"
+#include "qwen4exp_kernels_hc.hpp"
+#include "qwen4exp_kernels_moe.hpp"
+#include "qwen4exp_kernels_qsa.hpp"
+#include "runtime.hpp"
+#include "test_support.hpp"
+#include "tokenizer.hpp"
+
+#include "exit_codes.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using engine::Qwen4expLayerKind;
+using engine::Qwen4expPlan;
+using engine::Qwen4expPlanStatus;
+using engine::Qwen4expSession;
+using engine::Qwen4expTensor;
+
+int g_ran = 0;
+int g_failures = 0;
+int g_skipped = 0;
+
+void report(const std::string& name, bool passed, const std::string& failure = std::string(),
+            const std::string& info = std::string()) {
+    ++g_ran;
+    if (passed) {
+        std::printf("[qwen4exp_scheduler_selftest] PASS %s\n", name.c_str());
+    } else {
+        ++g_failures;
+        std::printf("[qwen4exp_scheduler_selftest] FAIL %s: %s\n", name.c_str(), failure.c_str());
+    }
+    if (!info.empty()) {
+        std::printf("[qwen4exp_scheduler_selftest]   %s: %s\n", name.c_str(), info.c_str());
+    }
+}
+
+void skip(const std::string& name, const std::string& why) {
+    ++g_skipped;
+    std::printf("[qwen4exp_scheduler_selftest] SKIP %s（%s）\n", name.c_str(), why.c_str());
+}
+
+// env 切换（RAII：析构恢复原值）。
+struct EnvGuard {
+    std::string name;
+    bool had = false;
+    std::string old;
+    EnvGuard(const char* n, const char* value) : name(n) {
+        const char* cur = std::getenv(n);
+        if (cur != nullptr) {
+            had = true;
+            old = cur;
+        }
+        if (value == nullptr) {
+            unsetenv(n);
+        } else {
+            setenv(n, value, 1);
+        }
+    }
+    ~EnvGuard() {
+        if (had) {
+            setenv(name.c_str(), old.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+
+// ---------------------------------------------------------------------------
+// 编码辅助（合成权重用；不调用被测代码）
+// ---------------------------------------------------------------------------
+
+std::uint16_t f32ToF16(float f) {
+    std::uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const std::uint16_t sign = static_cast<std::uint16_t>((x >> 16) & 0x8000u);
+    const int exp = static_cast<int>((x >> 23) & 0xFFu) - 127;
+    const std::uint32_t mant = x & 0x7FFFFFu;
+    if (exp > 15) return static_cast<std::uint16_t>(sign | 0x7C00u);
+    if (exp < -14) return sign;  // 次正规/下溢按 0（合成值不落此区间）
+    return static_cast<std::uint16_t>(sign | (static_cast<std::uint16_t>(exp + 15) << 10) |
+                                      static_cast<std::uint16_t>(mant >> 13));
+}
+
+void putU16(std::uint8_t* dst, std::uint16_t v) {
+    dst[0] = static_cast<std::uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+}
+
+std::uint16_t bf16Of(float f) {
+    std::uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const std::uint32_t rounded = x + 0x7FFFu + ((x >> 16) & 1u);
+    return static_cast<std::uint16_t>(rounded >> 16);
+}
+
+// Q8_0 行编码：每 32 元素一块（d = max_abs/127 的 fp16 + 32×int8）。
+std::vector<std::uint8_t> encodeQ8Matrix(const std::vector<float>& vals, std::uint32_t rows,
+                                         std::uint32_t cols) {
+    const std::uint32_t blocks = (cols + 31u) / 32u;
+    const std::uint32_t stride = blocks * 34u;
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(rows) * stride, 0u);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            std::uint8_t* blk = out.data() + static_cast<std::size_t>(r) * stride + b * 34u;
+            float maxAbs = 0.0f;
+            for (std::uint32_t j = 0; j < 32u && b * 32u + j < cols; ++j) {
+                const float v = vals[static_cast<std::size_t>(r) * cols + b * 32u + j];
+                maxAbs = std::max(maxAbs, std::fabs(v));
+            }
+            const float d = maxAbs > 0.0f ? maxAbs / 127.0f : 0.0f;
+            putU16(blk, f32ToF16(d));
+            for (std::uint32_t j = 0; j < 32u && b * 32u + j < cols; ++j) {
+                const float v = vals[static_cast<std::size_t>(r) * cols + b * 32u + j];
+                int q = d > 0.0f ? static_cast<int>(std::lround(v / d)) : 0;
+                q = std::max(-127, std::min(127, q));
+                blk[2u + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> encodeBF16Matrix(const std::vector<float>& vals) {
+    std::vector<std::uint8_t> out(vals.size() * 2u, 0u);
+    for (std::size_t i = 0; i < vals.size(); ++i) {
+        putU16(out.data() + i * 2u, bf16Of(vals[i]));
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> encodeF32Matrix(const std::vector<float>& vals) {
+    std::vector<std::uint8_t> out(vals.size() * 4u, 0u);
+    std::memcpy(out.data(), vals.data(), vals.size() * 4u);
+    return out;
+}
+
+constexpr float kIq4Lut[16] = {-127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+                               1.0f,    13.0f,   25.0f,  38.0f,  53.0f,  69.0f,  89.0f,  113.0f};
+
+// IQ4_NL 行编码（d = 1/64 的 fp16 精确值；值吸附到最近 LUT 档）。
+std::vector<std::uint8_t> encodeIq4NlRows(const std::vector<float>& vals, std::uint32_t rows,
+                                          std::uint32_t cols) {
+    const std::uint32_t blocks = (cols + 31u) / 32u;
+    const std::uint32_t stride = blocks * 18u;
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(rows) * stride, 0u);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            std::uint8_t* blk = out.data() + static_cast<std::size_t>(r) * stride + b * 18u;
+            putU16(blk, f32ToF16(1.0f / 64.0f));
+            for (std::uint32_t j = 0; j < 16u; ++j) {
+                for (int half = 0; half < 2; ++half) {
+                    const std::uint32_t elem = b * 32u + half * 16u + j;
+                    float v = elem < cols ? vals[static_cast<std::size_t>(r) * cols + elem] : 0.0f;
+                    int best = 0;
+                    float bestD = 1e30f;
+                    for (int n = 0; n < 16; ++n) {
+                        const float diff = std::fabs(v - kIq4Lut[n] / 64.0f);
+                        if (diff < bestD) {
+                            bestD = diff;
+                            best = n;
+                        }
+                    }
+                    if (half == 0) {
+                        blk[2u + j] = static_cast<std::uint8_t>((blk[2u + j] & 0xF0u) | best);
+                    } else {
+                        blk[2u + j] = static_cast<std::uint8_t>((blk[2u + j] & 0x0Fu) |
+                                                               (best << 4));
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> encodeQ4K3D(std::uint32_t in_dim, std::uint32_t out_dim,
+                                      std::uint32_t n_expert, int nameSeed) {
+    const std::uint32_t stride = ((in_dim + 255u) / 256u) * 144u;
+    const std::uint32_t blocks = (in_dim + 255u) / 256u;
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(n_expert) * out_dim * stride, 0u);
+    for (std::uint32_t e = 0; e < n_expert; ++e) {
+        for (std::uint32_t r = 0; r < out_dim; ++r) {
+            std::uint8_t* row = buf.data() + (static_cast<std::size_t>(e) * out_dim + r) * stride;
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+                std::uint8_t* blk = row + static_cast<std::size_t>(b) * 144u;
+                putU16(blk, 0x3C00u);      // d = 1.0
+                putU16(blk + 2, 0x0000u);  // dmin = 0
+                for (std::uint32_t j = 0; j < 4u; ++j) {
+                    blk[4u + j] = 1u;
+                    blk[12u + j] = 1u;
+                }
+                for (std::uint32_t i = 0; i < 256u && b * 256u + i < in_dim; ++i) {
+                    const std::uint32_t col = b * 256u + i;
+                    const std::uint32_t q = static_cast<std::uint32_t>(
+                        (e * 3u + r * 5u + col * 7u + static_cast<std::uint32_t>(nameSeed)) % 16u);
+                    if (q == 0u) continue;
+                    const std::uint32_t g = i / 64u;
+                    const std::uint32_t k = i % 64u;
+                    std::uint8_t& byte = blk[16u + g * 32u + (k % 32u)];
+                    byte = static_cast<std::uint8_t>(byte | ((k < 32u) ? q : (q << 4)));
+                }
+            }
+        }
+    }
+    return buf;
+}
+
+// ---------------------------------------------------------------------------
+// 合成模型配置与 spec
+// ---------------------------------------------------------------------------
+
+struct SynthCfg {
+    int block_count = 3;
+    std::vector<int> recurrent;
+    std::vector<int> ratios;
+    std::vector<int> ple_layers = {1};
+    int n_embd = 256;
+    int n_head = 2;
+    int n_head_kv = 1;
+    int head_dim = 256;
+    int value_length = 256;
+    int hc = 2;
+    int hc_lr = 32;
+    int n_expert = 4;
+    int n_expert_used = 2;
+    int n_ff = 256;
+    int n_ff_shexp = 256;
+    int n_embd_per_layer = 32;
+    int ssm_d_conv = 4;
+    int ssm_state = 128;
+    int ssm_dt_rank = 2;
+    int ssm_group = 1;
+    int ssm_inner = 256;
+    int indexer_head_count = 2;
+    int indexer_key_length = 64;
+    int indexer_top_k = 4;
+    int ple_ngram = 3;
+    int ple_heads_per_ngram = 4;  // ple_heads = heads*(ngram-1) = 8；ple_dim = 8*32 = n_embd=256
+    int ple_conv_kernel = 4;
+    int ple_eos = 248044;
+    int n_vocab = 64;
+    int ple_rows = 128;
+    int n_shards = 1;
+};
+
+SynthCfg cfg3() {
+    SynthCfg c;
+    c.block_count = 3;
+    c.recurrent = {1, 1, 0};
+    c.ratios = {0, 0, 4};
+    c.ple_layers = {1};
+    return c;
+}
+
+
+struct DtypeDef {
+    const char* name;
+    int type_id;
+    std::uint64_t block_size;
+    std::uint64_t type_size;
+};
+
+DtypeDef dtypeOfSuffix(const std::string& suffix) {
+    if (suffix == "hc_attn_norm.weight" || suffix == "hc_ffn_norm.weight" ||
+        suffix == "ffn_gate_inp.weight" || suffix == "ffn_gate_inp_shexp.weight" ||
+        suffix == "ssm_conv1d.weight" || suffix == "ssm_dt.bias" || suffix == "ssm_a" ||
+        suffix == "ssm_norm.weight" || suffix == "attn_q_norm.weight" ||
+        suffix == "attn_k_norm.weight" || suffix == "indexer.q_norm.weight" ||
+        suffix == "indexer.k_norm.weight" || suffix == "ple_norm_key.weight" ||
+        suffix == "ple_norm_query.weight" || suffix == "ple_norm_conv.weight" ||
+        suffix == "output_hc_norm.weight") {
+        return {"F32", 0, 1, 4};
+    }
+    if (suffix == "hc_ffn_down_inject.weight" || suffix == "hc_ffn_up.weight" ||
+        suffix == "ssm_beta_alpha.weight" || suffix == "indexer.q_proj.weight" ||
+        suffix == "indexer.k_proj.weight" || suffix == "ple_conv1d.weight" ||
+        suffix == "output_hc_down.weight" || suffix == "output_hc_up.weight") {
+        return {"BF16", 30, 1, 2};
+    }
+    if (suffix == "ffn_gate_exps.weight" || suffix == "ffn_up_exps.weight" ||
+        suffix == "ffn_down_exps.weight") {
+        return {"Q4_K", 12, 256, 144};
+    }
+    if (suffix == "per_layer_token_embd.weight") {
+        return {"IQ4_NL", 20, 32, 18};
+    }
+    return {"Q8_0", 8, 32, 34};
+}
+
+std::uint64_t nbytesOf(const std::vector<std::uint64_t>& dims, const DtypeDef& d) {
+    unsigned __int128 n = 1;
+    for (std::uint64_t v : dims) n *= static_cast<unsigned __int128>(v);
+    unsigned __int128 blocks =
+        (n + static_cast<unsigned __int128>(d.block_size) - 1) /
+        static_cast<unsigned __int128>(d.block_size);
+    return static_cast<std::uint64_t>(blocks * d.type_size);
+}
+
+std::string makeSynthSpec(const SynthCfg& c) {
+    const auto u = [](int v) { return static_cast<std::uint64_t>(v); };
+    const int hc_dim = c.hc * c.n_embd;
+    const int hc_fused = c.hc_lr + c.hc;
+    const int key_dim = c.ssm_state * c.ssm_group;
+    const int value_dim = c.ssm_inner;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const int qkv_gate = conv_dim + value_dim;
+    struct T {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+        DtypeDef dt;
+        std::uint64_t nbytes;
+        int shard;
+    };
+    std::vector<T> ts;
+    auto add = [&](const std::string& name, const std::vector<std::uint64_t>& dims,
+                   const std::string& suffix) {
+        DtypeDef dt = dtypeOfSuffix(suffix);
+        ts.push_back({name, dims, dt, nbytesOf(dims, dt), 0});
+    };
+    add("token_embd.weight", {u(c.n_embd), u(c.n_vocab)}, "token_embd.weight");
+    add("output.weight", {u(c.n_embd), u(c.n_vocab)}, "output.weight");
+    add("output_hc_norm.weight", {u(hc_dim)}, "output_hc_norm.weight");
+    add("output_hc_down.weight", {u(hc_dim), u(c.hc_lr)}, "output_hc_down.weight");
+    add("output_hc_up.weight", {u(c.hc_lr), u(hc_dim)}, "output_hc_up.weight");
+    add("per_layer_token_embd.weight", {u(c.n_embd_per_layer), u(c.ple_rows)},
+        "per_layer_token_embd.weight");
+    for (int il = 0; il < c.block_count; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        const bool rec = c.recurrent[static_cast<std::size_t>(il)] != 0;
+        const bool isPle =
+            std::find(c.ple_layers.begin(), c.ple_layers.end(), il) != c.ple_layers.end();
+        auto ad = [&](const char* suffix, const std::vector<std::uint64_t>& d) {
+            add(p + suffix, d, suffix);
+        };
+        ad("hc_attn_norm.weight", {u(hc_dim)});
+        ad("hc_attn_down_inject.weight", {u(hc_dim), u(hc_fused)});
+        ad("hc_attn_up.weight", {u(c.hc_lr), u(hc_dim)});
+        ad("hc_ffn_norm.weight", {u(hc_dim)});
+        ad("hc_ffn_down_inject.weight", {u(hc_dim), u(hc_fused)});
+        ad("hc_ffn_up.weight", {u(c.hc_lr), u(hc_dim)});
+        ad("ffn_gate_inp.weight", {u(c.n_embd), u(c.n_expert)});
+        ad("ffn_gate_inp_shexp.weight", {u(c.n_embd)});
+        ad("ffn_gate_exps.weight", {u(c.n_embd), u(c.n_ff), u(c.n_expert)});
+        ad("ffn_up_exps.weight", {u(c.n_embd), u(c.n_ff), u(c.n_expert)});
+        ad("ffn_down_exps.weight", {u(c.n_ff), u(c.n_embd), u(c.n_expert)});
+        ad("ffn_gate_shexp.weight", {u(c.n_embd), u(c.n_ff_shexp)});
+        ad("ffn_up_shexp.weight", {u(c.n_embd), u(c.n_ff_shexp)});
+        ad("ffn_down_shexp.weight", {u(c.n_ff_shexp), u(c.n_embd)});
+        if (rec) {
+            ad("attn_qkv_gate.weight", {u(c.n_embd), u(qkv_gate)});
+            ad("ssm_conv1d.weight", {u(c.ssm_d_conv), u(conv_dim)});
+            ad("ssm_dt.bias", {u(c.ssm_dt_rank)});
+            ad("ssm_a", {u(c.ssm_dt_rank)});
+            ad("ssm_beta_alpha.weight", {u(c.n_embd), u(2 * c.ssm_dt_rank)});
+            ad("ssm_norm.weight", {u(c.ssm_state)});
+            ad("ssm_out.weight", {u(value_dim), u(c.n_embd)});
+            if (isPle) {
+                ad("ple_key.weight", {u(c.n_embd), u(hc_dim)});
+                ad("ple_value.weight", {u(c.n_embd), u(c.n_embd)});
+                ad("ple_norm_key.weight", {u(hc_dim)});
+                ad("ple_norm_query.weight", {u(hc_dim)});
+                ad("ple_norm_conv.weight", {u(hc_dim)});
+                ad("ple_conv1d.weight", {u(c.ple_conv_kernel), u(hc_dim)});
+            }
+        } else {
+            ad("attn_q.weight", {u(c.n_embd), u(2 * c.n_head * c.head_dim)});
+            ad("attn_k.weight", {u(c.n_embd), u(c.n_head_kv * c.head_dim)});
+            ad("attn_v.weight", {u(c.n_embd), u(c.n_head_kv * c.value_length)});
+            ad("attn_output.weight", {u(c.n_head * c.head_dim), u(c.n_embd)});
+            ad("attn_q_norm.weight", {u(c.head_dim)});
+            ad("attn_k_norm.weight", {u(c.head_dim)});
+            ad("indexer.q_proj.weight", {u(c.n_embd), u(c.indexer_head_count * c.indexer_key_length)});
+            ad("indexer.k_proj.weight", {u(c.n_embd), u(c.indexer_key_length)});
+            ad("indexer.q_norm.weight", {u(c.indexer_key_length)});
+            ad("indexer.k_norm.weight", {u(c.indexer_key_length)});
+        }
+    }
+    std::sort(ts.begin(), ts.end(), [](const T& a, const T& b) { return a.name < b.name; });
+    std::ostringstream o;
+    o << "{\n  \"spec_version\": 1,\n  \"model_label\": \"synth-qwen4exp\",\n"
+      << "  \"architecture\": \"qwen4exp\",\n"
+      << "  \"shards\": [{\"name\": \"model-00001-of-00001.gguf\", \"bytes\": 1048576, "
+         "\"sha256\": \"00\"}],\n"
+      << "  \"tensor_count\": " << ts.size() << ",\n  \"tensors\": [\n";
+    for (std::size_t i = 0; i < ts.size(); ++i) {
+        const T& t = ts[i];
+        o << "    {\"name\": \"" << t.name << "\", \"dims\": [";
+        for (std::size_t d = 0; d < t.dims.size(); ++d) {
+            if (d > 0) o << ", ";
+            o << t.dims[d];
+        }
+        o << "], \"type\": \"" << t.dt.name << "\", \"type_id\": " << t.dt.type_id
+          << ", \"offset\": " << (i * 4096) << ", \"nbytes\": " << t.nbytes
+          << ", \"shard\": \"model-00001-of-00001.gguf\"}" << (i + 1 == ts.size() ? "\n" : ",\n");
+    }
+    o << "  ],\n  \"kv\": {\"block_count\": " << c.block_count
+      << ", \"embedding_length\": " << c.n_embd << ", \"feed_forward_length\": null"
+      << ", \"head_count\": " << c.n_head << ", \"head_count_kv\": " << c.n_head_kv
+      << ", \"head_dim\": " << c.head_dim << ", \"value_length\": " << c.value_length
+      << ", \"context_length\": 4096, \"rms_eps\": 9.999999974752427e-07"
+      << ", \"rope_freq_base\": 10000000.0, \"rope_sections\": [11, 11, 10, 0]},\n"
+      << "  \"tokenizer\": {\"eos_id\": 248046, \"add_bos\": false, \"add_eos\": false},\n"
+      << "  \"qwen4exp\": {\n"
+      << "    \"hyper_connection_count\": " << c.hc << ",\n"
+      << "    \"hyper_connection_low_rank\": " << c.hc_lr << ",\n"
+      << "    \"expert_count\": " << c.n_expert << ",\n"
+      << "    \"expert_used_count\": " << c.n_expert_used << ",\n"
+      << "    \"expert_feed_forward_length\": " << c.n_ff << ",\n"
+      << "    \"expert_shared_feed_forward_length\": " << c.n_ff_shexp << ",\n"
+      << "    \"embedding_length_per_layer_input\": " << c.n_embd_per_layer << ",\n"
+      << "    \"full_attention_interval\": 4,\n"
+      << "    \"ssm_conv_kernel\": " << c.ssm_d_conv << ",\n"
+      << "    \"ssm_inner_size\": " << c.ssm_inner << ",\n"
+      << "    \"ssm_state_size\": " << c.ssm_state << ",\n"
+      << "    \"ssm_time_step_rank\": " << c.ssm_dt_rank << ",\n"
+      << "    \"ssm_group_count\": " << c.ssm_group << ",\n"
+      << "    \"indexer_head_count\": " << c.indexer_head_count << ",\n"
+      << "    \"indexer_key_length\": " << c.indexer_key_length << ",\n"
+      << "    \"indexer_top_k\": " << c.indexer_top_k << ",\n"
+      << "    \"ple_ngram_size\": " << c.ple_ngram << ",\n"
+      << "    \"ple_heads_per_ngram\": " << c.ple_heads_per_ngram << ",\n"
+      << "    \"ple_conv_kernel\": " << c.ple_conv_kernel << ",\n"
+      << "    \"ple_eos_token_id\": " << c.ple_eos << ",\n"
+      << "    \"ple_image_token_id\": 248056,\n"
+      << "    \"recurrent_layers\": [";
+    for (std::size_t i = 0; i < c.recurrent.size(); ++i) {
+        if (i > 0) o << ", ";
+        o << (c.recurrent[i] ? "true" : "false");
+    }
+    o << "],\n    \"compress_ratios\": [";
+    for (std::size_t i = 0; i < c.ratios.size(); ++i) {
+        if (i > 0) o << ", ";
+        o << c.ratios[i];
+    }
+    o << "],\n    \"ple_layers\": [";
+    for (std::size_t i = 0; i < c.ple_layers.size(); ++i) {
+        if (i > 0) o << ", ";
+        o << c.ple_layers[i];
+    }
+    o << "],\n    \"ple_layer_multipliers\": [3, 5, 7],\n";
+    const int n_heads = c.ple_heads_per_ngram * (c.ple_ngram - 1);
+    o << "    \"ple_head_offsets\": [";
+    for (int h = 0; h < n_heads; ++h) {
+        if (h > 0) o << ", ";
+        o << (h * 4);
+    }
+    o << "],\n    \"ple_head_vocab_sizes\": [";
+    for (int h = 0; h < n_heads; ++h) {
+        if (h > 0) o << ", ";
+        o << 4;
+    }
+    o << "]\n  }\n}\n";
+    return o.str();
+}
+
+// ---------------------------------------------------------------------------
+// 测试夹具（Device / BufferPool / PipelineCache / QueueSet）
+// ---------------------------------------------------------------------------
+
+struct Fx {
+    rt::Device device;
+    rt::BufferPool pool{device};
+    rt::PipelineCache cache{device};
+    rt::QueueSet queues{device, pool};
+};
+
+bool allocBuf(rt::BufferPool& pool, std::uint64_t bytes, rt::BufferId& id, void*& ptr,
+              std::string& err) {
+    rt::BufferDesc desc;
+    desc.bytes = bytes;
+    desc.access = rt::Access::ReadWrite;
+    rt::Bytes outBytes = 0;
+    const rt::Status st = pool.allocate(desc, id, ptr, outBytes, "g09.selftest");
+    if (st.code != rt::Status::Code::Ok) {
+        err = "allocate 失败 code=" + std::to_string(static_cast<int>(st.code));
+        return false;
+    }
+    return true;
+}
+
+struct Buf {
+    rt::BufferId id = 0;
+    void* ptr = nullptr;
+    std::uint64_t bytes = 0;
+};
+
+struct TBufs {
+    rt::BufferPool* pool = nullptr;
+    std::vector<rt::BufferId> ids;
+    bool keep = false;
+    explicit TBufs(rt::BufferPool& p) : pool(&p) {}
+    bool allocFloats(std::uint64_t n, Buf& out, std::string& err) {
+        void* ptr = nullptr;
+        if (!allocBuf(*pool, n * sizeof(float), out.id, ptr, err)) return false;
+        out.ptr = ptr;
+        out.bytes = n * sizeof(float);
+        ids.push_back(out.id);
+        return true;
+    }
+    bool allocBytes(std::uint64_t bytes, Buf& out, std::string& err) {
+        void* ptr = nullptr;
+        if (!allocBuf(*pool, bytes, out.id, ptr, err)) return false;
+        out.ptr = ptr;
+        out.bytes = bytes;
+        ids.push_back(out.id);
+        return true;
+    }
+    void releaseAll() {
+        for (rt::BufferId id : ids) {
+            if (id != 0) pool->release(id, "g09.selftest");
+        }
+        ids.clear();
+    }
+    ~TBufs() {
+        if (!keep) releaseAll();
+    }
+};
+
+
+
+// ---------------------------------------------------------------------------
+// 合成权重构造（直接建 GPU 缓冲，不经 GGUF 加载器）
+// ---------------------------------------------------------------------------
+
+int nameSeed(const std::string& name) {
+    int s = 0;
+    for (char ch : name) s = (s * 31 + static_cast<unsigned char>(ch)) % 9973;
+    return s;
+}
+
+float genValue(const std::string& name, std::uint64_t idx) {
+    const int s = nameSeed(name);
+    if (name.size() >= 5 && name.find("ssm_a") != std::string::npos &&
+        name.find("ssm_norm") == std::string::npos) {
+        return -0.5f - 0.1f * static_cast<float>(idx % 4u);
+    }
+    if (name.find("ssm_dt.bias") != std::string::npos) {
+        return 0.05f * static_cast<float>(static_cast<int>(idx % 5u) - 2);
+    }
+    if (name.find("norm") != std::string::npos || name.find("ssm_a") != std::string::npos) {
+        return 1.0f + 0.05f * static_cast<float>(static_cast<int>((idx * 7u + s) % 5u) - 2);
+    }
+    const std::uint64_t v = (idx * 37u + static_cast<std::uint64_t>(s) * 13u) % 13u;
+    return (static_cast<float>(v) - 6.0f) * 0.02f;
+}
+
+std::vector<std::uint8_t> genTensorBytes(const Qwen4expTensor& t) {
+    std::uint64_t numel = 1;
+    for (std::uint64_t d : t.dims) numel *= d;
+    const std::string& dt = t.dtype;
+    if (dt == "Q4_K") {
+        // [in, out, n_expert]
+        return encodeQ4K3D(static_cast<std::uint32_t>(t.dims[0]),
+                           static_cast<std::uint32_t>(t.dims[1]),
+                           static_cast<std::uint32_t>(t.dims[2]), nameSeed(t.name));
+    }
+    if (dt == "IQ4_NL") {
+        const std::uint32_t cols = static_cast<std::uint32_t>(t.dims[0]);
+        const std::uint32_t rows = static_cast<std::uint32_t>(t.dims[1]);
+        std::vector<float> vals(numel);
+        for (std::uint64_t i = 0; i < numel; ++i) vals[i] = genValue(t.name, i);
+        return encodeIq4NlRows(vals, rows, cols);
+    }
+    if (dt == "Q8_0") {
+        const std::uint32_t cols = static_cast<std::uint32_t>(t.dims[0]);
+        const std::uint32_t rows = static_cast<std::uint32_t>(numel / cols);
+        std::vector<float> vals(numel);
+        for (std::uint64_t i = 0; i < numel; ++i) vals[i] = genValue(t.name, i);
+        return encodeQ8Matrix(vals, rows, cols);
+    }
+    std::vector<float> vals(numel);
+    for (std::uint64_t i = 0; i < numel; ++i) vals[i] = genValue(t.name, i);
+    if (dt == "BF16") return encodeBF16Matrix(vals);
+    return encodeF32Matrix(vals);
+}
+
+bool buildSynthWeights(rt::BufferPool& pool, const Qwen4expPlan& plan, engine::Qwen4expWeights& w,
+                       std::string& err) {
+    const engine::Qwen4expHparams& hp = plan.hparams();
+    w.layers.resize(static_cast<std::size_t>(hp.block_count));
+    auto uploadTensor = [&](const Qwen4expTensor* t, rt::BufferId* out, void** ptrOut) -> bool {
+        if (t == nullptr) {
+            err = "缺张量（合成 plan）";
+            return false;
+        }
+        const std::vector<std::uint8_t> bytes = genTensorBytes(*t);
+        Buf b;
+        rt::BufferId id = 0;
+        void* p = nullptr;
+        if (!allocBuf(pool, bytes.size(), id, p, err)) return false;
+        std::memcpy(p, bytes.data(), bytes.size());
+        (void)b;
+        *out = id;
+        if (ptrOut != nullptr) *ptrOut = p;
+        return true;
+    };
+    auto mapDtype = [](const std::string& s, engine::WeightDtype* out) -> bool {
+        if (s == "F32") *out = engine::WeightDtype::F32;
+        else if (s == "BF16") *out = engine::WeightDtype::BF16;
+        else if (s == "Q8_0") *out = engine::WeightDtype::Q8_0;
+        else if (s == "Q4_K") *out = engine::WeightDtype::Q4_K;
+        else if (s == "IQ4_NL") *out = engine::WeightDtype::IQ4_NL;
+        else if (s == "Q4_1") *out = engine::WeightDtype::Q4_1;
+        else return false;
+        return true;
+    };
+    auto mapGdn = [](const std::string& s, engine::GdnWeightType* out) -> bool {
+        if (s == "F32") *out = engine::GdnWeightType::F32;
+        else if (s == "BF16") *out = engine::GdnWeightType::BF16;
+        else if (s == "Q8_0") *out = engine::GdnWeightType::Q8_0;
+        else return false;
+        return true;
+    };
+    auto readHost = [&](const Qwen4expTensor* t, std::vector<float>* out) -> bool {
+        const std::vector<std::uint8_t> bytes = genTensorBytes(*t);
+        out->resize(bytes.size() / 4u);
+        std::memcpy(out->data(), bytes.data(), out->size() * 4u);
+        return true;
+    };
+
+    // 全局
+    {
+        const Qwen4expTensor* t = plan.find_global("token_embd.weight");
+        void* ptr = nullptr;
+        if (!uploadTensor(t, &w.token_embd, &ptr)) return false;
+        w.token_embd_host = static_cast<const std::uint8_t*>(ptr);
+        w.token_embd_dtype = engine::WeightDtype::Q8_0;
+        w.token_embd_row_bytes = static_cast<std::uint32_t>(t->nbytes / hp.n_vocab);
+    }
+    if (!uploadTensor(plan.find_global("output.weight"), &w.output, nullptr)) return false;
+    w.output_dtype = engine::WeightDtype::Q8_0;
+    if (!uploadTensor(plan.find_global("output_hc_norm.weight"), &w.output_hc_norm, nullptr))
+        return false;
+    {
+        const Qwen4expTensor* t = plan.find_global("output_hc_down.weight");
+        if (!uploadTensor(t, &w.output_hc_down, nullptr)) return false;
+        mapDtype(t->dtype, &w.output_hc_down_dtype);
+        t = plan.find_global("output_hc_up.weight");
+        if (!uploadTensor(t, &w.output_hc_up, nullptr)) return false;
+        mapDtype(t->dtype, &w.output_hc_up_dtype);
+    }
+    {
+        const Qwen4expTensor* t = plan.find_global("per_layer_token_embd.weight");
+        const std::vector<std::uint8_t> bytes = genTensorBytes(*t);
+        Buf b;
+        rt::BufferId id = 0;
+        void* p = nullptr;
+        if (!allocBuf(pool, bytes.size(), id, p, err)) return false;
+        std::memcpy(p, bytes.data(), bytes.size());
+        (void)b;
+        engine::ChunkedWeight::Chunk c;
+        c.id = id;
+        c.ptr = static_cast<const std::uint8_t*>(p);
+        c.offset = 0;
+        c.bytes = bytes.size();
+        w.ple_table.chunks.push_back(c);
+        w.ple_table.total_bytes = bytes.size();
+        w.ple_table.chunk_cap = bytes.size();
+        w.ple_table_dtype = engine::WeightDtype::IQ4_NL;
+        w.ple_table_row_bytes = static_cast<std::uint32_t>(bytes.size() / t->dims[1]);
+    }
+
+    for (int il = 0; il < hp.block_count; ++il) {
+        auto& lw = w.layers[static_cast<std::size_t>(il)];
+        const auto& desc = plan.layer(il);
+        const Qwen4expLayerKind kind = plan.layer_kind(il);
+        auto up = [&](const char* slot, rt::BufferId* dst, void** ptr = nullptr) -> bool {
+            return uploadTensor(desc.find(slot), dst, ptr);
+        };
+        auto upSplit = [&](const char* slot, engine::WeightDtype* dt, rt::BufferId* down,
+                           rt::BufferId* inject) -> bool {
+            const Qwen4expTensor* t = desc.find(slot);
+            if (t == nullptr) {
+                err = "缺 fused 张量";
+                return false;
+            }
+            mapDtype(t->dtype, dt);
+            const std::vector<std::uint8_t> bytes = genTensorBytes(*t);
+            const std::uint64_t rows = static_cast<std::uint64_t>(hp.hc_lr) + hp.hc;
+            const std::uint64_t rowBytes = bytes.size() / rows;
+            auto put = [&](std::uint64_t off, std::uint64_t len, rt::BufferId* out) -> bool {
+                void* p = nullptr;
+                if (!allocBuf(pool, len, *out, p, err)) return false;
+                std::memcpy(p, bytes.data() + off, len);
+                return true;
+            };
+            if (!put(0, hp.hc_lr * rowBytes, down)) return false;
+            if (!put(hp.hc_lr * rowBytes, hp.hc * rowBytes, inject)) return false;
+            return true;
+        };
+
+        if (!up("hc_attn_norm", &lw.hc_attn_norm)) return false;
+        if (!upSplit("hc_attn_down_inject", &lw.hc_attn_down_dtype, &lw.hc_attn_down,
+                     &lw.hc_attn_inject))
+            return false;
+        lw.hc_attn_inject_dtype = lw.hc_attn_down_dtype;
+        if (!up("hc_attn_up", &lw.hc_attn_up)) return false;
+        mapDtype(desc.find("hc_attn_up")->dtype, &lw.hc_attn_up_dtype);
+        if (!up("hc_ffn_norm", &lw.hc_ffn_norm)) return false;
+        if (!upSplit("hc_ffn_down_inject", &lw.hc_ffn_down_dtype, &lw.hc_ffn_down,
+                     &lw.hc_ffn_inject))
+            return false;
+        lw.hc_ffn_inject_dtype = lw.hc_ffn_down_dtype;
+        if (!up("hc_ffn_up", &lw.hc_ffn_up)) return false;
+        mapDtype(desc.find("hc_ffn_up")->dtype, &lw.hc_ffn_up_dtype);
+        if (!up("ffn_gate_inp", &lw.ffn_gate_inp)) return false;
+        if (!up("ffn_gate_inp_shexp", &lw.ffn_gate_inp_shexp)) return false;
+        if (!up("ffn_gate_exps", &lw.ffn_gate_exps)) return false;
+        if (!up("ffn_up_exps", &lw.ffn_up_exps)) return false;
+        if (!up("ffn_down_exps", &lw.ffn_down_exps)) return false;
+        if (!up("ffn_gate_shexp", &lw.ffn_gate_shexp)) return false;
+        if (!up("ffn_up_shexp", &lw.ffn_up_shexp)) return false;
+        if (!up("ffn_down_shexp", &lw.ffn_down_shexp)) return false;
+        if (kind == Qwen4expLayerKind::Ssm || kind == Qwen4expLayerKind::Ple) {
+            if (!up("attn_qkv_gate", &lw.attn_qkv_gate)) return false;
+            mapGdn(desc.find("attn_qkv_gate")->dtype, &lw.qkv_dtype);
+            if (!up("ssm_conv1d", &lw.ssm_conv1d)) return false;
+            readHost(desc.find("ssm_dt_bias"), &lw.ssm_dt);
+            readHost(desc.find("ssm_a"), &lw.ssm_a);
+            if (!up("ssm_beta_alpha", &lw.ssm_beta_alpha)) return false;
+            mapGdn(desc.find("ssm_beta_alpha")->dtype, &lw.beta_alpha_dtype);
+            readHost(desc.find("ssm_norm"), &lw.ssm_norm_host);
+            if (!up("ssm_out", &lw.ssm_out)) return false;
+            mapDtype(desc.find("ssm_out")->dtype, &lw.ssm_out_dtype);
+            if (kind == Qwen4expLayerKind::Ple) {
+                if (!up("ple_key", &lw.ple_key)) return false;
+                mapDtype(desc.find("ple_key")->dtype, &lw.ple_key_dtype);
+                if (!up("ple_value", &lw.ple_value)) return false;
+                mapDtype(desc.find("ple_value")->dtype, &lw.ple_value_dtype);
+                if (!up("ple_norm_key", &lw.ple_norm_key)) return false;
+                if (!up("ple_norm_query", &lw.ple_norm_query)) return false;
+                if (!up("ple_norm_conv", &lw.ple_norm_conv)) return false;
+                if (!up("ple_conv1d", &lw.ple_conv1d)) return false;
+                lw.ple_conv_bf16 = desc.find("ple_conv1d")->dtype == "BF16";
+            }
+        } else {
+            if (!up("attn_q", &lw.attn_q)) return false;
+            mapDtype(desc.find("attn_q")->dtype, &lw.attn_q_dtype);
+            if (!up("attn_k", &lw.attn_k)) return false;
+            mapDtype(desc.find("attn_k")->dtype, &lw.attn_k_dtype);
+            if (!up("attn_v", &lw.attn_v)) return false;
+            mapDtype(desc.find("attn_v")->dtype, &lw.attn_v_dtype);
+            if (!up("attn_output", &lw.attn_output)) return false;
+            mapDtype(desc.find("attn_output")->dtype, &lw.attn_output_dtype);
+            if (!up("attn_q_norm", &lw.attn_q_norm)) return false;
+            if (!up("attn_k_norm", &lw.attn_k_norm)) return false;
+            if (!up("indexer_q_proj", &lw.indexer_q_proj)) return false;
+            mapDtype(desc.find("indexer_q_proj")->dtype, &lw.indexer_q_dtype);
+            if (!up("indexer_k_proj", &lw.indexer_k_proj)) return false;
+            mapDtype(desc.find("indexer_k_proj")->dtype, &lw.indexer_k_dtype);
+            if (!up("indexer_q_norm", &lw.indexer_q_norm)) return false;
+            if (!up("indexer_k_norm", &lw.indexer_k_norm)) return false;
+        }
+    }
+    return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// 调度器测试辅助
+// ---------------------------------------------------------------------------
+
+std::string resolveSpecPath() {
+    if (const char* env = std::getenv("J04_SPEC")) return env;
+    if (const char* env = std::getenv("G09_SPEC")) return env;
+    return std::string(J04_REPO_ROOT) + "/.runs/G01/qwen4-main.spec.json";
+}
+
+std::string resolveModelDir() {
+    if (const char* env = std::getenv("J04_MODEL_DIR")) return env;
+    return J04_MODEL_DIR_DEFAULT;
+}
+
+struct Synth {
+    SynthCfg cfg;
+    Qwen4expPlan plan;
+    engine::Qwen4expWeights weights;
+    std::uint32_t max_ctx = 64;
+};
+
+bool setupSynth(Fx& fx, const SynthCfg& cfg, Synth& out, std::string& err,
+                std::uint32_t max_ctx = 64) {
+    out.cfg = cfg;
+    out.max_ctx = max_ctx;
+    const Qwen4expPlanStatus ps = Qwen4expPlan::parse(makeSynthSpec(cfg), out.plan);
+    if (!ps.ok()) {
+        err = "plan parse 失败 [" + std::string(engine::to_string(ps.code)) + "] " + ps.object +
+              ": " + ps.message;
+        return false;
+    }
+    if (!buildSynthWeights(fx.pool, out.plan, out.weights, err)) return false;
+    return true;
+}
+
+bool openSess(Fx& fx, const Qwen4expPlan& plan, std::uint32_t max_ctx, Qwen4expSession& s,
+              std::string& why) {
+    engine::HybridStatus st = engine::open_qwen4exp_session(fx.pool, plan, max_ctx, s);
+    if (!st.ok()) {
+        why = "open 失败: " + st.message;
+        return false;
+    }
+    return true;
+}
+
+// 生成结果逐位比较（tokens + step_logits memcmp + 结束原因 + prompt 字段）。
+bool resultsEqual(const engine::Qwen4expGenerateResult& a,
+                  const engine::Qwen4expGenerateResult& b, std::string& why) {
+    if (a.prompt_tokens != b.prompt_tokens) {
+        why = "prompt_tokens 不同";
+        return false;
+    }
+    if (a.prompt_ids != b.prompt_ids) {
+        why = "prompt_ids 不同";
+        return false;
+    }
+    if (a.finish_reason != b.finish_reason) {
+        why = "finish_reason 不同: " + a.finish_reason + " vs " + b.finish_reason;
+        return false;
+    }
+    if (a.cancelled != b.cancelled) {
+        why = "cancelled 标志不同";
+        return false;
+    }
+    if (a.tokens != b.tokens) {
+        why = "token 序列不同";
+        return false;
+    }
+    if (a.step_logits.size() != b.step_logits.size()) {
+        why = "step_logits 行数不同";
+        return false;
+    }
+    for (std::size_t k = 0; k < a.step_logits.size(); ++k) {
+        const auto& ra = a.step_logits[k];
+        const auto& rb = b.step_logits[k];
+        if (ra.size() != rb.size()) {
+            why = "step_logits 维数不同";
+            return false;
+        }
+        if (!ra.empty() && std::memcmp(ra.data(), rb.data(), ra.size() * sizeof(float)) != 0) {
+            why = "step_logits 第 " + std::to_string(k) + " 行不逐位";
+            return false;
+        }
+    }
+    return true;
+}
+
+// 取消后的会话状态一致性（块边界取消的两种合法落点）：
+//   - 块后取消（取消标记/should_cancel 在该块跑完后生效）：position == prompt + 已输出数
+//     （本块 logits 不消费）；
+//   - 出队取消（就绪队列等待时被取消、下一块不跑）：position == prompt + 已输出数 - 1
+//     （最后一个已输出 token 还没被下一块追加进状态；已输出 0 个时 position == prompt 或 0）。
+// tokens_seen 恒与 position 对齐，且其中追加的已输出 token 与结果逐位相同。
+bool cancelStateConsistent(const Qwen4expSession& s, std::uint32_t promptTokens,
+                           const std::vector<std::int32_t>& emitted, std::string& why) {
+    const std::uint32_t k = static_cast<std::uint32_t>(emitted.size());
+    const bool afterBlock = s.position == promptTokens + k;
+    const bool atPop = s.position == promptTokens + (k == 0 ? 0u : k - 1);
+    if (!afterBlock && !atPop) {
+        why = "position=" + std::to_string(s.position) + " 与 prompt=" +
+              std::to_string(promptTokens) + " + 已输出 " + std::to_string(k) + " 不符";
+        return false;
+    }
+    if (s.tokens_seen.size() != s.position) {
+        why = "tokens_seen 大小与 position 不对齐";
+        return false;
+    }
+    const std::uint32_t appended = s.position - promptTokens;
+    for (std::uint32_t i = 0; i < appended; ++i) {
+        if (i >= k || s.tokens_seen[promptTokens + i] != emitted[i]) {
+            why = "tokens_seen 里追加的已输出 token 与结果不符（下标 " + std::to_string(i) + "）";
+            return false;
+        }
+    }
+    return true;
+}
+
+// 直通路径（QWEN4EXP_SCHEDULER 关）单会话 generate 参照。
+bool directRun(Fx& fx, Synth& sm, const std::vector<std::int32_t>& prompt, std::int32_t eos,
+               std::uint32_t max_tokens, bool collect, engine::Qwen4expGenerateResult& out,
+               std::uint32_t* posOut, std::vector<std::int32_t>* seenOut,
+               const std::function<bool()>& should_cancel, std::string& why) {
+    EnvGuard g("QWEN4EXP_SCHEDULER", nullptr);
+    Qwen4expSession s;
+    if (!openSess(fx, sm.plan, sm.max_ctx, s, why)) return false;
+    engine::HybridStatus st =
+        engine::generate_qwen4exp(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s,
+                                  prompt.data(), static_cast<std::uint32_t>(prompt.size()), eos,
+                                  max_tokens, collect, out, should_cancel);
+    if (!st.ok()) {
+        why = "直通 generate 失败: " + st.message;
+        engine::release_qwen4exp_session(fx.pool, &s);
+        return false;
+    }
+    if (posOut != nullptr) *posOut = s.position;
+    if (seenOut != nullptr) *seenOut = s.tokens_seen;
+    engine::release_qwen4exp_session(fx.pool, &s);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// A. env 契约（离线）
+// ---------------------------------------------------------------------------
+
+void testEnvContract() {
+    const std::string name = "sched_env_contract";
+    bool ok = true;
+    std::string why;
+    struct Case {
+        const char* value;
+        bool valid;
+        bool expect;
+    };
+    const Case cases[] = {
+        {nullptr, true, false}, {"", true, false},    {"0", true, false},
+        {"false", true, false}, {"off", true, false}, {"1", true, true},
+        {"true", true, true},   {"on", true, true},   {"2", false, false},
+        {"yes", false, false},  {"TRUE", false, false}, {" 1", false, false},
+    };
+    for (const Case& c : cases) {
+        EnvGuard g("QWEN4EXP_SCHEDULER", c.value);
+        bool on = !c.expect;  // 反向初始化，确认被写
+        engine::HybridStatus st = engine::qwen4exp_scheduler_enabled(&on);
+        const std::string label = std::string("env=") + (c.value != nullptr ? c.value : "<unset>");
+        if (c.valid) {
+            if (!st.ok() || on != c.expect) {
+                ok = false;
+                why = label + " 解析不符（st=" + std::string(engine::to_string(st.code)) +
+                      " on=" + (on ? "1" : "0") + "）";
+                break;
+            }
+        } else if (st.ok() || st.code != engine::HybridCode::InvalidArgument) {
+            ok = false;
+            why = label + " 应 InvalidArgument";
+            break;
+        }
+    }
+    engine::HybridStatus stNull = engine::qwen4exp_scheduler_enabled(nullptr);
+    if (ok && (stNull.ok() || stNull.code != engine::HybridCode::InvalidArgument)) {
+        ok = false;
+        why = "out==nullptr 应 InvalidArgument";
+    }
+    report(name, ok, why,
+           ok ? "未设/空/0/false/off = 关；1/true/on = 开；其他值 InvalidArgument；默认关"
+              : "");
+}
+
+// ---------------------------------------------------------------------------
+// B1. 块步骤 API（合成小模型）：执行器契约 / 会话级 Scratch / 三种块逐位
+// ---------------------------------------------------------------------------
+
+void testBlockStepApi(Fx& fx) {
+    const std::string name = "sched_block_step_api";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    const auto& hp = sm.plan.hparams();
+    const std::uint32_t vocab = static_cast<std::uint32_t>(hp.n_vocab);
+    const std::uint64_t hc_dim = static_cast<std::uint64_t>(hp.hc) * hp.n_embd;
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    // 池按设备页对齐计 liveBytes（usableAlignment）：缓冲实际占用 = 向上对齐后的字节数。
+    const std::uint64_t align =
+        fx.device.usableAlignment() > 0 ? fx.device.usableAlignment() : 1;
+    auto aligned = [align](std::uint64_t bytes) { return ((bytes + align - 1) / align) * align; };
+
+    engine::Qwen4expBlockExecutor* ex = nullptr;
+    engine::HybridStatus st = engine::qwen4exp_block_executor_create(fx.pool, sm.plan, 0, &ex);
+    if (ok && (st.ok() || ex != nullptr)) {
+        ok = false;
+        why = "block_tokens=0 应拒收";
+    }
+    if (ok) {
+        st = engine::qwen4exp_block_executor_create(fx.pool, sm.plan, 4, &ex);
+        if (!st.ok() || ex == nullptr) {
+            ok = false;
+            why = "create(4) 失败: " + st.message;
+        }
+    }
+    engine::Qwen4expBlockExecutorStats es;
+    if (ok) {
+        st = engine::qwen4exp_block_executor_stats(*ex, &es);
+        if (!st.ok()) {
+            ok = false;
+            why = "stats 失败: " + st.message;
+        } else if (es.block_tokens != 4 || es.pool_allocs != 3 || es.blocks_run != 0 ||
+                   es.last_tokens != 0) {
+            ok = false;
+            why = "create 后 stats 不符（block_tokens/pool_allocs/blocks_run/last_tokens）";
+        } else if (es.res_bytes != 4ull * hc_dim * sizeof(float) ||
+                   es.logits_bytes != 4ull * vocab * sizeof(float)) {
+            ok = false;
+            why = "缓冲字节数不符（res=" + std::to_string(es.res_bytes) +
+                  " logits=" + std::to_string(es.logits_bytes) + "）";
+        } else if (fx.pool.stats().liveBytes !=
+                   baseLive + 2 * aligned(es.res_bytes) + aligned(es.logits_bytes)) {
+            ok = false;
+            why = "create 后池 liveBytes 应只多 resA+resB+logits（对齐后）";
+        }
+    }
+
+    Qwen4expSession ref, got;
+    TBufs tb(fx.pool);
+    Buf refLogits;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, ref, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, got, why)) ok = false;
+    if (ok && !tb.allocFloats(static_cast<std::uint64_t>(vocab) * 8, refLogits, err)) {
+        ok = false;
+        why = "ref logits 分配失败: " + err;
+    }
+
+    auto checkLogits = [&](std::uint32_t n, const char* tag) -> bool {
+        const float* host = engine::qwen4exp_block_executor_logits_host(*ex);
+        if (host == nullptr) {
+            why = std::string(tag) + ": 执行器 logits 主机指针为空";
+            return false;
+        }
+        if (std::memcmp(host, refLogits.ptr,
+                        static_cast<std::size_t>(n) * vocab * sizeof(float)) != 0) {
+            why = std::string(tag) + ": 块 logits 与 append_qwen4exp_session 不逐位";
+            return false;
+        }
+        return true;
+    };
+    auto checkSession = [&](const char* tag) -> bool {
+        if (got.position != ref.position) {
+            why = std::string(tag) + ": position 不同（got=" + std::to_string(got.position) +
+                  " ref=" + std::to_string(ref.position) + "）";
+            return false;
+        }
+        if (got.tokens_seen != ref.tokens_seen) {
+            why = std::string(tag) + ": tokens_seen 不同";
+            return false;
+        }
+        return true;
+    };
+    auto runPair = [&](engine::Qwen4expBlockKind kind, const std::int32_t* toks, std::uint32_t n,
+                       const char* tag) -> bool {
+        const std::uint64_t liveBefore = fx.pool.stats().liveBytes;
+        engine::HybridStatus a = engine::append_qwen4exp_session(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, ref, toks, n, refLogits.id);
+        if (!a.ok()) {
+            why = std::string(tag) + ": append 参照失败: " + a.message;
+            return false;
+        }
+        engine::HybridStatus b = engine::qwen4exp_run_block(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, *ex, got, kind, toks, n);
+        if (!b.ok()) {
+            why = std::string(tag) + ": run_block 失败: " + b.message;
+            return false;
+        }
+        if (fx.pool.stats().liveBytes != liveBefore) {
+            why = std::string(tag) +
+                  ": 块执行前后池 liveBytes 变化（会话级 Scratch 应跨块保持、块间不释放）";
+            return false;
+        }
+        if (!checkLogits(n, tag)) return false;
+        if (!checkSession(tag)) return false;
+        return true;
+    };
+
+    const std::int32_t p1[3] = {1, 2, 3};
+    const std::int32_t d1 = 5;
+    const std::int32_t s3[3] = {7, 8, 9};
+    if (ok) ok = runPair(engine::Qwen4expBlockKind::PrefillChunk, p1, 3, "prefill_chunk(T=3)");
+    if (ok) {
+        st = engine::qwen4exp_block_executor_stats(*ex, &es);
+        if (!st.ok() || es.blocks_run != 1 || es.last_tokens != 3 || es.pool_allocs != 3) {
+            ok = false;
+            why = "prefill 后 stats 不符（blocks_run=1/last_tokens=3/pool_allocs=3）";
+        }
+    }
+    if (ok) ok = runPair(engine::Qwen4expBlockKind::DecodeStep, &d1, 1, "decode_step(T=1)");
+    if (ok) ok = runPair(engine::Qwen4expBlockKind::SpecVerify, s3, 3, "spec_verify(T=3)");
+    if (ok) {
+        // 非法块参数：拒收且会话状态/块计数不变。
+        const std::uint32_t posBefore = got.position;
+        const std::size_t seenBefore = got.tokens_seen.size();
+        const std::int32_t two[2] = {1, 2};
+        engine::HybridStatus e1 = engine::qwen4exp_run_block(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, *ex, got,
+            engine::Qwen4expBlockKind::DecodeStep, two, 2);
+        engine::HybridStatus e2 = engine::qwen4exp_run_block(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, *ex, got,
+            engine::Qwen4expBlockKind::PrefillChunk, two, 0);
+        engine::HybridStatus e3 = engine::qwen4exp_run_block(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, *ex, got,
+            static_cast<engine::Qwen4expBlockKind>(7), two, 2);
+        engine::HybridStatus e4 = engine::qwen4exp_run_block(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, *ex, got,
+            engine::Qwen4expBlockKind::PrefillChunk, nullptr, 1);
+        engine::Qwen4expBlockExecutorStats es2;
+        engine::qwen4exp_block_executor_stats(*ex, &es2);
+        if (e1.code != engine::HybridCode::InvalidArgument ||
+            e2.code != engine::HybridCode::InvalidArgument ||
+            e3.code != engine::HybridCode::InvalidArgument ||
+            e4.code != engine::HybridCode::InvalidArgument) {
+            ok = false;
+            why = "非法块参数应 InvalidArgument（DecodeStep T!=1 / tokens=0 / kind 非法 / token_ids 空）";
+        } else if (got.position != posBefore || got.tokens_seen.size() != seenBefore) {
+            ok = false;
+            why = "拒收后会话状态不应变化";
+        } else if (es2.blocks_run != 3) {
+            ok = false;
+            why = "拒收的块不应计入 blocks_run";
+        }
+    }
+    if (ok) {
+        // 自动扩容：T=6 > 容量 4 → 归还旧缓冲、按 6 重新分配；数值仍与 append 逐位。
+        const std::int32_t grow[6] = {2, 4, 6, 8, 10, 12};
+        const std::uint64_t liveBefore = fx.pool.stats().liveBytes;
+        engine::HybridStatus a = engine::append_qwen4exp_session(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, ref, grow, 6, refLogits.id);
+        engine::HybridStatus b = engine::qwen4exp_run_block(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, *ex, got,
+            engine::Qwen4expBlockKind::PrefillChunk, grow, 6);
+        engine::Qwen4expBlockExecutorStats es3;
+        engine::qwen4exp_block_executor_stats(*ex, &es3);
+        if (!a.ok() || !b.ok()) {
+            ok = false;
+            why = "扩容块失败: " + (a.ok() ? b.message : a.message);
+        } else if (es3.block_tokens != 6 || es3.pool_allocs != 6 || es3.blocks_run != 4 ||
+                   es3.last_tokens != 6) {
+            ok = false;
+            why = "扩容后 stats 不符（block_tokens=6/pool_allocs=6/blocks_run=4/last_tokens=6）";
+        } else if (fx.pool.stats().liveBytes !=
+                   liveBefore - (2 * aligned(es.res_bytes) + aligned(es.logits_bytes)) +
+                       (2 * aligned(es3.res_bytes) + aligned(es3.logits_bytes))) {
+            ok = false;
+            why = "扩容后池 liveBytes 不符（旧缓冲应归还）";
+        } else if (!checkLogits(6, "grow(T=6)") || !checkSession("grow(T=6)")) {
+            ok = false;
+        } else {
+            info = "create(4): 3 allocs / " + std::to_string(es.res_bytes) + "+" +
+                   std::to_string(es.logits_bytes) + " B；块执行 0 分配（liveBytes 前后相等）；" +
+                   "扩容到 6: pool_allocs=6；三种块 logits 与 append 逐位一致";
+        }
+    }
+    if (ex != nullptr) engine::qwen4exp_block_executor_release(fx.pool, &ex);
+    if (ok && ex != nullptr) {
+        ok = false;
+        why = "release 后句柄应置空";
+    }
+    engine::qwen4exp_block_executor_release(fx.pool, nullptr);  // no-op
+    engine::release_qwen4exp_session(fx.pool, &ref);
+    engine::release_qwen4exp_session(fx.pool, &got);
+    tb.releaseAll();
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
+// B2. 两会话交替块执行：与独占串行跑逐位一致（并发不改数值）
+// ---------------------------------------------------------------------------
+
+void testTwoSessionsAlternating(Fx& fx) {
+    const std::string name = "sched_synth_two_sessions_alternating";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> pA = {1, 2, 3};
+    const std::vector<std::int32_t> pB = {5, 6};
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 4;
+
+    // 串行参照：各自独占跑（直通 generate，开关关）。
+    engine::Qwen4expGenerateResult refA, refB;
+    std::uint32_t posRefA = 0, posRefB = 0;
+    std::vector<std::int32_t> seenRefA, seenRefB;
+    if (ok && !directRun(fx, sm, pA, eos, maxTok, true, refA, &posRefA, &seenRefA, {}, why)) ok = false;
+    if (ok && !directRun(fx, sm, pB, eos, maxTok, true, refB, &posRefB, &seenRefB, {}, why)) ok = false;
+    if (ok && (refA.tokens.size() != maxTok || refB.tokens.size() != maxTok)) {
+        ok = false;
+        why = "串行参照 token 数不符";
+    }
+
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    Qwen4expSession sA, sB;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+    engine::Qwen4expSchedJobId idA = 0, idB = 0;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), static_cast<std::uint32_t>(pA.size()),
+                                               eos, maxTok, true, &idA);
+        if (!st.ok()) {
+            ok = false;
+            why = "submit A 失败: " + st.message;
+        }
+    }
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sB, pB.data(), static_cast<std::uint32_t>(pB.size()),
+                                               eos, maxTok, true, &idB);
+        if (!st.ok()) {
+            ok = false;
+            why = "submit B 失败: " + st.message;
+        }
+    }
+    if (ok) {
+        int steps = 0;
+        while (sched.step()) ++steps;
+        if (steps != 8) {
+            ok = false;
+            why = "step 次数应为 8（每会话 1 预填 + 3 decode），实际 " + std::to_string(steps);
+        }
+    }
+    if (ok) {
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+        if (rA == nullptr || rB == nullptr || !sched.job_state(idA, &stA) ||
+            !sched.job_state(idB, &stB)) {
+            ok = false;
+            why = "job 查询失败";
+        } else if (stA != engine::Qwen4expSchedState::Done || stB != engine::Qwen4expSchedState::Done) {
+            ok = false;
+            why = "两会话应 Done";
+        } else if (!resultsEqual(*rA, refA, why)) {
+            ok = false;
+            why = "会话 A 与独占串行不逐位: " + why;
+        } else if (!resultsEqual(*rB, refB, why)) {
+            ok = false;
+            why = "会话 B 与独占串行不逐位: " + why;
+        } else if (sA.position != posRefA || sA.tokens_seen != seenRefA) {
+            ok = false;
+            why = "会话 A 终态 position/tokens_seen 与串行不同";
+        } else if (sB.position != posRefB || sB.tokens_seen != seenRefB) {
+            ok = false;
+            why = "会话 B 终态 position/tokens_seen 与串行不同";
+        } else {
+            // 块次序严格交替：A P(3) / B P(2) / A D / B D / ...（每会话 4 块）。
+            const auto& log = sched.block_log();
+            struct Want {
+                engine::Qwen4expSchedJobId job;
+                engine::Qwen4expBlockKind kind;
+                std::uint32_t tokens;
+            };
+            const Want want[8] = {
+                {idA, engine::Qwen4expBlockKind::PrefillChunk, 3},
+                {idB, engine::Qwen4expBlockKind::PrefillChunk, 2},
+                {idA, engine::Qwen4expBlockKind::DecodeStep, 1},
+                {idB, engine::Qwen4expBlockKind::DecodeStep, 1},
+                {idA, engine::Qwen4expBlockKind::DecodeStep, 1},
+                {idB, engine::Qwen4expBlockKind::DecodeStep, 1},
+                {idA, engine::Qwen4expBlockKind::DecodeStep, 1},
+                {idB, engine::Qwen4expBlockKind::DecodeStep, 1},
+            };
+            if (log.size() != 8) {
+                ok = false;
+                why = "块日志条数应为 8，实际 " + std::to_string(log.size());
+            } else {
+                for (int i = 0; i < 8 && ok; ++i) {
+                    if (log[static_cast<std::size_t>(i)].job != want[i].job ||
+                        log[static_cast<std::size_t>(i)].kind != want[i].kind ||
+                        log[static_cast<std::size_t>(i)].tokens != want[i].tokens) {
+                        ok = false;
+                        why = "块次序第 " + std::to_string(i) + " 条不符（应严格交替 A/B）";
+                    }
+                }
+            }
+        }
+    }
+    if (ok) {
+        std::uint64_t bA = 0, bB = 0;
+        sched.job_blocks_run(idA, &bA);
+        sched.job_blocks_run(idB, &bB);
+        if (bA != 4 || bB != 4 || sched.ready_count() != 0) {
+            ok = false;
+            why = "blocks_run/ready_count 不符";
+        } else {
+            info = "A/B 各 4 块严格交替（P(3)/P(2)/D×6）；tokens + step_logits(" +
+                   std::to_string(maxTok) + "×" + std::to_string(sm.plan.hparams().n_vocab) +
+                   ") 与串行逐位 memcmp==0；终态 position/tokens_seen 一致";
+        }
+    }
+    sched.prune(idA);
+    sched.prune(idB);
+    engine::release_qwen4exp_session(fx.pool, &sA);
+    engine::release_qwen4exp_session(fx.pool, &sB);
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
+// B3. 取消语义：取消 A 后 B 不受扰；A 状态标记失效/可清理；块跑完即停
+// ---------------------------------------------------------------------------
+
+void testCancelIsolation(Fx& fx) {
+    const std::string name = "sched_synth_cancel_isolation";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> pA = {1, 2};
+    const std::vector<std::int32_t> pB = {7, 8, 9};
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 5;
+
+    // 串行参照（各自独占）。
+    engine::Qwen4expGenerateResult refA, refB;
+    std::uint32_t posRefA = 0, posRefB = 0;
+    std::vector<std::int32_t> seenRefA, seenRefB;
+    if (ok && !directRun(fx, sm, pA, eos, maxTok, true, refA, &posRefA, &seenRefA, {}, why)) ok = false;
+    if (ok && !directRun(fx, sm, pB, eos, maxTok, true, refB, &posRefB, &seenRefB, {}, why)) ok = false;
+
+    // 对照：A/B 都不取消时 B 的块序列（用于「取消 A 不扰动 B 的块序列」比较）。
+    std::vector<std::pair<int, std::uint32_t>> bSeqControl;
+    if (ok) {
+        Qwen4expSession cA, cB;
+        if (openSess(fx, sm.plan, sm.max_ctx, cA, why) &&
+            openSess(fx, sm.plan, sm.max_ctx, cB, why)) {
+            engine::Qwen4expScheduler ctrl(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+            engine::Qwen4expSchedJobId cidA = 0, cidB = 0;
+            engine::HybridStatus s1 = ctrl.submit(cA, pA.data(), static_cast<std::uint32_t>(pA.size()),
+                                                  eos, maxTok, true, &cidA);
+            engine::HybridStatus s2 = ctrl.submit(cB, pB.data(), static_cast<std::uint32_t>(pB.size()),
+                                                  eos, maxTok, true, &cidB);
+            if (!s1.ok() || !s2.ok()) {
+                ok = false;
+                why = "对照 submit 失败";
+            } else {
+                ctrl.run();
+                for (const auto& e : ctrl.block_log()) {
+                    if (e.job == cidB) {
+                        bSeqControl.emplace_back(static_cast<int>(e.kind), e.tokens);
+                    }
+                }
+                ctrl.prune(cidA);
+                ctrl.prune(cidB);
+            }
+        } else {
+            ok = false;
+        }
+        engine::release_qwen4exp_session(fx.pool, &cA);
+        engine::release_qwen4exp_session(fx.pool, &cB);
+    }
+    if (ok && bSeqControl.size() != 5) {
+        ok = false;
+        why = "对照 B 块数应为 5（1 预填 + 4 decode）";
+    }
+
+    // (a) 出队取消：A 跑完 2 块（预填 + 1 decode）后在就绪队列等待时置取消标记。
+    Qwen4expSession sA, sB;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    engine::Qwen4expSchedJobId idA = 0, idB = 0;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), static_cast<std::uint32_t>(pA.size()),
+                                               eos, maxTok, true, &idA);
+        if (!st.ok()) { ok = false; why = "submit A 失败: " + st.message; }
+    }
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sB, pB.data(), static_cast<std::uint32_t>(pB.size()),
+                                               eos, maxTok, true, &idB);
+        if (!st.ok()) { ok = false; why = "submit B 失败: " + st.message; }
+    }
+    if (ok && sched.prune(idA)) {
+        ok = false;
+        why = "活动 job 不应被 prune";
+    }
+    if (ok) {
+        // step1 = A 预填、step2 = B 预填、step3 = A decode（A 出队 2 次后回队尾）。
+        for (int i = 0; i < 3; ++i) {
+            if (!sched.step()) {
+                ok = false;
+                why = "前 3 步不应为空（第 " + std::to_string(i) + " 步）";
+                break;
+            }
+        }
+    }
+    if (ok) {
+        const bool c1 = sched.request_cancel(idA);
+        const bool c2 = sched.request_cancel(idA);  // 幂等
+        const bool flag = sched.cancel_requested(idA);
+        const bool otherFlag = sched.cancel_requested(idB);
+        if (!c1 || !c2 || !flag || otherFlag) {
+            ok = false;
+            why = "request_cancel 置位/幂等/隔离不符";
+        }
+    }
+    engine::HybridStatus runSt;
+    if (ok) runSt = sched.run();
+    if (ok && !runSt.ok()) {
+        ok = false;
+        why = "run 返回错误: " + runSt.message;
+    }
+    if (ok) {
+        engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        std::uint64_t bA = 0, bB = 0;
+        if (rA == nullptr || rB == nullptr || !sched.job_state(idA, &stA) ||
+            !sched.job_state(idB, &stB) || !sched.job_blocks_run(idA, &bA) ||
+            !sched.job_blocks_run(idB, &bB)) {
+            ok = false;
+            why = "job 查询失败";
+        } else if (stA != engine::Qwen4expSchedState::Cancelled ||
+                   stB != engine::Qwen4expSchedState::Done) {
+            ok = false;
+            why = "状态应为 A=Cancelled、B=Done";
+        } else if (bA != 2 || bB != 5) {
+            ok = false;
+            why = "块数应为 A=2、B=5（实际 A=" + std::to_string(bA) + " B=" + std::to_string(bB) + "）";
+        } else if (!rA->cancelled || rA->finish_reason != "cancelled") {
+            ok = false;
+            why = "A 结果应标记 cancelled/finish_reason=cancelled";
+        } else if (rA->tokens.size() != 2) {
+            ok = false;
+            why = "A 已输出 token 应保留 2 个（实际 " + std::to_string(rA->tokens.size()) + "）";
+        } else if (rA->tokens[0] != refA.tokens[0] || rA->tokens[1] != refA.tokens[1]) {
+            ok = false;
+            why = "A 已输出 token 应为串行结果前缀";
+        } else if (rA->step_logits.size() != 2 ||
+                   std::memcmp(rA->step_logits[0].data(), refA.step_logits[0].data(),
+                               refA.step_logits[0].size() * sizeof(float)) != 0 ||
+                   std::memcmp(rA->step_logits[1].data(), refA.step_logits[1].data(),
+                               refA.step_logits[1].size() * sizeof(float)) != 0) {
+            ok = false;
+            why = "A 已输出 step_logits 应为串行结果前缀且逐位一致";
+        } else if (!cancelStateConsistent(sA, static_cast<std::uint32_t>(pA.size()), rA->tokens,
+                                          why)) {
+            ok = false;
+            why = "A 会话状态不一致: " + why;
+        } else if (!resultsEqual(*rB, refB, why)) {
+            ok = false;
+            why = "取消 A 后 B 与独占串行不逐位: " + why;
+        } else if (sB.position != posRefB || sB.tokens_seen != seenRefB) {
+            ok = false;
+            why = "取消 A 后 B 终态 position/tokens_seen 与串行不同";
+        } else {
+            // 块日志：A 只在取消前出现（2 条）；B 5 条；B 的块序列与无取消对照完全一致。
+            const auto& log = sched.block_log();
+            int nA = 0;
+            std::vector<std::pair<int, std::uint32_t>> bSeq;
+            std::size_t lastA = 0;
+            for (std::size_t i = 0; i < log.size(); ++i) {
+                if (log[i].job == idA) {
+                    ++nA;
+                    lastA = i;
+                } else if (log[i].job == idB) {
+                    bSeq.emplace_back(static_cast<int>(log[i].kind), log[i].tokens);
+                }
+            }
+            if (log.size() != 7 || nA != 2 || lastA != 2) {
+                ok = false;
+                why = "块日志应为 7 条、A 仅 2 条且都在取消前（实际 " +
+                      std::to_string(log.size()) + " 条 / A " + std::to_string(nA) + " 条）";
+            } else if (bSeq != bSeqControl) {
+                ok = false;
+                why = "取消 A 扰动了 B 的块序列（与无取消对照不同）";
+            }
+        }
+    }
+    if (ok) {
+        // A 的 job 记录可清理：prune 归还会话级 Scratch（池 liveBytes 下降）、id 失效。
+        const std::uint64_t liveBefore = fx.pool.stats().liveBytes;
+        const bool pruned = sched.prune(idA);
+        const std::uint64_t liveAfter = fx.pool.stats().liveBytes;
+        engine::Qwen4expSchedState dummy = engine::Qwen4expSchedState::Done;
+        if (!pruned) {
+            ok = false;
+            why = "prune(A) 应成功";
+        } else if (liveAfter >= liveBefore) {
+            ok = false;
+            why = "prune(A) 应归还 A 的会话级 Scratch（liveBytes 未下降）";
+        } else if (sched.job_state(idA, &dummy) || sched.job_result(idA) != nullptr ||
+                   sched.job_status(idA) != nullptr || sched.request_cancel(idA) ||
+                   sched.cancel_requested(idA) || sched.prune(idA)) {
+            ok = false;
+            why = "prune 后 A 的 job 记录应失效（查询 false/nullptr、取消/再 prune false）";
+        } else if (sched.request_cancel(idB)) {
+            ok = false;
+            why = "已结束的 B 不应接受取消";
+        }
+    }
+    if (ok) {
+        // A 的会话可清理/重用：clear 后重新提交同一会话 → 与串行参照逐位一致。
+        engine::HybridStatus cst = engine::clear_qwen4exp_session(fx.pool, sA);
+        engine::Qwen4expSchedJobId idA2 = 0;
+        engine::HybridStatus sst;
+        if (!cst.ok() || sA.position != 0) {
+            ok = false;
+            why = "取消后 clear(A) 失败或 position 未归零";
+        } else {
+            sst = sched.submit(sA, pA.data(), static_cast<std::uint32_t>(pA.size()), eos, maxTok,
+                               true, &idA2);
+        }
+        if (ok && !sst.ok()) {
+            ok = false;
+            why = "clear 后重新 submit A 失败: " + sst.message;
+        }
+        if (ok) {
+            engine::HybridStatus rs = sched.run();
+            const auto* rA2 = sched.job_result(idA2);
+            if (!rs.ok() || rA2 == nullptr) {
+                ok = false;
+                why = "clear 后重跑失败";
+            } else if (!resultsEqual(*rA2, refA, why)) {
+                ok = false;
+                why = "clear 后重跑 A 与串行不逐位: " + why;
+            } else if (sA.position != posRefA || sA.tokens_seen != seenRefA) {
+                ok = false;
+                why = "clear 后重跑 A 终态与串行不同";
+            }
+        }
+        sched.prune(idA2);
+    }
+    if (ok) {
+        // (b) should_cancel 路径（块跑完即停）：第 2 次调用返回 true。
+        Qwen4expSession s;
+        int calls = 0;
+        if (!openSess(fx, sm.plan, sm.max_ctx, s, why)) {
+            ok = false;
+        } else {
+            engine::Qwen4expScheduler sched2(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+            engine::Qwen4expSchedJobId id = 0;
+            engine::HybridStatus st = sched2.submit(
+                s, pA.data(), static_cast<std::uint32_t>(pA.size()), eos, maxTok, true, &id,
+                [&calls]() { return ++calls >= 2; });
+            if (!st.ok()) {
+                ok = false;
+                why = "should_cancel submit 失败: " + st.message;
+            } else {
+                sched2.run();
+                const auto* r = sched2.job_result(id);
+                engine::Qwen4expSchedState stt = engine::Qwen4expSchedState::Queued;
+                sched2.job_state(id, &stt);
+                std::uint64_t blk = 0;
+                sched2.job_blocks_run(id, &blk);
+                if (r == nullptr || stt != engine::Qwen4expSchedState::Cancelled ||
+                    !r->cancelled || r->finish_reason != "cancelled") {
+                    ok = false;
+                    why = "should_cancel 应使 job Cancelled";
+                } else if (blk != 2 || sched2.block_log().size() != 2) {
+                    ok = false;
+                    why = "should_cancel 应跑完 2 块（预填 + 1 decode）后停";
+                } else if (r->tokens.size() != 1 || r->tokens[0] != refA.tokens[0] ||
+                           r->step_logits.size() != 1 ||
+                           std::memcmp(r->step_logits[0].data(), refA.step_logits[0].data(),
+                                       refA.step_logits[0].size() * sizeof(float)) != 0) {
+                    ok = false;
+                    why = "块跑完即停：本块 logits 不应消费（tokens 仅 [tok0]）";
+                } else if (s.position != static_cast<std::uint32_t>(pA.size()) + 1 ||
+                           s.tokens_seen.size() != s.position) {
+                    ok = false;
+                    why = "块跑完即停：在途块应跑完（position 已推进 1），会话状态一致";
+                } else if (calls != 2) {
+                    ok = false;
+                    why = "should_cancel 调用次数应为 2（每块后一次）";
+                } else {
+                    info = "取消 A（2 块后）→ A tokens 为串行前缀 2 个、position=prompt+2-1=" +
+                           std::to_string(pA.size() + 1) + "（出队取消：最后一个已输出 token "
+                           "未追加）；job 可 prune（Scratch 归还）/clear 重用后跑满（position=" +
+                           std::to_string(sA.position) + "）；B 5 块结果与串行逐位一致、块序列"
+                           "与无取消对照相同；should_cancel 第 2 块后停（块已跑完）";
+                }
+                sched2.prune(id);
+            }
+            engine::release_qwen4exp_session(fx.pool, &s);
+        }
+    }
+    if (ok) {
+        sched.prune(idB);
+        engine::release_qwen4exp_session(fx.pool, &sA);
+        engine::release_qwen4exp_session(fx.pool, &sB);
+        if (fx.pool.stats().liveBytes != baseLive) {
+            ok = false;
+            why = "全部释放后池 liveBytes 未回基线";
+        }
+    } else {
+        // 失败路径也清理，避免影响后续用例的池基线。
+        sched.prune(idA);
+        sched.prune(idB);
+        engine::release_qwen4exp_session(fx.pool, &sA);
+        engine::release_qwen4exp_session(fx.pool, &sB);
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
+// B4. 三会话压力（合成小模型）：块次序公平（无饿死）
+// ---------------------------------------------------------------------------
+
+void testThreeSessionFairness(Fx& fx) {
+    const std::string name = "sched_synth_three_session_fairness";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    // 长/中/短混合：A 长（8 token）、B 短（3 token）、C 中（5 token）。
+    const std::vector<std::int32_t> pA = {1, 2};
+    const std::vector<std::int32_t> pB = {3};
+    const std::vector<std::int32_t> pC = {4, 5, 6};
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxA = 8, maxB = 3, maxC = 5;
+
+    engine::Qwen4expGenerateResult refA, refB, refC;
+    std::uint32_t posA = 0, posB = 0, posC = 0;
+    std::vector<std::int32_t> seenA, seenB, seenC;
+    if (ok && !directRun(fx, sm, pA, eos, maxA, true, refA, &posA, &seenA, {}, why)) ok = false;
+    if (ok && !directRun(fx, sm, pB, eos, maxB, true, refB, &posB, &seenB, {}, why)) ok = false;
+    if (ok && !directRun(fx, sm, pC, eos, maxC, true, refC, &posC, &seenC, {}, why)) ok = false;
+
+    Qwen4expSession sA, sB, sC;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sC, why)) ok = false;
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    engine::Qwen4expSchedJobId idA = 0, idB = 0, idC = 0;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), static_cast<std::uint32_t>(pA.size()),
+                                               eos, maxA, true, &idA);
+        if (!st.ok()) { ok = false; why = "submit A: " + st.message; }
+    }
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sB, pB.data(), static_cast<std::uint32_t>(pB.size()),
+                                               eos, maxB, true, &idB);
+        if (!st.ok()) { ok = false; why = "submit B: " + st.message; }
+    }
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sC, pC.data(), static_cast<std::uint32_t>(pC.size()),
+                                               eos, maxC, true, &idC);
+        if (!st.ok()) { ok = false; why = "submit C: " + st.message; }
+    }
+    // weight != 1：J04a 钩子只接受 1（加权轮转留 J04b）→ 拒收且不入队。
+    if (ok) {
+        Qwen4expSession sTmp;
+        if (!openSess(fx, sm.plan, sm.max_ctx, sTmp, why)) {
+            ok = false;
+        } else {
+            const std::size_t before = sched.ready_count();
+            engine::Qwen4expSchedJobId tmpId = 0;
+            engine::HybridStatus wst = sched.submit(
+                sTmp, pB.data(), static_cast<std::uint32_t>(pB.size()), eos, maxB, true, &tmpId,
+                {}, 2);
+            if (wst.code != engine::HybridCode::InvalidArgument || tmpId != 0 ||
+                sched.ready_count() != before) {
+                ok = false;
+                why = "weight=2 应 InvalidArgument 且不建 job/不入队";
+            }
+            engine::release_qwen4exp_session(fx.pool, &sTmp);
+        }
+    }
+    if (ok) {
+        while (sched.step()) {
+        }
+    }
+    if (ok) {
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        const auto* rC = sched.job_result(idC);
+        if (rA == nullptr || rB == nullptr || rC == nullptr) {
+            ok = false;
+            why = "job 查询失败";
+        } else if (!resultsEqual(*rA, refA, why)) {
+            ok = false;
+            why = "会话 A 与串行不逐位: " + why;
+        } else if (!resultsEqual(*rB, refB, why)) {
+            ok = false;
+            why = "会话 B 与串行不逐位: " + why;
+        } else if (!resultsEqual(*rC, refC, why)) {
+            ok = false;
+            why = "会话 C 与串行不逐位: " + why;
+        } else if (sA.position != posA || sA.tokens_seen != seenA || sB.position != posB ||
+                   sB.tokens_seen != seenB || sC.position != posC || sC.tokens_seen != seenC) {
+            ok = false;
+            why = "终态 position/tokens_seen 与串行不同";
+        }
+    }
+    if (ok) {
+        const auto& log = sched.block_log();
+        // 每会话块数 = 1 预填 + (max_tokens - 1) decode。
+        const std::size_t expectA = maxA, expectB = maxB, expectC = maxC;
+        if (log.size() != expectA + expectB + expectC) {
+            ok = false;
+            why = "块日志条数应为 " + std::to_string(expectA + expectB + expectC) + "，实际 " +
+                  std::to_string(log.size());
+        } else {
+            // 首块顺序 = 提交顺序（FIFO）；每会话相邻两块之间至多 N-1=2 个其他会话块
+            // （连续等待块数有界）；任一时刻没有会话连续霸占（连续同会话块数 == 1）。
+            const engine::Qwen4expSchedJobId ids[3] = {idA, idB, idC};
+            if (log[0].job != idA || log[1].job != idB || log[2].job != idC) {
+                ok = false;
+                why = "首块次序应为提交顺序 A/B/C";
+            }
+            int maxWait = 0;  // 相邻两块之间其他会话块数（= 间隔 - 1）
+            // 霸占检查：同会话连续两块只允许发生在「其他会话都已无块可跑」的收尾段
+            // （若 i 之后还有其他会话的块，则 log[i].job 必须与上一块不同）。
+            std::size_t last[3] = {0, 0, 0};
+            for (std::size_t i = 0; i < log.size(); ++i) {
+                for (int s = 0; s < 3; ++s) {
+                    if (log[i].job == ids[s]) last[s] = i;
+                }
+            }
+            int maxRun = 1;
+            int run = 1;
+            for (std::size_t i = 1; i < log.size() && ok; ++i) {
+                if (log[i].job == log[i - 1].job) {
+                    ++run;
+                    if (run > maxRun) maxRun = run;
+                    bool otherPending = false;
+                    for (int s = 0; s < 3; ++s) {
+                        if (log[i].job != ids[s] && last[s] > i) otherPending = true;
+                    }
+                    if (otherPending) {
+                        ok = false;
+                        why = "块 " + std::to_string(i) + " 与上一块同会话，且其他会话仍有块未跑（霸占）";
+                    }
+                } else {
+                    run = 1;
+                }
+            }
+            for (int s = 0; s < 3 && ok; ++s) {
+                std::size_t prev = 0;
+                bool have = false;
+                for (std::size_t i = 0; i < log.size(); ++i) {
+                    if (log[i].job != ids[s]) continue;
+                    if (have) {
+                        const int gap = static_cast<int>(i - prev - 1);
+                        if (gap > maxWait) maxWait = gap;
+                        if (gap > 2) {
+                            ok = false;
+                            why = "会话 " + std::to_string(s) + " 相邻两块间等待 " +
+                                  std::to_string(gap) + " 块 > N-1=2（饿死风险）";
+                        }
+                    }
+                    prev = i;
+                    have = true;
+                }
+            }
+            // 短请求 B（3 块）在长请求 A（8 块）之前完成：B 的最后一块下标 ≤ 3*3-1。
+            if (ok) {
+                std::size_t lastB = 0, lastA = 0;
+                for (std::size_t i = 0; i < log.size(); ++i) {
+                    if (log[i].job == idB) lastB = i;
+                    if (log[i].job == idA) lastA = i;
+                }
+                if (!(lastB < lastA) || lastB > 8) {
+                    ok = false;
+                    why = "短请求 B 未先于长请求 A 完成（lastB=" + std::to_string(lastB) +
+                          " lastA=" + std::to_string(lastA) + "）";
+                } else {
+                    info = "A(8 块)/B(3 块)/C(5 块) 共 16 块；最大连续等待 " +
+                           std::to_string(maxWait) + " 块（≤ N-1=2）；活跃期无同会话连续块"
+                           "（收尾段 maxRun=" + std::to_string(maxRun) + "）；"
+                           "B 在块 " + std::to_string(lastB) + " 完成、A 在块 " +
+                           std::to_string(lastA) + "；三方结果与串行逐位一致";
+                }
+            }
+        }
+    }
+    sched.prune(idA);
+    sched.prune(idB);
+    sched.prune(idC);
+    engine::release_qwen4exp_session(fx.pool, &sA);
+    engine::release_qwen4exp_session(fx.pool, &sB);
+    engine::release_qwen4exp_session(fx.pool, &sC);
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
+// B5. 开关两态：QWEN4EXP_SCHEDULER=1（调度器单 job）与 =0（直通）逐位一致
+// ---------------------------------------------------------------------------
+
+bool generateOnce(Fx& fx, Synth& sm, const char* envValue, const std::vector<std::int32_t>& prompt,
+                  std::int32_t eos, std::uint32_t max_tokens, bool collect,
+                  const std::function<bool()>& should_cancel,
+                  engine::Qwen4expGenerateResult& out, std::uint32_t* posOut,
+                  std::vector<std::int32_t>* seenOut, engine::HybridStatus* stOut) {
+    EnvGuard g("QWEN4EXP_SCHEDULER", envValue);
+    Qwen4expSession s;
+    engine::HybridStatus st = engine::open_qwen4exp_session(fx.pool, sm.plan, sm.max_ctx, s);
+    if (st.ok()) {
+        st = engine::generate_qwen4exp(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s,
+                                       prompt.data(), static_cast<std::uint32_t>(prompt.size()),
+                                       eos, max_tokens, collect, out, should_cancel);
+    }
+    if (posOut != nullptr) *posOut = s.position;
+    if (seenOut != nullptr) *seenOut = s.tokens_seen;
+    engine::release_qwen4exp_session(fx.pool, &s);
+    if (stOut != nullptr) *stOut = st;
+    return st.ok();
+}
+
+void testEnvSwitchGenerate(Fx& fx) {
+    const std::string name = "sched_synth_env_switch";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> prompt = {1, 2, 3};
+    const std::int32_t eosNever = 999999;
+
+    // 1) length（collect_logits=true）：=0 vs =1 逐位一致（tokens + step_logits + 终态）。
+    engine::Qwen4expGenerateResult offLen, onLen;
+    std::uint32_t posOff = 0, posOn = 0;
+    std::vector<std::int32_t> seenOff, seenOn;
+    if (ok && !generateOnce(fx, sm, "0", prompt, eosNever, 4, true, {}, offLen, &posOff, &seenOff, nullptr))
+        ok = false;
+    if (ok && !generateOnce(fx, sm, "1", prompt, eosNever, 4, true, {}, onLen, &posOn, &seenOn, nullptr))
+        ok = false;
+    if (ok && (!resultsEqual(offLen, onLen, why) || posOff != posOn || seenOff != seenOn)) {
+        ok = false;
+        why = "开关 0/1 的 length 结果不一致: " + why;
+    }
+    if (ok && (offLen.tokens.size() != 4 || offLen.finish_reason != "length")) {
+        ok = false;
+        why = "length 参照结果形状不符";
+    }
+
+    // 2) eos：把第 idx 个生成 token（首个与 tokens[0] 不同的位置）当 eos →
+    //    输出 idx 个 token、step_logits 含 eos 那一步（idx+1 行）、finish=eos。
+    if (ok) {
+        std::size_t idx = 0;
+        for (std::size_t i = 1; i < offLen.tokens.size(); ++i) {
+            if (offLen.tokens[i] != offLen.tokens[0]) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == 0) {
+            // 合成模型的贪心序列前 4 个 token 全相同：取一个不在序列里的 id 当 eos 不会触发，
+            // 改用「不在 tokens 里的 id」测 eos 不触发（finish=length）。
+            engine::Qwen4expGenerateResult offE, onE;
+            const std::int32_t eos = 999999;
+            if (!generateOnce(fx, sm, "0", prompt, eos, 4, true, {}, offE, nullptr, nullptr, nullptr) ||
+                !generateOnce(fx, sm, "1", prompt, eos, 4, true, {}, onE, nullptr, nullptr, nullptr)) {
+                ok = false;
+                why = "eos 两态 generate 失败";
+            } else if (!resultsEqual(offE, onE, why) || offE.finish_reason != "length") {
+                ok = false;
+                why = "eos 不触发两态不一致: " + why;
+            }
+        } else {
+            engine::Qwen4expGenerateResult offE, onE;
+            const std::int32_t eos = offLen.tokens[idx];
+            if (!generateOnce(fx, sm, "0", prompt, eos, 4, true, {}, offE, nullptr, nullptr, nullptr) ||
+                !generateOnce(fx, sm, "1", prompt, eos, 4, true, {}, onE, nullptr, nullptr, nullptr)) {
+                ok = false;
+                why = "eos 两态 generate 失败";
+            } else if (!resultsEqual(offE, onE, why)) {
+                ok = false;
+                why = "开关 0/1 的 eos 结果不一致: " + why;
+            } else if (offE.finish_reason != "eos" || offE.tokens.size() != idx ||
+                       offE.step_logits.size() != idx + 1) {
+                ok = false;
+                why = "eos 语义不符（tokens=" + std::to_string(offE.tokens.size()) +
+                      " step_logits=" + std::to_string(offE.step_logits.size()) +
+                      " finish=" + offE.finish_reason + "，期望 idx=" + std::to_string(idx) + "）";
+            }
+        }
+    }
+
+    // 3) should_cancel：第 2 次调用返回 true（预填后 1 步输出，decode 块前停）。
+    if (ok) {
+        engine::Qwen4expGenerateResult offC, onC;
+        int cOff = 0, cOn = 0;
+        const bool okOff = generateOnce(fx, sm, "0", prompt, eosNever, 4, true,
+                                        [&cOff]() { return ++cOff >= 2; }, offC, nullptr, nullptr, nullptr);
+        const bool okOn = generateOnce(fx, sm, "1", prompt, eosNever, 4, true,
+                                       [&cOn]() { return ++cOn >= 2; }, onC, nullptr, nullptr, nullptr);
+        if (!okOff || !okOn) {
+            ok = false;
+            why = "cancel 两态 generate 失败";
+        } else if (!resultsEqual(offC, onC, why) || cOff != cOn) {
+            ok = false;
+            why = "开关 0/1 的 cancel 结果不一致: " + why;
+        } else if (!offC.cancelled || offC.finish_reason != "cancelled" || offC.tokens.size() != 1) {
+            ok = false;
+            why = "cancel 语义不符";
+        }
+    }
+
+    // 4) collect_logits=false：step_logits 为空；tokens 与 1) 相同。
+    if (ok) {
+        engine::Qwen4expGenerateResult offN, onN;
+        if (!generateOnce(fx, sm, "0", prompt, eosNever, 4, false, {}, offN, nullptr, nullptr, nullptr) ||
+            !generateOnce(fx, sm, "1", prompt, eosNever, 4, false, {}, onN, nullptr, nullptr, nullptr)) {
+            ok = false;
+            why = "collect=false 两态 generate 失败";
+        } else if (!resultsEqual(offN, onN, why) || !offN.step_logits.empty() ||
+                   offN.tokens != offLen.tokens) {
+            ok = false;
+            why = "collect=false 结果不符: " + why;
+        }
+    }
+
+    // 5) max_tokens=0：循环不进入 → tokens 空、finish=length、位置只推进预填。
+    if (ok) {
+        engine::Qwen4expGenerateResult offZ, onZ;
+        std::uint32_t pz0 = 0, pz1 = 0;
+        if (!generateOnce(fx, sm, "0", prompt, eosNever, 0, true, {}, offZ, &pz0, nullptr, nullptr) ||
+            !generateOnce(fx, sm, "1", prompt, eosNever, 0, true, {}, onZ, &pz1, nullptr, nullptr)) {
+            ok = false;
+            why = "max_tokens=0 两态 generate 失败";
+        } else if (!resultsEqual(offZ, onZ, why) || !offZ.tokens.empty() ||
+                   !offZ.step_logits.empty() || offZ.finish_reason != "length" ||
+                   pz0 != static_cast<std::uint32_t>(prompt.size()) || pz1 != pz0) {
+            ok = false;
+            why = "max_tokens=0 语义不符: " + why;
+        }
+    }
+
+    // 6) 非法 env 值：generate 返回 InvalidArgument（开关解析在 generate 入口）。
+    if (ok) {
+        engine::Qwen4expGenerateResult bad;
+        engine::HybridStatus st;
+        generateOnce(fx, sm, "maybe", prompt, eosNever, 4, true, {}, bad, nullptr, nullptr, &st);
+        if (st.code != engine::HybridCode::InvalidArgument) {
+            ok = false;
+            why = "非法 env 值应 InvalidArgument";
+        }
+    }
+    if (ok) {
+        info = "QWEN4EXP_SCHEDULER=1（调度器单 job）与 =0（直通）逐位一致：length(4 token)/"
+               "eos/cancel/collect=false/max_tokens=0；非法值 InvalidArgument";
+    }
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
+// B6. 跨线程取消（原子标记）：块执行中置位 → 在途块跑完即停；B 不受扰
+// ---------------------------------------------------------------------------
+
+void testThreadedCancel(Fx& fx) {
+    const std::string name = "sched_synth_threaded_cancel";
+    Synth sm;
+    std::string err;
+    // 512 ctx：A/B 各最多 200 token（< 512）。
+    if (!setupSynth(fx, cfg3(), sm, err, 512)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> pA = {1};
+    const std::vector<std::int32_t> pB = {2};
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 120;
+
+    engine::Qwen4expGenerateResult refA, refB;
+    std::uint32_t posRefB = 0;
+    std::vector<std::int32_t> seenRefB;
+    if (ok && !directRun(fx, sm, pA, eos, maxTok, false, refA, nullptr, nullptr, {}, why)) ok = false;
+    if (ok && !directRun(fx, sm, pB, eos, maxTok, false, refB, &posRefB, &seenRefB, {}, why)) ok = false;
+
+    Qwen4expSession sA, sB;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    engine::Qwen4expSchedJobId idA = 0, idB = 0;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), 1, eos, maxTok, false, &idA);
+        if (!st.ok()) { ok = false; why = "submit A: " + st.message; }
+    }
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sB, pB.data(), 1, eos, maxTok, false, &idB);
+        if (!st.ok()) { ok = false; why = "submit B: " + st.message; }
+    }
+    if (ok) {
+        std::atomic<bool> fired{false};
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread th([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            sched.request_cancel(idA);
+            fired.store(true);
+        });
+        engine::HybridStatus rs = sched.run();
+        th.join();
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        sched.job_state(idA, &stA);
+        sched.job_state(idB, &stB);
+        if (!rs.ok()) {
+            ok = false;
+            why = "run 返回错误: " + rs.message;
+        } else if (rA == nullptr || rB == nullptr) {
+            ok = false;
+            why = "job 查询失败";
+        } else if (stA != engine::Qwen4expSchedState::Cancelled ||
+                   stB != engine::Qwen4expSchedState::Done) {
+            ok = false;
+            why = "状态应为 A=Cancelled、B=Done（取消未在 run 内到达？总耗时 " +
+                  std::to_string(ms) + " ms）";
+        } else if (rA->tokens.size() >= maxTok) {
+            ok = false;
+            why = "A 未被取消（跑满了 max_tokens）";
+        } else if (rA->tokens.size() > refA.tokens.size() ||
+                   !std::equal(rA->tokens.begin(), rA->tokens.end(), refA.tokens.begin())) {
+            ok = false;
+            why = "A 已输出 token 应为串行结果前缀";
+        } else if (!cancelStateConsistent(sA, 1u, rA->tokens, why)) {
+            ok = false;
+            why = "A 会话状态不一致: " + why;
+        } else if (rB->tokens != refB.tokens || rB->finish_reason != refB.finish_reason ||
+                   sB.position != posRefB || sB.tokens_seen != seenRefB) {
+            ok = false;
+            why = "取消 A 后 B 与独占串行不一致";
+        } else {
+            std::uint64_t blkA = 0, blkB = 0;
+            sched.job_blocks_run(idA, &blkA);
+            sched.job_blocks_run(idB, &blkB);
+            info = "A 在 " + std::to_string(ms) + " ms 的 run 内被取消：输出 " +
+                   std::to_string(rA->tokens.size()) + " token（串行前缀）、" +
+                   std::to_string(blkA) + " 块、position=" + std::to_string(sA.position) +
+                   "；B 跑满 " + std::to_string(blkB) + " 块与串行逐位一致";
+        }
+    }
+    sched.prune(idA);
+    sched.prune(idB);
+    engine::release_qwen4exp_session(fx.pool, &sA);
+    engine::release_qwen4exp_session(fx.pool, &sB);
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
+// B7. 失败隔离：A 的块失败（超 max_ctx）→ job Failed + 错误传播；B 照常完成
+// ---------------------------------------------------------------------------
+
+void testFailureIsolation(Fx& fx) {
+    const std::string name = "sched_synth_failure_isolation";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> pA = {1, 2};
+    const std::vector<std::int32_t> pB = {5, 6};
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 5;
+
+    // 参照：B 独占串行；A 直通 generate 在 max_ctx=4 下同样应 CapacityExceeded。
+    engine::Qwen4expGenerateResult refB;
+    std::uint32_t posRefB = 0;
+    std::vector<std::int32_t> seenRefB;
+    if (ok && !directRun(fx, sm, pB, eos, maxTok, true, refB, &posRefB, &seenRefB, {}, why)) ok = false;
+    if (ok) {
+        EnvGuard g("QWEN4EXP_SCHEDULER", nullptr);
+        Qwen4expSession s;
+        if (!openSess(fx, sm.plan, 4, s, why)) {
+            ok = false;
+        } else {
+            engine::Qwen4expGenerateResult r;
+            engine::HybridStatus st = engine::generate_qwen4exp(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s, pA.data(),
+                static_cast<std::uint32_t>(pA.size()), eos, maxTok, true, r);
+            if (st.code != engine::HybridCode::CapacityExceeded) {
+                ok = false;
+                why = "直通参照应 CapacityExceeded（实际 " + std::string(engine::to_string(st.code)) + "）";
+            }
+            engine::release_qwen4exp_session(fx.pool, &s);
+        }
+    }
+
+    Qwen4expSession sA, sB;
+    if (ok && !openSess(fx, sm.plan, 4, sA, why)) ok = false;   // A：ctx 4，装不下 5 个 token
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    engine::Qwen4expSchedJobId idA = 0, idB = 0;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), static_cast<std::uint32_t>(pA.size()),
+                                               eos, maxTok, true, &idA);
+        if (st.ok())
+            st = sched.submit(sB, pB.data(), static_cast<std::uint32_t>(pB.size()), eos, maxTok,
+                              true, &idB);
+        if (!st.ok()) { ok = false; why = "submit: " + st.message; }
+    }
+    if (ok) {
+        engine::HybridStatus rs = sched.run();
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        const auto* jsA = sched.job_status(idA);
+        engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+        sched.job_state(idA, &stA);
+        sched.job_state(idB, &stB);
+        std::uint64_t blkA = 0, blkB = 0;
+        sched.job_blocks_run(idA, &blkA);
+        sched.job_blocks_run(idB, &blkB);
+        if (rs.code != engine::HybridCode::CapacityExceeded) {
+            ok = false;
+            why = "run 应返回 A 的 CapacityExceeded（实际 " + std::string(engine::to_string(rs.code)) + "）";
+        } else if (rA == nullptr || rB == nullptr || jsA == nullptr) {
+            ok = false;
+            why = "job 查询失败";
+        } else if (stA != engine::Qwen4expSchedState::Failed || stB != engine::Qwen4expSchedState::Done) {
+            ok = false;
+            why = "状态应为 A=Failed、B=Done";
+        } else if (jsA->code != engine::HybridCode::CapacityExceeded) {
+            ok = false;
+            why = "A 的 job status 应保留 CapacityExceeded";
+        } else if (blkA != 3 || blkB != 5) {
+            ok = false;
+            why = "块数应为 A=3（预填 + 2 decode 后第 3 个 decode 失败）、B=5；实际 A=" +
+                  std::to_string(blkA) + " B=" + std::to_string(blkB);
+        } else if (rA->tokens.size() != 3 || sA.position != 4 ||
+                   sA.tokens_seen.size() != sA.position) {
+            ok = false;
+            why = "A 失败前已输出 3 token、position=4（失败块不推进 position/tokens_seen；实际 tokens=" +
+                  std::to_string(rA->tokens.size()) + " pos=" + std::to_string(sA.position) + "）";
+        } else if (!resultsEqual(*rB, refB, why) || sB.position != posRefB ||
+                   sB.tokens_seen != seenRefB) {
+            ok = false;
+            why = "A 失败扰动了 B: " + why;
+        } else if (!sched.prune(idA)) {
+            ok = false;
+            why = "Failed 的 job 应可 prune";
+        } else {
+            info = "A（max_ctx=4）第 4 个块（decode，pos 4+1>4）CapacityExceeded → job Failed、"
+                   "run 返回该错误、已输出 3 token 保留、position 停在 4（失败块不推进）；"
+                   "B 照常 5 块与串行逐位一致";
+        }
+    }
+    sched.prune(idA);
+    sched.prune(idB);
+    engine::release_qwen4exp_session(fx.pool, &sA);
+    engine::release_qwen4exp_session(fx.pool, &sB);
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
+// C. 真实主模型（门控）
+// ---------------------------------------------------------------------------
+
+struct RealCtx {
+    Fx fx;
+    Qwen4expPlan plan;
+    engine::Qwen4expWeights weights;
+    tok::Tokenizer tokenizer;
+    bool tokOk = false;
+};
+
+bool loadReal(RealCtx& rc, std::string& why) {
+    const std::string specPath = resolveSpecPath();
+    const std::string modelDir = resolveModelDir();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(specPath, ec) || ec) {
+        why = "spec.json 不存在: " + specPath;
+        return false;
+    }
+    if (!std::filesystem::is_directory(modelDir, ec) || ec) {
+        why = "模型目录不存在: " + modelDir;
+        return false;
+    }
+    if (!rc.fx.device.available()) {
+        why = "设备不可用";
+        return false;
+    }
+    Qwen4expPlanStatus pst = Qwen4expPlan::load(specPath, rc.plan);
+    if (!pst.ok()) {
+        why = "spec 加载失败: " + pst.message;
+        return false;
+    }
+    const auto& hp = rc.plan.hparams();
+    std::string tokErr;
+    for (const auto& shard : hp.shards) {
+        const std::string path = (std::filesystem::path(modelDir) / shard.name).string();
+        if (tok::Tokenizer::loadFromGguf(path, rc.tokenizer, &tokErr)) {
+            rc.tokOk = true;
+            break;
+        }
+    }
+    if (!rc.tokOk) {
+        why = "tokenizer 加载失败: " + tokErr;
+        return false;
+    }
+    engine::HybridStatus st =
+        engine::load_qwen4exp_weights(rc.fx.pool, rc.plan, modelDir, rc.weights);
+    if (!st.ok()) {
+        why = "权重加载失败: " + st.message;
+        return false;
+    }
+    return true;
+}
+
+void testRealTwoSessionsAlternating(RealCtx& rc) {
+    const std::string name = "real_two_sessions_alternating";
+    bool ok = true;
+    std::string why;
+    std::string info;
+    std::vector<std::int32_t> pA, pB;
+    std::string terr;
+    if (!rc.tokenizer.encode("hello", pA, &terr) || !rc.tokenizer.encode("world", pB, &terr) ||
+        pA.empty() || pB.empty()) {
+        report(name, false, "tokenize 失败: " + terr);
+        return;
+    }
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 3;
+    const std::uint32_t maxCtx = 128;
+
+    EnvGuard g("QWEN4EXP_SCHEDULER", nullptr);
+    engine::Qwen4expGenerateResult refA, refB;
+    std::uint32_t posA = 0, posB = 0;
+    std::vector<std::int32_t> seenA, seenB;
+    for (int pass = 0; pass < 2 && ok; ++pass) {
+        Qwen4expSession s;
+        engine::HybridStatus st =
+            engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, s);
+        if (!st.ok()) {
+            ok = false;
+            why = "open: " + st.message;
+            break;
+        }
+        engine::Qwen4expGenerateResult r;
+        const auto& p = pass == 0 ? pA : pB;
+        st = engine::generate_qwen4exp(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan, rc.weights,
+                                       s, p.data(), static_cast<std::uint32_t>(p.size()), eos,
+                                       maxTok, true, r);
+        if (!st.ok()) {
+            ok = false;
+            why = "串行 generate 失败: " + st.message;
+        } else if (pass == 0) {
+            refA = r;
+            posA = s.position;
+            seenA = s.tokens_seen;
+        } else {
+            refB = r;
+            posB = s.position;
+            seenB = s.tokens_seen;
+        }
+        engine::release_qwen4exp_session(rc.fx.pool, &s);
+    }
+    if (ok && (refA.tokens.size() != maxTok || refB.tokens.size() != maxTok)) {
+        ok = false;
+        why = "串行参照 token 数不符";
+    }
+    Qwen4expSession sA, sB;
+    if (ok) {
+        engine::HybridStatus st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, sA);
+        if (st.ok()) st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, sB);
+        if (!st.ok()) { ok = false; why = "open: " + st.message; }
+    }
+    engine::Qwen4expScheduler sched(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan, rc.weights);
+    engine::Qwen4expSchedJobId idA = 0, idB = 0;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), static_cast<std::uint32_t>(pA.size()),
+                                               eos, maxTok, true, &idA);
+        if (st.ok())
+            st = sched.submit(sB, pB.data(), static_cast<std::uint32_t>(pB.size()), eos, maxTok,
+                              true, &idB);
+        if (!st.ok()) { ok = false; why = "submit: " + st.message; }
+    }
+    if (ok) {
+        while (sched.step()) {
+        }
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+        sched.job_state(idA, &stA);
+        sched.job_state(idB, &stB);
+        if (rA == nullptr || rB == nullptr || stA != engine::Qwen4expSchedState::Done ||
+            stB != engine::Qwen4expSchedState::Done) {
+            ok = false;
+            why = "job 未正常完成";
+        } else if (!resultsEqual(*rA, refA, why)) {
+            ok = false;
+            why = "真模型会话 A 与串行不逐位: " + why;
+        } else if (!resultsEqual(*rB, refB, why)) {
+            ok = false;
+            why = "真模型会话 B 与串行不逐位: " + why;
+        } else if (sA.position != posA || sA.tokens_seen != seenA || sB.position != posB ||
+                   sB.tokens_seen != seenB) {
+            ok = false;
+            why = "真模型终态 position/tokens_seen 与串行不同";
+        } else {
+            const auto& log = sched.block_log();
+            // 交替：A P / B P / A D / B D / A D / B D。
+            const engine::Qwen4expSchedJobId want[6] = {idA, idB, idA, idB, idA, idB};
+            bool alt = log.size() == 6;
+            for (std::size_t i = 0; i < log.size() && alt; ++i) {
+                if (log[i].job != want[i]) alt = false;
+            }
+            if (!alt) {
+                ok = false;
+                why = "真模型块次序应严格交替（6 块）";
+            } else {
+                info = "真模型 A(\"hello\", " + std::to_string(pA.size()) + " tok)/B(\"world\", " +
+                       std::to_string(pB.size()) + " tok) 各 " + std::to_string(maxTok) +
+                       " 步交替块执行：tokens + step_logits 与各自串行逐位 memcmp==0；块次序交替";
+            }
+        }
+    }
+    sched.prune(idA);
+    sched.prune(idB);
+    engine::release_qwen4exp_session(rc.fx.pool, &sA);
+    engine::release_qwen4exp_session(rc.fx.pool, &sB);
+    report(name, ok, why, info);
+}
+
+void testRealCancelInFlight(RealCtx& rc) {
+    const std::string name = "real_cancel_in_flight";
+    bool ok = true;
+    std::string why;
+    std::string info;
+    std::vector<std::int32_t> pA, pB;
+    std::string terr;
+    if (!rc.tokenizer.encode("hello", pA, &terr) || !rc.tokenizer.encode("world", pB, &terr) ||
+        pA.empty() || pB.empty()) {
+        report(name, false, "tokenize 失败: " + terr);
+        return;
+    }
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxCtx = 128;
+
+    // 串行参照 B（2 token）。
+    engine::Qwen4expGenerateResult refB;
+    std::uint32_t posRefB = 0;
+    std::vector<std::int32_t> seenRefB;
+    {
+        EnvGuard g("QWEN4EXP_SCHEDULER", nullptr);
+        Qwen4expSession s;
+        engine::HybridStatus st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, s);
+        if (!st.ok()) {
+            ok = false;
+            why = "open: " + st.message;
+        } else {
+            st = engine::generate_qwen4exp(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan,
+                                           rc.weights, s, pB.data(),
+                                           static_cast<std::uint32_t>(pB.size()), eos, 2, true,
+                                           refB);
+            if (!st.ok()) {
+                ok = false;
+                why = "串行 B 失败: " + st.message;
+            }
+            posRefB = s.position;
+            seenRefB = s.tokens_seen;
+        }
+        engine::release_qwen4exp_session(rc.fx.pool, &s);
+    }
+    Qwen4expSession sA, sB;
+    if (ok) {
+        engine::HybridStatus st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, sA);
+        if (st.ok()) st = engine::open_qwen4exp_session(rc.fx.pool, rc.plan, maxCtx, sB);
+        if (!st.ok()) { ok = false; why = "open: " + st.message; }
+    }
+    engine::Qwen4expScheduler sched(rc.fx.cache, rc.fx.queues, rc.fx.pool, rc.plan, rc.weights);
+    engine::Qwen4expSchedJobId idA = 0, idB = 0;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), static_cast<std::uint32_t>(pA.size()),
+                                               eos, 3, true, &idA);
+        if (st.ok())
+            st = sched.submit(sB, pB.data(), static_cast<std::uint32_t>(pB.size()), eos, 2, true,
+                              &idB);
+        if (!st.ok()) { ok = false; why = "submit: " + st.message; }
+    }
+    double stepMs = 0.0;
+    if (ok) {
+        // step1 = A 预填、step2 = B 预填；随后 A 的 decode 块在途时由后台线程置取消。
+        if (!sched.step() || !sched.step()) {
+            ok = false;
+            why = "前两步（A/B 预填）不应为空";
+        } else {
+            std::thread th([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                sched.request_cancel(idA);
+            });
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool stepped = sched.step();  // A decode 块（同步跑完）
+            stepMs = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+            th.join();
+            if (!stepped) {
+                ok = false;
+                why = "A decode 块 step 不应为空";
+            } else if (stepMs < 200.0) {
+                ok = false;
+                why = "decode 块耗时 " + std::to_string(stepMs) +
+                      " ms < 200 ms：无法确认取消是在块执行期间置位";
+            }
+        }
+    }
+    if (ok) {
+        engine::HybridStatus rs = sched.run();  // 跑完 B
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+        sched.job_state(idA, &stA);
+        sched.job_state(idB, &stB);
+        std::uint64_t blkA = 0, blkB = 0;
+        sched.job_blocks_run(idA, &blkA);
+        sched.job_blocks_run(idB, &blkB);
+        if (!rs.ok()) {
+            ok = false;
+            why = "run 返回错误: " + rs.message;
+        } else if (rA == nullptr || rB == nullptr) {
+            ok = false;
+            why = "job 查询失败";
+        } else if (stA != engine::Qwen4expSchedState::Cancelled ||
+                   stB != engine::Qwen4expSchedState::Done) {
+            ok = false;
+            why = "状态应为 A=Cancelled、B=Done";
+        } else if (blkA != 2 || blkB != 2) {
+            ok = false;
+            why = "块数应为 A=2（预填 + 在途 decode）、B=2（预填 + decode）；实际 A=" +
+                  std::to_string(blkA) + " B=" + std::to_string(blkB);
+        } else if (!rA->cancelled || rA->finish_reason != "cancelled" ||
+                   rA->tokens.size() != 1) {
+            ok = false;
+            why = "A 应只保留预填产出的 1 个 token（在途 decode 块 logits 不消费）";
+        } else if (sA.position != static_cast<std::uint32_t>(pA.size()) + 1 ||
+                   sA.tokens_seen.size() != sA.position) {
+            ok = false;
+            why = "A 在途 decode 块应跑完（position = prompt + 1），实际 " +
+                  std::to_string(sA.position);
+        } else if (!resultsEqual(*rB, refB, why) || sB.position != posRefB ||
+                   sB.tokens_seen != seenRefB) {
+            ok = false;
+            why = "取消 A 后真模型 B 与串行不一致: " + why;
+        } else {
+            info = "真模型 decode 块在途 " + std::to_string(stepMs) +
+                   " ms 内被另一线程置取消：块跑完（A position 推进 1）后停、只保留预填 token；"
+                   "B 2 步与串行逐位一致";
+        }
+    }
+    sched.prune(idA);
+    sched.prune(idB);
+    engine::release_qwen4exp_session(rc.fx.pool, &sA);
+    engine::release_qwen4exp_session(rc.fx.pool, &sB);
+    report(name, ok, why, info);
+}
+
+}  // namespace
+
+int main() {
+    testEnvContract();
+    {
+        Fx fx;
+        if (!fx.device.available()) {
+            for (const char* n :
+                 {"sched_block_step_api", "sched_synth_two_sessions_alternating",
+                  "sched_synth_cancel_isolation", "sched_synth_three_session_fairness",
+                  "sched_synth_env_switch", "sched_synth_threaded_cancel",
+                  "sched_synth_failure_isolation"}) {
+                skip(n, "设备不可用");
+            }
+        } else {
+            testBlockStepApi(fx);
+            testTwoSessionsAlternating(fx);
+            testCancelIsolation(fx);
+            testThreeSessionFairness(fx);
+            testEnvSwitchGenerate(fx);
+            testThreadedCancel(fx);
+            testFailureIsolation(fx);
+        }
+    }
+    if (std::getenv("J04_SKIP_REAL") != nullptr) {
+        skip("real_two_sessions_alternating", "J04_SKIP_REAL 已设置");
+        skip("real_cancel_in_flight", "J04_SKIP_REAL 已设置");
+    } else {
+        RealCtx rc;
+        std::string why;
+        if (!loadReal(rc, why)) {
+            skip("real_two_sessions_alternating", why);
+            skip("real_cancel_in_flight", why);
+        } else {
+            testRealTwoSessionsAlternating(rc);
+            testRealCancelInFlight(rc);
+            engine::release_qwen4exp_weights(rc.fx.pool, &rc.weights);
+        }
+    }
+    std::printf("[qwen4exp_scheduler_selftest] ran=%d failures=%d skipped=%d\n", g_ran,
+                g_failures, g_skipped);
+    if (g_ran == 0) return a04::kExitNoTestsRun;
+    return g_failures > 0 ? a04::kExitTestFailure : a04::kExitOk;
+}
