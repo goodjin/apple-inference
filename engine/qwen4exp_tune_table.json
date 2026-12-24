@@ -1,7 +1,7 @@
 {
   "version": 1,
   "model": "Qwen4-35B-A3B-Q4_K_M",
-  "protocol": "H01 口径：QWEN4EXP_PROFILE=1，每 rep 独立进程重载权重，配对交替（奇对 A→B、偶对 B→A），N>=5 对取中位；留出集 prompt 固定在本表 holdout；正式数字在独占设备窗口测（阶段二）。",
+  "protocol": "H01 口径：QWEN4EXP_PROFILE=1，每 rep 独立进程重载 32.89 GB 权重，配对交替（奇对 A→B、偶对 B→A），N>=5 对取中位；留出集 prompt 固定在本表 holdout；正式数字在独占设备窗口（2026-12-25 01:10–02:05 静机，load1 中位 1.6–2.2，无热告警）测得；配对差 95% 区间 = 对配对差有放回重采样 20000 次取中位 2.5/97.5 分位。",
   "sizes": {
     "decode_t1": {
       "tokens": 1,
@@ -13,7 +13,7 @@
         "H03_FUSE_ROPE_CACHE": 1
       },
       "min_tokens": 8,
-      "note": "阶段一假设（待阶段二留出集复测定稿）：H05_BATCH（隐含 H02 偏移直取）+ H03 HC/RESNORM/ROPE_CACHE。H04 不列入：H04 分支优先于 H05 合批（engine/qwen4exp_moe.cpp mulMatIdQ4K），T=1 时 H06 不激活，H04+H05 会把 MoE mul_mat_id 退回逐 slot 同步派发；GATE 被 HC 吸收；H06 在 T=1 默认关；OUTARGMAX 不赚。"
+      "note": "定稿（ho_dec_en 留出集，N=5 对，配对交替）：全关 1181.9 → 推荐 475.8 ms/token，配对差中位 -706.8 ms/token（-59.8%，95% 区间 [-745.2, -696.4]，5/5 对为负）；submits/token 5214 → 1250；wait-GPU/token -77.4%；cmd.total 157.8 → 67.3 s（-57.4%）。组合 = H05_BATCH（隐含 H02 偏移直取）+ H03 HC/RESNORM/ROPE_CACHE。H04 不列入：H04 分支优先于 H05 合批（mulMatIdQ4K），T=1 时 H06 不激活，H04+H05 把 MoE 退回逐 slot 同步派发（见 banned）；GATE 被 HC 吸收；H06 在 T=1 默认关；OUTARGMAX 不赚。"
     },
     "prefill_t5": {
       "tokens": 5,
@@ -25,7 +25,7 @@
         "H03_FUSE_ROPE_CACHE": 1
       },
       "min_tokens": 8,
-      "note": "阶段一假设：同 decode_t1；H06 在 T=5 默认阈值 8 下不启用；H04 不列入（H04 分支优先于 H05 合批）。"
+      "note": "定稿（ho_pre5_en 留出集，N=5 对）：全关 4077.0 → 推荐 936.7 ms/append，配对差中位 -3140.9 ms（-77.0%，95% 区间 [-3150.4, -3137.8]，5/5）；submits/append 20786 → 1448；GPU busy 674 → 562 ms（-16.6%）；cmd.total 9.97 → 6.82 s（-31.5%，权重加载 ~6 s 占大头）。组合同 decode_t1：H05_BATCH + H03 HC/RESNORM/ROPE_CACHE；H06 在 T=5 默认阈值 8 下不启用；H04 不列入（H04+H05 变慢组合，见 banned）。"
     },
     "prefill_t64": {
       "tokens": 64,
@@ -39,7 +39,7 @@
         "H04_SIMDGROUP": 1
       },
       "min_tokens": 8,
-      "note": "阶段一假设（待阶段二留出集复测定稿）：H05 合批 + H06 聚组（T>=8 激活，grouped 优先于 H04，MoE 走聚组）+ H03 HC/RESNORM/ROPE_CACHE + H04（作用于非 MoE gemm：attn/ssm 投影、HC、PLE、共享专家）。"
+      "note": "定稿（ho_pre64_en 留出集，N=5 对）：全关 48483.8 → 2930.7 ms/append，配对差中位 -45551.4 ms（-94.0%，95% 区间 [-45685.4, -45251.1]，5/5）；submits/append 258776 → 5728（-97.8%）；GPU busy 7274 → 1689 ms（-76.8%）；cmd.total 54.7 → 9.17 s（-83.3%）。组合 = H05_BATCH + H06_GROUP（T>=8 激活，grouped 优先于 H04，MoE 走聚组）+ H03 HC/RESNORM/ROPE_CACHE + H04_SIMDGROUP（作用于非 MoE gemm）。逐项消融 rec-H04_SIMDGROUP（N=3 对）：3073.0 ms/append（H04 贡献约 142 ms/append ≈ 4.6%）→ 保留 H04；rec-H06_GROUP 未做配对（窗口不够），bisect 单跑 rec 14.4 s vs rec-H06 61.0 s（H06 去掉后 H04 接管 MoE 逐 slot 路径）→ H06 必须保留。"
     },
     "prefill_t256": {
       "tokens": 256,
@@ -53,7 +53,7 @@
         "H04_SIMDGROUP": 1
       },
       "min_tokens": 8,
-      "note": "阶段一假设：同 prefill_t64。"
+      "note": "定稿（ho_pre256_zh 留出集，N=5 对）：全关 206088.6 → 11307.0 ms/append，配对差中位 -194737.4 ms（-94.5%，95% 区间 [-208370.5, -194376.8]，5/5）；submits/append 1093496 → 20008（-98.2%）；GPU busy 32794 → 7366 ms（-77.5%）；cmd.total 212.4 → 17.2 s（-91.7%）。组合同 prefill_t64：H05_BATCH + H06_GROUP + H03 HC/RESNORM/ROPE_CACHE + H04_SIMDGROUP（rec-H04 的 paired 消融未单独测；bisect 单跑 rec 24.3 s vs rec-H04 25.1 s，方向一致）。"
     }
   },
   "banned": [
@@ -63,7 +63,7 @@
     },
     {
       "name": "H06_GROUP@decode_t1(强制MIN_TOKENS=1)",
-      "reason": "H06 报告：dec128 强制聚组 wall +9.8%、GPU busy +4.2%（1/3 对为负），decode 默认关。"
+      "reason": "H06 报告：dec128 强制聚组 wall +9.8%、GPU busy +4.2%（1/3 对为负），decode 默认关。（H07 bisect 单跑 T=1 强制聚组 13.3 s ≈ H05 13.3 s，仅观测量，不改变默认关。）"
     },
     {
       "name": "H06_GROUP@prefill_t5(强制MIN_TOKENS=1)",
@@ -71,11 +71,15 @@
     },
     {
       "name": "H04_SIMDGROUP+H05_BATCH@T<8(H06未激活)",
-      "reason": "engine/qwen4exp_moe.cpp mulMatIdQ4K：H04 分支优先于 H05 合批 → T=1/T=5 时 H04+H05 把 MoE mul_mat_id 退回逐 slot 同步派发（H04 镜像路径，H04 报告 dec128 1073→940 ms/token），丢掉 H05 合批收益（H05 报告 1079.99→419.75 ms/token）；decode/prefill_t5 推荐组合因此不含 H04。"
+      "reason": "变慢组合：engine/qwen4exp_moe.cpp mulMatIdQ4K 里 H04 分支优先于 H05 合批 → MoE mul_mat_id 退回 H04 逐 slot 同步镜像，丢掉 H05 合批收益。H07 bisect 单跑（静机、前 16 步 token 一致，观测量）：decode_t1 H04+H05 21.0 s vs H05 13.3 s vs 全关 22.2 s；prefill_t64 62.0 s vs 21.1 s vs 72.4 s；prefill_t256 190.2 s vs 49.9 s vs 233.4 s。decode_t1 / prefill_t5 推荐组合因此不含 H04。"
     },
     {
-      "name": "H04_SIMDGROUP+输出头形状",
-      "reason": "H04 报告：输出头 2048x248320 T=1 368→208 GB/s（0.56x），开关开时约 +1.2 ms/token；H04 无形状门控。"
+      "name": "H04_SIMDGROUP+输出头形状(T=1,2048x248320)",
+      "reason": "H04 报告：输出头 T=1 368→208 GB/s（0.56x），开关开时约 +1.2 ms/token；H04 无形状门控（H04 报告 §4.1 末段）。prefill T>1 的输出头走 gemm，不受此影响（H04 报告 pre64 86.2→25.8 ms，3.3x）。"
+    },
+    {
+      "name": "H06_GROUP 单开（无 H02/H05）",
+      "reason": "卡层守卫：H02/H05 都关时 H06 不生效（= G10 路径；bisect prefill_t64 H06 单开 71.8 s ≈ 全关 72.4 s）。非变慢，只是空开关；列此避免误以为单开 H06 有收益。"
     }
   ],
   "holdout": {
