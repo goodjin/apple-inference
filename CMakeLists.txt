@@ -2255,6 +2255,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_replay_test.cpp")
   add_test(NAME qwen4exp_replay_selftest COMMAND qwen4exp_replay_selftest)
 endif()
 
+AD
 # --- H02.pack : 打包消除 mul_mat_id 的 copy_w 重拷（E05 纯追加 gemv_q4_k_offset）--
 # Design of record: docs/engine/design/H-engine.md v2 §2① H02 行、§3.1 对照协议、
 # §6.1 写锁（runtime/gemv.{hpp,cpp} 纯追加 gemv_q4_k_offset，既有 gemv_q4_k
@@ -2574,4 +2575,23 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_verify_test.cpp")
     I02_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
     I02_MODEL_DIR_DEFAULT="${I02_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_verify_selftest COMMAND qwen4exp_verify_selftest)
+# --- I03.lookupdraft : 本会话 token 历史查重草稿源（纯 CPU，无 rt 依赖）--------
+# 权威设计：docs/engine/design/I-engine.md v1 §3.1（lookupdraft：从已输入 token 查
+# 重复片段，有限候选、未命中直接退回）；任务卡 docs/engine/tasks/I.md I03 行。
+# engine/qwen4exp_draft.hpp        : 共享接口（DraftBlock / PromptState / DraftSource）
+# engine/qwen4exp_draft_lookup.{hpp,cpp} : LookupDraftSource（最长后缀 n-gram 匹配）
+# 开关 QWEN4EXP_DRAFT_LOOKUP=1（默认关）：关态 available()==false、draft() 首行返回
+# 空块。纯 CPU、只用标准库：不链 runtime/Metal，不依赖模型或 spec，无 SKIP。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_lookup_test.cpp")
+  add_executable(qwen4exp_draft_lookup_selftest
+    tests/engine/qwen4exp_draft_lookup_test.cpp
+    engine/qwen4exp_draft_lookup.cpp)
+  target_include_directories(qwen4exp_draft_lookup_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(qwen4exp_draft_lookup_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_draft_lookup_selftest PRIVATE
+    I03_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME qwen4exp_draft_lookup_selftest COMMAND qwen4exp_draft_lookup_selftest)
 endif()
