@@ -1214,6 +1214,7 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
     s.n_layer = hp.block_count;
     const std::size_t nl = static_cast<std::size_t>(hp.block_count);
     s.kv_state.assign(nl, 0);
+    s.kv_state_cpu.assign(nl, nullptr);
     s.indexer_cache.assign(nl, 0);
     s.indexer_cache_cpu.assign(nl, nullptr);
     s.ssm_conv_a.assign(nl, 0);
@@ -1261,7 +1262,7 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
         HybridStatus st;
         if (kind == Qwen4expLayerKind::Attn) {
             const std::uint64_t kvBytes = 2ull * g.n_kv_head * max_ctx * g.head_dim * sizeof(float);
-            st = allocZero(kvBytes, "kv_state", &s.kv_state[li], nullptr);
+            st = allocZero(kvBytes, "kv_state", &s.kv_state[li], &s.kv_state_cpu[li]);
             if (!st.ok()) return fail(st);
             const std::uint64_t idxBytes =
                 static_cast<std::uint64_t>(max_ctx) * g.idx_dim * sizeof(float);
@@ -1335,6 +1336,13 @@ void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session) {
     relVec(session->h03_pooled_rope);
     session->h03_pooled_rope_cpu.assign(session->h03_pooled_rope_cpu.size(), nullptr);
     std::fill(session->h03_pooled_rope_blocks.begin(), session->h03_pooled_rope_blocks.end(), 0);
+    {
+        auto& tx = session->txn;
+        if (tx.ssm_snap != 0) pool.release(tx.ssm_snap, "i01.txn");
+        if (tx.conv_snap != 0) pool.release(tx.conv_snap, "i01.txn");
+        tx = Qwen4expSession::Txn{};
+    }
+    session->kv_state_cpu.assign(session->kv_state_cpu.size(), nullptr);
     session->indexer_cache_cpu.assign(session->indexer_cache_cpu.size(), nullptr);
     session->clear_ranges.clear();
     session->position = 0;
@@ -1343,9 +1351,14 @@ void release_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession* session) {
 
 HybridStatus clear_qwen4exp_session(rt::BufferPool& pool, Qwen4expSession& session,
                                     std::string_view task) {
-    (void)pool;
     for (const auto& r : session.clear_ranges) {
         if (r.ptr != nullptr && r.bytes > 0) std::memset(r.ptr, 0, static_cast<std::size_t>(r.bytes));
+    }
+    {
+        auto& tx = session.txn;
+        if (tx.ssm_snap != 0) pool.release(tx.ssm_snap, "i01.txn");
+        if (tx.conv_snap != 0) pool.release(tx.conv_snap, "i01.txn");
+        tx = Qwen4expSession::Txn{};
     }
     session.position = 0;
     session.tokens_seen.clear();
@@ -2632,6 +2645,15 @@ static HybridStatus appendImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (!st.ok()) return st;
     session.position = posStart + tokens;
     session.tokens_seen.insert(session.tokens_seen.end(), token_ids, token_ids + tokens);
+    // I01 transaction：分支期间记录 KV / indexer 写过的最高位置（discard 清行用）。
+    if (session.txn.mask != 0) {
+        if (session.txn.mask & kQwen4expStateKv) {
+            session.txn.kv_high_water = std::max(session.txn.kv_high_water, session.position);
+        }
+        if (session.txn.mask & kQwen4expStateIndexer) {
+            session.txn.idx_high_water = std::max(session.txn.idx_high_water, session.position);
+        }
+    }
     return okStatus(task);
 }
 
@@ -2801,6 +2823,9 @@ HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
         src.h03_pooled_rope_blocks.size() != dst.h03_pooled_rope_blocks.size()) {
         return invalidArg("dst", "H03 rope 缓存布局与源会话不一致", task);
     }
+    if (src.txn.mask != 0 || dst.txn.mask != 0) {
+        return invalidArg("txn", "会话有活动分支（先 accept/discard 再 fork/commit）", task);
+    }
     copySessionBuffers(src, dst);
     dst.position = src.position;
     dst.tokens_seen = src.tokens_seen;
@@ -2872,6 +2897,371 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
     if (out_replayed_steps != nullptr) {
         *out_replayed_steps = static_cast<std::uint32_t>(replayTokens.size());
     }
+    return okStatus(task);
+}
+
+// ---------------------------------------------------------------------------
+// I01 transaction：逐状态类型临时分支（branch / accept / discard）
+// ---------------------------------------------------------------------------
+// 策略（每状态类型）：
+//   Kv / Indexer  —— 按位置 COW：分支不拷贝状态缓冲，只记分支点 position 与
+//                    分支期间写到的最高位置（append 成功时更新 high_water）；
+//                    引擎只写位置 [pos, pos+T) 的行，前缀 [0, pos) 不被改写；
+//                    discard 把 [分支点, high_water) 行清零（回到「位置 ≥ position
+//                    的行恒为 0」的未分支不变式）。快照内存 = 0。
+//   Ssm           —— 分支时把每个 SSM/PLE 层的活跃状态缓冲（cur 指向的那一个）
+//                    拷进一块连续快照缓冲（只存一份）；discard 时把快照同时写回
+//                    两块 ping-pong 缓冲并恢复 cur 指针——不变式：discard 后两块
+//                    ping-pong 缓冲均等于分支时刻活跃缓冲，cur=分支时刻活跃。
+//                    快照内存 = n_ssm层 × [n_v_heads, head_dim, head_dim] f32
+//                    （60 MiB @ 主模型；discard 多一次同量 memcpy）。
+//   Conv          —— 同 Ssm：快照 SSM conv 历史 + PLE conv 历史的活跃缓冲（一份），
+//                    discard 把快照同时写回两块 ping-pong 缓冲并恢复
+//                    ssm_conv_cur / ple_hist_cur（不变式同 Ssm）。
+//   Sample        —— 不存快照：discard 时 position 回到分支点、tokens_seen
+//                    截断到分支点（便宜状态，O(1) 重算/截断）。
+
+namespace {
+
+// 会话状态缓冲的逐层 CPU 视图（按 open_qwen4exp_session 的分配顺序解析
+// clear_ranges；布局与 plan 不符时返回 false）。
+struct LayerStateView {
+    void* kv = nullptr;
+    std::uint64_t kvBytes = 0;
+    void* idx = nullptr;
+    std::uint64_t idxBytes = 0;
+    void* convA = nullptr;
+    void* convB = nullptr;
+    std::uint64_t convBytes = 0;
+    void* stateA = nullptr;
+    void* stateB = nullptr;
+    std::uint64_t stateBytes = 0;
+    void* histA = nullptr;
+    void* histB = nullptr;
+    std::uint64_t histBytes = 0;
+};
+
+bool collectLayerStateViews(const Qwen4expSession& s, const Qwen4expPlan& plan,
+                            std::vector<LayerStateView>& out) {
+    if (s.max_ctx == 0 || s.n_layer != plan.layer_count()) return false;
+    out.assign(static_cast<std::size_t>(plan.layer_count()), LayerStateView{});
+    std::size_t r = 0;
+    auto next = [&](void** p, std::uint64_t* b) -> bool {
+        if (r >= s.clear_ranges.size()) return false;
+        if (s.clear_ranges[r].ptr == nullptr || s.clear_ranges[r].bytes == 0) return false;
+        *p = s.clear_ranges[r].ptr;
+        *b = s.clear_ranges[r].bytes;
+        ++r;
+        return true;
+    };
+    for (int il = 0; il < plan.layer_count(); ++il) {
+        LayerStateView& v = out[static_cast<std::size_t>(il)];
+        std::uint64_t bytes = 0;
+        if (plan.layer_kind(il) == Qwen4expLayerKind::Attn) {
+            if (!next(&v.kv, &v.kvBytes)) return false;
+            if (!next(&v.idx, &v.idxBytes)) return false;
+        } else {
+            if (!next(&v.convA, &v.convBytes)) return false;
+            if (!next(&v.convB, &bytes)) return false;
+            if (bytes != v.convBytes) return false;
+            if (!next(&v.stateA, &v.stateBytes)) return false;
+            if (!next(&v.stateB, &bytes)) return false;
+            if (bytes != v.stateBytes) return false;
+            if (plan.layer_kind(il) == Qwen4expLayerKind::Ple) {
+                if (!next(&v.histA, &v.histBytes)) return false;
+                if (!next(&v.histB, &bytes)) return false;
+                if (bytes != v.histBytes) return false;
+            }
+        }
+    }
+    return r == s.clear_ranges.size();
+}
+
+// 清零位置 [posBegin, posEnd) 的行：每行 sliceDim 个 float，每个 slice 连续
+// maxCtx 行（KV：slice = part * n_kv_head + head；indexer：单 slice）。
+void zeroPositionRows(void* base, std::uint32_t nSlices, std::uint32_t maxCtx,
+                      std::uint32_t sliceDim, std::uint32_t posBegin, std::uint32_t posEnd) {
+    if (base == nullptr || posEnd <= posBegin) return;
+    const std::uint64_t rowBytes = static_cast<std::uint64_t>(sliceDim) * sizeof(float);
+    const std::uint64_t bytes = static_cast<std::uint64_t>(posEnd - posBegin) * rowBytes;
+    auto* p = static_cast<std::uint8_t*>(base);
+    for (std::uint32_t s = 0; s < nSlices; ++s) {
+        const std::uint64_t off = (static_cast<std::uint64_t>(s) * maxCtx + posBegin) * rowBytes;
+        std::memset(p + off, 0, static_cast<std::size_t>(bytes));
+    }
+}
+
+HybridStatus allocTxnSnap(rt::BufferPool& pool, std::uint64_t bytes, const char* name,
+                          rt::BufferId* id, void** ptr, std::string_view task) {
+    rt::BufferDesc desc;
+    desc.bytes = bytes;
+    desc.access = rt::Access::ReadWrite;
+    rt::Bytes outBytes = 0;
+    const rt::Status st = pool.allocate(desc, *id, *ptr, outBytes, task);
+    if (st.code != rt::Status::Code::Ok) {
+        *id = 0;
+        *ptr = nullptr;
+        return runtimeError(st, name, task);
+    }
+    return okStatus(task);
+}
+
+void releaseSnap(rt::BufferPool& pool, rt::BufferId* id, void** ptr, std::uint64_t* bytes) {
+    if (*id != 0) pool.release(*id, "i01.txn");
+    *id = 0;
+    *ptr = nullptr;
+    *bytes = 0;
+}
+
+}  // namespace
+
+HybridStatus branch_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     Qwen4expSession& session, std::uint32_t branch_mask,
+                                     std::string_view task) {
+    const std::uint32_t unknown = branch_mask & ~kQwen4expStateAll;
+    if (unknown != 0) {
+        return invalidArg("branch_mask", "未知状态类型位: " + std::to_string(unknown), task);
+    }
+    if (branch_mask == 0) return okStatus(task);  // 默认 0：现行为零变化
+    if (session.max_ctx == 0 || session.n_layer != plan.layer_count()) {
+        return invalidArg("session", "会话未 open 或与 plan 不匹配", task);
+    }
+    if (session.tokens_seen.size() != session.position) {
+        return invalidArg("session", "tokens_seen 与 position 不一致", task);
+    }
+    auto& tx = session.txn;
+    if ((tx.mask & branch_mask) != 0) {
+        return invalidArg("branch_mask", "选中状态类型已在活动分支中（先 accept/discard）", task);
+    }
+    std::vector<LayerStateView> views;
+    if (!collectLayerStateViews(session, plan, views)) {
+        return invalidArg("session", "会话状态缓冲布局与 plan 不匹配", task);
+    }
+    const std::size_t nl = views.size();
+
+    // 1) 先分配快照缓冲（失败不修改 txn，也不改任何状态）。
+    rt::BufferId ssmId = 0;
+    void* ssmPtr = nullptr;
+    std::uint64_t ssmBytes = 0;
+    rt::BufferId convId = 0;
+    void* convPtr = nullptr;
+    std::uint64_t convBytes = 0;
+    if (branch_mask & kQwen4expStateSsm) {
+        for (const auto& v : views) ssmBytes += v.stateBytes;
+        if (ssmBytes > 0) {
+            const HybridStatus st = allocTxnSnap(pool, ssmBytes, "txn.ssm_snap", &ssmId, &ssmPtr,
+                                                 task);
+            if (!st.ok()) return st;
+        }
+    }
+    if (branch_mask & kQwen4expStateConv) {
+        for (const auto& v : views) convBytes += v.convBytes + v.histBytes;
+        if (convBytes > 0) {
+            const HybridStatus st = allocTxnSnap(pool, convBytes, "txn.conv_snap", &convId,
+                                                 &convPtr, task);
+            if (!st.ok()) {
+                if (ssmId != 0) pool.release(ssmId, "i01.txn");
+                return st;
+            }
+        }
+    }
+
+    // 2) 记分支点 / 拷贝快照（只读状态缓冲）。
+    const std::uint32_t pos = session.position;
+    if (branch_mask & kQwen4expStateKv) {
+        tx.branch_pos[0] = pos;
+        tx.kv_high_water = pos;
+    }
+    if (branch_mask & kQwen4expStateIndexer) {
+        tx.branch_pos[3] = pos;
+        tx.idx_high_water = pos;
+    }
+    if (branch_mask & kQwen4expStateSample) tx.branch_pos[4] = pos;
+    if (branch_mask & kQwen4expStateSsm) {
+        std::uint64_t off = 0;
+        for (std::size_t li = 0; li < nl; ++li) {
+            const auto& v = views[li];
+            if (v.stateBytes == 0) continue;
+            const bool cur = session.ssm_state_cur[li] != 0;
+            const void* src = cur ? v.stateB : v.stateA;
+            std::memcpy(static_cast<std::uint8_t*>(ssmPtr) + off, src,
+                        static_cast<std::size_t>(v.stateBytes));
+            off += v.stateBytes;
+        }
+        tx.ssm_snap = ssmId;
+        tx.ssm_snap_ptr = ssmPtr;
+        tx.ssm_snap_bytes = ssmBytes;
+        tx.ssm_snap_cur = session.ssm_state_cur;
+    }
+    if (branch_mask & kQwen4expStateConv) {
+        std::uint64_t off = 0;
+        for (std::size_t li = 0; li < nl; ++li) {
+            const auto& v = views[li];
+            if (v.convBytes == 0) continue;
+            const bool cur = session.ssm_conv_cur[li] != 0;
+            const void* src = cur ? v.convB : v.convA;
+            std::memcpy(static_cast<std::uint8_t*>(convPtr) + off, src,
+                        static_cast<std::size_t>(v.convBytes));
+            off += v.convBytes;
+        }
+        for (std::size_t li = 0; li < nl; ++li) {
+            const auto& v = views[li];
+            if (v.histBytes == 0) continue;
+            const bool cur = session.ple_hist_cur[li] != 0;
+            const void* src = cur ? v.histB : v.histA;
+            std::memcpy(static_cast<std::uint8_t*>(convPtr) + off, src,
+                        static_cast<std::size_t>(v.histBytes));
+            off += v.histBytes;
+        }
+        tx.conv_snap = convId;
+        tx.conv_snap_ptr = convPtr;
+        tx.conv_snap_bytes = convBytes;
+        tx.conv_snap_ssm_cur = session.ssm_conv_cur;
+        tx.conv_snap_ple_cur = session.ple_hist_cur;
+    }
+    tx.mask |= branch_mask;
+    return okStatus(task);
+}
+
+HybridStatus accept_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     Qwen4expSession& session, std::uint32_t mask,
+                                     std::string_view task) {
+    const std::uint32_t unknown = mask & ~kQwen4expStateAll;
+    if (unknown != 0) {
+        return invalidArg("mask", "未知状态类型位: " + std::to_string(unknown), task);
+    }
+    if (mask == 0) return okStatus(task);
+    if (session.max_ctx == 0 || session.n_layer != plan.layer_count()) {
+        return invalidArg("session", "会话未 open 或与 plan 不匹配", task);
+    }
+    auto& tx = session.txn;
+    if ((tx.mask & mask) != mask) {
+        return invalidArg("mask", "选中的状态类型不在活动分支中", task);
+    }
+    if (mask & kQwen4expStateSsm) {
+        releaseSnap(pool, &tx.ssm_snap, &tx.ssm_snap_ptr, &tx.ssm_snap_bytes);
+        tx.ssm_snap_cur.clear();
+    }
+    if (mask & kQwen4expStateConv) {
+        releaseSnap(pool, &tx.conv_snap, &tx.conv_snap_ptr, &tx.conv_snap_bytes);
+        tx.conv_snap_ssm_cur.clear();
+        tx.conv_snap_ple_cur.clear();
+    }
+    tx.mask &= ~mask;
+    return okStatus(task);
+}
+
+HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                      Qwen4expSession& session, std::uint32_t mask,
+                                      std::string_view task) {
+    const std::uint32_t unknown = mask & ~kQwen4expStateAll;
+    if (unknown != 0) {
+        return invalidArg("mask", "未知状态类型位: " + std::to_string(unknown), task);
+    }
+    if (mask == 0) return okStatus(task);
+    if (session.max_ctx == 0 || session.n_layer != plan.layer_count()) {
+        return invalidArg("session", "会话未 open 或与 plan 不匹配", task);
+    }
+    auto& tx = session.txn;
+    if ((tx.mask & mask) != mask) {
+        return invalidArg("mask", "选中的状态类型不在活动分支中", task);
+    }
+    const Geom g = geomFromHparams(plan.hparams());
+    std::vector<LayerStateView> views;
+    if (!collectLayerStateViews(session, plan, views)) {
+        return invalidArg("session", "会话状态缓冲布局与 plan 不匹配", task);
+    }
+    const std::size_t nl = views.size();
+    if (mask & kQwen4expStateSample) {
+        const std::uint32_t p = tx.branch_pos[4];
+        if (session.position < p || session.tokens_seen.size() < p) {
+            return invalidArg("sample", "状态长度早于分支点，无法取消", task);
+        }
+    }
+    // 1) KV / indexer：按位置 COW —— 清零分支期间写过的行（前缀不改）。
+    if (mask & kQwen4expStateKv) {
+        const std::uint32_t p = tx.branch_pos[0];
+        const std::uint32_t hw = tx.kv_high_water;
+        for (std::size_t li = 0; li < nl; ++li) {
+            if (views[li].kvBytes == 0) continue;
+            zeroPositionRows(views[li].kv, static_cast<std::uint32_t>(2 * g.n_kv_head),
+                             session.max_ctx, static_cast<std::uint32_t>(g.head_dim), p, hw);
+        }
+    }
+    if (mask & kQwen4expStateIndexer) {
+        const std::uint32_t p = tx.branch_pos[3];
+        const std::uint32_t hw = tx.idx_high_water;
+        for (std::size_t li = 0; li < nl; ++li) {
+            if (views[li].idxBytes == 0) continue;
+            zeroPositionRows(views[li].idx, 1, session.max_ctx,
+                             static_cast<std::uint32_t>(g.idx_dim), p, hw);
+        }
+    }
+    // 2) SSM state：把分支时刻活跃缓冲的快照同时写回两块 ping-pong 缓冲，并恢复
+    //    cur 指针。不变式：discard 后两块 ping-pong 缓冲均等于分支时刻活跃缓冲；
+    //    cur = 分支时刻活跃（非活跃缓冲不再残留推进后的值）。
+    if (mask & kQwen4expStateSsm) {
+        std::uint64_t off = 0;
+        for (std::size_t li = 0; li < nl; ++li) {
+            const auto& v = views[li];
+            if (v.stateBytes == 0) continue;
+            const bool cur = tx.ssm_snap_cur[li] != 0;
+            void* dstLive = cur ? v.stateB : v.stateA;
+            void* dstOther = cur ? v.stateA : v.stateB;
+            if (tx.ssm_snap_ptr != nullptr) {
+                const auto* src = static_cast<const std::uint8_t*>(tx.ssm_snap_ptr) + off;
+                std::memcpy(dstLive, src, static_cast<std::size_t>(v.stateBytes));
+                std::memcpy(dstOther, src, static_cast<std::size_t>(v.stateBytes));
+            }
+            off += v.stateBytes;
+        }
+        session.ssm_state_cur = tx.ssm_snap_cur;
+        releaseSnap(pool, &tx.ssm_snap, &tx.ssm_snap_ptr, &tx.ssm_snap_bytes);
+        tx.ssm_snap_cur.clear();
+    }
+    // 3) conv 历史：把快照同时写回 SSM conv 与 PLE conv 历史的两块 ping-pong 缓冲，
+    //    并恢复 cur 指针（不变式同 SSM state）。
+    if (mask & kQwen4expStateConv) {
+        std::uint64_t off = 0;
+        for (std::size_t li = 0; li < nl; ++li) {
+            const auto& v = views[li];
+            if (v.convBytes == 0) continue;
+            const bool cur = tx.conv_snap_ssm_cur[li] != 0;
+            void* dstLive = cur ? v.convB : v.convA;
+            void* dstOther = cur ? v.convA : v.convB;
+            if (tx.conv_snap_ptr != nullptr) {
+                const auto* src = static_cast<const std::uint8_t*>(tx.conv_snap_ptr) + off;
+                std::memcpy(dstLive, src, static_cast<std::size_t>(v.convBytes));
+                std::memcpy(dstOther, src, static_cast<std::size_t>(v.convBytes));
+            }
+            off += v.convBytes;
+        }
+        for (std::size_t li = 0; li < nl; ++li) {
+            const auto& v = views[li];
+            if (v.histBytes == 0) continue;
+            const bool cur = tx.conv_snap_ple_cur[li] != 0;
+            void* dstLive = cur ? v.histB : v.histA;
+            void* dstOther = cur ? v.histA : v.histB;
+            if (tx.conv_snap_ptr != nullptr) {
+                const auto* src = static_cast<const std::uint8_t*>(tx.conv_snap_ptr) + off;
+                std::memcpy(dstLive, src, static_cast<std::size_t>(v.histBytes));
+                std::memcpy(dstOther, src, static_cast<std::size_t>(v.histBytes));
+            }
+            off += v.histBytes;
+        }
+        session.ssm_conv_cur = tx.conv_snap_ssm_cur;
+        session.ple_hist_cur = tx.conv_snap_ple_cur;
+        releaseSnap(pool, &tx.conv_snap, &tx.conv_snap_ptr, &tx.conv_snap_bytes);
+        tx.conv_snap_ssm_cur.clear();
+        tx.conv_snap_ple_cur.clear();
+    }
+    // 4) 采样/贪心状态：position 回分支点、tokens_seen 截断。
+    if (mask & kQwen4expStateSample) {
+        const std::uint32_t p = tx.branch_pos[4];
+        session.position = p;
+        session.tokens_seen.resize(p);
+    }
+    tx.mask &= ~mask;
     return okStatus(task);
 }
 
