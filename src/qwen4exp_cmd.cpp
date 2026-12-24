@@ -3,7 +3,9 @@
 
 #include "exit_codes.h"
 #include "qwen4exp.hpp"
+#include "qwen4exp_hc.hpp"
 #include "qwen4exp_plan.hpp"
+#include "qwen4exp_tune.hpp"
 #include "buffer.hpp"
 #include "device.hpp"
 #include "pipeline.hpp"
@@ -57,7 +59,8 @@ void printUsage(const char* program) {
     std::fprintf(stderr,
                  "usage: %s generate-qwen4exp --model <dir> [--spec <spec.json>]\n"
                  "        (--prompt <text> | --ids <ids.txt|->) --max-tokens <N>\n"
-                 "        [--eos-id <id>] [--max-ctx <N>] [--out <jsonl>]\n",
+                 "        [--eos-id <id>] [--max-ctx <N>] [--out <jsonl>]\n"
+                 "        [--tune <table.json>] [--tune-ref <jsonl>] [--tune-report <json>]\n",
                  program);
 }
 
@@ -131,6 +134,8 @@ int generateMain(int argc, char** argv) {
         }
     }
     std::string modelDir, specPath, prompt, idsPath, outPath;
+    // H07 tune：候选表路径 / 基线 ref / 结果报告（都缺省空 = 不走 tune，行为同 G10 路径）。
+    std::string tunePath, tuneRefPath, tuneReportPath;
     bool havePrompt = false;
     bool haveIds = false;
     std::uint32_t maxTokens = 16;
@@ -160,6 +165,12 @@ int generateMain(int argc, char** argv) {
             haveIds = true;
         } else if (a == "--out") {
             if (!needValue(&outPath, "--out")) return a04::kExitInvalidUsage;
+        } else if (a == "--tune") {
+            if (!needValue(&tunePath, "--tune")) return a04::kExitInvalidUsage;
+        } else if (a == "--tune-ref") {
+            if (!needValue(&tuneRefPath, "--tune-ref")) return a04::kExitInvalidUsage;
+        } else if (a == "--tune-report") {
+            if (!needValue(&tuneReportPath, "--tune-report")) return a04::kExitInvalidUsage;
         } else if (a == "--max-tokens") {
             if (!needValue(&val, "--max-tokens")) return a04::kExitInvalidUsage;
             std::int64_t v = 0;
@@ -274,6 +285,44 @@ int generateMain(int argc, char** argv) {
         eosId = hp.eos_id;  // spec.json tokenizer.eos_id（主模型 248046）
     }
 
+    // H07 tune（编排层）：候选表加载 + 档位解析（prompt token 数；env 可覆盖）+ 表项级
+    // override → 生效组合。表/override/ref 的任何问题都在碰设备之前拒收（退出码 2）。
+    const bool tuneMode = !tunePath.empty();
+    engine::TuneTable tuneTable;
+    engine::TuneEntry tuneEntry;
+    engine::TuneCombo tuneCombo{};
+    std::uint32_t tuneMinTokens = 8;
+    std::vector<std::int32_t> tuneRef;
+    std::string tuneSizeKeyStr;
+    std::string tuneLabel;
+    if (tuneMode) {
+        std::string terr;
+        if (!engine::loadTuneTable(tunePath, tuneTable, &terr)) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: %s\n", terr.c_str());
+            return a04::kExitInvalidUsage;
+        }
+        engine::TuneOverride ov;
+        if (!engine::parseTuneOverrideEnv(&ov, &terr)) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: %s\n", terr.c_str());
+            return a04::kExitInvalidUsage;
+        }
+        const engine::TuneSize sz =
+            ov.hasSize ? ov.size : engine::tuneSizeForTokens(static_cast<std::uint32_t>(ids.size()));
+        tuneSizeKeyStr = engine::tuneSizeKey(sz);
+        tuneEntry = tuneTable.entries[static_cast<int>(sz)];
+        if (!tuneEntry.present) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: 候选表没有档位 %s\n", tuneSizeKeyStr.c_str());
+            return a04::kExitInvalidUsage;
+        }
+        tuneLabel = tuneEntry.label;
+        tuneCombo = engine::tuneEffectiveCombo(tuneEntry, ov, &tuneMinTokens);
+        if (!tuneRefPath.empty() &&
+            !engine::loadTuneRefTokens(tuneRefPath, &tuneRef, &terr)) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: %s\n", terr.c_str());
+            return a04::kExitInvalidUsage;
+        }
+    }
+
     // 3) 设备 / 运行时
     rt::Device device;
     if (!device.available()) {
@@ -308,18 +357,113 @@ int generateMain(int argc, char** argv) {
     std::signal(SIGINT, handleSigint);
     g_interrupted = 0;
     engine::Qwen4expGenerateResult result;
-    {
+    if (tuneMode) {
+        // tune 编排：每次生成开一个全新会话（同一批已加载权重复用）；组合 env 由
+        // runTunedWithFallback 写入（tuneApplyCombo）。H03 开关在进程内首次读取后缓存，
+        // 每次跑之前用 H03 既有公开钩子 h03_set_switch(-1) 复位为「按 env 读取」，
+        // 使同一进程内多次不同组合的运行真实反映 env；其余开关在各调用点现读 env。
+        std::string lastFinish = "length";
+        auto runOnce = [&](const engine::TuneCombo& combo, std::uint32_t minTokens,
+                           std::vector<std::int32_t>* toks, std::string* rerr) -> bool {
+            (void)combo;
+            (void)minTokens;
+            for (int i = 0; i < 5; ++i) {
+                engine::h03_set_switch(static_cast<engine::H03Switch>(i), -1);
+            }
+            RT_PROFILE_SCOPE("cmd.generate");
+            engine::Qwen4expSession s;
+            engine::HybridStatus ost = engine::open_qwen4exp_session(pool, plan, maxCtx, s);
+            if (!ost.ok()) {
+                *rerr = "session 创建失败: " + hybridText(ost);
+                return false;
+            }
+            engine::Qwen4expGenerateResult r;
+            ost = engine::generate_qwen4exp(cache, queues, pool, plan, weights, s, ids.data(),
+                                            static_cast<std::uint32_t>(ids.size()),
+                                            static_cast<std::int32_t>(eosId), maxTokens, false, r,
+                                            []() { return g_interrupted != 0; });
+            engine::release_qwen4exp_session(pool, &s);
+            if (!ost.ok()) {
+                *rerr = "生成失败: " + hybridText(ost);
+                return false;
+            }
+            lastFinish = r.finish_reason;
+            *toks = std::move(r.tokens);
+            return true;
+        };
+        bool tuneOk = true;
+        std::string terr;
+        engine::TuneRunOutcome outcome = engine::runTunedWithFallback(
+            runOnce, tuneCombo, tuneMinTokens, tuneRef, &tuneOk, &terr);
+        if (!tuneOk) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: tune 生成失败: %s\n", terr.c_str());
+            engine::release_qwen4exp_session(pool, &session);
+            engine::release_qwen4exp_weights(pool, &weights);
+            return a04::kExitTestFailure;
+        }
+        result.prompt_tokens = static_cast<std::uint32_t>(ids.size());
+        result.tokens = std::move(outcome.tokens);
+        result.finish_reason = lastFinish;
+        std::fprintf(stderr,
+                     "a04 generate-qwen4exp: tune size=%s label=%s combo=%s min_tokens=%u "
+                     "fallback=%d compared=%zu first_diff=%lld detail=\"%s\"\n",
+                     tuneSizeKeyStr.c_str(), tuneLabel.c_str(),
+                     engine::tuneComboName(tuneCombo).c_str(), tuneMinTokens,
+                     outcome.fallback ? 1 : 0, outcome.compared,
+                     static_cast<long long>(outcome.firstDiff), outcome.detail.c_str());
+        if (!tuneReportPath.empty()) {
+            std::ofstream rf(tuneReportPath, std::ios::binary | std::ios::trunc);
+            if (!rf) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: 无法写 tune 报告: %s\n",
+                             tuneReportPath.c_str());
+                engine::release_qwen4exp_session(pool, &session);
+                engine::release_qwen4exp_weights(pool, &weights);
+                return a04::kExitTestFailure;
+            }
+            auto esc = [](const std::string& v) {
+                std::string o;
+                for (const char c : v) {
+                    if (c == '"' || c == '\\') o.push_back('\\');
+                    o.push_back(c);
+                }
+                return o;
+            };
+            rf << "{\n";
+            rf << "  \"size\": \"" << tuneSizeKeyStr << "\",\n";
+            rf << "  \"label\": \"" << esc(tuneLabel) << "\",\n";
+            rf << "  \"combo\": \"" << engine::tuneComboName(tuneCombo) << "\",\n";
+            rf << "  \"combo_env\": \"" << engine::tuneComboEnvString(tuneCombo) << "\",\n";
+            rf << "  \"min_tokens\": " << tuneMinTokens << ",\n";
+            rf << "  \"fallback\": " << (outcome.fallback ? "true" : "false") << ",\n";
+            rf << "  \"from_baseline_run\": " << (outcome.fromBaselineRun ? "true" : "false")
+               << ",\n";
+            rf << "  \"compared\": " << outcome.compared << ",\n";
+            rf << "  \"first_diff\": " << outcome.firstDiff << ",\n";
+            rf << "  \"detail\": \"" << esc(outcome.detail) << "\",\n";
+            rf << "  \"ref_source\": \""
+               << (!tuneRefPath.empty() ? "file" : "baseline-run") << "\"\n";
+            rf << "}\n";
+            rf.flush();
+            if (!rf) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: tune 报告写入失败: %s\n",
+                             tuneReportPath.c_str());
+                engine::release_qwen4exp_session(pool, &session);
+                engine::release_qwen4exp_weights(pool, &weights);
+                return a04::kExitTestFailure;
+            }
+        }
+    } else {
         RT_PROFILE_SCOPE("cmd.generate");
         st = engine::generate_qwen4exp(cache, queues, pool, plan, weights, session, ids.data(),
                                        static_cast<std::uint32_t>(ids.size()),
                                        static_cast<std::int32_t>(eosId), maxTokens, false, result,
                                        []() { return g_interrupted != 0; });
-    }
-    if (!st.ok()) {
-        std::fprintf(stderr, "a04 generate-qwen4exp: 生成失败: %s\n", hybridText(st).c_str());
-        engine::release_qwen4exp_session(pool, &session);
-        engine::release_qwen4exp_weights(pool, &weights);
-        return exitCodeForRun(st);
+        if (!st.ok()) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: 生成失败: %s\n", hybridText(st).c_str());
+            engine::release_qwen4exp_session(pool, &session);
+            engine::release_qwen4exp_weights(pool, &weights);
+            return exitCodeForRun(st);
+        }
     }
 
     // 4) JSONL 输出（与 F07 `a04 generate` 同格式）
