@@ -22,6 +22,11 @@
 //                                  完成时 cancel 无操作、wait 为 Ok，二者按实际
 //                                  返回一致判定）；已完成批 cancel 返回 Cancelled 码；
 //                                  cancel 后 forget 等收尾一致。
+//  4b. submit_batch_failed_completion  失败语义（找茬 N2）：完成事实变换钩子合成
+//                                  GPU 失败（completed=false）→ wait 返回分档错误
+//                                  （Internal / Timeout 可重试两种）、批次 state=Failed、
+//                                  在途绑定全部释放、batchInfo/forget 一致；契约：
+//                                  失败批的输出缓冲是未定义部分写，调用方不得消费。
 //  5. mul_mat_id_h05_bitwise       **合批 vs 逐条**（MoE）：合成 256 专家 Q4_K 张量
 //                                  （in=512/out=8，slice=2304；精确整数权重 + 随机
 //                                  量化参数两类），T=1/4/17/65（T>8 长路径 + 跨
@@ -31,6 +36,11 @@
 //                                  in-flight 回到基线；记录临时缓冲峰值（B2）。
 //  6. mul_mat_id_h05_arguments     H05 开态提交前拒收（ids 空/越界、别名、维度
 //                                  越界与关态同口径）→ InvalidArgument(stage=queue)。
+//  6b. rope_batch_large_prefill   **大 prefill grid.y 边界（找茬 N5）**：totalHeads
+//                                  > 65535 时按头切块（每块 ≤65535）多命令同一批：
+//                                  q 形状 16 头/hd=256 × 4097 行（65552 头 = 65535+17）
+//                                  与 8 头/hd=64 × 8192 行（65536 头 = 65535+1 边界）
+//                                  均与逐 row rt::rope（≤8 头/片）逐位相同。
 //  7. rope_batch_bitwise           **rope 合批 vs 逐块**：rope_batch 与逐 row
 //                                  rt::rope 逐位相同（pooled 形状 n_heads=1/head_dim=128
 //                                  /step=ratio，q/k/idxq 形状 n_heads=2/4/8、head_dim=256、
@@ -46,6 +56,7 @@
 #include "qwen4exp_kernels_moe.hpp"
 #include "queue.hpp"
 #include "runtime.hpp"
+#include "test_support.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1250,6 +1261,205 @@ void test_rope_batch_arguments() {
     report("rope_batch_arguments", ok, why);
 }
 
+// ---- 用例 4b：失败语义（N2）——合成 GPU 失败下的批次状态与在途释放 ----
+
+void test_submit_batch_failed_completion() {
+    GpuFixture fx;
+    std::string why;
+    bool ok = true;
+    rt::Kernel addKernel;
+    const rt::Status ks =
+        fx.cache.get(kH05TestMsl, "h05_test_add", rt::CompileOptions{}, addKernel);
+    if (ks.code != rt::Status::Code::Ok) {
+        report("submit_batch_failed_completion", false, "编译测试内核失败: " + ks.message);
+        return;
+    }
+    const std::uint32_t n = 64;
+    std::vector<float> init(n, 1.0f);
+    rt::BufferId a = 0;
+    float* ap = nullptr;
+    if (!allocFloatsCopy(fx.pool, init, a, ap, why)) {
+        report("submit_batch_failed_completion", false, why);
+        return;
+    }
+    std::vector<rt::BatchCommand> cmds = {makeOp(addKernel, a, a, n, 1.0f)};
+    struct TransformCleanup {
+        rt::QueueSet& q;
+        ~TransformCleanup() { rt::test_support_access::setQueueCompletionTransform(q, {}); }
+    } cleanup{fx.queues};
+
+    // 子例 1：合成「GPU 执行失败」——rawStatus=1（Error）、errorCode=0 → classify
+    // 判 Internal（不可重试）。真实回调链（块回收 → onDone → 置态）照常执行，
+    // 只是完成事实被钩子替换。
+    struct Synth {
+        std::uint64_t errorCode;
+        rt::Status::Code expectCode;
+        bool expectRetryable;
+        const char* name;
+    };
+    const Synth synths[2] = {
+        {0, rt::Status::Code::Internal, false, "synthetic Internal failure"},
+        {2, rt::Status::Code::Timeout, true, "synthetic Timeout (retryable) failure"},
+    };
+    for (const Synth& sy : synths) {
+        if (!ok) break;
+        rt::test_support_access::setQueueCompletionTransform(
+            fx.queues, [err = sy.errorCode](const rt::Completion&) {
+                rt::Completion c;
+                c.completed = false;
+                c.rawStatus = 1;  // MTLCommandBufferStatusError
+                c.errorCode = err;
+                return c;
+            });
+        const rt::BufferStats before = fx.pool.stats();
+        rt::BatchId id = 0;
+        rt::Status st = fx.queues.submitBatch(1, cmds, id, "h05.submit.selftest");
+        if (st.code != rt::Status::Code::Ok || id == 0) {
+            ok = false;
+            why = std::string(sy.name) + ": submitBatch 失败: " + st.message;
+            break;
+        }
+        rt::BatchInfo info;
+        st = fx.queues.wait(id, 60000, info);
+        if (st.code != sy.expectCode || st.stage != "queue" || st.object != id ||
+            st.retryable() != sy.expectRetryable) {
+            ok = false;
+            why = std::string(sy.name) + ": wait 错误不符 code=" +
+                  std::to_string(static_cast<int>(st.code)) + " stage=" + st.stage +
+                  " object=" + std::to_string(st.object) + " retryable=" +
+                  (st.retryable() ? "true" : "false");
+            break;
+        }
+        if (!info.finished || info.state != rt::BatchState::Failed ||
+            info.error.code != sy.expectCode || info.error.object != id) {
+            ok = false;
+            why = std::string(sy.name) + ": BatchInfo 失败态字段不符";
+            break;
+        }
+        const rt::BufferStats after = fx.pool.stats();
+        if (after.inFlightCount != 0 || after.liveCount != before.liveCount ||
+            after.liveBytes != before.liveBytes) {
+            ok = false;
+            why = std::string(sy.name) + ": 失败批完成后在途绑定未释放";
+            break;
+        }
+        if (fx.queues.forget(id, "h05.submit.selftest").code != rt::Status::Code::Ok) {
+            ok = false;
+            why = std::string(sy.name) + ": 失败批 forget 失败";
+            break;
+        }
+        rt::BatchInfo again;
+        if (fx.queues.batchInfo(id, again).code != rt::Status::Code::NotFound) {
+            ok = false;
+            why = std::string(sy.name) + ": forget 后 batchInfo 未返回 NotFound";
+            break;
+        }
+    }
+    // 注：失败批的输出缓冲（此处 a）按契约处于未定义部分写，调用方不得消费——
+    // 本用例不读 a 的值（真实 GPU 命令可能已执行写盘，只是完成事实被合成失败）。
+    releaseIds(fx.pool, {a});
+    report("submit_batch_failed_completion", ok, why);
+}
+
+// ---- 用例 6b：大 prefill 的 grid.y 边界（N5）----
+
+// 一条大 token 数 rope_batch 用例：totalHeads = nRows × headsPerRow > 65535（grid.y
+// 上限），rope_batch 内部按头切块（每块 ≤65535）多命令同一批；逐位对照逐 row
+// rt::rope（参考按 refChunkHeads ≤8 头/片调用，n_heads*head_dim ≤ 2049）。
+bool runRopeLargeCase(const char* name, std::uint32_t headsPerRow, std::uint32_t headDim,
+                      std::uint32_t nDimsRot, double freqBase,
+                      const std::array<std::uint32_t, 4>& sections, std::uint32_t nRows,
+                      std::uint32_t pos0, std::uint32_t posStep, std::uint32_t refChunkHeads,
+                      std::uint32_t seed, std::string& why) {
+    GpuFixture fx;
+    const std::uint64_t totalHeads = static_cast<std::uint64_t>(nRows) * headsPerRow;
+    const std::size_t rowFloats = static_cast<std::size_t>(headsPerRow) * headDim;
+    const std::size_t totalFloats = rowFloats * nRows;
+    const std::vector<float> xData = makeRopeInput(totalFloats, seed);
+    rt::BufferId xId = 0, yId = 0, rxId = 0, ryId = 0;
+    float* hx = nullptr;
+    void *hy = nullptr, *hrx = nullptr, *hry = nullptr;
+    if (!allocFloatsCopy(fx.pool, xData, xId, hx, why) ||
+        !allocRaw(fx.pool, static_cast<rt::Bytes>(totalFloats * sizeof(float)), yId, hy, why) ||
+        !allocRaw(fx.pool, static_cast<rt::Bytes>(static_cast<std::size_t>(refChunkHeads) *
+                                                  headDim * sizeof(float)),
+                  rxId, hrx, why) ||
+        !allocRaw(fx.pool, static_cast<rt::Bytes>(static_cast<std::size_t>(refChunkHeads) *
+                                                  headDim * sizeof(float)),
+                  ryId, hry, why)) {
+        releaseIds(fx.pool, {xId, yId, rxId, ryId});
+        why = std::string(name) + ": 分配失败";
+        return false;
+    }
+    rt::RopeBatchParams bp;
+    bp.n_heads_per_row = headsPerRow;
+    bp.head_dim = headDim;
+    bp.n_dims_rot = nDimsRot;
+    bp.freq_base = freqBase;
+    bp.sections = sections;
+    bp.pos0 = pos0;
+    bp.pos_step = posStep;
+    const rt::Status st =
+        rt::rope_batch(fx.cache, fx.queues, xId, yId, bp, nRows, "h05.submit.selftest");
+    if (st.code != rt::Status::Code::Ok) {
+        why = std::string(name) + ": rope_batch 失败: " + st.message;
+        releaseIds(fx.pool, {xId, yId, rxId, ryId});
+        return false;
+    }
+    const std::vector<float> batchOut(static_cast<const float*>(hy),
+                                      static_cast<const float*>(hy) + totalFloats);
+    // 逐 row 逐片参考（每片 ≤ refChunkHeads 个头）。
+    const std::size_t chunkFloats = static_cast<std::size_t>(refChunkHeads) * headDim;
+    std::vector<float> ref(totalFloats);
+    for (std::uint32_t r = 0; r < nRows; ++r) {
+        const std::uint32_t pos = pos0 + r * posStep;
+        for (std::uint32_t h0 = 0; h0 < headsPerRow; h0 += refChunkHeads) {
+            std::memcpy(hrx, xData.data() + static_cast<std::size_t>(r) * rowFloats +
+                                 static_cast<std::size_t>(h0) * headDim,
+                        chunkFloats * sizeof(float));
+            const rt::RopeParams rp =
+                makeRopeParamsTest(refChunkHeads, headDim, nDimsRot, freqBase, sections, pos);
+            const rt::Status rs =
+                rt::rope(fx.cache, fx.queues, rxId, ryId, rp, "h05.submit.selftest");
+            if (rs.code != rt::Status::Code::Ok) {
+                why = std::string(name) + ": 参考 rt::rope 失败: " + rs.message;
+                releaseIds(fx.pool, {xId, yId, rxId, ryId});
+                return false;
+            }
+            std::memcpy(ref.data() + static_cast<std::size_t>(r) * rowFloats +
+                            static_cast<std::size_t>(h0) * headDim,
+                        hry, chunkFloats * sizeof(float));
+        }
+    }
+    const bool same = sameFloatBits(batchOut, ref, why, name);
+    if (same) {
+        std::printf("[h05_submit_selftest] info %s: totalHeads=%llu chunks=%llu bitwise=identical\n",
+                    name, static_cast<unsigned long long>(totalHeads),
+                    static_cast<unsigned long long>((totalHeads + 65534u) / 65535u));
+    }
+    releaseIds(fx.pool, {xId, yId, rxId, ryId});
+    return same;
+}
+
+void test_rope_batch_large_prefill() {
+    std::string why;
+    bool ok = true;
+    const double kFreqBase = 10000000.0;
+    const std::array<std::uint32_t, 4> kSections = {11, 11, 10, 0};
+    // q 形状（16 头 × hd=256）× 4097 行：totalHeads = 65552 = 65535 + 17（跨 grid.y
+    // 上限；关态每 token 按 ≤8 头分片因此不触发，开态独有失败面）。
+    if (ok && !runRopeLargeCase("rope_large_q_16x256_rows4097", 16, 256, 64, kFreqBase,
+                                kSections, 4097, 0, 1, 8, 61, why)) {
+        ok = false;
+    }
+    // 恰好越界 1 个头的边界：8 头 × hd=64 × 8192 行：totalHeads = 65536 = 65535 + 1。
+    if (ok && !runRopeLargeCase("rope_large_boundary_8x64_rows8192", 8, 64, 32, 500000.0,
+                                {6, 5, 5, 0}, 8192, 0, 1, 8, 62, why)) {
+        ok = false;
+    }
+    report("rope_batch_large_prefill", ok, why);
+}
+
 }  // namespace
 
 int main() {
@@ -1265,9 +1475,11 @@ int main() {
     test_submit_batch_binding_reuse();
     test_submit_batch_multibuffer();
     test_submit_batch_cancel();
+    test_submit_batch_failed_completion();
     test_mul_mat_id_h05_bitwise();
     test_mul_mat_id_h05_arguments();
     test_rope_batch_bitwise();
+    test_rope_batch_large_prefill();
     test_rope_batch_arguments();
     std::printf("[h05_submit_selftest] ran=%d failures=%d\n", g_ran, g_failures);
     if (g_ran == 0) return a04::kExitNoTestsRun;

@@ -179,7 +179,9 @@ Status output_argmax_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, Bu
 //            sections, pos = {pos_r, pos_r, pos_r, pos_r})
 // 逐语句相同（同一频率算法 f64 pow 后转 f32、同一 theta = float(pos_r)·freq、
 // 同一 cos/sin 与乘加表达式）→ **逐位相同**（h05_submit_selftest 逐位断言）。
-// 一次 dispatch 覆盖全部 n_rows×n_heads_per_row 个头：grid = {1, total_heads, 1}、
+// 一次核调用覆盖全部 n_rows×n_heads_per_row 个头：按头切块、每块 ≤ 65535 个头
+// （Apple GPU grid 每维上限；head = tid.y + head_base），多块编进同一个
+// submitBatch（一次 wait）；单块时 grid = {1, chunk_heads, 1}、
 // threadsPerGroup = {min(256, head_dim), 1, 1}。
 // 校验（InvalidArgument, stage="queue"）：n_rows == 0；n_heads_per_row == 0；
 // head_dim 不在 [1, 256]；n_dims_rot 为奇数 / < 2 / > head_dim；sections 之和

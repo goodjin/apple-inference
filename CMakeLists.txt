@@ -2412,7 +2412,8 @@ add_executable(h05_submit_selftest
   runtime/qwen4exp_kernels_hc.cpp
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_kernels>
-  $<TARGET_OBJECTS:runtime_gemv>)
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_test_support>)
 target_include_directories(h05_submit_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/engine
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime

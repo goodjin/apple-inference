@@ -55,6 +55,9 @@ class Submitter {
     //   - 完成回调：先按去重后的绑定表逐块 onLastComplete（每块恰一次），再调
     //     onDone；编码/commit 失败时回滚全部绑定、返 Internal(stage="queue")、
     //     out=0（与 submitOnce 同形）。
+    //   - 执行失败（N2）：整批一个完成回调、一个完成事实；批内任一命令 GPU 失败
+    //     即整批失败，输出缓冲为未定义的部分写（调用方不得消费）。失败覆盖范围
+    //     以整批为单位，不与逐条 submit 的「前 k−1 条已落盘」对齐。
     Status submitBatchOnce(const std::vector<BatchCommand>& commands,
                            std::function<void(const Completion&)> onDone, SubmissionId& out,
                            std::string_view task = {});

@@ -123,6 +123,17 @@ class QueueSet {
     //     （相邻命令之间有 buffer 屏障）；
     //   - 批内所有缓冲共享同一个提交号的在途条目：批完成（回调）后一起减在途；
     //     批在途期间别的提交对同一缓冲的写仍按既有不变式被拒。
+    // 执行失败语义（找茬 N2 限制，调用方必读）：批内任一命令 GPU 执行失败 → 整批
+    // 完成回调带失败事实（completed=false），wait 返回分档错误、state=Failed；此
+    // 时已提交的命令可能已部分或全部执行，**批内所有输出缓冲处于未定义的部分写
+    // 状态，调用方不得消费**。与逐条 submit 的差别：逐条路径第 k 条失败时前 k−1
+    // 条已落盘（部分写范围按条递增），批路径的部分写范围以「整批」为单位——合批
+    // 只保证成功路径逐位等价，不保证失败后输出缓冲的部分写范围与逐条一致。
+    // wait 超时（Timeout）不在此列：批次仍在途，调用方可稍后自行 wait / forget，
+    // 超时期间同样不得消费输出。
+    // 批内不可单独取消某条命令（找茬 N3 限制）：cancel 只改整个批次的状态；合批
+    // 调用点（mul_mat_id / rope_batch）是同步 submitBatch+wait，不暴露中途 cancel，
+    // 要中止只能等整批完成或 wait 超时——合批牺牲了批内可取消性。
     Status submitBatch(QueueId queue, const std::vector<BatchCommand>& commands, BatchId& out,
                        std::string_view task = {});
 
