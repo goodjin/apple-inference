@@ -36,6 +36,32 @@ class Submitter {
                       std::function<void(const Completion&)> onDone,
                       SubmissionId& out, std::string_view task = {});
 
+    // H05 submit（纯追加；既有 submitOnce 一行不动）：把一批命令编进**同一个**
+    // 命令缓冲、一次 commit、一个完成回调（onDone 只调一次，Completion 是整批
+    // 的完成事实与整批的 GPU 起止时间戳）。提交号与 submitOnce 共用同一计数器
+    // （全局单调、不重复）。语义：
+    //   - commands 为空 → InvalidArgument(stage="queue")，不分配提交号、不碰池；
+    //   - 逐条命令做与 submitOnce 相同的提交前校验（空 kernel / 无 pipeline、
+    //     dispatch 任一维为 0、threadsPerGroup 超流水线上限、ConstBytes 实参
+    //     > 4 KiB），另加 ConstBytes 实参 byteLen 之和 == constBytes.size()
+    //     （否则 InvalidArgument）；任一条失败都不分配提交号、不碰池；
+    //   - 资源绑定复用：整批按缓冲 id 去重后**一次** bindAllForSubmit——同一
+    //     缓冲被多条命令引用时只绑一次，Access 取并（Read + 写 → ReadWrite）；
+    //     声明的只读块在批内被写绑定、同一批与其他在途提交的写重叠等池规则
+    //     照旧（与 submitOnce 同一套不变式，只是粒度是整批 = 一个提交号）；
+    //   - 批内顺序：命令按 commands 顺序编码进同一个 compute encoder，相邻
+    //     命令之间插 MTLBarrierScopeBuffers 屏障——同一缓冲的写后读/读后写
+    //     在批内合法且按编码顺序串行（等价于逐条 submit+wait 的执行序）；
+    //   - 完成回调：先按去重后的绑定表逐块 onLastComplete（每块恰一次），再调
+    //     onDone；编码/commit 失败时回滚全部绑定、返 Internal(stage="queue")、
+    //     out=0（与 submitOnce 同形）。
+    //   - 执行失败（N2）：整批一个完成回调、一个完成事实；批内任一命令 GPU 失败
+    //     即整批失败，输出缓冲为未定义的部分写（调用方不得消费）。失败覆盖范围
+    //     以整批为单位，不与逐条 submit 的「前 k−1 条已落盘」对齐。
+    Status submitBatchOnce(const std::vector<BatchCommand>& commands,
+                           std::function<void(const Completion&)> onDone, SubmissionId& out,
+                           std::string_view task = {});
+
   private:
     Device& device_;
     BufferPool& pool_;

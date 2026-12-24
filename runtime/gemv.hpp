@@ -107,6 +107,22 @@ Status gemv_q4_k_offset(PipelineCache& cache, QueueSet& queues, BufferId w, Buff
                         std::uint64_t weightOffset, std::uint64_t* weightBytesRead = nullptr,
                         std::string_view task = {});
 
+// H05 submit（E05 纯追加；既有 gemv_q4_k / gemv_q4_k_offset 的签名与实现一行
+// 不动）：不提交，只构造一条 BatchCommand（见 runtime.hpp），供
+// QueueSet::submitBatch 把多次 gemv 编进同一个命令缓冲。
+//   - 校验与 gemv_q4_k_offset 完全相同（validateGemv → weightOffset % 144 == 0
+//     → weightOffset + rows·stride 不溢出）；全部 InvalidArgument(stage=queue)，
+//     失败发生在 cache.get 之前，out 置空。
+//   - 内核与 gemv_q4_k_offset 是同一个（同一源码串 → 同一缓存键 / 同一
+//     pipeline）；args = W(Read) / x(Read) / y(ReadWrite) / 16 字节参数块
+//     ConstBytes（n(u32)@0 + rows(u32)@4 + weightOffset(u64)@8，小端，字节写进
+//     out.constBytes）；dispatch = gemvDispatch(rows)（256 线程 / 组，每行一线程）。
+//   - 结果与调用 gemv_q4_k_offset 逐位相同（同一内核、同一参数、同一调度）。
+Status gemv_q4_k_offset_command(PipelineCache& cache, BufferId w, BufferId x, BufferId y,
+                                std::uint32_t n, std::uint32_t rows,
+                                std::uint64_t weightOffset, BatchCommand& out,
+                                std::string_view task = {});
+
 }  // namespace rt
 
 #endif  // RT_GEMV_HPP

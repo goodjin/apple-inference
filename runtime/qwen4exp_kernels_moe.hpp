@@ -141,6 +141,15 @@ Status moe_copy_bytes(PipelineCache& cache, QueueSet& queues, BufferId src, Buff
 //              gemv_q4_k_offset(w, xRow, yRow, in_dim, out_dim, id×sliceBytes)
 //              从专家缓冲的 id×sliceBytes 处读（copy_x / copy_y 保留：gemv
 //              入口没有 x/y 字节偏移参数，x/y 行仍经临时缓冲搬运）。
+//
+// H05 submit 开关（env `QWEN4EXP_H05_BATCH`，默认关 = 现路径零变化）：
+//   - 0（关）：上面两条路径逐句不变。
+//   - 1（开）：每 (t, k) slot 用独立临时缓冲（xRow_s / yRow_s，B2），该 slot 的
+//              copy_x → gemv_q4_k_offset（**统一走 H02 偏移直取切片布局**，
+//              QWEN4EXP_H02_PACK 在 H05 开时不再改变行为）→ copy_y 编进同一个
+//              命令缓冲，整批一次 QueueSet::submitBatch、一次 wait（每批最多
+//              kMaxBatchSlots=512 个 slot；T=64 一个批次、T=256 四个批次）。
+//              输出与关态逐位相同（同内核/同参数/同调度，批内按同一顺序串行）。
 // **切片布局契约（H02 定，H06 依赖，勿改）**：w 缓冲按 GGUF 原样上传、不重排，
 //   每专家切片 = [out_dim, in_dim] 行主序 Q4_K 矩阵（in 最快维，行步长
 //   ceil(in_dim/256)×144），专家 id 的切片位于 [id×sliceBytes, (id+1)×sliceBytes)，

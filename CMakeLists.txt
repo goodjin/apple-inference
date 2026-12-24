@@ -2376,3 +2376,49 @@ target_link_libraries(h04_simdgroup_bench PRIVATE
   "-framework Metal" "-framework Foundation")
 target_compile_options(h04_simdgroup_bench PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+# --- H05.submit : 命令合批与减少等待（E02 纯追加 submitBatch；QWEN4EXP_H05_BATCH）--
+# Design of record: docs/engine/design/H-engine.md v2 §2① H05 行、§2④ pooled rope 合批、
+# §3.1 对照协议、§4.1 开关 QWEN4EXP_H05_BATCH（默认 0 = 现路径零变化）、§6.1 写锁。
+#
+# runtime/runtime.hpp                  : 纯追加 BatchCommand（批量命令描述：kernel/args/
+#                                        dispatch/constBytes）。
+# runtime/submitter.{hpp} / runtime.mm : Submitter::submitBatchOnce —— 整批编进同一个
+#                                        命令缓冲（一个 compute encoder、顺序编码 + buffer
+#                                        屏障）、一次 commit、一个完成回调；资源绑定按
+#                                        缓冲 id 去重后只绑一次（Access 取并）。既有
+#                                        submitOnce 一行不动。
+# runtime/queue.hpp / runtime.mm       : QueueSet::submitBatch（纯追加）—— 与 submit 同款
+#                                        校验/批次记录/完成回调/等待；既有 submit 一行不动。
+# runtime/gemv.{hpp,cpp}               : 纯追加 gemv_q4_k_offset_command（只构造
+#                                        BatchCommand 不提交；既有 gemv_q4_k /
+#                                        gemv_q4_k_offset 一行不动）。
+# runtime/h05_switch.hpp               : 开关读取（header-only）。
+# runtime/qwen4exp_kernels_moe.cpp     : mul_mat_id 合批入口（每 slot 独立临时缓冲；
+#                                        copy_x → gemv_q4_k_offset → copy_y 一个批次、
+#                                        一次 wait；每批最多 512 slot）。
+# runtime/qwen4exp_kernels_hc.{hpp,cpp}: rope_batch 批处理内核（多 row 一次 dispatch）。
+# engine/qwen4exp.cpp                  : attn.rope.{q,k,idxq} 与 attn.qsa.pooled_rope
+#                                        的 H05 批处理调用点。
+# src/qwen4exp_cmd.cpp                 : QWEN4EXP_H05_BATCH env 取值提示（只认 1/0）。
+# h05_submit_selftest                  : H05 验收套件（tests/runtime/h05_submit_selftest.cpp）：
+#                                        队列级 submitBatch（校验/绑定复用等价/多缓冲链/
+#                                        cancel）+ mul_mat_id 合批 vs 逐条逐位（T=1/4/17/65
+#                                        × 256 专家 × 五态环境 + CPU 精确参考 + 峰值）+ 
+#                                        rope_batch vs 逐 row rt::rope 逐位 + 拒收。
+add_executable(h05_submit_selftest
+  tests/runtime/h05_submit_selftest.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(h05_submit_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(h05_submit_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(h05_submit_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME h05_submit_selftest COMMAND h05_submit_selftest)

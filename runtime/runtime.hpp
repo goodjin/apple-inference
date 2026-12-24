@@ -118,6 +118,25 @@ struct KernelArgDesc {
     Bytes byteLen = 0;
 };
 
+// H05 submit（纯追加）：QueueSet::submitBatch 的一条命令。多条命令编进同一个
+// 命令缓冲、一次 commit、一次完成回调、一次 wait（契约见 queue.hpp 的
+// QueueSet::submitBatch）。
+//   - kernel / args / dispatch 的语义与 QueueSet::submit 相同（同一套校验：
+//     空 kernel、dispatch 任一维为 0、threadsPerGroup 超流水线上限、ConstBytes
+//     实参 > 4 KiB 都拒绝）；args 的下标就是内核的 buffer 索引。
+//   - BufferRef 实参跨命令引用同一缓冲时，整批只向 BufferPool 绑定一次，访问
+//     模式取该批内所有引用的并（Read + 写 → ReadWrite）。
+//   - ConstBytes 实参的字节**不读 args[i].bytes**：按 args 中出现顺序依次拼接在
+//     本结构的 constBytes 里（长度和必须等于各 ConstBytes 实参 byteLen 之和，
+//     否则拒收）。这样命令自持数据、可安全拷贝/移动，不依赖调用方栈上字节的
+//     生存期。
+struct BatchCommand {
+    Kernel kernel;
+    std::vector<KernelArgDesc> args;
+    Dispatch dispatch;
+    std::vector<unsigned char> constBytes;
+};
+
 // 完成事实用中性结构交给 onDone（G5：E01 不分档，分档是 E02 的纯函数）。
 struct Completion {
     bool completed = false;      // rawStatus == MTLCommandBufferStatusCompleted(4)

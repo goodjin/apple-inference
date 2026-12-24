@@ -37,6 +37,7 @@
 #include "pipeline.hpp"
 #include "q4_1_cpu.hpp"
 #include "qwen4exp_kernels_hc.hpp"
+#include "h05_switch.hpp"
 #include "profile.hpp"
 #include "queue.hpp"
 #include "runtime.hpp"
@@ -1701,9 +1702,47 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         return okStatus(task);
     };
 
+    // H05 submit（QWEN4EXP_H05_BATCH=1，默认关 = 下面逐片/逐块路径零变化）：
+    // 多 row 一次 dispatch 的批量 IMROPE。与 doRope 的逐片/逐块调用逐位相同
+    // （rope_batch 内核算术与 rt::rope 逐语句相同；第 r 个 row 的位置
+    // = pos0 + r·pos_step，四轴同值 —— 与 makeRopeParams 的四轴同 pos 一致）。
+    const bool h05Batch = rt::h05BatchEnabled();
+    auto ropeBatch = [&](rt::BufferId xBuf, rt::BufferId yBuf, std::uint32_t nHeadsPerRow,
+                         std::uint32_t hd, std::uint32_t nRows, std::uint32_t pos0,
+                         std::uint32_t posStep) -> HybridStatus {
+        rt::RopeBatchParams rp;
+        rp.n_heads_per_row = nHeadsPerRow;
+        rp.head_dim = hd;
+        rp.n_dims_rot = n_dims_rot;
+        rp.freq_base = g.rope_freq_base;
+        for (int i = 0; i < 4; ++i) {
+            rp.sections[static_cast<std::size_t>(i)] =
+                static_cast<std::uint32_t>(i < static_cast<int>(g.rope_sections.size())
+                                               ? g.rope_sections[static_cast<std::size_t>(i)]
+                                               : 0);
+        }
+        rp.pos0 = pos0;
+        rp.pos_step = posStep;
+        const rt::Status rs = rt::rope_batch(cache, queues, xBuf, yBuf, rp, nRows, task);
+        if (rs.code != rt::Status::Code::Ok) return runtimeError(rs, "attn.rope", task);
+        return okStatus(task);
+    };
+
     // q rope（每个 token 按 ≤8 头一片调 rt::rope：n_heads*head_dim ≤ 2049）
     std::vector<float> qRope(static_cast<std::size_t>(tokens * hd_tot));
-    {
+    if (h05Batch) {
+        RT_PROFILE_SCOPE("attn.rope.q");
+        // H05：全部 token × 全部头一次 dispatch（n_rows = tokens，每 row n_head 头）。
+        rt::BufferId qRopeOut = 0;
+        void* qRopeOutP = nullptr;
+        st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * hd_tot),
+                      "attn.rope_q_out", task, &qRopeOut, &qRopeOutP);
+        if (!st.ok()) return st;
+        st = ropeBatch(qNormed, qRopeOut, static_cast<std::uint32_t>(g.n_head),
+                       static_cast<std::uint32_t>(g.head_dim), tokens, pos_start, 1);
+        if (!st.ok()) return st;
+        copyToBuf(qRope.data(), qRopeOutP, qRope.size() * sizeof(float));
+    } else {
     RT_PROFILE_SCOPE("attn.rope.q");
     for (std::uint32_t t = 0; t < tokens; ++t) {
         for (int h0 = 0; h0 < g.n_head; h0 += 8) {
@@ -1722,7 +1761,19 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     }
     // k rope（每 token 一次：n_kv_head 个头）
     std::vector<float> kRope(static_cast<std::size_t>(tokens) * k_rows);
-    {
+    if (h05Batch) {
+        RT_PROFILE_SCOPE("attn.rope.k");
+        // H05：全部 token 一次 dispatch（n_rows = tokens，每 row n_kv_head 头）。
+        rt::BufferId kRopeOut = 0;
+        void* kRopeOutP = nullptr;
+        st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * k_rows), "attn.rope_k_out",
+                      task, &kRopeOut, &kRopeOutP);
+        if (!st.ok()) return st;
+        st = ropeBatch(kNormed, kRopeOut, static_cast<std::uint32_t>(g.n_kv_head),
+                       static_cast<std::uint32_t>(g.head_dim), tokens, pos_start, 1);
+        if (!st.ok()) return st;
+        copyToBuf(kRope.data(), kRopeOutP, kRope.size() * sizeof(float));
+    } else {
     RT_PROFILE_SCOPE("attn.rope.k");
     for (std::uint32_t t = 0; t < tokens; ++t) {
         st = doRope(static_cast<const float*>(kNormedP) + static_cast<std::size_t>(t) * k_rows,
@@ -1734,7 +1785,19 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     }
     // indexer q rope（每 token 一次：idx_h 个头）
     std::vector<float> idxQRope(static_cast<std::size_t>(tokens) * idx_q_rows);
-    {
+    if (h05Batch) {
+        RT_PROFILE_SCOPE("attn.rope.idxq");
+        // H05：全部 token 一次 dispatch（n_rows = tokens，每 row idx_h 头）。
+        rt::BufferId idxQRopeOut = 0;
+        void* idxQRopeOutP = nullptr;
+        st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * idx_q_rows),
+                      "attn.rope_idxq_out", task, &idxQRopeOut, &idxQRopeOutP);
+        if (!st.ok()) return st;
+        st = ropeBatch(idxQNormed, idxQRopeOut, static_cast<std::uint32_t>(g.idx_h),
+                       static_cast<std::uint32_t>(g.idx_dim), tokens, pos_start, 1);
+        if (!st.ok()) return st;
+        copyToBuf(idxQRope.data(), idxQRopeOutP, idxQRope.size() * sizeof(float));
+    } else {
     RT_PROFILE_SCOPE("attn.rope.idxq");
     for (std::uint32_t t = 0; t < tokens; ++t) {
         st = doRope(static_cast<const float*>(idxQNormedP) + static_cast<std::size_t>(t) * idx_q_rows,
@@ -1842,6 +1905,17 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                     }
                     session.h03_pooled_rope_blocks[li] = n_blocks;
                     pooledRopeBuf = session.h03_pooled_rope[li];
+                } else if (h05Batch) {
+                    // H05 submit：多块 pooled rope 一次 dispatch（n_rows = n_blocks，
+                    // 每块 1 个头、位置 b·ratio；输出缓冲直接给 score 用，不落 CPU）。
+                    // 与 H03 ④ 位置缓存互斥：两者同开时缓存路径优先（不走本支）。
+                    st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(n_blocks) * g.idx_dim),
+                                  "attn.qsa_pooled_rope", task, &pooledRopeBuf, nullptr);
+                    if (!st.ok()) return st;
+                    st = ropeBatch(pooledNormBuf, pooledRopeBuf, 1,
+                                   static_cast<std::uint32_t>(g.idx_dim), n_blocks, 0,
+                                   static_cast<std::uint32_t>(ratio));
+                    if (!st.ok()) return st;
                 } else {
                     std::vector<float> pooledRope(static_cast<std::size_t>(n_blocks) * g.idx_dim);
                     for (std::uint32_t b = 0; b < n_blocks; ++b) {

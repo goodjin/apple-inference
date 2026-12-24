@@ -103,6 +103,40 @@ class QueueSet {
                   const Kernel& kernel, const Dispatch& dispatch, BatchId& out,
                   std::string_view task = {});
 
+    // H05 submit（纯追加；既有 submit 一行不动）：批量提交 = 多条命令编进同一个
+    // 命令缓冲、一次 commit、一次 wait。批次语义与 submit 完全一致——一个批次
+    // 记录、一个 BatchId（= 提交号）、wait / cancel / batchInfo / forget 照旧；
+    // 完成回调（观察/变换测试钩子）对该批只触发一次，Completion 是整批的完成
+    // 事实与整批 GPU 起止时间戳；preRegistrationHook 只挂在 submit 路径，
+    // 本入口不调用它。
+    // 校验与失败语义（stage="queue"）：
+    //   - 设备不可用 → DeviceLost（优先于其它校验，同 submit）；
+    //   - queue != 1、commands 为空、任一命令空 kernel / dispatch 任一维为 0 →
+    //     InvalidArgument；
+    //   - 其余提交前校验（threadsPerGroup 超流水线上限、ConstBytes 实参 > 4 KiB、
+    //     ConstBytes 长度和 != constBytes.size()）由 Submitter::submitBatchOnce
+    //     做，任一失败都返回 InvalidArgument；失败不绑任何块、不留批次记录、
+    //     out == 0。
+    // 资源绑定与执行序（契约细则见 Submitter::submitBatchOnce）：
+    //   - 绑定复用：整批按缓冲 id 去重后只绑一次（Access 取并，Read + 写 →
+    //     ReadWrite）；批内同一缓冲的写后读/读后写合法且按 commands 顺序串行
+    //     （相邻命令之间有 buffer 屏障）；
+    //   - 批内所有缓冲共享同一个提交号的在途条目：批完成（回调）后一起减在途；
+    //     批在途期间别的提交对同一缓冲的写仍按既有不变式被拒。
+    // 执行失败语义（找茬 N2 限制，调用方必读）：批内任一命令 GPU 执行失败 → 整批
+    // 完成回调带失败事实（completed=false），wait 返回分档错误、state=Failed；此
+    // 时已提交的命令可能已部分或全部执行，**批内所有输出缓冲处于未定义的部分写
+    // 状态，调用方不得消费**。与逐条 submit 的差别：逐条路径第 k 条失败时前 k−1
+    // 条已落盘（部分写范围按条递增），批路径的部分写范围以「整批」为单位——合批
+    // 只保证成功路径逐位等价，不保证失败后输出缓冲的部分写范围与逐条一致。
+    // wait 超时（Timeout）不在此列：批次仍在途，调用方可稍后自行 wait / forget，
+    // 超时期间同样不得消费输出。
+    // 批内不可单独取消某条命令（找茬 N3 限制）：cancel 只改整个批次的状态；合批
+    // 调用点（mul_mat_id / rope_batch）是同步 submitBatch+wait，不暴露中途 cancel，
+    // 要中止只能等整批完成或 wait 超时——合批牺牲了批内可取消性。
+    Status submitBatch(QueueId queue, const std::vector<BatchCommand>& commands, BatchId& out,
+                       std::string_view task = {});
+
     // 等到批次真实完成或超时（§3.3）。等待用条件变量，等待期间不持锁（§3.4）。
     //   完成 → Ok；失败 → out.error（object=本批 id）；取消 → Cancelled；
     //   超时 → Timeout（retryable=true，object=本批 id）并填当前快照；
