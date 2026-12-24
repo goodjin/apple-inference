@@ -2538,7 +2538,34 @@ void h03XnObserver(void* ctx, int layer, engine::H03ObsKind kind, const float* d
     cap->recs.push_back(std::move(r));
 }
 
+// H03 逐位用例的测试隔离（合并卡 merge-H-20261224d）：本函数里「候选开关开 vs 全关基线」
+// 的逐位断言只应受候选开关本身影响。基线路径走 gemm_apply，其内核选择还受环境里的
+// QWEN4EXP_H04_SIMDGROUP 影响（simdgroup 改累加序 → 不逐位），那是外部变量，不该进本用例。
+// 比较期间把 QWEN4EXP_H04_SIMDGROUP 钉为 0，函数退出时恢复原值。
+// 组合态（H03+H04 同开）的语义由 CLI 16 步 token 对拍与 H07 bisect 负责。
+struct H03IsolateH04 {
+    bool had = false;
+    std::string old;
+    H03IsolateH04() {
+        if (const char* e = std::getenv("QWEN4EXP_H04_SIMDGROUP")) {
+            had = true;
+            old = e;
+        }
+        setenv("QWEN4EXP_H04_SIMDGROUP", "0", 1);
+    }
+    ~H03IsolateH04() {
+        if (had) {
+            setenv("QWEN4EXP_H04_SIMDGROUP", old.c_str(), 1);
+        } else {
+            unsetenv("QWEN4EXP_H04_SIMDGROUP");
+        }
+    }
+};
+
 void testH03Synth() {
+    // 本用例验证 FUSE_GATE 等 H03 候选的孤立等价性，钉住其它 H 开关（见 H03IsolateH04 注释）。
+    const H03IsolateH04 h04Isolation;
+    (void)h04Isolation;
     Fx fx;
     if (!fx.device.available()) {
         skip("h03_synth", "设备不可用");
