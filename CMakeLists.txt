@@ -2343,19 +2343,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_pages_test.cpp")
   add_test(NAME qwen4exp_pages_selftest COMMAND qwen4exp_pages_selftest)
 endif()
 
-# --- J04a.scheduler : 可重入块步骤 + 调度骨架（C++ 测试卡） --------------------
-# 任务卡 tasks/J.md J04「实现同模型分批、分块预填与轮转调度，分三卡」——本卡 J04a：
-# 可重入块步骤拆分与调度骨架（策略细化/预填分块留 J04b/J04c）。权威设计
-# design/J-engine.md v2 §5.1–§5.4（单调度线程 + 单一 QueueSet + 块粒度交替）。
+# --- J04a/J04b.scheduler : 可重入块步骤 + 调度骨架 + 策略（C++ 测试卡） ----------
+# 任务卡 tasks/J.md J04「实现同模型分批、分块预填与轮转调度，分三卡」——J04a：
+# 可重入块步骤拆分与调度骨架；J04b：策略细化（env QWEN4EXP_SCHED_POLICY =
+# rr|weighted|aging、weight 生效、老化防饿死、同模型分批、TTFT/块日志观测）；
+# 预填分块留 J04c。权威设计 design/J-engine.md v2 §5.1–§5.4（单调度线程 + 单一
+# QueueSet + 块粒度交替）。
 # engine/qwen4exp.{hpp,cpp} : Qwen4expBlockKind / Qwen4expBlockExecutor（会话级
 #   Scratch 跨块保持、块间不释放）/ qwen4exp_run_block（块 = 一次 append）；
 #   generate_qwen4exp 的 QWEN4EXP_SCHEDULER=1 路径（默认 0 = 现单会话直通路径
 #   零变化）。
-# engine/qwen4exp_scheduler.{hpp,cpp} : 调度器骨架（就绪队列 + 单线程调度循环 +
-#   块粒度最简 round-robin + 取消标记 + 块日志）。
+# engine/qwen4exp_scheduler.{hpp,cpp} : 调度器（就绪队列 + 单线程调度循环 +
+#   块粒度轮转 + 策略 rr/weighted/aging + 同模型分批 + 取消标记 + 块日志/TTFT 观测）。
 # qwen4exp_scheduler_selftest : acceptance suite in
 #   tests/engine/qwen4exp_scheduler_test.cpp（env 契约 / 块步骤 API / 两会话交替
-#   逐位 / 取消隔离 / 三会话公平性 / 开关两态一致 / 真模型；模型/spec 缺失即 SKIP）。
+#   逐位 / 取消隔离 / 三会话公平性 / 开关两态一致 / 策略：加权配额、老化防饿死、
+#   三策略逐位、同模型分批与 TTFT / 真模型；模型/spec 缺失即 SKIP）。
 # 既有链接 engine/qwen4exp.cpp 的 target 追加 engine/qwen4exp_scheduler.cpp
 # （generate 的开关开态引用调度器；关态不执行该路径）。
 foreach(_j04_target a04 qwen4exp_selftest qwen4exp_replay_selftest qwen4exp_txn_selftest

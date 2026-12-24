@@ -1,9 +1,25 @@
-// engine/qwen4exp_scheduler.cpp —— J04a：调度器骨架实现。
+// engine/qwen4exp_scheduler.cpp —— J04a/J04b：调度器实现（策略 + 同模型分批 + 观测）。
 //
 // 权威设计：docs/engine/design/J-engine.md v2 §5（并发模型/策略/公平性口径）。
-// 本文件只做「队列 + 块粒度轮转 + 取消标记 + 块日志」的骨架；块本身的执行在
-// engine/qwen4exp.cpp 的 qwen4exp_run_block（一次 append 调用，内部 submitAndWait
-// 同步）；数值语义与 generate_qwen4exp 直通路径逐位一致（同一 appendCore）。
+// 块本身的执行在 engine/qwen4exp.cpp 的 qwen4exp_run_block（一次 append 调用，内部
+// submitAndWait 同步）；数值语义与 generate_qwen4exp 直通路径逐位一致（同一 appendCore）。
+//
+// J04b 策略（env QWEN4EXP_SCHED_POLICY = rr | weighted | aging，默认 rr = J04a 现状）：
+//   - rr       ：就绪队列 FIFO（J04a 原样：pickNext = 队首出队）。
+//   - weighted ：加权虚拟轮转（stride/pass 记账）。每个 job 有 pass（虚拟时间）；
+//                pickNext 选 pass 最小者（pass 相同按入队序号 FIFO）；每跑一块
+//                pass += kPassUnit / weight（整数除法，至少 1）。weight=2 vs 1 → 2:1。
+//                新 job 的 pass 起点 = 当前虚拟时间（ready 非空取就绪队列最小 pass，
+//                否则取上次调度 job 的 pass），迟到者不会因 pass=0 而独占。
+//   - aging    ：加权 + 老化。有效权重 = weight × (1 + 就绪等待块数)，等待越久 pass 增长
+//                越慢（越快被选中）；pass 相同先比等待块数（等得久的优先）再比入队序号。
+//                长会话带权重时短会话等待有更紧的界（防饿死）。
+// 同模型分批（三策略都生效）：pickNext 优先「当前模型」（上一块执行的模型）的就绪
+// job；当前模型没有就绪 job 才切换模型（model_switches 计数）。单模型/默认 model=0
+// 下与 J04a 完全同序。
+// 观测：block_log 每条含 model / first_block / wait_blocks（首块 wait_blocks = 排队
+// TTFT 的块数口径）；wait_blocks = 出队时逻辑时钟 − ready_since（逻辑时钟 = 已执行
+// 块数，含失败块；执行中不计等待）。
 //
 // 每 job 的状态机（与 generate_qwen4exp 的直通循环逐点对应）：
 //   1) 预填块：run_block(PrefillChunk, prompt_ids, prompt_tokens) → 末行 logits 预测
@@ -26,6 +42,7 @@
 // tokens_seen = prompt + 已输出 token）与直通路径在同一检查点取消时逐位一致。
 #include "qwen4exp_scheduler.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -63,6 +80,9 @@ HybridStatus capacity(const std::string& object, std::string message, std::strin
     return st;
 }
 
+// 虚拟轮转的 pass 单位（weighted/aging）：pass += kPassUnit / 有效权重。
+constexpr std::uint64_t kPassUnit = 1ull << 20;
+
 // argmax：严格大于才替换 → 并列取最小 id（与 generate_qwen4exp 的 argmaxRow 逐字一致）。
 std::int32_t argmaxRow(const float* row, std::uint32_t vocab) {
     std::int32_t best = 0;
@@ -97,6 +117,37 @@ HybridStatus qwen4exp_scheduler_enabled(bool* out, std::string_view task) {
     return okStatus(task);
 }
 
+const char* to_string(Qwen4expSchedPolicy policy) {
+    switch (policy) {
+        case Qwen4expSchedPolicy::RoundRobin:
+            return "rr";
+        case Qwen4expSchedPolicy::Weighted:
+            return "weighted";
+        case Qwen4expSchedPolicy::Aging:
+            return "aging";
+    }
+    return "unknown";
+}
+
+HybridStatus qwen4exp_sched_policy_from_env(Qwen4expSchedPolicy* out, std::string_view task) {
+    if (out == nullptr) return invalidArg("out", "out 不能为空", task);
+    Qwen4expSchedPolicy p = Qwen4expSchedPolicy::RoundRobin;
+    if (const char* env = std::getenv("QWEN4EXP_SCHED_POLICY")) {
+        if (env[0] == '\0' || std::strcmp(env, "rr") == 0) {
+            p = Qwen4expSchedPolicy::RoundRobin;
+        } else if (std::strcmp(env, "weighted") == 0) {
+            p = Qwen4expSchedPolicy::Weighted;
+        } else if (std::strcmp(env, "aging") == 0) {
+            p = Qwen4expSchedPolicy::Aging;
+        } else {
+            return invalidArg("QWEN4EXP_SCHED_POLICY",
+                              "QWEN4EXP_SCHED_POLICY 非法值（应为 rr/weighted/aging）", task);
+        }
+    }
+    *out = p;
+    return okStatus(task);
+}
+
 const char* to_string(Qwen4expSchedState state) {
     switch (state) {
         case Qwen4expSchedState::Queued:
@@ -118,6 +169,7 @@ struct Qwen4expScheduler::Impl {
     const Qwen4expPlan& plan;
     const Qwen4expWeights& weights;
     Qwen4expSchedPolicy policy = Qwen4expSchedPolicy::RoundRobin;
+    HybridStatus policy_status;  // env 策略解析结果（显式策略构造恒 Ok）
 
     struct Job {
         Qwen4expSchedJobId id = 0;
@@ -127,7 +179,8 @@ struct Qwen4expScheduler::Impl {
         std::int32_t eos_id = -1;
         std::uint32_t max_tokens = 0;
         bool collect_logits = false;
-        std::uint32_t weight = 1;  // J04a 只接受 1（J04b 加权轮转用）
+        std::uint32_t weight = 1;  // J04b：1..kQwen4expSchedMaxWeight（rr 只接受 1）
+        std::uint32_t model = 0;   // J04b：模型句柄（同模型分批；默认 0 = 单模型）
         std::function<bool()> should_cancel;
         std::atomic<bool> cancel_requested{false};
         // state 可被 request_cancel（另一线程）读取 → 原子；其余字段由调度线程独占
@@ -136,6 +189,10 @@ struct Qwen4expScheduler::Impl {
         bool prefilled = false;          // 预填块已跑完、后续为 decode 块
         std::int32_t pending_token = 0;  // 待 decode 追加的 token
         std::uint64_t blocks_run = 0;
+        std::uint64_t pass = 0;          // weighted/aging：虚拟轮转 pass
+        std::uint64_t ready_since = 0;   // 入队/回队时的逻辑时钟（已执行块数）
+        std::uint64_t enqueue_seq = 0;   // 入队序号（pass 相同的 FIFO 破平）
+        bool first_block_pending = true; // 下一块是否该 job 的首块（TTFT 观测）
         Qwen4expGenerateResult result;
         HybridStatus status;
     };
@@ -144,10 +201,18 @@ struct Qwen4expScheduler::Impl {
     std::vector<std::unique_ptr<Job>> jobs;  // jobs[id - 1]
     std::deque<Job*> ready;                  // 就绪队列（调度线程独占）
     std::vector<Qwen4expSchedBlockLog> block_log;
+    std::uint64_t clock = 0;          // 逻辑时钟 = 已执行块数（含失败块）
+    std::uint64_t virtual_time = 0;   // weighted/aging：虚拟时间（上次调度 job 的 pass）
+    std::uint64_t next_enqueue_seq = 0;
+    std::uint64_t model_switch_count = 0;
+    bool has_current_model = false;
+    std::uint32_t current_model = 0;
 
     Impl(rt::PipelineCache& c, rt::QueueSet& q, rt::BufferPool& p, const Qwen4expPlan& pl,
          const Qwen4expWeights& w)
-        : cache(c), queues(q), pool(p), plan(pl), weights(w) {}
+        : cache(c), queues(q), pool(p), plan(pl), weights(w) {
+        policy_status = okStatus("j04.scheduler");
+    }
 
     ~Impl() {
         for (auto& jp : jobs) {
@@ -167,13 +232,89 @@ struct Qwen4expScheduler::Impl {
         return jobs[id - 1].get();
     }
 
-    // 策略钩子（J04a：最简 round-robin = 就绪队列 FIFO；J04b 在此接入加权轮转/
-    // 等待时长排序/模型分批）。
+    // 入队/回队：记 ready_since（逻辑时钟）与入队序号，追加到队尾。
+    void pushReady(Job* job) {
+        job->ready_since = clock;
+        job->enqueue_seq = next_enqueue_seq++;
+        ready.push_back(job);
+    }
+
+    // 新 job 的虚拟轮转 pass 起点 = 当前虚拟时间：ready 非空取就绪队列最小 pass，
+    // 否则取上次调度 job 的 pass（迟到者不会因 pass=0 而独占）。
+    std::uint64_t newJobPass() const {
+        if (ready.empty()) return virtual_time;
+        std::uint64_t m = ready.front()->pass;
+        for (const Job* j : ready) m = std::min(m, j->pass);
+        return m;
+    }
+
+    // 策略选择：先按同模型分批限定候选集（当前模型有就绪 job 则只在其中选；否则全部
+    // 就绪 job，选中后切换当前模型并计数），再按策略选：
+    //   rr       ：就绪队列 FIFO（= J04a 原样；有当前模型时取队列中最靠前的同模型 job）。
+    //   weighted ：pass 最小者；pass 相同按入队序号 FIFO。
+    //   aging    ：pass 最小者；pass 相同先比等待块数（等得久的优先），再比入队序号。
     Job* pickNext() {
         if (ready.empty()) return nullptr;
-        Job* job = ready.front();
-        ready.pop_front();
-        return job;
+        bool restrictModel = false;
+        if (has_current_model) {
+            for (const Job* j : ready) {
+                if (j->model == current_model) {
+                    restrictModel = true;
+                    break;
+                }
+            }
+        }
+        Job* chosen = nullptr;
+        if (policy == Qwen4expSchedPolicy::RoundRobin) {
+            if (restrictModel) {
+                for (auto it = ready.begin(); it != ready.end(); ++it) {
+                    if ((*it)->model == current_model) {
+                        chosen = *it;
+                        ready.erase(it);
+                        break;
+                    }
+                }
+            } else {
+                chosen = ready.front();
+                ready.pop_front();
+            }
+        } else {
+            for (Job* j : ready) {
+                if (restrictModel && j->model != current_model) continue;
+                if (chosen == nullptr) {
+                    chosen = j;
+                    continue;
+                }
+                if (j->pass != chosen->pass) {
+                    if (j->pass < chosen->pass) chosen = j;
+                    continue;
+                }
+                if (policy == Qwen4expSchedPolicy::Aging) {
+                    const std::uint64_t wj = clock - j->ready_since;
+                    const std::uint64_t wc = clock - chosen->ready_since;
+                    if (wj != wc) {
+                        if (wj > wc) chosen = j;
+                        continue;
+                    }
+                }
+                if (j->enqueue_seq < chosen->enqueue_seq) chosen = j;
+            }
+            for (auto it = ready.begin(); it != ready.end(); ++it) {
+                if (*it == chosen) {
+                    ready.erase(it);
+                    break;
+                }
+            }
+        }
+        // 同模型分批：首块定当前模型（不计切换）；跨模型才计一次切换。
+        if (!has_current_model) {
+            has_current_model = true;
+            current_model = chosen->model;
+        } else if (chosen->model != current_model) {
+            current_model = chosen->model;
+            ++model_switch_count;
+        }
+        return chosen;
     }
 
     void finishCancelled(Job* job) {
@@ -187,6 +328,9 @@ struct Qwen4expScheduler::Impl {
     bool stepImpl(std::string_view task, bool* failed, HybridStatus* failStatus) {
         Job* job = pickNext();
         if (job == nullptr) return false;
+        // 等待块数 = 出队时逻辑时钟 − 入队时刻（执行中不计等待；J-engine §5.3）。
+        const std::uint64_t wait_blocks = clock - job->ready_since;
+        ++clock;
         // 取消检查只在块后处理里做（与直通 generate 的循环顶同序）：出队后、跑块前
         // 不查取消标记——否则会少 append 一个已输出 token，与直通终态不一致（找茬 B1）。
         const bool prefill = !job->prefilled;
@@ -206,7 +350,20 @@ struct Qwen4expScheduler::Impl {
             return true;
         }
         ++job->blocks_run;
-        block_log.push_back(Qwen4expSchedBlockLog{job->id, kind, n});
+        block_log.push_back(Qwen4expSchedBlockLog{job->id, kind, n, job->model,
+                                                  job->first_block_pending,
+                                                  static_cast<std::uint32_t>(wait_blocks)});
+        job->first_block_pending = false;
+        // weighted/aging：虚拟轮转记账（pass += kPassUnit / 有效权重，至少 1）。
+        // aging 的有效权重 = weight × (1 + 本次就绪等待块数)。
+        if (policy != Qwen4expSchedPolicy::RoundRobin) {
+            if (job->pass > virtual_time) virtual_time = job->pass;
+            const std::uint64_t age =
+                policy == Qwen4expSchedPolicy::Aging ? (wait_blocks + 1) : 1;
+            const std::uint64_t eff = static_cast<std::uint64_t>(job->weight) * age;
+            const std::uint64_t inc = kPassUnit / eff;
+            job->pass += inc > 0 ? inc : 1;
+        }
         // 块跑完即停（取消检查点 = 直通 generate 循环顶）：在途块不中断（上面已同步
         // 跑完，块内 append 的状态不回退），本块 logits 不消费、不再产出 token。
         if (job->cancel_requested.load(std::memory_order_acquire) ||
@@ -241,7 +398,7 @@ struct Qwen4expScheduler::Impl {
         // 尚未结束：下一块是 decode（追加刚生成的 token）→ 回就绪队列尾。
         job->pending_token = tok;
         job->prefilled = true;
-        ready.push_back(job);
+        pushReady(job);
         return true;
     }
 };
@@ -249,7 +406,22 @@ struct Qwen4expScheduler::Impl {
 Qwen4expScheduler::Qwen4expScheduler(rt::PipelineCache& cache, rt::QueueSet& queues,
                                      rt::BufferPool& pool, const Qwen4expPlan& plan,
                                      const Qwen4expWeights& weights)
-    : impl_(std::make_unique<Impl>(cache, queues, pool, plan, weights)) {}
+    : impl_(std::make_unique<Impl>(cache, queues, pool, plan, weights)) {
+    // 策略从 env 读取（未设/空 = rr）。非法值：policy 保持 rr、policy_status 记错，
+    // submit 以同一错误拒收（generate_qwen4exp 开关开态把非法策略值传回调用方）。
+    Qwen4expSchedPolicy p = Qwen4expSchedPolicy::RoundRobin;
+    HybridStatus st = qwen4exp_sched_policy_from_env(&p);
+    if (st.ok()) impl_->policy = p;
+    impl_->policy_status = st;
+}
+
+Qwen4expScheduler::Qwen4expScheduler(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                     rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                     const Qwen4expWeights& weights, Qwen4expSchedPolicy policy)
+    : impl_(std::make_unique<Impl>(cache, queues, pool, plan, weights)) {
+    impl_->policy = policy;
+    impl_->policy_status = okStatus("j04.scheduler");
+}
 
 Qwen4expScheduler::~Qwen4expScheduler() = default;
 
@@ -258,8 +430,11 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
                                        std::uint32_t max_tokens, bool collect_logits,
                                        Qwen4expSchedJobId* out_id,
                                        const std::function<bool()>& should_cancel,
-                                       std::uint32_t weight, std::string_view task) {
+                                       std::uint32_t weight, std::string_view task,
+                                       std::uint32_t model) {
     if (out_id != nullptr) *out_id = kQwen4expSchedInvalidJob;
+    // 策略 env 非法 → 以同一错误拒收（不建 job、不入队）。
+    if (!impl_->policy_status.ok()) return impl_->policy_status;
     if (prompt_ids == nullptr || prompt_tokens == 0) {
         return invalidArg("prompt", "prompt 不能为空", task);
     }
@@ -271,8 +446,14 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
         // 与 append_qwen4exp_session 同一错误（code/object/message 逐字一致）。
         return capacity("position", "position + tokens 超过 max_ctx", task);
     }
-    if (weight != 1u) {
-        return invalidArg("weight", "J04a 只支持权重 1（加权轮转留 J04b）", task);
+    if (weight == 0u || weight > kQwen4expSchedMaxWeight) {
+        return invalidArg("weight",
+                          "weight 须在 1.." + std::to_string(kQwen4expSchedMaxWeight) + " 之间",
+                          task);
+    }
+    if (impl_->policy == Qwen4expSchedPolicy::RoundRobin && weight != 1u) {
+        return invalidArg("weight", "rr 策略只支持权重 1（加权轮转用 weighted/aging 策略）",
+                          task);
     }
     Qwen4expBlockExecutor* exec = nullptr;
     HybridStatus st = qwen4exp_block_executor_create(impl_->pool, impl_->plan, prompt_tokens,
@@ -286,6 +467,7 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
     job->max_tokens = max_tokens;
     job->collect_logits = collect_logits;
     job->weight = weight;
+    job->model = model;
     job->should_cancel = should_cancel;
     job->state.store(Qwen4expSchedState::Queued, std::memory_order_release);
     job->status = okStatus(task);
@@ -300,7 +482,8 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
         id = static_cast<Qwen4expSchedJobId>(impl_->jobs.size());
     }
     raw->id = id;
-    impl_->ready.push_back(raw);
+    if (impl_->policy != Qwen4expSchedPolicy::RoundRobin) raw->pass = impl_->newJobPass();
+    impl_->pushReady(raw);
     if (out_id != nullptr) *out_id = id;
     return okStatus(task);
 }
@@ -390,5 +573,9 @@ bool Qwen4expScheduler::prune(Qwen4expSchedJobId id) {
 }
 
 Qwen4expSchedPolicy Qwen4expScheduler::policy() const { return impl_->policy; }
+
+HybridStatus Qwen4expScheduler::policy_status() const { return impl_->policy_status; }
+
+std::uint64_t Qwen4expScheduler::model_switches() const { return impl_->model_switch_count; }
 
 }  // namespace engine

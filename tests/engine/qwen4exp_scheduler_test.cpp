@@ -46,6 +46,18 @@
 //      - real_cancel_in_flight：真模型上另一线程在 decode 块执行中取消 A——块跑完
 //        （position 推进）后停止、B 与串行逐位一致。
 //
+//   D. J04b 策略（B10）：
+//      - sched_policy_env_contract（离线）：QWEN4EXP_SCHED_POLICY = rr/weighted/aging 契约；
+//      - sched_policy_env_select：5 参构造读 env、非法 env 拒收、显式策略构造忽略 env；
+//      - sched_policy_weighted_ratio：weight=2 vs 1 的 60 块配额比 ≈2:1（A=40/B=20），
+//        weight=0 / 65 拒收；
+//      - sched_policy_bitwise_parity：rr/weighted/aging 三策略下两会话 tokens+step_logits
+//        与独占串行逐位一致；
+//      - sched_policy_anti_starvation：长 100 块 + 短会话轮流（各 3 块，末位 1 块）200 块，
+//        短会话最大连续等待 ≤ 写死界（rr 1 / weighted 4 / aging 2，aging 收紧）；
+//      - sched_policy_batch_and_ttft：同模型 3 会话一批 + 两个合成模型句柄的批次形态与
+//        切换计数 + block_log 的 first_block/wait_blocks（首块排队延迟 = 排队 TTFT）。
+//
 // 退出码：0 全过、2 用法错误、4 有失败、5 无用例（src/exit_codes.h）。
 #include "qwen4exp.hpp"
 #include "qwen4exp_scheduler.hpp"
@@ -2502,6 +2514,1137 @@ void testMultiFailureDrain(Fx& fx) {
     engine::release_qwen4exp_weights(fx.pool, &sm.weights);
 }
 
+
+// ---------------------------------------------------------------------------
+// B10. J04b 策略：加权轮转 / 老化防饿死 / 同模型分批 / TTFT 观测
+// ---------------------------------------------------------------------------
+
+std::size_t blocksOf(const std::vector<engine::Qwen4expSchedBlockLog>& log,
+                     engine::Qwen4expSchedJobId id) {
+    std::size_t n = 0;
+    for (const auto& e : log) {
+        if (e.job == id) ++n;
+    }
+    return n;
+}
+
+// 会话的最大连续等待块数 = max(首块 wait_blocks, 相邻两块之间的其他会话块数)。
+// 没有块记录 → false；否则 *out = 最大值。
+bool maxConsecutiveWait(const std::vector<engine::Qwen4expSchedBlockLog>& log,
+                        engine::Qwen4expSchedJobId id, std::uint32_t* out) {
+    bool have = false;
+    std::size_t prev = 0;
+    std::uint32_t mx = 0;
+    for (std::size_t i = 0; i < log.size(); ++i) {
+        if (log[i].job != id) continue;
+        if (!have) {
+            mx = std::max(mx, log[i].wait_blocks);
+            have = true;
+        } else {
+            mx = std::max<std::uint32_t>(mx, static_cast<std::uint32_t>(i - prev - 1));
+        }
+        prev = i;
+    }
+    if (!have) return false;
+    *out = mx;
+    return true;
+}
+
+// 离线：env QWEN4EXP_SCHED_POLICY 契约（rr/weighted/aging；未设/空 = rr；非法值拒收）。
+void testPolicyEnvContract() {
+    const std::string name = "sched_policy_env_contract";
+    bool ok = true;
+    std::string why;
+    struct Case {
+        const char* value;
+        bool valid;
+        engine::Qwen4expSchedPolicy expect;
+    };
+    const Case cases[] = {
+        {nullptr, true, engine::Qwen4expSchedPolicy::RoundRobin},
+        {"", true, engine::Qwen4expSchedPolicy::RoundRobin},
+        {"rr", true, engine::Qwen4expSchedPolicy::RoundRobin},
+        {"weighted", true, engine::Qwen4expSchedPolicy::Weighted},
+        {"aging", true, engine::Qwen4expSchedPolicy::Aging},
+        {"RR", false, engine::Qwen4expSchedPolicy::RoundRobin},
+        {"Weighted", false, engine::Qwen4expSchedPolicy::RoundRobin},
+        {"weight", false, engine::Qwen4expSchedPolicy::RoundRobin},
+        {" weighted", false, engine::Qwen4expSchedPolicy::RoundRobin},
+        {"2", false, engine::Qwen4expSchedPolicy::RoundRobin},
+    };
+    for (const Case& c : cases) {
+        EnvGuard g("QWEN4EXP_SCHED_POLICY", c.value);
+        engine::Qwen4expSchedPolicy p = c.expect == engine::Qwen4expSchedPolicy::RoundRobin
+                                            ? engine::Qwen4expSchedPolicy::Aging
+                                            : engine::Qwen4expSchedPolicy::RoundRobin;
+        engine::HybridStatus st = engine::qwen4exp_sched_policy_from_env(&p);
+        const std::string label =
+            std::string("env=") + (c.value != nullptr ? c.value : "<unset>");
+        if (c.valid) {
+            if (!st.ok() || p != c.expect) {
+                ok = false;
+                why = label + " 解析不符（st=" + std::string(engine::to_string(st.code)) +
+                      " policy=" + engine::to_string(p) + "）";
+                break;
+            }
+        } else if (st.code != engine::HybridCode::InvalidArgument ||
+                   st.object != "QWEN4EXP_SCHED_POLICY") {
+            ok = false;
+            why = label + " 应 InvalidArgument(object=QWEN4EXP_SCHED_POLICY)，实际 code=" +
+                  std::string(engine::to_string(st.code)) + " object=" + st.object;
+            break;
+        }
+    }
+    if (ok) {
+        engine::HybridStatus st = engine::qwen4exp_sched_policy_from_env(nullptr);
+        if (st.code != engine::HybridCode::InvalidArgument) {
+            ok = false;
+            why = "out=nullptr 应 InvalidArgument";
+        }
+    }
+    if (ok) {
+        if (std::string(engine::to_string(engine::Qwen4expSchedPolicy::RoundRobin)) != "rr" ||
+            std::string(engine::to_string(engine::Qwen4expSchedPolicy::Weighted)) != "weighted" ||
+            std::string(engine::to_string(engine::Qwen4expSchedPolicy::Aging)) != "aging") {
+            ok = false;
+            why = "to_string(Qwen4expSchedPolicy) 不符";
+        }
+    }
+    report(name, ok, why,
+           ok ? "QWEN4EXP_SCHED_POLICY：未设/空/rr→rr；weighted→Weighted；aging→Aging；"
+                "大小写/前后空格/未知值→InvalidArgument(object=QWEN4EXP_SCHED_POLICY)"
+              : std::string());
+}
+
+// 策略选择（synth）：5 参构造读 env；非法 env → submit 以同一错误拒收；显式策略构造不受 env 影响。
+void testPolicyEnvSelect(Fx& fx) {
+    const std::string name = "sched_policy_env_select";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> p = {1, 2};
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 2;  // 2 块
+
+    // (a) env=weighted → 5 参构造生效；weight=2 接受；两个 job 跑完。
+    if (ok) {
+        EnvGuard g("QWEN4EXP_SCHED_POLICY", "weighted");
+        engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+        if (sched.policy() != engine::Qwen4expSchedPolicy::Weighted ||
+            !sched.policy_status().ok()) {
+            ok = false;
+            why = "env=weighted 未生效（policy=" + std::string(engine::to_string(sched.policy())) +
+                  "）";
+        }
+        Qwen4expSession sA, sB;
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+        engine::Qwen4expSchedJobId idA = 0, idB = 0;
+        if (ok) {
+            engine::HybridStatus st =
+                sched.submit(sA, p.data(), 2, eos, maxTok, false, &idA, {}, 2);
+            if (!st.ok() || idA == 0) {
+                ok = false;
+                why = "weighted 下 weight=2 应接受，实际: " + st.message;
+            }
+        }
+        if (ok) {
+            engine::HybridStatus st =
+                sched.submit(sB, p.data(), 2, eos, maxTok, false, &idB, {}, 1);
+            if (!st.ok()) {
+                ok = false;
+                why = "weighted 下 weight=1 submit 失败: " + st.message;
+            }
+        }
+        if (ok) {
+            while (sched.step()) {
+            }
+            engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+            engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+            std::uint64_t bA = 0, bB = 0;
+            sched.job_state(idA, &stA);
+            sched.job_state(idB, &stB);
+            sched.job_blocks_run(idA, &bA);
+            sched.job_blocks_run(idB, &bB);
+            if (stA != engine::Qwen4expSchedState::Done ||
+                stB != engine::Qwen4expSchedState::Done || bA != 2 || bB != 2 ||
+                sched.ready_count() != 0) {
+                ok = false;
+                why = "env=weighted 跑完态不符";
+            }
+        }
+        sched.prune(idA);
+        sched.prune(idB);
+        if (idA != 0) engine::release_qwen4exp_session(fx.pool, &sA);
+        if (idB != 0) engine::release_qwen4exp_session(fx.pool, &sB);
+    }
+    // (b) env 未设 → 5 参构造 = rr（J04a 默认）；weight=2 仍拒收。
+    if (ok) {
+        EnvGuard g("QWEN4EXP_SCHED_POLICY", nullptr);
+        engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+        if (sched.policy() != engine::Qwen4expSchedPolicy::RoundRobin ||
+            !sched.policy_status().ok()) {
+            ok = false;
+            why = "env 未设应默认 rr";
+        }
+        Qwen4expSession sTmp;
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, sTmp, why)) ok = false;
+        if (ok) {
+            engine::Qwen4expSchedJobId tmpId = 0;
+            engine::HybridStatus wst = sched.submit(sTmp, p.data(), 2, eos, maxTok, false, &tmpId,
+                                                    {}, 2);
+            if (wst.code != engine::HybridCode::InvalidArgument || wst.object != "weight" ||
+                tmpId != 0 || sched.ready_count() != 0) {
+                ok = false;
+                why = "rr 下 weight=2 应 InvalidArgument(object=weight) 且不建 job/不入队";
+            }
+            engine::release_qwen4exp_session(fx.pool, &sTmp);
+        }
+    }
+    // (c) env 非法 → policy()==rr、policy_status()==InvalidArgument；submit 以同一错误拒收。
+    if (ok) {
+        EnvGuard g("QWEN4EXP_SCHED_POLICY", "bogus");
+        engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+        if (sched.policy() != engine::Qwen4expSchedPolicy::RoundRobin ||
+            sched.policy_status().code != engine::HybridCode::InvalidArgument ||
+            sched.policy_status().object != "QWEN4EXP_SCHED_POLICY") {
+            ok = false;
+            why = "env=bogus 应 policy()=rr、policy_status()=InvalidArgument";
+        }
+        Qwen4expSession sTmp;
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, sTmp, why)) ok = false;
+        if (ok) {
+            engine::Qwen4expSchedJobId tmpId = 0;
+            engine::HybridStatus st = sched.submit(sTmp, p.data(), 2, eos, maxTok, false, &tmpId);
+            if (st.code != engine::HybridCode::InvalidArgument ||
+                st.object != "QWEN4EXP_SCHED_POLICY" || tmpId != 0 ||
+                sched.ready_count() != 0) {
+                ok = false;
+                why = "env=bogus 时 submit 应拒收 InvalidArgument(object=QWEN4EXP_SCHED_POLICY)"
+                      "且不建 job/不入队";
+            }
+            engine::release_qwen4exp_session(fx.pool, &sTmp);
+        }
+    }
+    // (d) 显式策略构造不读 env（env=bogus 下显式 Weighted 可提交 weight=2 并跑完）。
+    if (ok) {
+        EnvGuard g("QWEN4EXP_SCHED_POLICY", "bogus");
+        engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights,
+                                        engine::Qwen4expSchedPolicy::Weighted);
+        if (sched.policy() != engine::Qwen4expSchedPolicy::Weighted ||
+            !sched.policy_status().ok()) {
+            ok = false;
+            why = "显式策略构造应忽略 env";
+        }
+        Qwen4expSession sTmp;
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, sTmp, why)) ok = false;
+        engine::Qwen4expSchedJobId id = 0;
+        if (ok) {
+            engine::HybridStatus st = sched.submit(sTmp, p.data(), 2, eos, maxTok, false, &id, {},
+                                                   2);
+            if (!st.ok() || id == 0) {
+                ok = false;
+                why = "显式 Weighted 构造下 weight=2 应接受: " + st.message;
+            }
+        }
+        if (ok) {
+            while (sched.step()) {
+            }
+            engine::Qwen4expSchedState stt = engine::Qwen4expSchedState::Queued;
+            sched.job_state(id, &stt);
+            if (stt != engine::Qwen4expSchedState::Done) {
+                ok = false;
+                why = "显式 Weighted 构造下 job 未 Done";
+            }
+        }
+        sched.prune(id);
+        engine::release_qwen4exp_session(fx.pool, &sTmp);
+    }
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    if (ok) {
+        info = "5 参构造读 QWEN4EXP_SCHED_POLICY：weighted→Weighted（weight=2 接受并跑完）；"
+               "未设→rr（weight=2 拒收）；bogus→policy()=rr、policy_status()=InvalidArgument、"
+               "submit 以 object=QWEN4EXP_SCHED_POLICY 拒收且不入队；显式策略构造忽略 env";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// 验收 1：weighted —— weight=2 vs weight=1 块配额比 ≈2:1（60 块：A=40 / B=20）；非法 weight 拒收。
+void testWeightedRatio(Fx& fx) {
+    const std::string name = "sched_policy_weighted_ratio";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 60;  // 每会话 60 块（预填 + 59 decode）→ 足够跑过 60 块窗口
+    const std::vector<std::int32_t> pA = {1, 2, 3};
+    const std::vector<std::int32_t> pB = {5, 6};
+    Qwen4expSession sA, sB, sTmp;
+    bool tmpOpen = false, aOpen = false, bOpen = false;
+    engine::Qwen4expSchedJobId idA = 0, idB = 0;
+    std::size_t nA = 0, nB = 0;
+    {
+        EnvGuard g("QWEN4EXP_SCHED_POLICY", "weighted");
+        engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+        if (sched.policy() != engine::Qwen4expSchedPolicy::Weighted) {
+            ok = false;
+            why = "env=weighted 未生效";
+        }
+        // weight 非法值拒收：0、kMaxWeight+1 → InvalidArgument(object=weight)，不建 job/不入队。
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, sTmp, why)) ok = false;
+        tmpOpen = ok;
+        if (ok) {
+            const std::uint32_t badWeights[2] = {0u, engine::kQwen4expSchedMaxWeight + 1u};
+            for (std::uint32_t bw : badWeights) {
+                const std::size_t before = sched.ready_count();
+                engine::Qwen4expSchedJobId tmpId = 0;
+                engine::HybridStatus st =
+                    sched.submit(sTmp, pA.data(), 3, eos, 2, false, &tmpId, {}, bw);
+                if (st.code != engine::HybridCode::InvalidArgument || st.object != "weight" ||
+                    tmpId != 0 || sched.ready_count() != before) {
+                    ok = false;
+                    why = "weight=" + std::to_string(bw) +
+                          " 应 InvalidArgument(object=weight) 且不建 job/不入队";
+                    break;
+                }
+            }
+            engine::release_qwen4exp_session(fx.pool, &sTmp);
+            tmpOpen = false;
+        }
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+        aOpen = ok;
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+        bOpen = ok;
+        if (ok) {
+            engine::HybridStatus st =
+                sched.submit(sA, pA.data(), 3, eos, maxTok, false, &idA, {}, 2);
+            if (!st.ok()) {
+                ok = false;
+                why = "submit A(weight=2): " + st.message;
+            }
+        }
+        if (ok) {
+            engine::HybridStatus st =
+                sched.submit(sB, pB.data(), 2, eos, maxTok, false, &idB, {}, 1);
+            if (!st.ok()) {
+                ok = false;
+                why = "submit B(weight=1): " + st.message;
+            }
+        }
+        if (ok) {
+            for (int i = 0; i < 60 && ok; ++i) {
+                if (!sched.step()) {
+                    ok = false;
+                    why = "第 " + std::to_string(i) + " 步队列空";
+                }
+            }
+        }
+        if (ok) {
+            const auto& log = sched.block_log();
+            if (log.size() != 60) {
+                ok = false;
+                why = "60 步后块日志应为 60 条，实际 " + std::to_string(log.size());
+            } else {
+                nA = blocksOf(log, idA);
+                nB = blocksOf(log, idB);
+                if (nA + nB != 60 || nA < 38 || nA > 42 || nB < 18 || nB > 22) {
+                    ok = false;
+                    why = "60 块配额应 ≈2:1（A∈[38,42]、B∈[18,22]），实际 A=" +
+                          std::to_string(nA) + " B=" + std::to_string(nB);
+                } else {
+                    const double ratio = static_cast<double>(nA) / static_cast<double>(nB);
+                    if (ratio < 1.8 || ratio > 2.2) {
+                        ok = false;
+                        why = "配额比超出 [1.8, 2.2]: " + std::to_string(ratio);
+                    }
+                }
+            }
+        }
+        if (ok) {
+            // 前 6 块形态（虚拟轮转：A B A B A A）。
+            const auto& log = sched.block_log();
+            const engine::Qwen4expSchedJobId want[6] = {idA, idB, idA, idB, idA, idA};
+            for (int i = 0; i < 6 && ok; ++i) {
+                if (log[static_cast<std::size_t>(i)].job != want[i]) {
+                    ok = false;
+                    why = "前 6 块形态应为 A B A B A A（第 " + std::to_string(i) + " 块不符）";
+                }
+            }
+        }
+        if (ok) {
+            info = "60 块窗口：A(weight=2)=" + std::to_string(nA) + " 块 / B(weight=1)=" +
+                   std::to_string(nB) + " 块（比 " +
+                   std::to_string(static_cast<double>(nA) / static_cast<double>(nB)) +
+                   ":1；断言 A∈[38,42]、B∈[18,22]）；前 6 块 A B A B A A；"
+                   "weight=0 与 weight=65 拒收";
+        }
+        // 未跑完的 job 留在调度器里：先析构调度器（释放执行器）再释放会话。
+    }
+    if (tmpOpen) engine::release_qwen4exp_session(fx.pool, &sTmp);
+    if (aOpen) engine::release_qwen4exp_session(fx.pool, &sA);
+    if (bOpen) engine::release_qwen4exp_session(fx.pool, &sB);
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// 验收 3：逐位不变性 —— 三种策略下两会话（A 权重 1/2/2、B 权重 1）的 tokens + step_logits
+// 与「独占串行（直通 generate）」逐位一致（J04a 口径）。
+void testPolicyBitwiseParity(Fx& fx) {
+    const std::string name = "sched_policy_bitwise_parity";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::vector<std::int32_t> pA = {1, 2, 3};
+    const std::vector<std::int32_t> pB = {5, 6};
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 6;  // 每会话 6 块
+
+    engine::Qwen4expGenerateResult refA, refB;
+    std::uint32_t posA = 0, posB = 0;
+    std::vector<std::int32_t> seenA, seenB;
+    if (!directRun(fx, sm, pA, eos, maxTok, true, refA, &posA, &seenA, {}, why)) ok = false;
+    if (ok && !directRun(fx, sm, pB, eos, maxTok, true, refB, &posB, &seenB, {}, why)) ok = false;
+    if (ok && (refA.tokens.size() != maxTok || refB.tokens.size() != maxTok)) {
+        ok = false;
+        why = "串行参照 token 数不符";
+    }
+
+    struct PolCase {
+        engine::Qwen4expSchedPolicy policy;
+        const char* label;
+        std::uint32_t wA;
+    };
+    const PolCase cases[3] = {
+        {engine::Qwen4expSchedPolicy::RoundRobin, "rr", 1},
+        {engine::Qwen4expSchedPolicy::Weighted, "weighted", 2},
+        {engine::Qwen4expSchedPolicy::Aging, "aging", 2},
+    };
+    std::string detail;
+    for (const PolCase& c : cases) {
+        if (!ok) break;
+        Qwen4expSession sA, sB;
+        if (!openSess(fx, sm.plan, sm.max_ctx, sA, why)) {
+            ok = false;
+            break;
+        }
+        if (!openSess(fx, sm.plan, sm.max_ctx, sB, why)) {
+            engine::release_qwen4exp_session(fx.pool, &sA);
+            ok = false;
+            break;
+        }
+        engine::Qwen4expSchedJobId idA = 0, idB = 0;
+        std::string polWhy;
+        {
+            engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights,
+                                            c.policy);
+            if (sched.policy() != c.policy) {
+                ok = false;
+                why = std::string(c.label) + " 显式策略未生效";
+            }
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sA, pA.data(), 3, eos, maxTok, true, &idA, {}, c.wA);
+                if (!st.ok()) {
+                    ok = false;
+                    why = std::string(c.label) + " submit A: " + st.message;
+                }
+            }
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sB, pB.data(), 2, eos, maxTok, true, &idB, {}, 1);
+                if (!st.ok()) {
+                    ok = false;
+                    why = std::string(c.label) + " submit B: " + st.message;
+                }
+            }
+            if (ok) {
+                while (sched.step()) {
+                }
+                engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+                engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+                const auto* rA = sched.job_result(idA);
+                const auto* rB = sched.job_result(idB);
+                std::uint64_t bA = 0, bB = 0;
+                sched.job_blocks_run(idA, &bA);
+                sched.job_blocks_run(idB, &bB);
+                if (rA == nullptr || rB == nullptr || !sched.job_state(idA, &stA) ||
+                    !sched.job_state(idB, &stB)) {
+                    ok = false;
+                    why = std::string(c.label) + " job 查询失败";
+                } else if (stA != engine::Qwen4expSchedState::Done ||
+                           stB != engine::Qwen4expSchedState::Done) {
+                    ok = false;
+                    why = std::string(c.label) + " 两会话应 Done";
+                } else if (bA != maxTok || bB != maxTok || sched.ready_count() != 0) {
+                    ok = false;
+                    why = std::string(c.label) + " 块数/就绪数不符";
+                } else if (!resultsEqual(*rA, refA, polWhy)) {
+                    ok = false;
+                    why = std::string(c.label) + " A 与串行不逐位: " + polWhy;
+                } else if (!resultsEqual(*rB, refB, polWhy)) {
+                    ok = false;
+                    why = std::string(c.label) + " B 与串行不逐位: " + polWhy;
+                } else if (sA.position != posA || sA.tokens_seen != seenA ||
+                           sB.position != posB || sB.tokens_seen != seenB) {
+                    ok = false;
+                    why = std::string(c.label) + " 终态 position/tokens_seen 与串行不同";
+                } else {
+                    detail += std::string(c.label) + "(" + std::to_string(bA) + "+" +
+                              std::to_string(bB) + " 块) ";
+                }
+            }
+            sched.prune(idA);
+            sched.prune(idB);
+        }
+        engine::release_qwen4exp_session(fx.pool, &sA);
+        engine::release_qwen4exp_session(fx.pool, &sB);
+    }
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    if (ok) {
+        info = "rr(A w1)/weighted(A w2)/aging(A w2) 各 12 块：" + detail +
+               "；两会话 tokens + step_logits(6×64) 与独占串行逐位 memcmp==0，"
+               "终态 position/tokens_seen 一致";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// 验收 2：防饿死 —— 长会话（100 块）+ 短会话轮流（各 3 块，末位 1 块）混合 200 块：
+// 短会话最大连续等待 ≤ 写死的界；aging 模式下界收紧（< weighted 的界）。
+// 到达模型：长会话先到；短会话轮流（同一时刻只活跃一个短会话，完成即提交下一个）。
+void testPolicyAntiStarvation(Fx& fx) {
+    const std::string name = "sched_policy_anti_starvation";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err, 128)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+    const std::vector<std::int32_t> pL = {1, 2};
+    const std::vector<std::int32_t> pS = {7};
+    const std::uint32_t longBlocks = 100;  // 长会话：预填 + 99 decode = 100 块
+    const int nShort3 = 33;                // 33 个 3 块短会话 = 99 块
+    const std::uint32_t lastShortBlocks = 1;  // 1 个 1 块短会话 = 1 块
+    const std::size_t totalBlocks = 200;   // 100 + 99 + 1
+    // 写死的界（块；aging 收紧：kBoundAging < kBoundWeighted）。
+    const std::uint32_t kBoundRr = 1;
+    const std::uint32_t kBoundWeighted = 4;
+    const std::uint32_t kBoundAging = 2;
+    static_assert(kBoundAging < kBoundWeighted, "aging 界须严格小于 weighted 界");
+
+    // 串行参照（短会话同 prompt 同参数 → 一个 3 块参照复用；1 块短会话一个参照）。
+    engine::Qwen4expGenerateResult refL, refS3, refS1;
+    std::uint32_t posL = 0, posS3 = 0, posS1 = 0;
+    std::vector<std::int32_t> seenL, seenS3, seenS1;
+    if (!directRun(fx, sm, pL, eos, longBlocks, true, refL, &posL, &seenL, {}, why)) ok = false;
+    if (ok && !directRun(fx, sm, pS, eos, 3, true, refS3, &posS3, &seenS3, {}, why)) ok = false;
+    if (ok && !directRun(fx, sm, pS, eos, 1, true, refS1, &posS1, &seenS1, {}, why)) ok = false;
+    if (ok && (refL.tokens.size() != longBlocks || refS3.tokens.size() != 3 ||
+               refS1.tokens.size() != 1)) {
+        ok = false;
+        why = "串行参照 token 数不符";
+    }
+
+    struct PolCase {
+        engine::Qwen4expSchedPolicy policy;
+        const char* label;
+        std::uint32_t wL;
+        std::uint32_t bound;
+    };
+    const PolCase cases[3] = {
+        {engine::Qwen4expSchedPolicy::RoundRobin, "rr", 1, kBoundRr},
+        {engine::Qwen4expSchedPolicy::Weighted, "weighted", 4, kBoundWeighted},
+        {engine::Qwen4expSchedPolicy::Aging, "aging", 4, kBoundAging},
+    };
+    std::string detail;
+    for (const PolCase& c : cases) {
+        if (!ok) break;
+        Qwen4expSession sL;
+        if (!openSess(fx, sm.plan, sm.max_ctx, sL, why)) {
+            ok = false;
+            break;
+        }
+        Qwen4expSession sS;
+        bool sSOpen = false;
+        engine::Qwen4expSchedJobId idL = 0, idS = 0;
+        std::vector<engine::Qwen4expSchedJobId> shortIds;
+        std::uint32_t maxShortWait = 0;
+        std::uint32_t maxLongWait = 0;
+        std::string polWhy;
+        {
+            engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights,
+                                            c.policy);
+            engine::HybridStatus st = sched.submit(sL, pL.data(), 2, eos, longBlocks, true, &idL,
+                                                   {}, c.wL);
+            if (!st.ok()) {
+                ok = false;
+                why = std::string(c.label) + " submit L: " + st.message;
+            }
+            if (ok) {
+                if (!openSess(fx, sm.plan, sm.max_ctx, sS, why)) {
+                    ok = false;
+                } else {
+                    sSOpen = true;
+                }
+            }
+            if (ok) {
+                st = sched.submit(sS, pS.data(), 1, eos, 3, true, &idS, {}, 1);
+                if (!st.ok()) {
+                    ok = false;
+                    why = std::string(c.label) + " submit S0: " + st.message;
+                } else {
+                    shortIds.push_back(idS);
+                }
+            }
+            int nextShort = 1;  // 已提交 1 个（S0）；下一个下标 1..nShort3（nShort3 为 1 块尾项）
+            int steps = 0;
+            while (ok && steps < 1000) {
+                if (!sched.step()) break;
+                ++steps;
+                if (idS == 0) continue;
+                engine::Qwen4expSchedState stS = engine::Qwen4expSchedState::Queued;
+                if (!sched.job_state(idS, &stS)) continue;
+                if (stS == engine::Qwen4expSchedState::Queued) continue;
+                // 短会话完成：核对结果与串行逐位一致 → prune + 释放 → 提交下一个。
+                const bool isTail = (nextShort - 1) == nShort3;
+                const auto* r = sched.job_result(idS);
+                if (stS != engine::Qwen4expSchedState::Done || r == nullptr ||
+                    !resultsEqual(*r, isTail ? refS1 : refS3, polWhy)) {
+                    ok = false;
+                    why = std::string(c.label) + " 短会话结果与串行不逐位/未 Done: " + polWhy;
+                    break;
+                }
+                sched.prune(idS);
+                engine::release_qwen4exp_session(fx.pool, &sS);
+                sSOpen = false;
+                idS = 0;
+                if (nextShort < nShort3 + 1) {
+                    if (!openSess(fx, sm.plan, sm.max_ctx, sS, why)) {
+                        ok = false;
+                        break;
+                    }
+                    sSOpen = true;
+                    const std::uint32_t blocks =
+                        nextShort < nShort3 ? 3u : lastShortBlocks;
+                    st = sched.submit(sS, pS.data(), 1, eos, blocks, true, &idS, {}, 1);
+                    if (!st.ok()) {
+                        ok = false;
+                        why = std::string(c.label) + " submit S" + std::to_string(nextShort) +
+                              ": " + st.message;
+                        break;
+                    }
+                    shortIds.push_back(idS);
+                    ++nextShort;
+                }
+            }
+            if (ok) {
+                engine::Qwen4expSchedState stL = engine::Qwen4expSchedState::Queued;
+                sched.job_state(idL, &stL);
+                const auto* rL = sched.job_result(idL);
+                const auto& log = sched.block_log();
+                if (log.size() != totalBlocks) {
+                    ok = false;
+                    why = std::string(c.label) + " 块日志应为 " + std::to_string(totalBlocks) +
+                          " 条，实际 " + std::to_string(log.size());
+                } else if (stL != engine::Qwen4expSchedState::Done || rL == nullptr) {
+                    ok = false;
+                    why = std::string(c.label) + " 长会话未 Done";
+                } else if (!resultsEqual(*rL, refL, polWhy) || sL.position != posL ||
+                           sL.tokens_seen != seenL) {
+                    ok = false;
+                    why = std::string(c.label) + " 长会话与串行不逐位: " + polWhy;
+                } else if (blocksOf(log, idL) != longBlocks) {
+                    ok = false;
+                    why = std::string(c.label) + " 长会话块数不符";
+                } else if (static_cast<int>(shortIds.size()) != nShort3 + 1) {
+                    ok = false;
+                    why = std::string(c.label) + " 短会话数不符";
+                } else {
+                    std::size_t shortBlocksTotal = 0;
+                    for (std::size_t k = 0; k < shortIds.size() && ok; ++k) {
+                        const std::uint32_t expectBlocks =
+                            static_cast<int>(k) < nShort3 ? 3u : lastShortBlocks;
+                        if (blocksOf(log, shortIds[k]) != expectBlocks) {
+                            ok = false;
+                            why = std::string(c.label) + " 短会话 " + std::to_string(k) +
+                                  " 块数不符";
+                            break;
+                        }
+                        shortBlocksTotal += expectBlocks;
+                        std::uint32_t mw = 0;
+                        if (!maxConsecutiveWait(log, shortIds[k], &mw)) {
+                            ok = false;
+                            why = std::string(c.label) + " 短会话无块记录";
+                            break;
+                        }
+                        if (mw > maxShortWait) maxShortWait = mw;
+                    }
+                    if (ok) {
+                        if (shortBlocksTotal + longBlocks != totalBlocks) {
+                            ok = false;
+                            why = std::string(c.label) + " 块数合计不符";
+                        } else if (!maxConsecutiveWait(log, idL, &maxLongWait)) {
+                            ok = false;
+                            why = std::string(c.label) + " 长会话无块记录";
+                        } else if (maxShortWait > c.bound) {
+                            ok = false;
+                            why = std::string(c.label) + " 短会话最大连续等待 " +
+                                  std::to_string(maxShortWait) + " 块 > 界 " +
+                                  std::to_string(c.bound);
+                        } else if (maxLongWait > c.bound) {
+                            ok = false;
+                            why = std::string(c.label) + " 长会话最大连续等待 " +
+                                  std::to_string(maxLongWait) + " 块 > 界 " +
+                                  std::to_string(c.bound);
+                        } else {
+                            detail += std::string(c.label) + "(wL=" + std::to_string(c.wL) +
+                                      "): 短≤" + std::to_string(maxShortWait) + "/界" +
+                                      std::to_string(c.bound) + "、长≤" +
+                                      std::to_string(maxLongWait) + "；";
+                        }
+                    }
+                }
+            }
+            sched.prune(idL);
+            if (idS != 0) sched.prune(idS);
+        }
+        if (sSOpen) engine::release_qwen4exp_session(fx.pool, &sS);
+        engine::release_qwen4exp_session(fx.pool, &sL);
+    }
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    if (ok) {
+        info = "200 块（长 100 + 33 短×3 + 1 短×1，短会话轮流到达）：" + detail +
+               "aging 界 " + std::to_string(kBoundAging) + " < weighted 界 " +
+               std::to_string(kBoundWeighted) + "（收紧）；各会话结果与独占串行逐位一致";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// 验收 4 + TTFT 观测：同模型分批（同模型 3 会话一批；两个合成模型句柄的批次形态与
+// 切换计数）+ block_log 的 first_block/wait_blocks（首块排队延迟 = 排队 TTFT 块数口径）。
+void testBatchAndTtft(Fx& fx) {
+    const std::string name = "sched_policy_batch_and_ttft";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+
+    // A. 同模型 3 会话（默认模型句柄 0），rr，各 4 块：A B C A B C A B C A B C 一批。
+    if (ok) {
+        Qwen4expSession sA, sB, sC;
+        bool a = false, b = false, cc = false;
+        std::string sub;
+        {
+            engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights,
+                                            engine::Qwen4expSchedPolicy::RoundRobin);
+            engine::Qwen4expSchedJobId idA = 0, idB = 0, idC = 0;
+            if (!openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+            a = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+            b = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sC, why)) ok = false;
+            cc = ok;
+            const std::vector<std::int32_t> pA = {1}, pB = {2}, pC = {3};
+            if (ok) {
+                engine::HybridStatus st = sched.submit(sA, pA.data(), 1, eos, 4, false, &idA);
+                if (!st.ok()) { ok = false; why = "A submit: " + st.message; }
+            }
+            if (ok) {
+                engine::HybridStatus st = sched.submit(sB, pB.data(), 1, eos, 4, false, &idB);
+                if (!st.ok()) { ok = false; why = "B submit: " + st.message; }
+            }
+            if (ok) {
+                engine::HybridStatus st = sched.submit(sC, pC.data(), 1, eos, 4, false, &idC);
+                if (!st.ok()) { ok = false; why = "C submit: " + st.message; }
+            }
+            if (ok) {
+                while (sched.step()) {
+                }
+                const auto& log = sched.block_log();
+                const engine::Qwen4expSchedJobId ids[3] = {idA, idB, idC};
+                if (log.size() != 12) {
+                    ok = false;
+                    why = "A 组块日志应为 12 条，实际 " + std::to_string(log.size());
+                } else if (sched.model_switches() != 0) {
+                    ok = false;
+                    why = "同模型 3 会话 model_switches 应为 0";
+                } else {
+                    for (std::size_t i = 0; i < log.size() && ok; ++i) {
+                        const auto& e = log[i];
+                        const bool expectFirst = i < 3;
+                        const std::uint32_t expectWait =
+                            i == 0 ? 0u : (i == 1 ? 1u : 2u);
+                        if (e.job != ids[i % 3] || e.model != 0 ||
+                            e.kind != (expectFirst ? engine::Qwen4expBlockKind::PrefillChunk
+                                                   : engine::Qwen4expBlockKind::DecodeStep) ||
+                            e.first_block != expectFirst || e.wait_blocks != expectWait) {
+                            ok = false;
+                            why = "A 组块 " + std::to_string(i) + " 形态不符（应 " +
+                                  "A B C 轮转、model=0、首块 0/1/2 等待、其后等待 2）";
+                        }
+                    }
+                }
+            }
+            sched.prune(idA);
+            sched.prune(idB);
+            sched.prune(idC);
+            sub = "A 组：同模型 3 会话 12 块一批（A B C ×4，model 全 0，model_switches=0，"
+                  "首块 wait_blocks=0/1/2、其后 2）；";
+        }
+        if (a) engine::release_qwen4exp_session(fx.pool, &sA);
+        if (b) engine::release_qwen4exp_session(fx.pool, &sB);
+        if (cc) engine::release_qwen4exp_session(fx.pool, &sC);
+        if (ok) info += sub;
+    }
+
+    // B. 两个合成模型句柄：A(m0,3) B(m0,2) C(m1,3) D(m1,2)，提交次序 A,C,B,D：
+    //    同模型分批 → A B A B A | C D C D C；模型序列 0×5 1×5；model_switches=1。
+    if (ok) {
+        Qwen4expSession sA, sB, sC, sD;
+        bool a = false, b = false, cc = false, d = false;
+        {
+            engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights,
+                                            engine::Qwen4expSchedPolicy::RoundRobin);
+            engine::Qwen4expSchedJobId idA = 0, idB = 0, idC = 0, idD = 0;
+            if (!openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+            a = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+            b = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sC, why)) ok = false;
+            cc = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sD, why)) ok = false;
+            d = ok;
+            const std::vector<std::int32_t> pA = {1}, pB = {2}, pC = {3}, pD = {4};
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sA, pA.data(), 1, eos, 3, false, &idA, {}, 1, "j04.scheduler", 0);
+                if (!st.ok()) { ok = false; why = "A submit: " + st.message; }
+            }
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sC, pC.data(), 1, eos, 3, false, &idC, {}, 1, "j04.scheduler", 1);
+                if (!st.ok()) { ok = false; why = "C submit: " + st.message; }
+            }
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sB, pB.data(), 1, eos, 2, false, &idB, {}, 1, "j04.scheduler", 0);
+                if (!st.ok()) { ok = false; why = "B submit: " + st.message; }
+            }
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sD, pD.data(), 1, eos, 2, false, &idD, {}, 1, "j04.scheduler", 1);
+                if (!st.ok()) { ok = false; why = "D submit: " + st.message; }
+            }
+            if (ok) {
+                while (sched.step()) {
+                }
+                const auto& log = sched.block_log();
+                const engine::Qwen4expSchedJobId wantJob[10] = {idA, idB, idA, idB, idA,
+                                                                idC, idD, idC, idD, idC};
+                const std::uint32_t wantModel[10] = {0, 0, 0, 0, 0, 1, 1, 1, 1, 1};
+                const std::uint32_t wantFirstWait[10] = {0, 1, 1, 1, 1, 5, 6, 1, 1, 1};
+                if (log.size() != 10) {
+                    ok = false;
+                    why = "B 组块日志应为 10 条，实际 " + std::to_string(log.size());
+                } else if (sched.model_switches() != 1) {
+                    ok = false;
+                    why = "B 组 model_switches 应为 1，实际 " +
+                          std::to_string(sched.model_switches());
+                } else {
+                    for (std::size_t i = 0; i < log.size() && ok; ++i) {
+                        if (log[i].job != wantJob[i] || log[i].model != wantModel[i] ||
+                            log[i].wait_blocks != wantFirstWait[i]) {
+                            ok = false;
+                            why = "B 组块 " + std::to_string(i) +
+                                  " 不符（应 A B A B A | C D C D C；模型 0×5 1×5；"
+                                  "wait 0,1,1,1,1,5,6,1,1,1）";
+                        }
+                    }
+                }
+                // 批次形态：同模型连续段 = [0×5][1×5]（1 次切换）。
+                if (ok) {
+                    std::size_t batches = 1;
+                    for (std::size_t i = 1; i < log.size(); ++i) {
+                        if (log[i].model != log[i - 1].model) ++batches;
+                    }
+                    if (batches != 2) {
+                        ok = false;
+                        why = "B 组应 2 个同模型批次（[m0×5][m1×5]），实际 " +
+                              std::to_string(batches);
+                    }
+                }
+            }
+            sched.prune(idA);
+            sched.prune(idB);
+            sched.prune(idC);
+            sched.prune(idD);
+        }
+        if (a) engine::release_qwen4exp_session(fx.pool, &sA);
+        if (b) engine::release_qwen4exp_session(fx.pool, &sB);
+        if (cc) engine::release_qwen4exp_session(fx.pool, &sC);
+        if (d) engine::release_qwen4exp_session(fx.pool, &sD);
+        if (ok) {
+            info += "B 组：m0 会话 A/B 连续 5 块后切 m1 的 C/D 连续 5 块（批次 2、切换 1；"
+                    "C/D 首块 wait 5/6）；";
+        }
+    }
+
+    // B2. 同模型分批 × weighted：A(m0,w2,2 块) C(m1,w1,2 块) B(m0,w1,2 块)：
+    //     权重只在同模型批内生效（A B A B），m0 批跑完才切 m1 的 C C（切换 1）。
+    if (ok) {
+        Qwen4expSession sA, sB, sC;
+        bool a = false, b = false, cc = false;
+        {
+            engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights,
+                                            engine::Qwen4expSchedPolicy::Weighted);
+            engine::Qwen4expSchedJobId idA = 0, idB = 0, idC = 0;
+            if (!openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+            a = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+            b = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sC, why)) ok = false;
+            cc = ok;
+            const std::vector<std::int32_t> pA = {1}, pB = {2}, pC = {3};
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sA, pA.data(), 1, eos, 2, false, &idA, {}, 2, "j04.scheduler", 0);
+                if (st.ok()) {
+                    st = sched.submit(sC, pC.data(), 1, eos, 2, false, &idC, {}, 1,
+                                      "j04.scheduler", 1);
+                }
+                if (st.ok()) {
+                    st = sched.submit(sB, pB.data(), 1, eos, 2, false, &idB, {}, 1,
+                                      "j04.scheduler", 0);
+                }
+                if (!st.ok()) { ok = false; why = "B2 组 submit: " + st.message; }
+            }
+            if (ok) {
+                while (sched.step()) {
+                }
+                const auto& log = sched.block_log();
+                const engine::Qwen4expSchedJobId wantJob[6] = {idA, idB, idA, idB, idC, idC};
+                const std::uint32_t wantModel[6] = {0, 0, 0, 0, 1, 1};
+                if (log.size() != 6 || sched.model_switches() != 1) {
+                    ok = false;
+                    why = "B2 组应 6 块、model_switches=1，实际 " +
+                          std::to_string(log.size()) + "/" +
+                          std::to_string(sched.model_switches());
+                } else {
+                    for (std::size_t i = 0; i < log.size() && ok; ++i) {
+                        if (log[i].job != wantJob[i] || log[i].model != wantModel[i]) {
+                            ok = false;
+                            why = "B2 组块 " + std::to_string(i) +
+                                  " 不符（weighted+分批应 A B A B | C C，模型 0×4 1×2）";
+                        }
+                    }
+                }
+            }
+            sched.prune(idA);
+            sched.prune(idB);
+            sched.prune(idC);
+        }
+        if (a) engine::release_qwen4exp_session(fx.pool, &sA);
+        if (b) engine::release_qwen4exp_session(fx.pool, &sB);
+        if (cc) engine::release_qwen4exp_session(fx.pool, &sC);
+        if (ok) info += "B2 组：weighted × 分批 → A B A B | C C（切换 1）；";
+    }
+
+    // C. 跨模型切回：A(m0,2) C(m1,2) → A A | C C（切换 1）；再提交 B(m0,1) → 切回 m0（切换 2）。
+    if (ok) {
+        Qwen4expSession sA, sB, sC;
+        bool a = false, b = false, cc = false;
+        {
+            engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights,
+                                            engine::Qwen4expSchedPolicy::RoundRobin);
+            engine::Qwen4expSchedJobId idA = 0, idB = 0, idC = 0;
+            if (!openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+            a = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sC, why)) ok = false;
+            cc = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+            b = ok;
+            const std::vector<std::int32_t> pA = {1}, pB = {2}, pC = {3};
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sA, pA.data(), 1, eos, 2, false, &idA, {}, 1, "j04.scheduler", 0);
+                if (!st.ok()) { ok = false; why = "C 组 A submit: " + st.message; }
+            }
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sC, pC.data(), 1, eos, 2, false, &idC, {}, 1, "j04.scheduler", 1);
+                if (!st.ok()) { ok = false; why = "C 组 C submit: " + st.message; }
+            }
+            if (ok) {
+                for (int i = 0; i < 4 && ok; ++i) {
+                    if (!sched.step()) {
+                        ok = false;
+                        why = "C 组前 4 步队列提前空";
+                    }
+                }
+                const auto& log = sched.block_log();
+                if (ok && (log.size() != 4 || sched.model_switches() != 1 ||
+                           log[0].model != 0 || log[1].model != 0 || log[2].model != 1 ||
+                           log[3].model != 1)) {
+                    ok = false;
+                    why = "C 组前 4 块应为 m0 m0 m1 m1、切换 1";
+                }
+            }
+            if (ok) {
+                engine::HybridStatus st =
+                    sched.submit(sB, pB.data(), 1, eos, 1, false, &idB, {}, 1, "j04.scheduler", 0);
+                if (!st.ok()) {
+                    ok = false;
+                    why = "C 组 B submit: " + st.message;
+                } else if (!sched.step()) {
+                    ok = false;
+                    why = "C 组 B 未执行";
+                } else {
+                    const auto& log = sched.block_log();
+                    if (log.size() != 5 || log[4].job != idB || log[4].model != 0 ||
+                        sched.model_switches() != 2) {
+                        ok = false;
+                        why = "C 组提交 m0 的 B 后应切回 m0（model_switches=2）";
+                    }
+                }
+            }
+            sched.prune(idA);
+            sched.prune(idB);
+            sched.prune(idC);
+        }
+        if (a) engine::release_qwen4exp_session(fx.pool, &sA);
+        if (b) engine::release_qwen4exp_session(fx.pool, &sB);
+        if (cc) engine::release_qwen4exp_session(fx.pool, &sC);
+        if (ok) info += "C 组：m0 m0 | m1 m1 → 提交 m0 新会话切回（model_switches=2）；";
+    }
+
+    // D. 迟到请求的 TTFT 观测：A/B/C（m0，各 4 块）先跑 3 步，再提交 D（m0，1 块）：
+    //    D 首块 wait_blocks == 3（排在 3 个就绪会话之后）。
+    if (ok) {
+        Qwen4expSession sA, sB, sC, sD;
+        bool a = false, b = false, cc = false, d = false;
+        {
+            engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights,
+                                            engine::Qwen4expSchedPolicy::RoundRobin);
+            engine::Qwen4expSchedJobId idA = 0, idB = 0, idC = 0, idD = 0;
+            if (!openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+            a = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+            b = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sC, why)) ok = false;
+            cc = ok;
+            if (ok && !openSess(fx, sm.plan, sm.max_ctx, sD, why)) ok = false;
+            d = ok;
+            const std::vector<std::int32_t> pA = {1}, pB = {2}, pC = {3}, pD = {4};
+            if (ok) {
+                engine::HybridStatus st = sched.submit(sA, pA.data(), 1, eos, 4, false, &idA);
+                if (st.ok()) st = sched.submit(sB, pB.data(), 1, eos, 4, false, &idB);
+                if (st.ok()) st = sched.submit(sC, pC.data(), 1, eos, 4, false, &idC);
+                if (!st.ok()) { ok = false; why = "D 组 submit A/B/C: " + st.message; }
+            }
+            if (ok) {
+                for (int i = 0; i < 3 && ok; ++i) {
+                    if (!sched.step()) {
+                        ok = false;
+                        why = "D 组前 3 步队列提前空";
+                    }
+                }
+            }
+            if (ok) {
+                engine::HybridStatus st = sched.submit(sD, pD.data(), 1, eos, 1, false, &idD);
+                if (!st.ok()) { ok = false; why = "D 组 submit D: " + st.message; }
+            }
+            if (ok) {
+                while (sched.step()) {
+                }
+                const auto& log = sched.block_log();
+                std::uint32_t dFirstWait = 0;
+                int dFirstCount = 0;
+                std::size_t dBlocks = 0;
+                for (const auto& e : log) {
+                    if (e.job != idD) continue;
+                    ++dBlocks;
+                    if (e.first_block) {
+                        ++dFirstCount;
+                        dFirstWait = e.wait_blocks;
+                    }
+                }
+                if (log.size() != 13) {
+                    ok = false;
+                    why = "D 组块日志应为 13 条（4+4+4+1），实际 " + std::to_string(log.size());
+                } else if (dBlocks != 1 || dFirstCount != 1 || dFirstWait != 3) {
+                    ok = false;
+                    why = "D 组迟到请求首块 wait_blocks 应为 3（first_block 恰好 1 条），实际 " +
+                          std::to_string(dFirstWait);
+                }
+            }
+            sched.prune(idA);
+            sched.prune(idB);
+            sched.prune(idC);
+            sched.prune(idD);
+        }
+        if (a) engine::release_qwen4exp_session(fx.pool, &sA);
+        if (b) engine::release_qwen4exp_session(fx.pool, &sB);
+        if (cc) engine::release_qwen4exp_session(fx.pool, &sC);
+        if (d) engine::release_qwen4exp_session(fx.pool, &sD);
+        if (ok) info += "D 组：迟到提交 D 首块 wait_blocks=3（TTFT 排队块数口径，first_block 标记 1 条）";
+    }
+
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
 // ---------------------------------------------------------------------------
 // C. 真实主模型（门控）
 // ---------------------------------------------------------------------------
@@ -2811,6 +3954,7 @@ void testRealCancelInFlight(RealCtx& rc) {
 
 int main() {
     testEnvContract();
+    testPolicyEnvContract();
     {
         Fx fx;
         if (!fx.device.available()) {
@@ -2819,7 +3963,9 @@ int main() {
                   "sched_synth_cancel_isolation", "sched_synth_cancel_two_state_parity",
                   "sched_synth_three_session_fairness", "sched_synth_env_switch",
                   "sched_synth_threaded_cancel", "sched_synth_failure_isolation",
-                  "sched_synth_multi_failure_drain"}) {
+                  "sched_synth_multi_failure_drain", "sched_policy_env_select",
+                  "sched_policy_weighted_ratio", "sched_policy_bitwise_parity",
+                  "sched_policy_anti_starvation", "sched_policy_batch_and_ttft"}) {
                 skip(n, "设备不可用");
             }
         } else {
@@ -2832,6 +3978,11 @@ int main() {
             testThreadedCancel(fx);
             testFailureIsolation(fx);
             testMultiFailureDrain(fx);
+            testPolicyEnvSelect(fx);
+            testWeightedRatio(fx);
+            testPolicyBitwiseParity(fx);
+            testPolicyAntiStarvation(fx);
+            testBatchAndTtft(fx);
         }
     }
     if (std::getenv("J04_SKIP_REAL") != nullptr) {

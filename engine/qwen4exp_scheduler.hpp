@@ -1,17 +1,40 @@
-// engine/qwen4exp_scheduler.hpp —— J04a：调度器骨架（单调度线程 + 就绪队列 + 块粒度轮转 + 取消标记）。
+// engine/qwen4exp_scheduler.hpp —— J04a/J04b：调度器（单调度线程 + 就绪队列 + 块粒度
+// 轮转 + 策略 rr/weighted/aging + 同模型分批 + 取消标记 + 块日志/TTFT 观测）。
 //
 // 权威设计：docs/engine/design/J-engine.md v2 §5.1（并发模型：单调度线程 + 单一
 // QueueSet + 块粒度交替）、§5.2（策略）、§5.3（公平性口径）、§5.4（与 I02 的关系）。
 // 任务卡：docs/engine/tasks/J.md J04「实现同模型分批、分块预填与轮转调度，分三卡」。
 //
 // 三卡切分（本任务书口径）：
-//   - J04a（本卡）：可重入块步骤拆分（qwen4exp_run_block + 会话级 Scratch 跨块保持）
+//   - J04a（已完成）：可重入块步骤拆分（qwen4exp_run_block + 会话级 Scratch 跨块保持）
 //     + 调度骨架（就绪队列、单线程调度循环、块粒度最简 round-robin、取消标记、
 //     公平性/权重钩子）；开关 QWEN4EXP_SCHEDULER 默认 0 = 现单会话直通路径零变化。
-//   - J04b（下一卡）：策略细化——加权轮转（weight 生效）、按已排队时长排序/防饿死
-//     （§5.3 口径）、同模型分批（模型指纹队列，§5.2）。
-//   - J04c（再下一卡）：预填分块——长 prompt 切 T=32/64 块逐块 append、块间插入
-//     其他会话的块、TTFT 观测与块长调参。
+//   - J04b（本卡）：策略细化——加权轮转（weight 生效）、老化防饿死（§5.3 口径）、
+//     同模型分批（模型句柄，§5.2）、TTFT 首块等待观测（进 block_log）；策略由
+//     env QWEN4EXP_SCHED_POLICY = rr | weighted | aging 选择（默认 rr = J04a 现状）。
+//   - J04c（下一卡）：预填分块——长 prompt 切 T=32/64 块逐块 append、块间插入
+//     其他会话的块、块长调参。
+//
+// 策略（J04b；env QWEN4EXP_SCHED_POLICY，未设/空 = rr）：
+//   - rr       ：最简 round-robin（就绪队列 FIFO，每会话每轮一块）——J04a 现状，默认零变化。
+//   - weighted ：加权虚拟轮转（stride/pass 记账：每跑一块 pass += kPassUnit / weight，
+//                选 pass 最小者；pass 相同按入队序号 FIFO）。weight>1 的会话获得更多块
+//                配额（weight=2 vs weight=1 ≈ 2:1）；weight=1 时与 FIFO 轮转同序。
+//   - aging    ：加权 + 老化防饿死——有效权重 = weight × (1 + 就绪等待块数)，等待越久
+//                有效权重越大（pass 增长越慢、越快被选中）；pass 相同先比等待块数
+//                （等得久的优先）再比入队序号。
+// 同模型分批（三种策略都生效）：每个 job 带模型句柄（submit 的 model，默认 0 = 单模型）；
+// pickNext 优先当前模型（上一块执行的模型）的就绪 job，当前模型无就绪才切换模型
+// （model_switches() 计数；单模型/默认句柄下行为与 J04a 一致，切换恒 0）。
+// 分批代价：其他模型的 job 要等当前模型就绪 job 跑完（跨模型等待上界 = 当前模型就绪
+// job 的剩余块数）——J06 评估多模型场景时按此口径。
+// weight=1 时 weighted 与 rr 同序（虚拟 pass 全等 → FIFO 破平）；aging 是加权与等待的
+// 混合策略（有效权重随等待增长），权重全 1 时也会因等待差改变次序（防饿死口径）。
+// 等待与逻辑时钟：逻辑时钟 = 已执行块数（含失败块）；job 每次入队/回队记 ready_since，
+// 等待块数 = 出队时逻辑时钟 − ready_since（执行中不计等待，J-engine §5.3）。
+// TTFT 观测：block_log 每条含 model / first_block / wait_blocks；first_block=true 的
+// 条目的 wait_blocks 即该 job 的首块排队延迟（排队 TTFT，块数口径）。J05 的 /health 等
+// 对外观测从 block_log 取；计时口径（毫秒）由 J05/J06 负责（本卡不做计时结论）。
 //
 // 并发模型（v2 定稿）：单调度线程串行驱动所有会话的块步骤（GPU 队列唯一串行点的
 // 软件镜像）；一个「块」= 一次 append 调用（qwen4exp_run_block，内部照旧
@@ -61,16 +84,32 @@ enum class Qwen4expSchedState : std::uint8_t {
 };
 const char* to_string(Qwen4expSchedState state);
 
-// 调度策略钩子（J04a）：最简 round-robin——每会话每轮一块、就绪队列 FIFO 轮转。
-// 加权轮转（job weight）/按已排队时长防饿死（§5.3）/同模型分批（§5.2）留 J04b：
-// 本卡只接受 weight == 1（其他值 submit 拒收，不静默忽略）。
-enum class Qwen4expSchedPolicy : std::uint8_t { RoundRobin = 0 };
+// 调度策略（J04b）：rr（J04a 现状，默认）/ weighted（加权虚拟轮转）/ aging（加权+老化）。
+// 策略由 env QWEN4EXP_SCHED_POLICY 选择，或构造时显式传入（不读 env）。
+enum class Qwen4expSchedPolicy : std::uint8_t {
+    RoundRobin = 0,
+    Weighted = 1,
+    Aging = 2,
+};
+const char* to_string(Qwen4expSchedPolicy policy);
 
-// 块日志（观测：块次序/公平性断言用）：每次成功执行的块追加一条。
+// weight 合法范围：1..kQwen4expSchedMaxWeight（0 或超上限 → InvalidArgument）。
+// rr 策略只接受 weight == 1（J04a 契约：加权轮转用 weighted/aging 策略）。
+inline constexpr std::uint32_t kQwen4expSchedMaxWeight = 64;
+
+// 策略选择（env QWEN4EXP_SCHED_POLICY = rr | weighted | aging；未设/空 = rr）。
+// 非法值 → InvalidArgument（object="QWEN4EXP_SCHED_POLICY"）。
+HybridStatus qwen4exp_sched_policy_from_env(Qwen4expSchedPolicy* out,
+                                            std::string_view task = "j04.scheduler");
+
+// 块日志（观测：块次序/公平性/同模型分批/TTFT 断言用）：每次成功执行的块追加一条。
 struct Qwen4expSchedBlockLog {
     Qwen4expSchedJobId job = 0;
     Qwen4expBlockKind kind = Qwen4expBlockKind::PrefillChunk;
     std::uint32_t tokens = 0;
+    std::uint32_t model = 0;        // 模型句柄（submit 的 model；默认 0）
+    bool first_block = false;       // 该 job 的首块（TTFT 观测点）
+    std::uint32_t wait_blocks = 0;  // 本块出队前就绪等待的块数（逻辑时钟差）
 };
 
 // 调度器（单线程驱动；非线程安全，除 request_cancel / cancel_requested 外须在
@@ -78,8 +117,15 @@ struct Qwen4expSchedBlockLog {
 // 不拥有会话、权重、plan、pool、queue：调用方保证它们的生命周期覆盖调度器。
 class Qwen4expScheduler {
   public:
+    // 策略从 env QWEN4EXP_SCHED_POLICY 读取（未设/空 = rr）。非法值：policy() 返回
+    // RoundRobin、policy_status() 返回该 InvalidArgument，submit 以同一错误拒收
+    // （generate_qwen4exp 开关开态因此把非法策略值传回调用方）。
     Qwen4expScheduler(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
                       const Qwen4expPlan& plan, const Qwen4expWeights& weights);
+    // 显式策略（不读 env；测试/内嵌调用用）。
+    Qwen4expScheduler(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+                      const Qwen4expPlan& plan, const Qwen4expWeights& weights,
+                      Qwen4expSchedPolicy policy);
     ~Qwen4expScheduler();
     Qwen4expScheduler(const Qwen4expScheduler&) = delete;
     Qwen4expScheduler& operator=(const Qwen4expScheduler&) = delete;
@@ -92,14 +138,19 @@ class Qwen4expScheduler {
     // 预填块 = 整段 prompt（一次 append，T=prompt_tokens；分块留 J04c）。
     // 每个 job 由调度器创建一个块执行器（会话级 Scratch，容量 = prompt_tokens）。
     // should_cancel 可选（与 generate_qwen4exp 同口径：每块完成后、消费该块 logits
-    // 之前检查）。weight 预留（J04a 仅接受 1，其他值 InvalidArgument）。out_id 可空。
-    // 失败（参数非法/执行器分配失败）不建 job、不入队。
+    // 之前检查）。out_id 可空。
+    // weight（J04b）：块配额权重，合法范围 1..kQwen4expSchedMaxWeight；rr 策略只接受 1
+    // （其他值 InvalidArgument）；weighted/aging 下 weight>1 获得更多块配额（虚拟轮转）。
+    // model（J04b）：模型句柄（默认 0 = 单模型）；同模型分批——pickNext 优先当前模型的
+    // 就绪 job，跨模型才切换（合成句柄用于多模型用例；单模型下恒 0、行为不变）。
+    // 失败（参数非法/策略 env 非法/执行器分配失败）不建 job、不入队。
     HybridStatus submit(Qwen4expSession& session, const std::int32_t* prompt_ids,
                         std::uint32_t prompt_tokens, std::int32_t eos_id,
                         std::uint32_t max_tokens, bool collect_logits,
                         Qwen4expSchedJobId* out_id,
                         const std::function<bool()>& should_cancel = {},
-                        std::uint32_t weight = 1, std::string_view task = "j04.scheduler");
+                        std::uint32_t weight = 1, std::string_view task = "j04.scheduler",
+                        std::uint32_t model = 0);
 
     // 取消（线程安全，原子置位）：被取消会话当前块跑完即停——正在执行的块不中断
     // （照 submitAndWait 同步语义跑完，块内 append 已写入的状态不回退）；取消检查点
@@ -140,6 +191,10 @@ class Qwen4expScheduler {
     bool prune(Qwen4expSchedJobId id);
 
     Qwen4expSchedPolicy policy() const;
+    // 策略 env 解析结果（非法 QWEN4EXP_SCHED_POLICY 时为 InvalidArgument；显式策略构造恒 Ok）。
+    HybridStatus policy_status() const;
+    // 同模型分批的模型切换计数：已执行块序列里相邻两块模型句柄不同的次数（首块不计）。
+    std::uint64_t model_switches() const;
 
   private:
     struct Impl;
