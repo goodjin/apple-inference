@@ -845,10 +845,13 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         out.stats.verify_ops += 1;
         out.stats.verify_wall_sec += vSec;
         out.stats.replay_steps += vr.replayed;
-        if (wantExport && vr.accepted > 0) {
-            // 验证批量 append 导出的行 0..accepted-1 = 位置 p..p+accepted-1 的中间层特征。
-            const float* concat = batchExport.pack(vr.accepted);
-            if (!glue->feed_features(glue->ctx, concat, vr.accepted, p, &glueErr)) {
+        if (wantExport && vr.replayed > 0) {
+            // 验证批量 append 导出的行 0..replayed-1 = 位置 p..p+replayed-1 的中间层特征。
+            // 用 replayed（= commit 实际推进量 advance）而非 accepted：预算边界
+            // （budget_stop）轮 accepted 可大于 advance（最后一个 emitted token 不消费），
+            // 特征只喂到已提交的 position，保持 context_length == session.position。
+            const float* concat = batchExport.pack(vr.replayed);
+            if (!glue->feed_features(glue->ctx, concat, vr.replayed, p, &glueErr)) {
                 return glueFail("feed_features(accepted)");
             }
         }

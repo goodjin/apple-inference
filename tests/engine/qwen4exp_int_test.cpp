@@ -1729,7 +1729,8 @@ void testSynthDflashAnchorAlignment() {
             return;
         }
         if (variant == 0) {
-            okCorrect = (vr.accepted >= 1 && vr.first_mismatch >= 1 && vr.bonus_token == best);
+            // 正确 anchor：D[0]==argmax → accepted>=1（核心断言）；bonus 是位置 p+m 的 argmax。
+            okCorrect = (vr.accepted >= 1 && vr.first_mismatch >= 1 && d.tokens[0] == best);
             detail += "correct{accepted=" + std::to_string(vr.accepted) +
                       ",m=" + std::to_string(vr.first_mismatch) + "} ";
         } else {
@@ -2098,16 +2099,20 @@ void testRealMtpN4Gate(RealEnv& R) {
         report("real_mtp_n4_gate", false, "open 失败");
         return;
     }
-    bool ok = src.attach_session(R.fx.pool, A, &err) && src.attach_session(R.fx.pool, B, &err);
-    // A：直接 append 带 hook（prefill + s 步 T=1）
+    bool ok = src.attach_session(R.fx.pool, A, &err) && src.attach_session(R.fx.pool, B, &err) &&
+              src.attach_session(R.fx.pool, ck, &err);
+    std::string step = "attach";
     HybridStatus st;
+    // A：直接 append 带 hook（prefill + s 步 T=1）
     if (ok) {
+        step = "A.prefill";
         st = engine::append_qwen4exp_session(R.fx.cache, R.fx.queues, R.fx.pool, R.plan,
                                              R.weights, A, prompt.data(), 1, logitsBuf, "n4.a",
                                              engine::Qwen4expLayerExport{}, &hook);
         ok = st.ok();
     }
     for (std::uint32_t i = 0; ok && i < s; ++i) {
+        step = "A.step" + std::to_string(i);
         st = engine::append_qwen4exp_session(R.fx.cache, R.fx.queues, R.fx.pool, R.plan, R.weights,
                                              A, &toks[i], 1, logitsBuf, "n4.a",
                                              engine::Qwen4expLayerExport{}, &hook);
@@ -2115,13 +2120,19 @@ void testRealMtpN4Gate(RealEnv& R) {
     }
     // B：prefill → fork checkpoint → 批量 append k=4 带 hook → commit 重放到 p+s 带 hook
     if (ok) {
+        step = "B.prefill";
         st = engine::append_qwen4exp_session(R.fx.cache, R.fx.queues, R.fx.pool, R.plan,
                                              R.weights, B, prompt.data(), 1, logitsBuf, "n4.b",
                                              engine::Qwen4expLayerExport{}, &hook);
         ok = st.ok();
     }
-    if (ok) ok = engine::fork_qwen4exp_session(R.fx.pool, R.plan, B, ck).ok();
     if (ok) {
+        step = "B.fork";
+        st = engine::fork_qwen4exp_session(R.fx.pool, R.plan, B, ck);
+        ok = st.ok();
+    }
+    if (ok) {
+        step = "B.batch";
         st = engine::append_qwen4exp_session(R.fx.cache, R.fx.queues, R.fx.pool, R.plan,
                                              R.weights, B, toks.data(), 4, logitsBuf, "n4.b",
                                              engine::Qwen4expLayerExport{}, &hook);
@@ -2129,12 +2140,15 @@ void testRealMtpN4Gate(RealEnv& R) {
     }
     std::uint32_t replayed = 0;
     if (ok) {
+        step = "B.commit";
         st = engine::commit_qwen4exp_session(R.fx.cache, R.fx.queues, R.fx.pool, R.plan, R.weights,
                                              B, ck, 1 + s, &replayed, 0, "n4.b", &hook);
         ok = st.ok();
     }
     if (!ok) {
-        report("real_mtp_n4_gate", false, "运行失败: " + st.message);
+        report("real_mtp_n4_gate", false,
+               "运行失败 @" + step + ": code=" + std::to_string(static_cast<int>(st.code)) +
+                   " object=" + st.object + " msg=" + st.message + " err=" + err);
         engine::release_qwen4exp_session(R.fx.pool, &A);
         engine::release_qwen4exp_session(R.fx.pool, &B);
         engine::release_qwen4exp_session(R.fx.pool, &ck);
@@ -2328,7 +2342,8 @@ void testRealDflash(RealEnv& R) {
             return;
         }
         if (variant == 0) {
-            okCorrect = (vr.accepted >= 1 && vr.first_mismatch >= 1 && vr.bonus_token == best);
+            // 正确 anchor：D[0]==argmax → accepted>=1（核心断言）；bonus 是位置 p+m 的 argmax。
+            okCorrect = (vr.accepted >= 1 && vr.first_mismatch >= 1 && d.tokens[0] == best);
             detail += "correct{accepted=" + std::to_string(vr.accepted) +
                       ",m=" + std::to_string(vr.first_mismatch) + "} ";
         } else {
@@ -2348,12 +2363,12 @@ void testRealDflash(RealEnv& R) {
 int main(int argc, char** argv) {
     std::string mode = "all";
     if (argc > 1) mode = argv[1];
-    if (mode != "all" && mode != "synth" && mode != "real") {
-        std::fprintf(stderr, "usage: qwen4exp_int_selftest [all|synth|real]\n");
+    if (mode != "all" && mode != "synth" && mode != "real" && mode != "n4") {
+        std::fprintf(stderr, "usage: qwen4exp_int_selftest [all|synth|real|n4]\n");
         return 2;
     }
     const bool doSynth = (mode == "all" || mode == "synth");
-    const bool doReal = (mode == "all" || mode == "real");
+    const bool doReal = (mode == "all" || mode == "real" || mode == "n4");
     if (doSynth) {
         testSynthLookupClosedLoop();
         testSynthMtpClosedLoop();
@@ -2367,6 +2382,8 @@ int main(int argc, char** argv) {
             skip("real", "设备不可用");
         } else if (!R.init()) {
             skip("real", R.why);
+        } else if (mode == "n4") {
+            testRealMtpN4Gate(R);
         } else {
             testRealLookup(R);
             testRealMtp(R);
