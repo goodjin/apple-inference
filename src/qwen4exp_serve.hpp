@@ -1,0 +1,154 @@
+// src/qwen4exp_serve.hpp —— J05：本地端口服务（`a04 serve` 子命令，HTTP/1.1 + SSE）。
+//
+// 权威设计：docs/engine/design/J-engine.md v2 §6（§6.1 服务形态与动机、§6.2 契约、
+// §6.3 会话生命周期与断连回收、线程模型、§6.4 与 J04/J02 的关系）；契约
+// docs/engine/contracts.md（§4 CLI/serve、Result 行）；任务卡 docs/engine/tasks/J.md
+// J05「分卡接健康检查、模型列表、聊天、SSE、取消与错误响应」——专属验收「仅本地
+// 独立端口；断连回收，UTF-8 和终止事件正确」。
+//
+// 形态：进程常驻、权重加载一次；仅绑定 127.0.0.1（硬编码，无外部接口配置）；
+// 手写最小 HTTP/1.1 + SSE（Connection: close；请求行 + 头 + Content-Length body；
+// 其他传输编码/版本明确拒绝）。端点：
+//   GET  /health                        健康检查（200 + 权重就绪状态/调度器状态）
+//   GET  /v1/models                     已加载模型清单（单模型实例）
+//   POST /v1/chat/completions           聊天（stream:false 完整 JSON；stream:true SSE）
+//   POST /v1/cancel                     {"request_id":"..."} 取消（200 确认）
+//   DELETE /v1/chat/completions/{id}    同上（路径形式）
+// 错误：统一 JSON {"error":{"code","message","status"}}；未实现字段明确拒绝
+// （400 unsupported_parameter），不宣称 OpenAI 完全兼容。
+//
+// 线程模型（§6.3，与 J04 §11 N7/N8 对齐）：
+//   - accept 线程（1）：poll 监听 127.0.0.1:PORT，把已连接 fd 交给工作线程池；
+//   - HTTP 工作线程（N，默认 4）：解析请求、tokenize、入队；SSE 由工作线程写
+//     （从请求状态的已确认 token 列表读，与调度线程解耦）；断连检测（写失败 /
+//     poll EOF）→ 取消。
+//   - 调度线程（1）：等待 J05 线程安全请求队列（mutex + cv；**选 J04 §11 N7 的
+//     方案 (a)**：不改调度器、不给调度器加锁——HTTP 线程只把请求放进 J05 自己的
+//     队列，调度线程出队后调 `Qwen4expScheduler::submit`，即「同一队列两端」），
+//     对每个就绪会话跑一块（`sched.step()`），块后把已确认 token 发布到请求状态
+//     并唤醒 SSE 线程；空队列时 wait 在 cv 上（不 busy-poll step）；终态按
+//     `prune(job)` → `release_qwen4exp_session` 回收（J04 §11 N2）。
+//   - 取消：`request_cancel`（J04 唯一跨线程入口）在块边界生效；已输出保留、
+//     不再输出（J04 §11 第 7 条，api 层不补偿/不回滚）。
+//   - 权重 `Qwen4expWeights` 只读共享（加载后不变）；每个请求独立会话。
+//
+// 与 CLI 的关系：`serve` 只在显式子命令 `a04 serve` 时启动（src/main.cpp 分派），
+// 不读开关、不影响既有 CLI 路径。
+#ifndef A04_QWEN4EXP_SERVE_HPP
+#define A04_QWEN4EXP_SERVE_HPP
+
+#include "qwen4exp.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace rt {
+class PipelineCache;
+class QueueSet;
+class BufferPool;
+}  // namespace rt
+
+namespace a04 {
+namespace serve {
+
+// 分词钩子（默认实现用 tok::Tokenizer；测试可注入假实现以覆盖 UTF-8 跨 token
+// 拆分与中文用例）。encode：文本 → token ids（失败写 error）；decode：单 token
+// → 原始字节串（**可以是半个 UTF-8 序列**；SSE/JSON 侧负责按完整 UTF-8 码点
+// 拼装，见实现）。
+struct TokenizerHooks {
+    std::function<bool(const std::string& text, std::vector<std::int32_t>* ids,
+                       std::string* error)>
+        encode;
+    std::function<bool(std::int32_t id, std::string* bytes, std::string* error)> decode;
+};
+
+// 服务配置（默认值即 CLI 默认；env 覆盖见 serveMain）。
+struct ServeConfig {
+    std::uint16_t port = 8317;           // 监听 127.0.0.1:port；0 = 临时端口（测试）
+    std::uint32_t max_ctx = 4096;        // 每请求会话 max_ctx
+    std::uint32_t workers = 4;           // HTTP 工作线程数（2–4 量级）
+    std::uint32_t max_queue = 8;         // 未结束请求上限（排队 + 运行）；超出 429
+    std::uint32_t max_concurrent = 2;    // 同时打开的会话上限；其余排队
+    std::uint32_t default_max_tokens = 32;
+    std::uint32_t max_max_tokens = 4096;
+    std::size_t max_header_bytes = 16 * 1024;   // 请求行 + 头字节上限（超出 431）
+    std::size_t max_body_bytes = 1024 * 1024;   // body 上限（超出 413）
+    std::string model_id = "qwen4-35b-a3b";
+    std::int32_t eos_id = 248046;
+    bool start_ready = true;  // false：先监听（/health 报 loading，其余 503），权重加载后 setReady(true)
+};
+
+// 请求终态快照（测试/观测用；终态后保留在 completed 表里）。
+struct RequestSnapshot {
+    std::string id;
+    std::string state;          // queued | running | done | cancelled | failed
+    std::string finish_reason;  // eos | length | cancelled | error
+    std::vector<std::int32_t> token_ids;
+    std::uint32_t prompt_tokens = 0;
+    std::uint64_t blocks_run = 0;
+    std::uint32_t session_position = 0;  // 回收前会话 position（J04 取消不变量）
+    std::uint64_t tokens_seen = 0;       // 回收前会话 tokens_seen 大小
+    bool cancel_requested = false;
+    std::string error_code;
+    std::string error_message;
+};
+
+struct BlockLogEntry {
+    std::uint32_t job = 0;
+    int kind = 0;  // Qwen4expBlockKind：0 预填 / 1 decode / 2 投机
+    std::uint32_t tokens = 0;
+};
+
+// 常驻服务（一个实例 = 一个监听端口 + 调度线程 + 工作线程池）。不拥有
+// cache/queues/pool/plan/weights：调用方保证它们的生命周期覆盖 Server。
+class Server {
+  public:
+    Server(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
+           const engine::Qwen4expPlan& plan, const engine::Qwen4expWeights& weights,
+           ServeConfig config, TokenizerHooks hooks);
+    ~Server();
+    Server(const Server&) = delete;
+    Server& operator=(const Server&) = delete;
+
+    // 绑定 127.0.0.1:port 并启动 accept / 工作 / 调度线程。失败返回 false 并写 error
+    // （端口占用、socket 失败等）；不留下半启动状态。
+    bool start(std::string* error);
+    // 优雅关停（写死口径：停止接受 → 取消全部活动请求 → 调度线程把在途块跑完、
+    // 按 prune→release 回收会话 → 工作线程写完终止事件并关闭连接 → join 全部线程）。
+    // 幂等。
+    void stop();
+    bool running() const;
+
+    // 权重就绪状态（/health 的 status 字段：loading/ok/error；未 ready 时模型列表
+    // 与聊天返回 503 model_not_ready）。
+    void setReady(bool ready, std::string detail = std::string());
+    bool ready() const;
+    std::string readyDetail() const;
+
+    std::uint16_t port() const;
+    std::string boundHost() const;  // getsockname 得到的实际绑定地址（应为 127.0.0.1）
+
+    // 观测（线程安全）：请求快照（活动或最近完成的）、块日志快照、计数。
+    bool snapshot(const std::string& request_id, RequestSnapshot* out) const;
+    std::vector<BlockLogEntry> blockLog() const;
+    std::uint64_t jobsSubmitted() const;
+    std::uint64_t jobsCompleted() const;
+    std::uint64_t requestsRejected() const;
+    std::uint32_t activeRequests() const;  // 已打开会话/已提交调度的请求数
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// `a04 serve` 子命令入口（argv[1] == "serve"）。显式子命令才启动服务。
+int serveMain(int argc, char** argv);
+
+}  // namespace serve
+}  // namespace a04
+
+#endif  // A04_QWEN4EXP_SERVE_HPP
