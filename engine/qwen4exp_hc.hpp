@@ -104,6 +104,27 @@ Qwen4expStatus gemm_apply(WeightDtype dtype, rt::PipelineCache& cache, rt::Queue
                           rt::BufferId w, rt::BufferId x, rt::BufferId y, std::uint32_t n,
                           std::uint32_t rows, std::uint32_t tokens, std::string_view task = {});
 
+// ---------------------------------------------------------------------------
+// H03（fusion）开关：每候选一个 env 开关，默认关（= G10 路径，零行为变化）。
+//   QWEN4EXP_H03_FUSE_HC        hc down+inject 单 gemm（rows=hc_lr+hc）+ 分段拆分 silu
+//   QWEN4EXP_H03_FUSE_RESNORM   hc_combine + 下一趟 grouped_rmsnorm 合并成一个 kernel
+//   QWEN4EXP_H03_FUSE_GATE      down 投影 + silu 合并成一个 kernel（F32/Q8_0）
+//   QWEN4EXP_H03_FUSE_ROPE_CACHE  attn qsa pooled rope 按块位置缓存（会话内）
+//   QWEN4EXP_H03_FUSE_OUTARGMAX 输出头 output gemv + argmax 融合（F32/Q8_0）
+// 开关值 "1" 开、其它/未设关；进程内首次读取后缓存。h03_set_switch 是测试钩子：
+// -1 恢复按 env 读取（下一次 h03_enabled 重新解析），0/1 直接覆盖。
+// ---------------------------------------------------------------------------
+enum class H03Switch : int {
+    FuseHc = 0,
+    FuseResnorm = 1,
+    FuseGate = 2,
+    RopeCache = 3,
+    OutArgmax = 4,
+};
+
+bool h03_enabled(H03Switch sw);
+void h03_set_switch(H03Switch sw, int value);
+
 // HC mix 参数（§5.2 签名草案的几何部分）。
 struct HcMixParams {
     std::uint32_t n_embd = 0;  // 嵌入维（主模型 2048）
@@ -111,6 +132,9 @@ struct HcMixParams {
     std::uint32_t hc_lr = 0;   // 低秩维（主模型 256）
     std::uint32_t tokens = 0;  // T >= 1
     float eps = 0.0f;          // RMSNorm eps（有限正数）
+    // H03 ②：调用方已算好的 grouped RMSNorm 输出 xn [T, hc*n_embd]（非 0 时跳过
+    // 本函数内的 rmsnorm，直接用于 down/inject/gate_mean）。H03 FUSE_RESNORM 用。
+    rt::BufferId prenorm_xn = 0;
 };
 
 // HC mix 权重（缓冲由调用方持有；dtype 缺省 F32 便于小尺寸对拍）。
@@ -122,6 +146,11 @@ struct HcMixWeights {
     WeightDtype down_dtype = WeightDtype::F32;
     WeightDtype up_dtype = WeightDtype::F32;
     WeightDtype inject_dtype = WeightDtype::F32;
+    // H03 ①：加载时未拆分的融合张量 [hc_lr+hc 行, hc*n_embd 列]（0 = 未提供）。
+    // 开关开且非 0 时走「单 gemm rows=hc_lr+hc + split_silu」路径（w_down/w_inject 忽略）；
+    // 关时走原两 gemm 路径（w_down + w_inject）。
+    rt::BufferId w_down_inject = 0;
+    WeightDtype down_inject_dtype = WeightDtype::F32;
 };
 
 // 可选中间结果出口（每处单独比中间结果，§9 G02 验收）：缓冲非 0 即写出。
@@ -169,6 +198,16 @@ Qwen4expStatus hc_combine(rt::PipelineCache& cache, rt::QueueSet& queues,
                           const HcCombineParams& params, rt::BufferId residual,
                           rt::BufferId block_out, rt::BufferId inject, rt::BufferId cur,
                           std::string_view task = {});
+
+// HC combine + 下一趟 grouped RMSNorm 合批（H03 ②，FUSE_RESNORM）：
+//   residual [T,hc,n_embd]、block_out [T,n_embd]、inject [T,hc]、gamma [hc*n_embd]
+//   → cur [T,hc,n_embd]（同 hc_combine）+ xn [T,hc*n_embd]（同 grouped_rmsnorm(cur,
+//     gamma, n_embd, hc, rows=T*hc)）。数值与两步分开逐位相同。
+// 失败：几何非法 / 缓冲别名（六个缓冲两两不同）/ 下标超 uint32 → InvalidArgument。
+Qwen4expStatus hc_combine_norm(rt::PipelineCache& cache, rt::QueueSet& queues,
+                               const HcCombineParams& params, float eps, rt::BufferId residual,
+                               rt::BufferId block_out, rt::BufferId inject, rt::BufferId gamma,
+                               rt::BufferId cur, rt::BufferId xn, std::string_view task = {});
 
 }  // namespace engine
 

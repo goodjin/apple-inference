@@ -288,6 +288,301 @@ kernel void q4_ple_add3_main(device const float* hidden [[buffer(0)]],
     }
     out[idx] = hidden[idx] + (gated[idx] + conv_out[idx]);
 }
+
+// ---- H03 ① hc_split_silu：融合 gemm 输出 [T, hc_lr+hc] 按行段拆成
+// lo_act[t, r] = silu(fused[t, r] * scale)（r < hc_lr）与
+// inject[t, j] = fused[t, hc_lr + j]（后 hc 列，不缩放，分段语义硬约束）。
+kernel void q4_hc_split_silu_main(device const float* fused [[buffer(0)]],
+                                   device float* lo_act [[buffer(1)]],
+                                   device float* inject [[buffer(2)]],
+                                   device const uchar* pbuf [[buffer(3)]],
+                                   uint idx [[thread_position_in_grid]]) {
+    const uint hc_lr = hc_u32(pbuf, 0);
+    const uint hc = hc_u32(pbuf, 4);
+    const uint tokens = hc_u32(pbuf, 8);
+    const float scale = hc_f32(pbuf, 12);
+    const ulong total_rows = ulong(hc_lr) + ulong(hc);
+    const ulong total = ulong(tokens) * total_rows;
+    if (ulong(idx) >= total) {
+        return;
+    }
+    const ulong t = ulong(idx) / total_rows;
+    const uint r = uint(ulong(idx) % total_rows);
+    const float v0 = fused[idx];
+    if (r < hc_lr) {
+        const float v = v0 * scale;
+        lo_act[t * ulong(hc_lr) + ulong(r)] = v / (1.0f + metal::exp(-v));
+    } else {
+        inject[t * ulong(hc) + ulong(r - hc_lr)] = v0;
+    }
+}
+
+// ---- H03 ② hc_combine_norm：combine 与下一趟 grouped RMSNorm 合批 ----
+// 每线程组一行 row = t*hc + c：
+//   cur[row, e] = residual[row, e] + block_out[t, e] * w, w = 2*sigmoid(inject[t,c]/hc)
+//   xn[row, e]  = cur[row, e] * scale_r * gamma[c, e]（归约序与 grouped_rmsnorm 同）
+kernel void q4_hc_combine_norm_main(device const float* residual [[buffer(0)]],
+                                     device const float* block_out [[buffer(1)]],
+                                     device const float* inject [[buffer(2)]],
+                                     device const float* gamma [[buffer(3)]],
+                                     device float* cur [[buffer(4)]],
+                                     device float* xn [[buffer(5)]],
+                                     device const uchar* pbuf [[buffer(6)]],
+                                     uint row [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    const uint n = hc_u32(pbuf, 0);
+    const uint hc = hc_u32(pbuf, 4);
+    const float eps = hc_f32(pbuf, 8);
+    const uint rows = hc_u32(pbuf, 12);
+    if (row >= rows) {
+        return;
+    }
+    const uint t = row / hc;
+    const uint c = row % hc;
+    const float w = 2.0f * hc_sigmoid(inject[ulong(t) * ulong(hc) + ulong(c)] /
+                                      static_cast<float>(hc));
+    device const float* rr = residual + ulong(row) * ulong(n);
+    device const float* bo = block_out + ulong(t) * ulong(n);
+    device float* cr = cur + ulong(row) * ulong(n);
+    device float* xr = xn + ulong(row) * ulong(n);
+    device const float* gr = gamma + ulong(c) * ulong(n);
+    threadgroup float partial[256];
+    float acc = 0.0f;
+    for (uint e = tid; e < n; e += 256) {
+        const float v = rr[e] + bo[e] * w;
+        cr[e] = v;
+        acc += v * v;
+    }
+    partial[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            partial[tid] += partial[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float scale = 1.0f / metal::sqrt(partial[0] / static_cast<float>(n) + eps);
+    for (uint e = tid; e < n; e += 256) {
+        xr[e] = cr[e] * scale * gr[e];
+    }
+}
+
+// ---- H03 ③ hc_down_silu：down 投影 + silu(·*scale) 融合（门控激活并入 gemm 尾端）----
+kernel void q4_hc_down_silu_f32_main(device const float* w [[buffer(0)]],
+                                      device const float* x [[buffer(1)]],
+                                      device float* y [[buffer(2)]],
+                                      device const uchar* pbuf [[buffer(3)]],
+                                      uint tid [[thread_position_in_grid]]) {
+    const uint n = hc_u32(pbuf, 0);
+    const uint rows = hc_u32(pbuf, 4);
+    const uint tokens = hc_u32(pbuf, 8);
+    const float scale = hc_f32(pbuf, 12);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    device const float* wrow = w + ulong(r) * ulong(n);
+    float acc = 0.0f;
+    for (uint i = 0; i < n; ++i) {
+        acc += wrow[i] * x[t * n + i];
+    }
+    const float v = acc * scale;
+    y[t * rows + r] = v / (1.0f + metal::exp(-v));
+}
+
+static inline float hc_f16_to_f32(uint bits) {
+    const uint sign = (bits >> 15) & 1u;
+    const uint exponent = (bits >> 10) & 0x1Fu;
+    const uint mantissa = bits & 0x3FFu;
+    uint out;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            out = sign << 31;
+        } else {
+            uint m = mantissa;
+            int e = -14;
+            while ((m & 0x400u) == 0u) {
+                m <<= 1;
+                e -= 1;
+            }
+            out = (sign << 31) | (uint(e + 127) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (exponent == 0x1Fu) {
+        out = (sign << 31) | (0xFFu << 23) | (mantissa << 13);
+    } else {
+        out = (sign << 31) | ((exponent - 15u + 127u) << 23) | (mantissa << 13);
+    }
+    return as_type<float>(out);
+}
+
+kernel void q4_hc_down_silu_q8_0_main(device const uchar* w [[buffer(0)]],
+                                       device const float* x [[buffer(1)]],
+                                       device float* y [[buffer(2)]],
+                                       device const uchar* pbuf [[buffer(3)]],
+                                       uint tid [[thread_position_in_grid]]) {
+    const uint n = hc_u32(pbuf, 0);
+    const uint rows = hc_u32(pbuf, 4);
+    const uint tokens = hc_u32(pbuf, 8);
+    const float scale = hc_f32(pbuf, 12);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    const uint blocks = (n + 31u) / 32u;
+    const uint stride = blocks * 34u;
+    device const uchar* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(stride);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 34u;
+        const float d = hc_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const uint first = b * 32u;
+        uint count = n - first;
+        if (count > 32u) {
+            count = 32u;
+        }
+        for (uint j = 0; j < count; ++j) {
+            const uint raw = uint(block[2u + j]);
+            const int q = int(raw & 0x7Fu) - int(raw & 0x80u);
+            acc += (d * float(q)) * x[t * n + first + j];
+        }
+    }
+    const float v = acc * scale;
+    y[t * rows + r] = v / (1.0f + metal::exp(-v));
+}
+
+kernel void q4_hc_down_silu_bf16_main(device const uchar* w [[buffer(0)]],
+                                        device const float* x [[buffer(1)]],
+                                        device float* y [[buffer(2)]],
+                                        device const uchar* pbuf [[buffer(3)]],
+                                        uint tid [[thread_position_in_grid]]) {
+    const uint n = hc_u32(pbuf, 0);
+    const uint rows = hc_u32(pbuf, 4);
+    const uint tokens = hc_u32(pbuf, 8);
+    const float scale = hc_f32(pbuf, 12);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    device const uchar* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(n) * 2u;
+    float acc = 0.0f;
+    for (uint i = 0; i < n; ++i) {
+        const uint lo = uint(wrow[2u * i]);
+        const uint hi = uint(wrow[2u * i + 1u]);
+        const uint bits16 = lo | (hi << 8);
+        acc += as_type<float>(bits16 << 16) * x[t * n + i];
+    }
+    const float v = acc * scale;
+    y[t * rows + r] = v / (1.0f + metal::exp(-v));
+}
+
+// ---- H03 ⑤ 输出头 argmax 融合：每线程组 256 行，组内归约后写 (value,row) 部分量；
+// 组间归约由主机侧对 ceil(rows/256) 个部分量做（值比较 + 并列取小行号）。
+// NaN 处理与 CPU argmax 扫描等价：行 0 的 NaN 视为 +inf（结果为 0），其余位置视为 -inf。
+kernel void q4_output_argmax_f32_main(device const float* w [[buffer(0)]],
+                                       device const float* x [[buffer(1)]],
+                                       device uint* out [[buffer(2)]],
+                                       device const uchar* pbuf [[buffer(3)]],
+                                       uint gid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    const uint n = hc_u32(pbuf, 0);
+    const uint rows = hc_u32(pbuf, 4);
+    const uint r = gid * 256u + tid;
+    threadgroup float tv[256];
+    threadgroup uint ti[256];
+    float acc = 0.0f;
+    uint idx = 0xFFFFFFFFu;
+    if (r < rows) {
+        device const float* wrow = w + ulong(r) * ulong(n);
+        for (uint i = 0; i < n; ++i) {
+            acc += wrow[i] * x[i];
+        }
+        if (acc != acc) {
+            acc = (r == 0) ? as_type<float>(0x7F800000u) : as_type<float>(0xFF800000u);
+        }
+        idx = r;
+    } else {
+        acc = as_type<float>(0xFF800000u);
+    }
+    tv[tid] = acc;
+    ti[tid] = idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float bv = tv[tid + stride];
+            const uint bi = ti[tid + stride];
+            if (bv > tv[tid] || (bv == tv[tid] && bi < ti[tid])) {
+                tv[tid] = bv;
+                ti[tid] = bi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        out[gid * 2u] = as_type<uint>(tv[0]);
+        out[gid * 2u + 1u] = ti[0];
+    }
+}
+
+kernel void q4_output_argmax_q8_0_main(device const uchar* w [[buffer(0)]],
+                                        device const float* x [[buffer(1)]],
+                                        device uint* out [[buffer(2)]],
+                                        device const uchar* pbuf [[buffer(3)]],
+                                        uint gid [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    const uint n = hc_u32(pbuf, 0);
+    const uint rows = hc_u32(pbuf, 4);
+    const uint r = gid * 256u + tid;
+    threadgroup float tv[256];
+    threadgroup uint ti[256];
+    float acc = 0.0f;
+    uint idx = 0xFFFFFFFFu;
+    if (r < rows) {
+        const uint blocks = (n + 31u) / 32u;
+        const uint stride = blocks * 34u;
+        device const uchar* wrow = w + static_cast<size_t>(r) * static_cast<size_t>(stride);
+        for (uint b = 0; b < blocks; ++b) {
+            device const uchar* block = wrow + static_cast<size_t>(b) * 34u;
+            const float d = hc_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+            const uint first = b * 32u;
+            uint count = n - first;
+            if (count > 32u) {
+                count = 32u;
+            }
+            for (uint j = 0; j < count; ++j) {
+                const uint raw = uint(block[2u + j]);
+                const int q = int(raw & 0x7Fu) - int(raw & 0x80u);
+                acc += (d * float(q)) * x[first + j];
+            }
+        }
+        if (acc != acc) {
+            acc = (r == 0) ? as_type<float>(0x7F800000u) : as_type<float>(0xFF800000u);
+        }
+        idx = r;
+    } else {
+        acc = as_type<float>(0xFF800000u);
+    }
+    tv[tid] = acc;
+    ti[tid] = idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float bv = tv[tid + stride];
+            const uint bi = ti[tid + stride];
+            if (bv > tv[tid] || (bv == tv[tid] && bi < ti[tid])) {
+                tv[tid] = bv;
+                ti[tid] = bi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        out[gid * 2u] = as_type<uint>(tv[0]);
+        out[gid * 2u + 1u] = ti[0];
+    }
+}
 )METAL";
 
 Status invalidArg(std::string_view task, std::string message) {
@@ -703,6 +998,196 @@ Status ple_add3(PipelineCache& cache, QueueSet& queues, BufferId hidden, BufferI
     args.push_back(bufArg(out, Access::ReadWrite));
     return submitAndWait(cache, queues, "q4_ple_add3_main", std::move(args), block,
                          groupsDispatch(n_total, 256), task);
+}
+
+Status hc_split_silu(PipelineCache& cache, QueueSet& queues, BufferId fused, BufferId lo_act,
+                     BufferId inject, std::uint32_t hc_lr, std::uint32_t hc,
+                     std::uint32_t tokens, float scale, std::string_view task) {
+    if (hc_lr == 0) {
+        return invalidArg(task, "hc_split_silu: hc_lr must be >= 1");
+    }
+    if (hc == 0) {
+        return invalidArg(task, "hc_split_silu: hc must be >= 1");
+    }
+    if (tokens == 0) {
+        return invalidArg(task, "hc_split_silu: tokens must be >= 1");
+    }
+    if (!std::isfinite(scale)) {
+        return invalidArg(task, "hc_split_silu: scale must be finite");
+    }
+    if (fused == lo_act || fused == inject || lo_act == inject) {
+        return invalidArg(task, "hc_split_silu: fused, lo_act and inject must be three distinct buffers");
+    }
+    const std::uint64_t total =
+        static_cast<std::uint64_t>(tokens) *
+        (static_cast<std::uint64_t>(hc_lr) + static_cast<std::uint64_t>(hc));
+    if (total > 0xFFFFFFFFull) {
+        return invalidArg(task, "hc_split_silu: tokens*(hc_lr+hc) exceeds uint32 index range");
+    }
+    ParamBlock block;
+    putU32(&block, hc_lr);
+    putU32(&block, hc);
+    putU32(&block, tokens);
+    putF32(&block, scale);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufArg(fused, Access::Read));
+    args.push_back(bufArg(lo_act, Access::ReadWrite));
+    args.push_back(bufArg(inject, Access::ReadWrite));
+    return submitAndWait(cache, queues, "q4_hc_split_silu_main", std::move(args), block,
+                         groupsDispatch(total, 256), task);
+}
+
+Status hc_combine_norm(PipelineCache& cache, QueueSet& queues, BufferId residual,
+                       BufferId block_out, BufferId inject, BufferId gamma, BufferId cur,
+                       BufferId xn, std::uint32_t n_embd, std::uint32_t hc,
+                       std::uint32_t tokens, float eps, std::string_view task) {
+    if (n_embd == 0 || n_embd > kRmsnormLongMaxN) {
+        return invalidArg(task, "hc_combine_norm: n_embd must be in [1, 8192]");
+    }
+    if (hc < 2) {
+        return invalidArg(task, "hc_combine_norm: hc must be >= 2 (source requires hc > 1)");
+    }
+    if (tokens == 0) {
+        return invalidArg(task, "hc_combine_norm: tokens must be >= 1");
+    }
+    if (!std::isfinite(eps) || eps <= 0.0f) {
+        return invalidArg(task, "hc_combine_norm: eps must be a finite positive number");
+    }
+    BufferId bufs[6] = {residual, block_out, inject, gamma, cur, xn};
+    for (int i = 0; i < 6; ++i) {
+        for (int j = i + 1; j < 6; ++j) {
+            if (bufs[i] == bufs[j]) {
+                return invalidArg(task,
+                                  "hc_combine_norm: residual, block_out, inject, gamma, cur and xn must be six distinct buffers");
+            }
+        }
+    }
+    const std::uint64_t rows = static_cast<std::uint64_t>(tokens) * hc;
+    if (rows > 0xFFFFFFFFull || static_cast<std::uint64_t>(tokens) * hc * n_embd > 0xFFFFFFFFull) {
+        return invalidArg(task, "hc_combine_norm: tokens*hc*n_embd exceeds uint32 index range");
+    }
+    ParamBlock block;
+    putU32(&block, n_embd);
+    putU32(&block, hc);
+    putF32(&block, eps);
+    putU32(&block, static_cast<std::uint32_t>(rows));
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufArg(residual, Access::Read));
+    args.push_back(bufArg(block_out, Access::Read));
+    args.push_back(bufArg(inject, Access::Read));
+    args.push_back(bufArg(gamma, Access::Read));
+    args.push_back(bufArg(cur, Access::ReadWrite));
+    args.push_back(bufArg(xn, Access::ReadWrite));
+    return submitAndWait(cache, queues, "q4_hc_combine_norm_main", std::move(args), block,
+                         rowGroupDispatch(static_cast<std::uint32_t>(rows)), task);
+}
+
+namespace {
+
+// down + silu 两种权重格式共用的校验与派发。
+Status hcDownSiluRun(PipelineCache& cache, QueueSet& queues, const char* kernelName,
+                     BufferId w, BufferId x, BufferId y, std::uint32_t n, std::uint32_t rows,
+                     std::uint32_t tokens, float scale, std::string_view task) {
+    if (n == 0 || n > kRmsnormLongMaxN) {
+        return invalidArg(task, "hc_down_silu: n must be in [1, 8192]");
+    }
+    if (rows == 0) {
+        return invalidArg(task, "hc_down_silu: rows must be >= 1");
+    }
+    if (tokens == 0) {
+        return invalidArg(task, "hc_down_silu: tokens must be >= 1");
+    }
+    if (!std::isfinite(scale)) {
+        return invalidArg(task, "hc_down_silu: scale must be finite");
+    }
+    if (w == x || w == y || x == y) {
+        return invalidArg(task, "hc_down_silu: w, x and y must be three distinct buffers");
+    }
+    const std::uint64_t total = static_cast<std::uint64_t>(tokens) * rows;
+    if (total > 0xFFFFFFFFull) {
+        return invalidArg(task, "hc_down_silu: tokens*rows exceeds uint32 index range");
+    }
+    ParamBlock block;
+    putU32(&block, n);
+    putU32(&block, rows);
+    putU32(&block, tokens);
+    putF32(&block, scale);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufArg(w, Access::Read));
+    args.push_back(bufArg(x, Access::Read));
+    args.push_back(bufArg(y, Access::ReadWrite));
+    return submitAndWait(cache, queues, kernelName, std::move(args), block,
+                         groupsDispatch(total, 256), task);
+}
+
+Status outputArgmaxRun(PipelineCache& cache, QueueSet& queues, const char* kernelName,
+                       BufferId w, BufferId x, BufferId partials, std::uint32_t n,
+                       std::uint32_t rows, std::string_view task) {
+    if (n == 0 || n > kRmsnormLongMaxN) {
+        return invalidArg(task, "output_argmax: n must be in [1, 8192]");
+    }
+    if (rows == 0) {
+        return invalidArg(task, "output_argmax: rows must be >= 1");
+    }
+    if (w == x || w == partials || x == partials) {
+        return invalidArg(task, "output_argmax: w, x and partials must be three distinct buffers");
+    }
+    const std::uint64_t groups = (static_cast<std::uint64_t>(rows) + 255u) / 256u;
+    if (groups > 0xFFFFFFull) {
+        return invalidArg(task, "output_argmax: rows too large for group grid");
+    }
+    ParamBlock block;
+    putU32(&block, n);
+    putU32(&block, rows);
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufArg(w, Access::Read));
+    args.push_back(bufArg(x, Access::Read));
+    args.push_back(bufArg(partials, Access::ReadWrite));
+    Dispatch dispatch;
+    dispatch.groupsPerGrid[0] = static_cast<std::uint32_t>(groups);
+    dispatch.groupsPerGrid[1] = 1;
+    dispatch.groupsPerGrid[2] = 1;
+    dispatch.threadsPerGroup[0] = 256;
+    dispatch.threadsPerGroup[1] = 1;
+    dispatch.threadsPerGroup[2] = 1;
+    return submitAndWait(cache, queues, kernelName, std::move(args), block, dispatch, task);
+}
+
+}  // namespace
+
+Status hc_down_silu_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                        BufferId y, std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                        float scale, std::string_view task) {
+    return hcDownSiluRun(cache, queues, "q4_hc_down_silu_f32_main", w, x, y, n, rows, tokens,
+                         scale, task);
+}
+
+Status hc_down_silu_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                         BufferId y, std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                         float scale, std::string_view task) {
+    return hcDownSiluRun(cache, queues, "q4_hc_down_silu_q8_0_main", w, x, y, n, rows, tokens,
+                         scale, task);
+}
+
+Status hc_down_silu_bf16(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                         BufferId y, std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                         float scale, std::string_view task) {
+    return hcDownSiluRun(cache, queues, "q4_hc_down_silu_bf16_main", w, x, y, n, rows, tokens,
+                         scale, task);
+}
+
+Status output_argmax_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                         BufferId partials, std::uint32_t n, std::uint32_t rows,
+                         std::string_view task) {
+    return outputArgmaxRun(cache, queues, "q4_output_argmax_f32_main", w, x, partials, n, rows,
+                           task);
+}
+
+Status output_argmax_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                          BufferId partials, std::uint32_t n, std::uint32_t rows,
+                          std::string_view task) {
+    return outputArgmaxRun(cache, queues, "q4_output_argmax_q8_0_main", w, x, partials, n, rows,
+                           task);
 }
 
 }  // namespace rt

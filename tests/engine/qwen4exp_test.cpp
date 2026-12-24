@@ -715,7 +715,7 @@ bool buildSynthWeights(rt::BufferPool& pool, const Qwen4expPlan& plan, engine::Q
             return uploadTensor(desc.find(slot), dst, ptr);
         };
         auto upSplit = [&](const char* slot, engine::WeightDtype* dt, rt::BufferId* down,
-                           rt::BufferId* inject) -> bool {
+                           rt::BufferId* inject, rt::BufferId* fused) -> bool {
             const Qwen4expTensor* t = desc.find(slot);
             if (t == nullptr) {
                 err = "缺 fused 张量";
@@ -733,19 +733,26 @@ bool buildSynthWeights(rt::BufferPool& pool, const Qwen4expPlan& plan, engine::Q
             };
             if (!put(0, hp.hc_lr * rowBytes, down)) return false;
             if (!put(hp.hc_lr * rowBytes, hp.hc * rowBytes, inject)) return false;
+            // H03 ①：额外上传整张融合张量（[hc_lr+hc, hc_dim] 行连续），供 FUSE_HC 对拍；
+            // 关态不读它（off 路径仍用 down/inject 两块）。
+            if (fused != nullptr) {
+                void* p = nullptr;
+                if (!allocBuf(pool, bytes.size(), *fused, p, err)) return false;
+                std::memcpy(p, bytes.data(), bytes.size());
+            }
             return true;
         };
 
         if (!up("hc_attn_norm", &lw.hc_attn_norm)) return false;
         if (!upSplit("hc_attn_down_inject", &lw.hc_attn_down_dtype, &lw.hc_attn_down,
-                     &lw.hc_attn_inject))
+                     &lw.hc_attn_inject, &lw.hc_attn_down_inject_fused))
             return false;
         lw.hc_attn_inject_dtype = lw.hc_attn_down_dtype;
         if (!up("hc_attn_up", &lw.hc_attn_up)) return false;
         mapDtype(desc.find("hc_attn_up")->dtype, &lw.hc_attn_up_dtype);
         if (!up("hc_ffn_norm", &lw.hc_ffn_norm)) return false;
         if (!upSplit("hc_ffn_down_inject", &lw.hc_ffn_down_dtype, &lw.hc_ffn_down,
-                     &lw.hc_ffn_inject))
+                     &lw.hc_ffn_inject, &lw.hc_ffn_down_inject_fused))
             return false;
         lw.hc_ffn_inject_dtype = lw.hc_ffn_down_dtype;
         if (!up("hc_ffn_up", &lw.hc_ffn_up)) return false;
@@ -2502,6 +2509,191 @@ void testRealModel() {
     engine::release_qwen4exp_weights(fx.pool, &weights);
 }
 
+
+// ===========================================================================
+// H03 fusion 合成用例（不依赖 oracle；逐位对拍：开关关 = 原路径 vs 开 = 融合路径）
+//   - FUSE_HC / FUSE_GATE / FUSE_RESNORM：T=1 append 16 步，逐步 logits 逐位相同；
+//   - FUSE_ROPE_CACHE：同 16 步（覆盖 ratio=4 的 4 个池化块）+ 切块 append；
+//     「位置漂移」硬门 = 缓存命中运行与每步全量重算运行逐位相同（on == off 每步）；
+//   - FUSE_OUTARGMAX：generate（collect_logits=false）token 序列与基线一致
+//     （prompt T=1 走融合、T=2 走 logits 预填 + 融合解码）。
+// ===========================================================================
+void testH03Synth() {
+    Fx fx;
+    if (!fx.device.available()) {
+        skip("h03_synth", "设备不可用");
+        return;
+    }
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report("h03_synth", false, err);
+        return;
+    }
+    const auto& hp = sm.plan.hparams();
+    const std::uint32_t vocab = static_cast<std::uint32_t>(hp.n_vocab);
+    const std::uint32_t N = 16;  // 位置 0..15：ATTN 层 n_kv=16 → 4 个池化块（ratio=4）
+    std::vector<std::int32_t> seq(N);
+    for (std::uint32_t i = 0; i < N; ++i) {
+        seq[i] = static_cast<std::int32_t>((i * 7u + 3u) % vocab);
+    }
+    auto resetSwitches = []() {
+        engine::h03_set_switch(engine::H03Switch::FuseHc, 0);
+        engine::h03_set_switch(engine::H03Switch::FuseResnorm, 0);
+        engine::h03_set_switch(engine::H03Switch::FuseGate, 0);
+        engine::h03_set_switch(engine::H03Switch::RopeCache, 0);
+        engine::h03_set_switch(engine::H03Switch::OutArgmax, 0);
+    };
+    auto restoreSwitches = []() {
+        engine::h03_set_switch(engine::H03Switch::FuseHc, -1);
+        engine::h03_set_switch(engine::H03Switch::FuseResnorm, -1);
+        engine::h03_set_switch(engine::H03Switch::FuseGate, -1);
+        engine::h03_set_switch(engine::H03Switch::RopeCache, -1);
+        engine::h03_set_switch(engine::H03Switch::OutArgmax, -1);
+    };
+    auto runRows = [&](std::uint32_t chunk, std::vector<float>& outRows, std::string& why) -> bool {
+        engine::Qwen4expSession s;
+        engine::HybridStatus st =
+            engine::open_qwen4exp_session(fx.pool, sm.plan, sm.max_ctx, s, "h03.test");
+        if (!st.ok()) {
+            why = "open: " + st.message;
+            return false;
+        }
+        rt::BufferId lb = 0;
+        void* lp = nullptr;
+        if (!allocBuf(fx.pool, static_cast<std::uint64_t>(vocab) * chunk * sizeof(float), lb, lp,
+                      why)) {
+            engine::release_qwen4exp_session(fx.pool, &s);
+            return false;
+        }
+        outRows.clear();
+        bool ok = true;
+        for (std::uint32_t off = 0; off < N && ok; off += chunk) {
+            const std::uint32_t t = std::min(chunk, N - off);
+            st = engine::append_qwen4exp_session(fx.cache, fx.queues, fx.pool, sm.plan,
+                                                 sm.weights, s, seq.data() + off, t, lb, "h03.test");
+            if (!st.ok()) {
+                why = "append: " + st.message;
+                ok = false;
+                break;
+            }
+            const float* p = static_cast<const float*>(lp);
+            outRows.insert(outRows.end(), p, p + static_cast<std::size_t>(t) * vocab);
+        }
+        fx.pool.release(lb, "h03.test");
+        engine::release_qwen4exp_session(fx.pool, &s);
+        return ok;
+    };
+    auto rowsBitwiseEqual = [](const std::vector<float>& a, const std::vector<float>& b,
+                               std::string& why) -> bool {
+        if (a.size() != b.size()) {
+            why = "行数不同 " + std::to_string(a.size()) + " vs " + std::to_string(b.size());
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                why = "logits 不逐位相同 idx=" + std::to_string(i) + " got=" +
+                      std::to_string(a[i]) + " want=" + std::to_string(b[i]);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    resetSwitches();
+    std::vector<float> baseRows;
+    std::string why;
+    bool ok = runRows(1, baseRows, why);
+    std::vector<float> baseRowsChunk;
+    if (ok) ok = runRows(4, baseRowsChunk, why);
+    if (ok) ok = rowsBitwiseEqual(baseRowsChunk, baseRows, why);
+    if (!ok) why = "baseline: " + why;
+
+    struct Case {
+        const char* name;
+        engine::H03Switch sw;
+        bool chunked;
+    };
+    const Case cases[] = {
+        {"h03_synth_fuse_hc", engine::H03Switch::FuseHc, false},
+        {"h03_synth_fuse_gate", engine::H03Switch::FuseGate, false},
+        {"h03_synth_fuse_resnorm", engine::H03Switch::FuseResnorm, false},
+        {"h03_synth_fuse_resnorm_chunked", engine::H03Switch::FuseResnorm, true},
+        {"h03_synth_rope_cache", engine::H03Switch::RopeCache, false},
+        {"h03_synth_rope_cache_chunked", engine::H03Switch::RopeCache, true},
+    };
+    for (const Case& c : cases) {
+        resetSwitches();
+        engine::h03_set_switch(c.sw, 1);
+        std::vector<float> onRows;
+        std::string cwhy;
+        bool cok = runRows(c.chunked ? 4u : 1u, onRows, cwhy);
+        if (cok) cok = rowsBitwiseEqual(onRows, baseRows, cwhy);
+        const std::string info =
+            cok ? (c.chunked ? "切块 append T=4：logits 与 baseline 逐位相同（位置漂移硬门）"
+                             : "T=1 append 16 步：logits 与 baseline 逐位相同")
+                : "";
+        report(c.name, cok, cwhy, info);
+        resetSwitches();
+    }
+
+    // ---- H03 ⑤：输出头 argmax 融合（generate，collect_logits=false）----
+    {
+        std::string gwhy;
+        auto runGen = [&](const std::int32_t* prompt, std::uint32_t pt, bool collect,
+                          bool useArgmax, std::vector<std::int32_t>& tokens,
+                          std::vector<std::vector<float>>* logits) -> bool {
+            resetSwitches();
+            if (useArgmax) engine::h03_set_switch(engine::H03Switch::OutArgmax, 1);
+            engine::Qwen4expSession s;
+            engine::HybridStatus st =
+                engine::open_qwen4exp_session(fx.pool, sm.plan, sm.max_ctx, s, "h03.test");
+            if (!st.ok()) {
+                gwhy = "open: " + st.message;
+                return false;
+            }
+            engine::Qwen4expGenerateResult r;
+            st = engine::generate_qwen4exp(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s,
+                                           prompt, pt, 999999, 6, collect, r, {}, "h03.test");
+            engine::release_qwen4exp_session(fx.pool, &s);
+            resetSwitches();
+            if (!st.ok()) {
+                gwhy = "generate: " + st.message;
+                return false;
+            }
+            tokens = r.tokens;
+            if (logits != nullptr) *logits = r.step_logits;
+            return true;
+        };
+        const std::int32_t p1[1] = {1};
+        const std::int32_t p2[2] = {1, 2};
+        std::vector<std::int32_t> tokBase1, tokBase2, tokBaseP2;
+        std::vector<std::vector<float>> lg;
+        bool gok = runGen(p1, 1, true, false, tokBase1, &lg);
+        if (gok) gok = runGen(p2, 2, true, false, tokBase2, &lg);
+        if (gok) gok = runGen(p2, 2, false, false, tokBaseP2, nullptr);
+        if (gok && tokBase2 != tokBaseP2) {
+            gok = false;
+            gwhy = "collect_logits=true/false 基线 token 序列不一致（同 prompt T=2）";
+        }
+        std::vector<std::int32_t> tokOn1, tokOn2;
+        if (gok) gok = runGen(p1, 1, false, true, tokOn1, nullptr);
+        if (gok) gok = runGen(p2, 2, false, true, tokOn2, nullptr);
+        if (gok && tokOn1 != tokBase1) {
+            gok = false;
+            gwhy = "T=1 prompt（预填融合）token 序列不一致";
+        }
+        if (gok && tokOn2 != tokBase2) {
+            gok = false;
+            gwhy = "T=2 prompt（解码融合）token 序列不一致";
+        }
+        report("h03_synth_outargmax", gok, gwhy,
+               gok ? "prompt T=1/T=2：融合 argmax token 序列与 logits 基线逐 id 一致" : "");
+    }
+    restoreSwitches();
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2514,6 +2706,7 @@ int main(int argc, char** argv) {
     testLayerCase("synth_attn_layer_wiring", cfg3(), 2, 5, false);
     testStackFinalAppend();
     testGenerateSynth();
+    testH03Synth();
     testRejectPaths();
     testRealModel();
     std::printf("[qwen4exp_selftest] summary: ran=%d failures=%d skipped=%d\n", g_ran, g_failures,

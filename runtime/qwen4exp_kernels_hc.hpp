@@ -121,6 +121,51 @@ Status ple_add3(PipelineCache& cache, QueueSet& queues, BufferId hidden, BufferI
                 BufferId conv_out, BufferId out, std::uint32_t n_total,
                 std::string_view task = {});
 
+// ---------------------------------------------------------------------------
+// H03（fusion）新增内核（默认关，只由 engine 的 H03 开关路径调用）
+// ---------------------------------------------------------------------------
+
+// 融合 gemm 输出 [tokens, hc_lr+hc] 按行段拆：lo_act[t, r] = silu(fused[t, r]·scale)
+// （r < hc_lr），inject[t, j] = fused[t, hc_lr+j]（后 hc 列原样、不缩放）。
+//   - hc_lr ≥ 1；hc ≥ 1；tokens ≥ 1；scale 有限；fused/lo_act/inject 三者互异。
+Status hc_split_silu(PipelineCache& cache, QueueSet& queues, BufferId fused, BufferId lo_act,
+                     BufferId inject, std::uint32_t hc_lr, std::uint32_t hc,
+                     std::uint32_t tokens, float scale, std::string_view task = {});
+
+// HC combine + 下一趟 grouped RMSNorm 合批（一个 kernel 两个输出）：
+//   cur[row] = residual[row] + block_out[t]·w，w = 2·sigmoid(inject[t,c]/hc)
+//   xn[row]  = cur[row] · scale_row · gamma[c]（row = t·hc+c；归约序同 grouped_rmsnorm）
+// 数值与「rt::hc_combine 后接 rt::grouped_rmsnorm(n_embd, hc, rows=tokens·hc)」逐位相同。
+Status hc_combine_norm(PipelineCache& cache, QueueSet& queues, BufferId residual,
+                       BufferId block_out, BufferId inject, BufferId gamma, BufferId cur,
+                       BufferId xn, std::uint32_t n_embd, std::uint32_t hc,
+                       std::uint32_t tokens, float eps, std::string_view task = {});
+
+// down 投影 + silu(·scale) 单内核（门控激活并入矩阵乘尾端）：
+//   y[t, r] = silu((W[r]·x[t])·scale)；F32 / Q8_0 / BF16 三种权重格式。
+// 数值与「rt::gemm_f32/gemm_q8_0 后接 rt::silu_scale」逐位相同（同一累加顺序/表达式）。
+Status hc_down_silu_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                        BufferId y, std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                        float scale, std::string_view task = {});
+Status hc_down_silu_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                         BufferId y, std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                         float scale, std::string_view task = {});
+Status hc_down_silu_bf16(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                         BufferId y, std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                         float scale, std::string_view task = {});
+
+// 输出头 argmax 融合：W [rows, n]·x（单向量）的逐行点积 + 最大值/行号。
+// partials 为调用方持有的 uint32 缓冲，长度 ≥ 2·ceil(rows/256)（每线程组 256 行，
+// 写 [value 位模式, 行号]）。组间归约由调用方对部分量做（值比较、并列取小行号 ==
+// CPU argmax 扫描语义；NaN：行 0 视为 +inf，其余视为 -inf）。
+//   - n ∈ [1, 8192]；rows ≥ 1；w/x/partials 互异。
+Status output_argmax_f32(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                         BufferId partials, std::uint32_t n, std::uint32_t rows,
+                         std::string_view task = {});
+Status output_argmax_q8_0(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
+                          BufferId partials, std::uint32_t n, std::uint32_t rows,
+                          std::string_view task = {});
+
 }  // namespace rt
 
 #endif  // RT_QWEN4EXP_KERNELS_HC_HPP

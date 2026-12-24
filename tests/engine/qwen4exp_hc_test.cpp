@@ -38,6 +38,7 @@
 #include "qwen4exp_kernels_hc.hpp"
 
 #include "buffer.hpp"
+#include "gemm.hpp"
 #include "device.hpp"
 #include "kernels.hpp"
 #include "pipeline.hpp"
@@ -49,6 +50,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -1516,6 +1518,656 @@ void testDeterminism(std::string& info) {
     report("determinism_bitwise", ok, failure);
 }
 
+
+// ---------------------------------------------------------------------------
+// H03 fusion 合成用例（不依赖 oracle；开关关 = G10 原路径，开 = 融合路径）
+//   - 每候选一条合成用例覆盖自己的执行路径；
+//   - 点/矩阵融合保持原累加顺序与表达式，故开通/关断可逐位对拍。
+// ---------------------------------------------------------------------------
+bool bitwiseEqual(const float* a, const float* b, std::size_t n, std::string* why) {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+            *why = "idx=" + std::to_string(i) + " got=" + std::to_string(a[i]) +
+                   " want=" + std::to_string(b[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+void fillLcg(std::vector<float>* v, std::uint64_t seed, float lo, float hi) {
+    std::uint64_t st = seed;
+    for (std::size_t i = 0; i < v->size(); ++i) {
+        st = st * 6364136223846793005ull + 1442695040888963407ull;
+        const double u = static_cast<double>((st >> 11) & 0xFFFFFFFFull) / 4294967296.0;
+        (*v)[i] = static_cast<float>(lo + (hi - lo) * u);
+    }
+}
+
+rt::BufferId uploadBytes(Fixture& fx, const std::vector<std::uint8_t>& bytes, void** outPtr = nullptr) {
+    rt::BufferDesc desc;
+    desc.bytes = static_cast<rt::Bytes>(bytes.size());
+    desc.access = rt::Access::ReadWrite;
+    rt::BufferId id = 0;
+    void* ptr = nullptr;
+    rt::Bytes outBytes = 0;
+    const rt::Status st = fx.pool.allocate(desc, id, ptr, outBytes, kTask);
+    if (st.code != rt::Status::Code::Ok) return 0;
+    std::memcpy(ptr, bytes.data(), bytes.size());
+    if (outPtr != nullptr) *outPtr = ptr;
+    return id;
+}
+
+std::vector<std::uint8_t> makeBf16Weights(std::uint32_t rows, std::uint32_t n, std::uint64_t seed) {
+    // 取值都是 0.25 的倍数（bf16 可精确表示，低位 16 位为 0）。
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(rows) * n * 2u, 0);
+    std::uint64_t st = seed;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        for (std::uint32_t i = 0; i < n; ++i) {
+            st = st * 6364136223846793005ull + 1442695040888963407ull;
+            const int q = static_cast<int>((st >> 33) % 33u) - 16;  // [-16, 16]
+            const float v = static_cast<float>(q) * 0.25f;
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            const std::size_t off = (static_cast<std::size_t>(r) * n + i) * 2u;
+            out[off] = static_cast<std::uint8_t>((bits >> 16) & 0xFFu);
+            out[off + 1] = static_cast<std::uint8_t>((bits >> 24) & 0xFFu);
+        }
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> makeQ8Weights(std::uint32_t rows, std::uint32_t n, std::uint64_t seed) {
+    const std::uint32_t blocks = (n + 31u) / 32u;
+    const std::uint32_t stride = blocks * 34u;
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(rows) * stride, 0);
+    std::uint64_t st = seed;
+    auto next = [&]() -> std::uint32_t {
+        st = st * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(st >> 33);
+    };
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            std::uint8_t* p = out.data() + static_cast<std::size_t>(r) * stride + b * 34u;
+            const std::uint32_t f16 = 0x3800u | (next() & 0x03FFu);  // ≈ [0.5, 1.0) 的 fp16
+            p[0] = static_cast<std::uint8_t>(f16 & 0xFFu);
+            p[1] = static_cast<std::uint8_t>((f16 >> 8) & 0xFFu);
+            std::uint32_t count = n - b * 32u;
+            if (count > 32u) count = 32u;
+            for (std::uint32_t j = 0; j < count; ++j) {
+                const int q = static_cast<int>(next() % 17u) - 8;
+                p[2u + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+            }
+        }
+    }
+    return out;
+}
+
+// H03 ①：分段语义硬门——silu 只作用前 hc_lr 列，inject 列（后 hc 列）原样不缩放。
+void testH03SplitSilu(std::string& info) {
+    const std::uint32_t T = 3, hc_lr = 4, hc = 2;
+    const float scale = 1.0f / static_cast<float>(hc);
+    Fixture fx;
+    std::vector<float> fused(static_cast<std::size_t>(T) * (hc_lr + hc));
+    fillLcg(&fused, 11, -2.0f, 2.0f);
+    for (std::uint32_t t = 0; t < T; ++t) {
+        for (std::uint32_t j = 0; j < hc; ++j) {
+            fused[static_cast<std::size_t>(t) * (hc_lr + hc) + hc_lr + j] =
+                3.0f + static_cast<float>(t) + static_cast<float>(j);
+        }
+    }
+    const rt::BufferId fusedB = fx.upload(fused.data(), fused.size());
+    float* loP = nullptr;
+    float* injP = nullptr;
+    const rt::BufferId loB = fx.alloc(static_cast<std::size_t>(T) * hc_lr, &loP);
+    const rt::BufferId injB = fx.alloc(static_cast<std::size_t>(T) * hc, &injP);
+    std::string why;
+    const rt::Status st =
+        rt::hc_split_silu(fx.cache, fx.queues, fusedB, loB, injB, hc_lr, hc, T, scale, kTask);
+    bool ok = st.code == rt::Status::Code::Ok;
+    if (!ok) why = "kernel: " + st.message;
+    if (ok) {
+        std::vector<float> loIn(static_cast<std::size_t>(T) * hc_lr);
+        for (std::uint32_t t = 0; t < T; ++t) {
+            for (std::uint32_t r = 0; r < hc_lr; ++r) {
+                loIn[static_cast<std::size_t>(t) * hc_lr + r] =
+                    fused[static_cast<std::size_t>(t) * (hc_lr + hc) + r];
+            }
+        }
+        const rt::BufferId loInB = fx.upload(loIn.data(), loIn.size());
+        float* refP = nullptr;
+        const rt::BufferId refB = fx.alloc(loIn.size(), &refP);
+        const rt::Status s2 = rt::silu_scale(fx.cache, fx.queues, loInB, refB,
+                                             static_cast<std::uint32_t>(loIn.size()), scale, kTask);
+        if (s2.code != rt::Status::Code::Ok) {
+            ok = false;
+            why = "silu_scale: " + s2.message;
+        } else {
+            ok = bitwiseEqual(loP, refP, loIn.size(), &why);
+        }
+        bool injectRaw = true;
+        bool siluWouldDiffer = false;
+        for (std::uint32_t t = 0; t < T && ok && injectRaw; ++t) {
+            for (std::uint32_t j = 0; j < hc; ++j) {
+                const float raw =
+                    fused[static_cast<std::size_t>(t) * (hc_lr + hc) + hc_lr + j];
+                if (injP[static_cast<std::size_t>(t) * hc + j] != raw) {
+                    injectRaw = false;
+                    why = "inject 列不等于原值（被缩放/激活）";
+                    ok = false;
+                    break;
+                }
+                const float v = raw * scale;
+                const float sv = v / (1.0f + std::exp(-v));
+                if (std::fabs(sv - raw) > 0.1f) siluWouldDiffer = true;
+            }
+        }
+        if (ok && !siluWouldDiffer) {
+            ok = false;
+            why = "构造无区分度：inject 列取值与 silu(raw*scale) 太接近";
+        }
+    }
+    info = ok ? "lo_act == silu_scale(前 hc_lr 列) 逐位；inject 列 == 原值（不缩放/不激活）" : why;
+    report("h03_split_silu_semantics", ok, why, info);
+}
+
+// H03 ②：combine + 下一趟 grouped RMSNorm 合批核 → 与两步分开逐位相同。
+void testH03CombineNormGeom(std::uint32_t T, std::uint32_t hc, std::uint32_t n_embd,
+                           float eps, const char* tag, bool* ok, std::string& why) {
+    Fixture fx;
+    std::vector<float> res(static_cast<std::size_t>(T) * hc * n_embd);
+    std::vector<float> bo(static_cast<std::size_t>(T) * n_embd);
+    std::vector<float> inj(T * hc);
+    std::vector<float> gamma(static_cast<std::size_t>(hc) * n_embd);
+    fillLcg(&res, 21, -1.5f, 1.5f);
+    fillLcg(&bo, 22, -0.5f, 0.5f);
+    fillLcg(&inj, 23, -4.0f, 4.0f);
+    fillLcg(&gamma, 24, 0.5f, 1.5f);
+    const rt::BufferId resB = fx.upload(res.data(), res.size());
+    const rt::BufferId boB = fx.upload(bo.data(), bo.size());
+    const rt::BufferId injB = fx.upload(inj.data(), inj.size());
+    const rt::BufferId gammaB = fx.upload(gamma.data(), gamma.size());
+    float* curP = nullptr;
+    float* xnP = nullptr;
+    const rt::BufferId curB = fx.alloc(res.size(), &curP);
+    const rt::BufferId xnB = fx.alloc(res.size(), &xnP);
+    const rt::Status st = rt::hc_combine_norm(fx.cache, fx.queues, resB, boB, injB, gammaB, curB,
+                                              xnB, n_embd, hc, T, eps, kTask);
+    *ok = st.code == rt::Status::Code::Ok;
+    if (!*ok) {
+        why = std::string(tag) + " kernel: " + st.message;
+        return;
+    }
+    HcCombineParams cp;
+    cp.n_embd = n_embd;
+    cp.hc = hc;
+    cp.tokens = T;
+    float* curRefP = nullptr;
+    float* xnRefP = nullptr;
+    const rt::BufferId curRefB = fx.alloc(res.size(), &curRefP);
+    const rt::BufferId xnRefB = fx.alloc(res.size(), &xnRefP);
+    const Qwen4expStatus cs =
+        engine::hc_combine(fx.cache, fx.queues, cp, resB, boB, injB, curRefB, kTask);
+    if (!cs.ok()) {
+        *ok = false;
+        why = std::string(tag) + " hc_combine: " + cs.message;
+        return;
+    }
+    rt::Status rs = rt::grouped_rmsnorm(fx.cache, fx.queues, curRefB, xnRefB, gammaB, n_embd, hc,
+                                        T * hc, eps, kTask);
+    if (rs.code != rt::Status::Code::Ok) {
+        *ok = false;
+        why = std::string(tag) + " grouped_rmsnorm: " + rs.message;
+        return;
+    }
+    *ok = bitwiseEqual(curP, curRefP, res.size(), &why);
+    if (*ok) *ok = bitwiseEqual(xnP, xnRefP, res.size(), &why);
+    if (!*ok) why = std::string(tag) + " " + why;
+}
+
+void testH03CombineNorm(std::string& info) {
+    std::string why;
+    bool ok = true;
+    testH03CombineNormGeom(3, 4, 8, 1e-6f, "T3/hc4/n8", &ok, why);
+    if (ok) testH03CombineNormGeom(1, 4, 2048, 1e-6f, "T1/hc4/n2048", &ok, why);
+    if (ok) testH03CombineNormGeom(2, 2, 256, 1e-5f, "T2/hc2/n256", &ok, why);
+    info = ok ? "cur == hc_combine 逐位；xn == grouped_rmsnorm(cur) 逐位（3 组几何）" : why;
+    report("h03_combine_norm_bitwise", ok, why, info);
+}
+
+// H03 ③：down+silu 融合核（F32/Q8_0）与 gemm + silu_scale 逐位相同。
+void testH03DownSilu(std::string& info) {
+    const std::uint32_t n = 64, rows = 6, T = 2;
+    const float scale = 0.25f;
+    Fixture fx;
+    std::vector<float> x(T * n);
+    fillLcg(&x, 31, -1.0f, 1.0f);
+    const rt::BufferId xB = fx.upload(x.data(), x.size());
+    std::string why;
+    bool ok = true;
+    // F32 权重
+    {
+        std::vector<float> w(rows * n);
+        fillLcg(&w, 32, -1.0f, 1.0f);
+        const rt::BufferId wB = fx.upload(w.data(), w.size());
+        float* yP = nullptr;
+        float* refP = nullptr;
+        float* ref2P = nullptr;
+        const rt::BufferId yB = fx.alloc(T * rows, &yP);
+        const rt::BufferId refB = fx.alloc(T * rows, &refP);
+        const rt::BufferId ref2B = fx.alloc(T * rows, &ref2P);
+        const rt::Status st =
+            rt::hc_down_silu_f32(fx.cache, fx.queues, wB, xB, yB, n, rows, T, scale, kTask);
+        if (st.code != rt::Status::Code::Ok) {
+            ok = false;
+            why = "hc_down_silu_f32: " + st.message;
+        }
+        if (ok) {
+            rt::Status g = rt::gemm_f32(fx.cache, fx.queues, wB, xB, refB, n, rows, T, nullptr, kTask);
+            if (g.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "gemm_f32: " + g.message;
+            }
+        }
+        if (ok) {
+            rt::Status s = rt::silu_scale(fx.cache, fx.queues, refB, ref2B, T * rows, scale, kTask);
+            if (s.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "silu_scale: " + s.message;
+            }
+        }
+        if (ok) ok = bitwiseEqual(yP, ref2P, T * rows, &why);
+    }
+    // Q8_0 权重
+    if (ok) {
+        const std::vector<std::uint8_t> wb = makeQ8Weights(rows, n, 33);
+        const rt::BufferId wB = uploadBytes(fx, wb);
+        float* yP = nullptr;
+        float* refP = nullptr;
+        float* ref2P = nullptr;
+        const rt::BufferId yB = fx.alloc(T * rows, &yP);
+        const rt::BufferId refB = fx.alloc(T * rows, &refP);
+        const rt::BufferId ref2B = fx.alloc(T * rows, &ref2P);
+        const rt::Status st =
+            rt::hc_down_silu_q8_0(fx.cache, fx.queues, wB, xB, yB, n, rows, T, scale, kTask);
+        if (st.code != rt::Status::Code::Ok) {
+            ok = false;
+            why = "hc_down_silu_q8_0: " + st.message;
+        }
+        if (ok) {
+            rt::Status g = rt::gemm_q8_0(fx.cache, fx.queues, wB, xB, refB, n, rows, T, nullptr, kTask);
+            if (g.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "gemm_q8_0: " + g.message;
+            }
+        }
+        if (ok) {
+            rt::Status s = rt::silu_scale(fx.cache, fx.queues, refB, ref2B, T * rows, scale, kTask);
+            if (s.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "silu_scale: " + s.message;
+            }
+        }
+        if (ok) ok = bitwiseEqual(yP, ref2P, T * rows, &why);
+    }
+    // BF16 权重
+    if (ok) {
+        const std::vector<std::uint8_t> wb = makeBf16Weights(rows, n, 34);
+        const rt::BufferId wB = uploadBytes(fx, wb);
+        float* yP = nullptr;
+        float* refP = nullptr;
+        float* ref2P = nullptr;
+        const rt::BufferId yB = fx.alloc(T * rows, &yP);
+        const rt::BufferId refB = fx.alloc(T * rows, &refP);
+        const rt::BufferId ref2B = fx.alloc(T * rows, &ref2P);
+        const rt::Status st =
+            rt::hc_down_silu_bf16(fx.cache, fx.queues, wB, xB, yB, n, rows, T, scale, kTask);
+        if (st.code != rt::Status::Code::Ok) {
+            ok = false;
+            why = "hc_down_silu_bf16: " + st.message;
+        }
+        if (ok) {
+            rt::Status g = rt::gemm_bf16(fx.cache, fx.queues, wB, xB, refB, n, rows, T, nullptr,
+                                         kTask);
+            if (g.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "gemm_bf16: " + g.message;
+            }
+        }
+        if (ok) {
+            rt::Status s = rt::silu_scale(fx.cache, fx.queues, refB, ref2B, T * rows, scale, kTask);
+            if (s.code != rt::Status::Code::Ok) {
+                ok = false;
+                why = "silu_scale: " + s.message;
+            }
+        }
+        if (ok) ok = bitwiseEqual(yP, ref2P, T * rows, &why);
+    }
+    info = ok ? "F32/Q8_0/BF16：hc_down_silu == gemm + silu_scale 逐位" : why;
+    report("h03_down_silu_bitwise", ok, why, info);
+}
+
+// 输出头 argmax 融合核（F32）：一般值 / 并列取小行号 / NaN 行 0 / NaN 中间位置。
+void testH03OutputArgmax(std::string& info) {
+    const std::uint32_t n = 16, rows = 300;  // 300 行 → 2 个线程组
+    Fixture fx;
+    std::vector<float> x(n, 0.0f);
+    x[0] = 1.0f;  // logits[r] = W[r][0]
+    const rt::BufferId xB = fx.upload(x.data(), x.size());
+    const std::uint32_t groups = (rows + 255u) / 256u;
+    std::string why;
+    bool ok = true;
+    auto runCase = [&](const std::vector<float>& vals, const char* what) -> std::int32_t {
+        std::vector<float> w(static_cast<std::size_t>(rows) * n, 0.0f);
+        for (std::uint32_t r = 0; r < rows; ++r) w[static_cast<std::size_t>(r) * n] = vals[r];
+        const rt::BufferId wB = fx.upload(w.data(), w.size());
+        float* partsP = nullptr;
+        const rt::BufferId partsB = fx.alloc(static_cast<std::size_t>(groups) * 2, &partsP);
+        const rt::Status st =
+            rt::output_argmax_f32(fx.cache, fx.queues, wB, xB, partsB, n, rows, kTask);
+        if (st.code != rt::Status::Code::Ok) {
+            ok = false;
+            why = std::string(what) + ": kernel " + st.message;
+            return -1;
+        }
+        const std::uint32_t* parts = reinterpret_cast<const std::uint32_t*>(partsP);
+        std::uint32_t bestIdx = 0;
+        float bestV = 0.0f;
+        bool have = false;
+        for (std::uint32_t g = 0; g < groups; ++g) {
+            const std::uint32_t bits = parts[g * 2];
+            const std::uint32_t idx = parts[g * 2 + 1];
+            float v = 0.0f;
+            std::memcpy(&v, &bits, sizeof(v));
+            if (!have || v > bestV || (v == bestV && idx < bestIdx)) {
+                bestV = v;
+                bestIdx = idx;
+                have = true;
+            }
+        }
+        // CPU 参照（与 generate argmax 扫描同语义）
+        std::int32_t ref = 0;
+        float refV = vals[0];
+        for (std::uint32_t i = 1; i < rows; ++i) {
+            if (vals[i] > refV) {
+                refV = vals[i];
+                ref = static_cast<std::int32_t>(i);
+            }
+        }
+        if (static_cast<std::int32_t>(bestIdx) != ref) {
+            ok = false;
+            why = std::string(what) + ": got=" + std::to_string(bestIdx) +
+                  " want=" + std::to_string(ref);
+        }
+        fx.pool.release(wB, kTask);
+        fx.pool.release(partsB, kTask);
+        return static_cast<std::int32_t>(bestIdx);
+    };
+    std::vector<float> vals(rows);
+    fillLcg(&vals, 41, -3.0f, 3.0f);
+    runCase(vals, "generic");
+    if (ok) {
+        std::vector<float> tie(rows, -1.0f);
+        tie[10] = 5.0f;
+        tie[200] = 5.0f;
+        runCase(tie, "tie");
+    }
+    if (ok) {
+        std::vector<float> nan0(rows, 1.0f);
+        nan0[0] = std::numeric_limits<float>::quiet_NaN();
+        runCase(nan0, "nan_row0");
+    }
+    if (ok) {
+        std::vector<float> nanMid(rows, 0.25f);
+        nanMid[5] = std::numeric_limits<float>::quiet_NaN();
+        nanMid[100] = 4.0f;
+        runCase(nanMid, "nan_mid");
+    }
+    info = ok ? "generic/tie/nan_row0/nan_mid 与 CPU argmax 扫描一致" : why;
+    report("h03_output_argmax_rules", ok, why, info);
+}
+
+// H03 ①：引擎层 FUSE_HC（单 gemm rows=hc_lr+hc + 分段拆）与未融合 hc_mix 逐位相同。
+void testH03EngineFuseHc(std::string& info) {
+    const std::uint32_t T = 3, hc = 4, n_embd = 8, hc_lr = 4;
+    const std::uint32_t hc_dim = hc * n_embd;
+    Fixture fx;
+    const rt::BufferId x = fx.upload(kHcA_x, T * hc * n_embd);
+    const rt::BufferId wn = fx.upload(kHcA_w_norm, hc_dim);
+    const rt::BufferId wd = fx.upload(kHcA_w_down, hc_lr * hc_dim);
+    const rt::BufferId wu = fx.upload(kHcA_w_up, hc_dim * hc_lr);
+    const rt::BufferId wi = fx.upload(kHcA_w_inject, hc * hc_dim);
+    std::vector<float> fused(kHcA_w_down, kHcA_w_down + hc_lr * hc_dim);
+    fused.insert(fused.end(), kHcA_w_inject, kHcA_w_inject + hc * hc_dim);
+    const rt::BufferId wf = fx.upload(fused.data(), fused.size());
+    float* mixedOffP = nullptr;
+    float* injectOffP = nullptr;
+    float* normOffP = nullptr;
+    float* gateOffP = nullptr;
+    const rt::BufferId mixedOffB = fx.alloc(T * n_embd, &mixedOffP);
+    const rt::BufferId injectOffB = fx.alloc(T * hc, &injectOffP);
+    const rt::BufferId normOffB = fx.alloc(T * hc_dim, &normOffP);
+    const rt::BufferId gateOffB = fx.alloc(T * hc_dim, &gateOffP);
+    HcMixParams p;
+    p.n_embd = n_embd;
+    p.hc = hc;
+    p.hc_lr = hc_lr;
+    p.tokens = T;
+    p.eps = 1e-6f;
+    HcMixWeights wOff;
+    wOff.w_norm = wn;
+    wOff.w_down = wd;
+    wOff.w_up = wu;
+    wOff.w_inject = wi;
+    HcMixTrace traceOff;
+    traceOff.norm = normOffB;
+    traceOff.gate = gateOffB;
+    std::string why;
+    engine::h03_set_switch(engine::H03Switch::FuseHc, 0);
+    engine::h03_set_switch(engine::H03Switch::FuseGate, 0);
+    Qwen4expStatus st =
+        engine::hc_mix(fx.cache, fx.queues, fx.pool, p, x, wOff, mixedOffB, injectOffB, &traceOff,
+                       kTask);
+    bool ok = expectOk(st, why);
+    float* mixedOnP = nullptr;
+    float* injectOnP = nullptr;
+    float* normOnP = nullptr;
+    float* gateOnP = nullptr;
+    const rt::BufferId mixedOnB = fx.alloc(T * n_embd, &mixedOnP);
+    const rt::BufferId injectOnB = fx.alloc(T * hc, &injectOnP);
+    const rt::BufferId normOnB = fx.alloc(T * hc_dim, &normOnP);
+    const rt::BufferId gateOnB = fx.alloc(T * hc_dim, &gateOnP);
+    if (ok) {
+        // 开：只给融合权重（w_down/w_inject 为 0，模拟加载器不拆分的形态）
+        engine::h03_set_switch(engine::H03Switch::FuseHc, 1);
+        HcMixWeights wOn;
+        wOn.w_norm = wn;
+        wOn.w_up = wu;
+        wOn.w_down_inject = wf;
+        wOn.down_inject_dtype = engine::WeightDtype::F32;
+        HcMixTrace traceOn;
+        traceOn.norm = normOnB;
+        traceOn.gate = gateOnB;
+        st = engine::hc_mix(fx.cache, fx.queues, fx.pool, p, x, wOn, mixedOnB, injectOnB, &traceOn,
+                            kTask);
+        ok = expectOk(st, why);
+        if (ok) ok = bitwiseEqual(mixedOnP, mixedOffP, T * n_embd, &why);
+        if (ok) ok = bitwiseEqual(injectOnP, injectOffP, T * hc, &why);
+        if (ok) ok = bitwiseEqual(normOnP, normOffP, T * hc_dim, &why);
+        if (ok) ok = bitwiseEqual(gateOnP, gateOffP, T * hc_dim, &why);
+        if (ok) {
+            // 开态缺 inject 缓冲（融合张量含 inject 行）必须拒收
+            HcMixWeights wBad = wOn;
+            Qwen4expStatus bad = engine::hc_mix(fx.cache, fx.queues, fx.pool, p, x, wBad,
+                                                mixedOnB, 0, nullptr, kTask);
+            if (bad.code != Qwen4expCode::InvalidArgument || bad.object != "inject") {
+                ok = false;
+                why = "融合路径缺 inject 缓冲未拒收（object=" + bad.object + "）";
+            }
+        }
+    }
+    engine::h03_set_switch(engine::H03Switch::FuseHc, -1);
+    info = ok ? "mixed/inject/norm/gate 与未融合逐位相同；缺 inject 拒收" : why;
+    report("h03_engine_fuse_hc", ok, why, info);
+}
+
+// H03 ③：引擎层 FUSE_GATE（down+silu 单核）与未融合 hc_mix 逐位相同（F32 权重）。
+void testH03EngineFuseGate(std::string& info) {
+    const std::uint32_t T = 3, hc = 4, n_embd = 8, hc_lr = 4;
+    const std::uint32_t hc_dim = hc * n_embd;
+    Fixture fx;
+    const rt::BufferId x = fx.upload(kHcA_x, T * hc * n_embd);
+    const rt::BufferId wn = fx.upload(kHcA_w_norm, hc_dim);
+    const rt::BufferId wd = fx.upload(kHcA_w_down, hc_lr * hc_dim);
+    const rt::BufferId wu = fx.upload(kHcA_w_up, hc_dim * hc_lr);
+    const rt::BufferId wi = fx.upload(kHcA_w_inject, hc * hc_dim);
+    float* mixedOffP = nullptr;
+    float* injectOffP = nullptr;
+    float* normOffP = nullptr;
+    float* gateOffP = nullptr;
+    const rt::BufferId mixedOffB = fx.alloc(T * n_embd, &mixedOffP);
+    const rt::BufferId injectOffB = fx.alloc(T * hc, &injectOffP);
+    const rt::BufferId normOffB = fx.alloc(T * hc_dim, &normOffP);
+    const rt::BufferId gateOffB = fx.alloc(T * hc_dim, &gateOffP);
+    HcMixParams p;
+    p.n_embd = n_embd;
+    p.hc = hc;
+    p.hc_lr = hc_lr;
+    p.tokens = T;
+    p.eps = 1e-6f;
+    HcMixWeights w;
+    w.w_norm = wn;
+    w.w_down = wd;
+    w.w_up = wu;
+    w.w_inject = wi;
+    HcMixTrace traceOff;
+    traceOff.norm = normOffB;
+    traceOff.gate = gateOffB;
+    std::string why;
+    engine::h03_set_switch(engine::H03Switch::FuseHc, 0);
+    engine::h03_set_switch(engine::H03Switch::FuseGate, 0);
+    Qwen4expStatus st =
+        engine::hc_mix(fx.cache, fx.queues, fx.pool, p, x, w, mixedOffB, injectOffB, &traceOff,
+                       kTask);
+    bool ok = expectOk(st, why);
+    float* mixedOnP = nullptr;
+    float* injectOnP = nullptr;
+    float* normOnP = nullptr;
+    float* gateOnP = nullptr;
+    const rt::BufferId mixedOnB = fx.alloc(T * n_embd, &mixedOnP);
+    const rt::BufferId injectOnB = fx.alloc(T * hc, &injectOnP);
+    const rt::BufferId normOnB = fx.alloc(T * hc_dim, &normOnP);
+    const rt::BufferId gateOnB = fx.alloc(T * hc_dim, &gateOnP);
+    if (ok) {
+        engine::h03_set_switch(engine::H03Switch::FuseGate, 1);
+        HcMixTrace traceOn;
+        traceOn.norm = normOnB;
+        traceOn.gate = gateOnB;
+        st = engine::hc_mix(fx.cache, fx.queues, fx.pool, p, x, w, mixedOnB, injectOnB, &traceOn,
+                            kTask);
+        ok = expectOk(st, why);
+        if (ok) ok = bitwiseEqual(mixedOnP, mixedOffP, T * n_embd, &why);
+        if (ok) ok = bitwiseEqual(injectOnP, injectOffP, T * hc, &why);
+        if (ok) ok = bitwiseEqual(normOnP, normOffP, T * hc_dim, &why);
+        if (ok) ok = bitwiseEqual(gateOnP, gateOffP, T * hc_dim, &why);
+    }
+    engine::h03_set_switch(engine::H03Switch::FuseGate, -1);
+    info = ok ? "mixed/inject/norm/gate 与未融合逐位相同" : why;
+    report("h03_engine_fuse_gate", ok, why, info);
+}
+
+// H03 ②：引擎层 RESNORM——hc_combine_norm + hc_mix(prenorm_xn) 与 hc_combine + hc_mix 逐位相同。
+void testH03EngineResnorm(std::string& info) {
+    const std::uint32_t T = 3, hc = 4, n_embd = 8, hc_lr = 4;
+    const std::uint32_t hc_dim = hc * n_embd;
+    const float eps = 1e-6f;
+    Fixture fx;
+    const rt::BufferId x = fx.upload(kHcA_x, T * hc * n_embd);
+    const rt::BufferId wn = fx.upload(kHcA_w_norm, hc_dim);
+    const rt::BufferId wd = fx.upload(kHcA_w_down, hc_lr * hc_dim);
+    const rt::BufferId wu = fx.upload(kHcA_w_up, hc_dim * hc_lr);
+    const rt::BufferId wi = fx.upload(kHcA_w_inject, hc * hc_dim);
+    std::vector<float> bo(T * n_embd), inj(T * hc);
+    fillLcg(&bo, 51, -0.5f, 0.5f);
+    fillLcg(&inj, 52, -3.0f, 3.0f);
+    const rt::BufferId boB = fx.upload(bo.data(), bo.size());
+    const rt::BufferId injB = fx.upload(inj.data(), inj.size());
+    HcCombineParams cp;
+    cp.n_embd = n_embd;
+    cp.hc = hc;
+    cp.tokens = T;
+    HcMixParams p;
+    p.n_embd = n_embd;
+    p.hc = hc;
+    p.hc_lr = hc_lr;
+    p.tokens = T;
+    p.eps = eps;
+    HcMixWeights w;
+    w.w_norm = wn;
+    w.w_down = wd;
+    w.w_up = wu;
+    w.w_inject = wi;
+    std::string why;
+    engine::h03_set_switch(engine::H03Switch::FuseResnorm, 0);
+    engine::h03_set_switch(engine::H03Switch::FuseHc, 0);
+    engine::h03_set_switch(engine::H03Switch::FuseGate, 0);
+    float* res2OffP = nullptr;
+    float* mixedOffP = nullptr;
+    float* injectOffP = nullptr;
+    float* normOffP = nullptr;
+    float* gateOffP = nullptr;
+    const rt::BufferId res2OffB = fx.alloc(T * hc_dim, &res2OffP);
+    rt::BufferId mixedOffB = fx.alloc(T * n_embd, &mixedOffP);
+    rt::BufferId injectOffB = fx.alloc(T * hc, &injectOffP);
+    rt::BufferId normOffB = fx.alloc(T * hc_dim, &normOffP);
+    rt::BufferId gateOffB = fx.alloc(T * hc_dim, &gateOffP);
+    Qwen4expStatus cs = engine::hc_combine(fx.cache, fx.queues, cp, x, boB, injB, res2OffB, kTask);
+    bool ok = expectOk(cs, why);
+    HcMixTrace traceOff;
+    traceOff.norm = normOffB;
+    traceOff.gate = gateOffB;
+    if (ok) {
+        Qwen4expStatus ms = engine::hc_mix(fx.cache, fx.queues, fx.pool, p, res2OffB, w, mixedOffB,
+                                           injectOffB, &traceOff, kTask);
+        ok = expectOk(ms, why);
+    }
+    // 开：combine_norm 出 res2 + xn；hc_mix 用 prenorm_xn 跳过 rmsnorm
+    float* res2OnP = nullptr;
+    float* xnOnP = nullptr;
+    float* mixedOnP = nullptr;
+    float* injectOnP = nullptr;
+    float* gateOnP = nullptr;
+    const rt::BufferId res2OnB = fx.alloc(T * hc_dim, &res2OnP);
+    const rt::BufferId xnOnB = fx.alloc(T * hc_dim, &xnOnP);
+    const rt::BufferId mixedOnB = fx.alloc(T * n_embd, &mixedOnP);
+    const rt::BufferId injectOnB = fx.alloc(T * hc, &injectOnP);
+    const rt::BufferId gateOnB = fx.alloc(T * hc_dim, &gateOnP);
+    if (ok) {
+        engine::h03_set_switch(engine::H03Switch::FuseResnorm, 1);
+        Qwen4expStatus ns = engine::hc_combine_norm(fx.cache, fx.queues, cp, eps, x, boB, injB,
+                                                   wn, res2OnB, xnOnB, kTask);
+        ok = expectOk(ns, why);
+        if (ok) {
+            HcMixParams pp = p;
+            pp.prenorm_xn = xnOnB;
+            HcMixTrace traceOn;
+            traceOn.norm = xnOnB;  // 允许 trace.norm == prenorm_xn
+            traceOn.gate = gateOnB;
+            Qwen4expStatus ms = engine::hc_mix(fx.cache, fx.queues, fx.pool, pp, res2OnB, w,
+                                               mixedOnB, injectOnB, &traceOn, kTask);
+            ok = expectOk(ms, why);
+            if (ok) ok = bitwiseEqual(res2OnP, res2OffP, T * hc_dim, &why);
+            if (ok) ok = bitwiseEqual(xnOnP, normOffP, T * hc_dim, &why);
+            if (ok) ok = bitwiseEqual(mixedOnP, mixedOffP, T * n_embd, &why);
+            if (ok) ok = bitwiseEqual(injectOnP, injectOffP, T * hc, &why);
+            if (ok) ok = bitwiseEqual(gateOnP, gateOffP, T * hc_dim, &why);
+        }
+    }
+    engine::h03_set_switch(engine::H03Switch::FuseResnorm, -1);
+    info = ok ? "res2/xn/mixed/inject/gate 与未融合逐位相同（xn == 离线 rmsnorm 输出）" : why;
+    report("h03_engine_resnorm", ok, why, info);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1537,6 +2189,20 @@ int main(int argc, char** argv) {
     testGroupedRmsnorm(info);
     testIllegalArguments(info);
     testDeterminism(info);
+    info.clear();
+    testH03SplitSilu(info);
+    info.clear();
+    testH03CombineNorm(info);
+    info.clear();
+    testH03DownSilu(info);
+    info.clear();
+    testH03OutputArgmax(info);
+    info.clear();
+    testH03EngineFuseHc(info);
+    info.clear();
+    testH03EngineFuseGate(info);
+    info.clear();
+    testH03EngineResnorm(info);
 
     if (g_ran == 0) {
         std::printf("[qwen4exp_hc_selftest] no tests ran\n");
