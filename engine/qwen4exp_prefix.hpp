@@ -158,6 +158,7 @@ struct Qwen4expPrefixStats {
     std::uint64_t checkpoints = 0;              // 当前存活检查点数
     std::uint64_t checkpoint_snapshot_bytes = 0;  // 全部检查点快照缓冲字节（池对齐后）
     std::uint64_t checkpoint_page_refs = 0;     // 检查点页表持有的页引用项数（每层每页 1 项）
+    std::uint64_t checkpoint_page_bytes = 0;    // 检查点页表持有的页字节合计（J03 水位表入账：每检查点 63.09 MiB + 页引用）
     // 注：上限为「每域 + 全局」两级（索引按隔离域分区；单会话在同一位置只登记 1 个
     // 检查点，跨位置/跨会话登记统一计入域与全局上限）。无引用回收/节点驱逐留 J03。
     std::uint64_t lookups = 0;                  // 启用态 lookup 次数
@@ -178,6 +179,61 @@ struct Qwen4expPrefixStats {
 struct Qwen4expPrefixOpenResult {
     Qwen4expPrefixLookup lookup;         // 查找结论（关闭态 outcome=Disabled；未命中带原因）
     std::uint32_t seeded_tokens = 0;     // 从检查点续起的 token 数（= L；未命中/关闭 0）
+};
+
+// ---------------------------------------------------------------------------
+// J03 挂接点（eviction：目录节点生命周期 / 检查点只读视图 / 孤儿收缩）
+// ---------------------------------------------------------------------------
+
+// 检查点生命周期观察者（可选；默认全 nullptr = 零变化——J02 路径一行不变）。
+// J03 evict 模块挂接它维护 LRU 账本与 pin 引用；直接调用本索引的 register /
+// remove / clear / 命中续起时都会通知：
+//   on_register(id, fp, position)：新检查点挂接成功（替换场景先 on_remove(old) 再 on_register(new)）；
+//   on_remove(id)                ：检查点被移除（显式 remove / 替换 / J03 驱逐）；
+//   on_clear()                   ：clear() 清空全部检查点（随后不再逐个 on_remove）；
+//   on_resume(id)                ：命中续起成功（刷新 LRU 使用时刻）。
+// 回调内不得再调用本索引的修改接口（单写者；只做账本更新）。
+struct Qwen4expPrefixHooks {
+    void* ctx = nullptr;
+    void (*on_register)(void* ctx, std::uint64_t checkpoint_id,
+                        const Qwen4expPrefixFingerprint& fp, std::uint32_t position) = nullptr;
+    void (*on_remove)(void* ctx, std::uint64_t checkpoint_id) = nullptr;
+    void (*on_clear)(void* ctx) = nullptr;
+    void (*on_resume)(void* ctx, std::uint64_t checkpoint_id) = nullptr;
+};
+
+// 孤儿节点收缩结果（J03：没有任何检查点挂靠的深层节点收缩）。
+struct Qwen4expPrefixShrinkStats {
+    std::uint64_t nodes_before = 0;
+    std::uint64_t nodes_after = 0;
+    std::uint64_t nodes_removed = 0;   // 子树里没有任何检查点的块节点（由深到浅回收）
+    std::uint64_t trees_removed = 0;   // 根下已无任何检查点的指纹树
+    std::uint64_t domains_removed = 0; // 已无任何树的域分区
+};
+
+// 检查点全状态只读视图（J03 本地磁盘快照序列化用；指针在检查点存活且未被替换/
+// 移除期间有效，单写者口径同索引）。
+struct Qwen4expCheckpointView {
+    std::uint64_t id = 0;
+    Qwen4expPrefixFingerprint fp;
+    std::uint32_t position = 0;
+    std::uint32_t max_ctx = 0;
+    std::uint32_t page_tokens = 0;
+    std::size_t n_layer = 0;
+    const std::vector<std::int32_t>* tokens = nullptr;  // tokens_seen[0, position)
+    const std::vector<std::vector<Qwen4expPagePtr>>* kv_pages = nullptr;   // [n_layer][page]
+    const std::vector<std::vector<Qwen4expPagePtr>>* idx_pages = nullptr;  // [n_layer][page]
+    const void* snap_ptr = nullptr;        // SSM/conv/PLE 活跃态快照缓冲（snap_bytes）
+    std::uint64_t snap_bytes = 0;          // 池实际分配字节（对齐后）
+    std::uint64_t ssm_bytes = 0;           // 快照布局分段字节：SSM state 各层
+    std::uint64_t conv_bytes = 0;          // SSM conv 各层
+    std::uint64_t hist_bytes = 0;          // PLE hist 各层
+    const std::vector<std::uint8_t>* ssm_state_cur = nullptr;
+    const std::vector<std::uint8_t>* ssm_conv_cur = nullptr;
+    const std::vector<std::uint8_t>* ple_hist_cur = nullptr;
+    std::uint64_t page_refs = 0;           // 页引用项数
+    std::uint64_t page_bytes = 0;          // 页字节合计
+    std::uint64_t page_bytes_only_checkpoint = 0;  // 仅由本检查点持有（refs==1）的页字节——驱逐即归还池
 };
 
 // ---------------------------------------------------------------------------
@@ -239,6 +295,20 @@ public:
     // 当前存活检查点数 / 某域存活检查点数。
     std::uint64_t checkpoint_count() const;
     std::uint64_t checkpoint_count(std::string_view domain) const;
+
+    // ---- J03 挂接点（纯追加；默认不调用 = J02 路径零变化）----
+    // 挂接/卸下检查点生命周期观察者（见 Qwen4expPrefixHooks）。默认全 nullptr。
+    void set_hooks(const Qwen4expPrefixHooks& hooks);
+    // 孤儿节点收缩：回收「子树里没有任何检查点挂靠」的块节点（由深到浅），并移除
+    // 已无任何检查点的指纹树与域分区；返回计数（out 可空）。只动无检查点子树——
+    // 仍挂有检查点的节点（含其祖先路径）一律保留。clear() 之外的回收路径由调用方
+    // 决定何时收缩（J03 evict 在驱逐/移除后调用）。
+    HybridStatus shrink_orphans(Qwen4expPrefixShrinkStats* out = nullptr,
+                                std::string_view task = "j03.evict");
+    // 检查点全状态只读视图（快照序列化用）；id 不存在返回 false（out 不修改）。
+    bool checkpoint_view(std::uint64_t checkpoint_id, Qwen4expCheckpointView* out) const;
+    // 当前存活检查点 id 列表（升序；J03 账本接管已有检查点用）。
+    std::vector<std::uint64_t> checkpoint_ids() const;
 
 private:
     struct Impl;

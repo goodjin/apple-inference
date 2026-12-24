@@ -2395,3 +2395,60 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_prefix_test.cpp")
     J02_MODEL_DIR_DEFAULT="${J02_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_prefix_selftest COMMAND qwen4exp_prefix_selftest)
 endif()
+
+# --- J03.eviction : 无引用回收 / 压力降级 / 可选本地快照（C++ 测试卡） -----------
+# 任务卡 tasks/J.md J03：实现无引用回收、压力降级和可选本地快照；验收 = 损坏快照
+# 重算，活跃状态不可回收；默认不持久化私有请求。设计 design/J-engine.md v2 §4
+# （§4.1 四级回收 + B4 节点驱逐、§4.2 损坏快照重算、§4.3 隐私红线、§4.4 与 J02 交接）。
+# engine/qwen4exp_evict.{hpp,cpp}（新：LRU 账本/检查点驱逐/三级压力降级/本地磁盘快照，
+#   env QWEN4EXP_J03_EVICT / QWEN4EXP_J03_PRESSURE / QWEN4EXP_SNAPSHOT 默认全 0 = J02
+#   路径零变化）+ engine/qwen4exp_prefix.{hpp,cpp}（J03 挂接点纯追加：生命周期观察者
+#   Qwen4expPrefixHooks / shrink_orphans / checkpoint_view / checkpoint_ids / 统计
+#   checkpoint_page_bytes）。
+# qwen4exp_evict_selftest : acceptance suite in tests/engine/qwen4exp_evict_test.cpp
+#   （离线 env 契约/无引用回收/压力三级/开销水位/孤儿收缩/快照隐私/往返与损坏矩阵 +
+#   真模型快照续起与损坏重算逐位；模型/spec 缺失即 SKIP）。
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_j03_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_j03_home "$ENV{USERPROFILE}")
+endif()
+set(J03_MODEL_DIR_DEFAULT
+  "${_qwen4exp_j03_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env J03_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_evict_test.cpp")
+  add_executable(qwen4exp_evict_selftest
+    tests/engine/qwen4exp_evict_test.cpp
+    engine/qwen4exp_evict.cpp
+    engine/qwen4exp_prefix.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_evict_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_evict_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_evict_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_evict_selftest PRIVATE
+    J03_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    J03_MODEL_DIR_DEFAULT="${J03_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_evict_selftest COMMAND qwen4exp_evict_selftest)
+endif()

@@ -16,6 +16,7 @@
 #include "qwen4exp_prefix.hpp"
 
 #include <cstdlib>
+#include <functional>
 #include <cstring>
 #include <map>
 #include <tuple>
@@ -159,6 +160,10 @@ struct Qwen4expPrefixIndex::Impl {
         std::uint32_t page_tokens = 0;
         std::size_t n_layer = 0;
         std::string domain;
+        // J03：快照序列化需要完整指纹（J02 只按域计数；model/templ/precision 纯追加存一份）。
+        std::string model;
+        std::string templ;
+        std::uint64_t precision = 0;
         Node* node = nullptr;               // 挂载节点（存活期由域树保证）
         std::vector<std::int32_t> tokens;   // tokens_seen[0, position)
         // L 段页引用共享（只读；refs +1，不拷贝页内容）
@@ -184,6 +189,7 @@ struct Qwen4expPrefixIndex::Impl {
     Qwen4expPrefixLimits limits;
     Qwen4expPrefixHashFn hash_fn = &qwen4exp_prefix_default_hash;
     void* hash_ctx = nullptr;
+    Qwen4expPrefixHooks hooks;   // J03 生命周期观察者（默认全 nullptr = 零变化）
     std::map<std::string, Domain> domains;
     std::map<std::uint64_t, std::unique_ptr<Checkpoint>> checkpoints;
     std::uint64_t next_id = 0;
@@ -283,17 +289,24 @@ struct Qwen4expPrefixIndex::Impl {
         out->checkpoints = static_cast<std::uint64_t>(checkpoints.size());
         out->checkpoint_snapshot_bytes = 0;
         out->checkpoint_page_refs = 0;
+        out->checkpoint_page_bytes = 0;
         for (const auto& kv : checkpoints) {
             const Checkpoint& cp = *kv.second;
             out->checkpoint_snapshot_bytes += cp.snap_bytes;
             for (const auto& tbl : cp.kv_pages) {
                 for (const auto& pg : tbl) {
-                    if (pg) ++out->checkpoint_page_refs;
+                    if (pg) {
+                        ++out->checkpoint_page_refs;
+                        out->checkpoint_page_bytes += pg->bytes;
+                    }
                 }
             }
             for (const auto& tbl : cp.idx_pages) {
                 for (const auto& pg : tbl) {
-                    if (pg) ++out->checkpoint_page_refs;
+                    if (pg) {
+                        ++out->checkpoint_page_refs;
+                        out->checkpoint_page_bytes += pg->bytes;
+                    }
                 }
             }
         }
@@ -479,6 +492,9 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
     cp->page_tokens = session.page_tokens;
     cp->n_layer = nl;
     cp->domain = fp.domain;
+    cp->model = fp.model;
+    cp->templ = fp.templ;
+    cp->precision = fp.precision;
     cp->tokens = session.tokens_seen;
     cp->kv_pages = session.kv_pages;  // shared_ptr 拷贝：refs +1，不拷贝页内容
     cp->idx_pages = session.idx_pages;
@@ -499,9 +515,11 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
     if (!treePtr) treePtr = std::make_unique<Impl::Root>();
     Impl::Node* node = im.ensurePath(*treePtr, prefixTokens, L);
     cp->node = node;
+    std::uint64_t replacedOldId = 0;
     if (replacing) {
         auto old = im.checkpoints.find(node->checkpoint_id);
         if (old != im.checkpoints.end()) {
+            replacedOldId = old->first;
             node->checkpoint_id = 0;
             im.releaseCheckpoint(*old->second);
             im.checkpoints.erase(old);
@@ -513,6 +531,13 @@ HybridStatus Qwen4expPrefixIndex::register_checkpoint(const Qwen4expPlan& plan,
     im.checkpoints[id] = std::move(cp);
     ++im.counters.registrations;
     *out_id = id;
+    // J03 生命周期观察者（挂接后才通知；替换场景先旧后新，期间不触发收缩）。
+    if (replacedOldId != 0 && im.hooks.on_remove != nullptr) {
+        im.hooks.on_remove(im.hooks.ctx, replacedOldId);
+    }
+    if (im.hooks.on_register != nullptr) {
+        im.hooks.on_register(im.hooks.ctx, id, fp, L);
+    }
     return okStatus(task);
 }
 
@@ -609,6 +634,7 @@ HybridStatus Qwen4expPrefixIndex::remove_checkpoint(std::uint64_t checkpoint_id,
     im.releaseCheckpoint(cp);
     im.checkpoints.erase(it);
     ++im.counters.removed;
+    if (im.hooks.on_remove != nullptr) im.hooks.on_remove(im.hooks.ctx, checkpoint_id);
     if (removed != nullptr) *removed = true;
     return okStatus(task);
 }
@@ -620,6 +646,7 @@ HybridStatus Qwen4expPrefixIndex::clear(std::string_view task) {
     im.domains.clear();
     im.nodes = 0;
     im.counters.removed += static_cast<std::uint64_t>(n);
+    if (im.hooks.on_clear != nullptr) im.hooks.on_clear(im.hooks.ctx);
     return okStatus(task);
 }
 
@@ -636,6 +663,119 @@ std::uint64_t Qwen4expPrefixIndex::checkpoint_count(std::string_view domain) con
     auto it = impl_->domains.find(std::string(domain));
     if (it == impl_->domains.end()) return 0;
     return it->second.checkpoint_count;
+}
+
+// ---------------------------------------------------------------------------
+// J03 挂接点：生命周期观察者 / 孤儿节点收缩 / 检查点只读视图
+// ---------------------------------------------------------------------------
+
+void Qwen4expPrefixIndex::set_hooks(const Qwen4expPrefixHooks& hooks) {
+    impl_->hooks = hooks;
+}
+
+HybridStatus Qwen4expPrefixIndex::shrink_orphans(Qwen4expPrefixShrinkStats* out,
+                                                 std::string_view task) {
+    Impl& im = *impl_;
+    Qwen4expPrefixShrinkStats st;
+    st.nodes_before = im.nodes;
+    // 由深到浅：子树里没有任何检查点的块节点整棵回收；仍挂检查点的节点及其祖先保留。
+    std::function<bool(Impl::Node*)> prune = [&](Impl::Node* n) -> bool {
+        for (auto it = n->children.begin(); it != n->children.end();) {
+            std::vector<std::unique_ptr<Impl::Node>>& bucket = it->second;
+            for (auto bit = bucket.begin(); bit != bucket.end();) {
+                if (prune(bit->get())) {
+                    ++bit;
+                } else {
+                    bit = bucket.erase(bit);
+                    if (im.nodes > 0) --im.nodes;
+                    ++st.nodes_removed;
+                }
+            }
+            if (bucket.empty()) {
+                it = n->children.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return n->checkpoint_id != 0 || !n->children.empty();
+    };
+    for (auto dit = im.domains.begin(); dit != im.domains.end();) {
+        Impl::Domain& dom = dit->second;
+        for (auto tit = dom.trees.begin(); tit != dom.trees.end();) {
+            Impl::Root& root = *tit->second;
+            prune(&root.root);
+            if (root.root.children.empty()) {
+                tit = dom.trees.erase(tit);
+                ++st.trees_removed;
+            } else {
+                ++tit;
+            }
+        }
+        if (dom.trees.empty() && dom.checkpoint_count == 0) {
+            dit = im.domains.erase(dit);
+            ++st.domains_removed;
+        } else {
+            ++dit;
+        }
+    }
+    st.nodes_after = im.nodes;
+    if (out != nullptr) *out = st;
+    return okStatus(task);
+}
+
+bool Qwen4expPrefixIndex::checkpoint_view(std::uint64_t checkpoint_id,
+                                          Qwen4expCheckpointView* out) const {
+    if (out == nullptr) return false;
+    const Impl& im = *impl_;
+    auto it = im.checkpoints.find(checkpoint_id);
+    if (it == im.checkpoints.end()) return false;
+    const Impl::Checkpoint& cp = *it->second;
+    Qwen4expCheckpointView v;
+    v.id = cp.id;
+    v.fp.domain = cp.domain;
+    v.fp.model = cp.model;
+    v.fp.templ = cp.templ;
+    v.fp.precision = cp.precision;
+    v.position = cp.position;
+    v.max_ctx = cp.max_ctx;
+    v.page_tokens = cp.page_tokens;
+    v.n_layer = cp.n_layer;
+    v.tokens = &cp.tokens;
+    v.kv_pages = &cp.kv_pages;
+    v.idx_pages = &cp.idx_pages;
+    v.snap_ptr = cp.snap_ptr;
+    v.snap_bytes = cp.snap_bytes;
+    v.ssm_bytes = cp.ssm_bytes;
+    v.conv_bytes = cp.conv_bytes;
+    v.hist_bytes = cp.hist_bytes;
+    v.ssm_state_cur = &cp.ssm_state_cur;
+    v.ssm_conv_cur = &cp.ssm_conv_cur;
+    v.ple_hist_cur = &cp.ple_hist_cur;
+    v.page_refs = 0;
+    v.page_bytes = 0;
+    v.page_bytes_only_checkpoint = 0;
+    auto scan = [&](const std::vector<std::vector<Qwen4expPagePtr>>& tables) {
+        for (const auto& tbl : tables) {
+            for (const auto& pg : tbl) {
+                if (!pg) continue;
+                ++v.page_refs;
+                v.page_bytes += pg->bytes;
+                // 仅本检查点持有（use_count==1）→ 驱逐即归零归还池。
+                if (pg.use_count() == 1) v.page_bytes_only_checkpoint += pg->bytes;
+            }
+        }
+    };
+    scan(cp.kv_pages);
+    scan(cp.idx_pages);
+    *out = v;
+    return true;
+}
+
+std::vector<std::uint64_t> Qwen4expPrefixIndex::checkpoint_ids() const {
+    std::vector<std::uint64_t> ids;
+    ids.reserve(impl_->checkpoints.size());
+    for (const auto& kv : impl_->checkpoints) ids.push_back(kv.first);
+    return ids;
 }
 
 // ---------------------------------------------------------------------------
@@ -734,6 +874,7 @@ HybridStatus Qwen4expPrefixIndex::apply_checkpoint(const Qwen4expPlan& plan,
     // 3) position/tokens_seen 截断点 = L（检查点保存的前缀 token）。
     session.position = cp.position;
     session.tokens_seen = cp.tokens;
+    if (im.hooks.on_resume != nullptr) im.hooks.on_resume(im.hooks.ctx, checkpoint_id);
     return okStatus(task);
 }
 
