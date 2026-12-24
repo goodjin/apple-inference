@@ -134,6 +134,10 @@ class QueueSet {
     // 批内不可单独取消某条命令（找茬 N3 限制）：cancel 只改整个批次的状态；合批
     // 调用点（mul_mat_id / rope_batch）是同步 submitBatch+wait，不暴露中途 cancel，
     // 要中止只能等整批完成或 wait 超时——合批牺牲了批内可取消性。
+    // grid 维上限（H06 找茬 B1）：每条命令的 groupsPerGrid[0..2] 都必须 ≤ 65535
+    // （Apple GPU 上限），越界整批拒收 InvalidArgument(stage="queue")、out==0、
+    // 不绑任何块、不留批次记录。调用方需自行按形状切块（如 rope_batch 按头切、
+    // gemm_q4_k_offset_commands 按 T 切）。
     Status submitBatch(QueueId queue, const std::vector<BatchCommand>& commands, BatchId& out,
                        std::string_view task = {});
 

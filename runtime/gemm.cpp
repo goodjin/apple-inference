@@ -27,6 +27,7 @@
 
 #include "q4_1_msl.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -383,6 +384,76 @@ kernel void gemm_q4_k(device const uchar* w [[buffer(0)]],
 }
 )METAL";
 
+// H06 grouped（纯追加）：gemm_q4_k_offset 内核。与 gemm_q4_k 逐运算相同（同一
+// Q4_K 解码、同一行内累加顺序、同一调度几何），只在寻址上加三个偏移：权重
+// 基址的 64 位字节偏移 weightOffset（专家切片），x / y 的 64 位元素偏移
+// xOffset / yOffset（聚组时多组共享一块聚集缓冲）。本源码串 = kGemmQ4KMsl +
+// 本段（复用其 gemm_load_u32 / gemm_f16_to_f32 / gemv_q4k_scale /
+// gemv_q4k_min 与 gemm_q4_k 内核；既有 kGemmQ4KMsl 一字未改，两者缓存键不同）。
+// 参数块 40 字节：n(u32)@0 + rows(u32)@4 + tokens(u32)@8 + 保留(u32)@12 +
+// weightOffset(u64)@16 + xOffset(u64)@24 + yOffset(u64)@32（小端）。
+constexpr const char* kGemmQ4KOffsetExtraMsl = R"METAL(
+ulong gemm_load_u64(device const uchar* p, uint offset) {
+    ulong v = 0;
+    for (uint i = 0; i < 8u; ++i) {
+        v |= ulong(p[offset + i]) << (8u * i);
+    }
+    return v;
+}
+
+kernel void gemm_q4_k_offset(device const uchar* w [[buffer(0)]],
+                             device const float* x [[buffer(1)]],
+                             device float* y [[buffer(2)]],
+                             device const uchar* params [[buffer(3)]],
+                             uint tid [[thread_position_in_grid]]) {
+    const uint n = gemm_load_u32(params, 0);
+    const uint rows = gemm_load_u32(params, 4);
+    const uint tokens = gemm_load_u32(params, 8);
+    const ulong weightOffset = gemm_load_u64(params, 16);
+    const ulong xOffset = gemm_load_u64(params, 24);
+    const ulong yOffset = gemm_load_u64(params, 32);
+    const uint t = tid / rows;
+    const uint r = tid % rows;
+    if (t >= tokens) {
+        return;
+    }
+    const uint blocks = (n + 255u) / 256u;
+    const uint stride = blocks * 144u;
+    // 行内指针：基址 = w + weightOffset（64 位字节偏移），再按 64 位乘法定位行。
+    device const uchar* wrow = w + static_cast<size_t>(weightOffset) +
+                               static_cast<size_t>(r) * static_cast<size_t>(stride);
+    // 输入行基址 = x + xOffset（64 位元素偏移）+ t·n。
+    device const float* xrow =
+        x + static_cast<size_t>(xOffset) + static_cast<size_t>(t) * static_cast<size_t>(n);
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar* block = wrow + static_cast<size_t>(b) * 144u;
+        const float d = gemm_f16_to_f32(uint(block[0]) | (uint(block[1]) << 8));
+        const float dmin = gemm_f16_to_f32(uint(block[2]) | (uint(block[3]) << 8));
+        const uint first = b * 256u;
+        // 与 gemm_q4_k 逐语句相同的 4×64 元素大组解码与累加顺序。
+        for (uint g = 0; g < 4u; ++g) {
+            device const uchar* qs = block + 16u + g * 32u;
+            const float d1 = d * float(gemv_q4k_scale(block, 2u * g));
+            const float m1 = dmin * float(gemv_q4k_min(block, 2u * g));
+            const float d2 = d * float(gemv_q4k_scale(block, 2u * g + 1u));
+            const float m2 = dmin * float(gemv_q4k_min(block, 2u * g + 1u));
+            for (uint k = 0; k < 32u; ++k) {
+                const uint byte = uint(qs[k]);
+                if (first + g * 64u + k < n) {
+                    acc += (d1 * float(byte & 0xFu) - m1) * xrow[first + g * 64u + k];
+                }
+                if (first + g * 64u + 32u + k < n) {
+                    acc += (d2 * float(byte >> 4) - m2) * xrow[first + g * 64u + 32u + k];
+                }
+            }
+        }
+    }
+    y[static_cast<size_t>(yOffset) + static_cast<size_t>(t) * static_cast<size_t>(rows) +
+      static_cast<size_t>(r)] = acc;
+}
+)METAL";
+
 // Q4_1 内核（卡 F03-pre-Q4_1.gemm.01；设计 F-engine.md v2.3 §5.1；解码片段与
 // gemv_q4_1 共用 runtime/q4_1_msl.hpp）：
 // 块 20 字节 / 32 元素；d = 块内 [0:2]、m = 块内 [2:4] 的小端 fp16（先转
@@ -587,6 +658,73 @@ Status gemmRun(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
     return st;
 }
 
+// H06 grouped（B1）：Q4_K 偏移多位置 gemm 的公共校验与命令构造（不提交）。
+// 单条命令网格上限：Apple GPU 每个 grid 维 ≤ 65535 线程组（H05 找茬 N5 同类；
+// 在 gemm_q4_k_offset_command / submitBatchOnce 两处守卫）。gemm_q4_k_offset 的
+// groupsPerGrid[0] = ceil(tokens·rows/256) → tokens·rows ≤ 65535·256 = 16,776,960；
+// 超限时单条命令拒收，大形状用 gemm_q4_k_offset_commands 按 T 切块（每段一条
+// 命令、同一批内串行；每行独立 → 逐位不变）。
+constexpr std::uint32_t kMaxGroupsPerGridDim = 65535;
+constexpr std::uint64_t kMaxThreadsPerQ4KOffsetCommand =
+    static_cast<std::uint64_t>(kMaxGroupsPerGridDim) * kGemmThreads;  // 16,776,960
+
+Status validateQ4KOffset(std::string_view task, std::uint32_t n, std::uint32_t rows,
+                         std::uint32_t tokens, BufferId w, BufferId x, BufferId y,
+                         std::uint64_t weightOffset, std::uint64_t xElemOffset,
+                         std::uint64_t yElemOffset) {
+    const std::uint64_t stride = ((static_cast<std::uint64_t>(n) + 255u) / 256u) * 144u;
+    const Status invalid = validateGemm(task, n, rows, tokens, stride, w, x, y);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    if (weightOffset % 144u != 0u) {
+        return invalidArgument(task, "weightOffset not aligned to 144-byte Q4_K block: " +
+                                          std::to_string(weightOffset));
+    }
+    const std::uint64_t sliceBytes = static_cast<std::uint64_t>(rows) * stride;
+    if (weightOffset > 0xFFFFFFFFFFFFFFFFull - sliceBytes) {
+        return invalidArgument(task, "weightOffset + rows*stride overflows uint64");
+    }
+    const std::uint64_t xElems = static_cast<std::uint64_t>(tokens) * n;
+    if (xElemOffset > 0xFFFFFFFFFFFFFFFFull - xElems) {
+        return invalidArgument(task, "xElemOffset + tokens*n overflows uint64");
+    }
+    const std::uint64_t yElems = static_cast<std::uint64_t>(tokens) * rows;
+    if (yElemOffset > 0xFFFFFFFFFFFFFFFFull - yElems) {
+        return invalidArgument(task, "yElemOffset + tokens*rows overflows uint64");
+    }
+    return ok();
+}
+
+void fillQ4KOffsetCommand(const Kernel& kernel, BufferId w, BufferId x, BufferId y,
+                          std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                          std::uint64_t weightOffset, std::uint64_t xElemOffset,
+                          std::uint64_t yElemOffset, BatchCommand& out) {
+    out = BatchCommand{};
+    unsigned char param[40];
+    std::memcpy(param, &n, sizeof(n));
+    std::memcpy(param + 4, &rows, sizeof(rows));
+    std::memcpy(param + 8, &tokens, sizeof(tokens));
+    const std::uint32_t reserved = 0;
+    std::memcpy(param + 12, &reserved, sizeof(reserved));
+    std::memcpy(param + 16, &weightOffset, sizeof(weightOffset));
+    std::memcpy(param + 24, &xElemOffset, sizeof(xElemOffset));
+    std::memcpy(param + 32, &yElemOffset, sizeof(yElemOffset));
+    KernelArgDesc paramDesc;
+    paramDesc.kind = KernelArgDesc::Kind::ConstBytes;
+    paramDesc.buffer = 0;
+    paramDesc.access = Access::Read;
+    paramDesc.bytes = nullptr;  // 批量路径不读该指针：字节在 constBytes 里
+    paramDesc.byteLen = static_cast<Bytes>(sizeof(param));
+    out.kernel = kernel;
+    out.args.push_back(bufferArg(w, Access::Read));
+    out.args.push_back(bufferArg(x, Access::Read));
+    out.args.push_back(bufferArg(y, Access::ReadWrite));
+    out.args.push_back(paramDesc);
+    out.constBytes.assign(param, param + sizeof(param));
+    out.dispatch = gemmDispatch(tokens, rows);
+}
+
 }  // namespace
 
 // F32 权重的 gemm（设计 §1.1 / §6.3.1 / §6.4）。
@@ -682,6 +820,72 @@ Status gemm_q4_1(PipelineCache& cache, QueueSet& queues, BufferId w, BufferId x,
     // weightBytesRead = rows·stride（与 tokens 无关）。
     return gemmRun(cache, queues, kGemmQ4_1Msl, "gemm_q4_1", w, x, y, n, rows, tokens,
                    static_cast<std::uint64_t>(rows) * stride, weightBytesRead, task);
+}
+
+// H06 grouped（E06 纯追加）：Q4_K 多位置 gemm 偏移命令的构造（不提交）。
+// 单条命令网格越界（tokens·rows > 65535·256）时拒收；大形状用 _commands 切块。
+Status gemm_q4_k_offset_command(PipelineCache& cache, BufferId w, BufferId x, BufferId y,
+                                std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                                std::uint64_t weightOffset, std::uint64_t xElemOffset,
+                                std::uint64_t yElemOffset, BatchCommand& out,
+                                std::string_view task) {
+    out = BatchCommand{};
+    const Status invalid = validateQ4KOffset(task, n, rows, tokens, w, x, y, weightOffset,
+                                             xElemOffset, yElemOffset);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    if (static_cast<std::uint64_t>(tokens) * rows > kMaxThreadsPerQ4KOffsetCommand) {
+        return invalidArgument(
+            task, "tokens*rows exceeds single-command grid limit: ceil(tokens*rows/256) > 65535 (tokens=" +
+                      std::to_string(tokens) + ", rows=" + std::to_string(rows) +
+                      "); use gemm_q4_k_offset_commands");
+    }
+    static const std::string offsetSource =
+        std::string(kGemmQ4KMsl) + kGemmQ4KOffsetExtraMsl;
+    Kernel kernel;
+    Status st = cache.get(offsetSource.c_str(), "gemm_q4_k_offset", CompileOptions{}, kernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    fillQ4KOffsetCommand(kernel, w, x, y, n, rows, tokens, weightOffset, xElemOffset, yElemOffset,
+                         out);
+    return ok();
+}
+
+// H06 grouped（B1 修复；E06 纯追加）：按 T 维切块的多位置 gemm 命令（追加到 out）。
+Status gemm_q4_k_offset_commands(PipelineCache& cache, BufferId w, BufferId x, BufferId y,
+                                 std::uint32_t n, std::uint32_t rows, std::uint32_t tokens,
+                                 std::uint64_t weightOffset, std::uint64_t xElemOffset,
+                                 std::uint64_t yElemOffset, std::vector<BatchCommand>& out,
+                                 std::string_view task) {
+    const Status invalid = validateQ4KOffset(task, n, rows, tokens, w, x, y, weightOffset,
+                                             xElemOffset, yElemOffset);
+    if (invalid.code != Status::Code::Ok) {
+        return invalid;
+    }
+    static const std::string offsetSource =
+        std::string(kGemmQ4KMsl) + kGemmQ4KOffsetExtraMsl;
+    Kernel kernel;
+    Status st = cache.get(offsetSource.c_str(), "gemm_q4_k_offset", CompileOptions{}, kernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+    // rows ∈ [1, 1048576] → maxTokens ∈ [16, 16776960]；每段 tokens·rows ≤ 上限。
+    const std::uint64_t maxTokens = kMaxThreadsPerQ4KOffsetCommand / rows;
+    std::uint64_t done = 0;
+    while (done < tokens) {
+        const std::uint32_t seg = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(maxTokens, static_cast<std::uint64_t>(tokens) - done));
+        BatchCommand cmd;
+        fillQ4KOffsetCommand(kernel, w, x, y, n, rows, seg, weightOffset,
+                             xElemOffset + done * n, yElemOffset + done * rows, cmd);
+        out.push_back(std::move(cmd));
+        done += seg;
+    }
+    return ok();
 }
 
 }  // namespace rt

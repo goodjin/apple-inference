@@ -43,6 +43,10 @@ namespace {
 constexpr const char* kStageBuffer = "buffer";
 constexpr const char* kStageQueue = "queue";
 constexpr const char* kStagePipeline = "pipeline";
+// Apple GPU 每个 grid 维的线程组上限（H06 找茬 B1 防线前移；H05 rope_batch 与
+// H06 gemm_q4_k_offset_commands 各自在构造侧切块，这里在 submitBatchOnce 统一拒收
+// 越界命令，避免任何调用方把越界网格下传 Metal）。
+constexpr std::uint32_t kMaxThreadgroupsPerGridDim = 65535;
 
 Status makeStatus(Status::Code code, const char* stage, std::string_view task, std::uint64_t object,
                   std::string message) {
@@ -1010,6 +1014,14 @@ Status Submitter::submitBatchOnce(const std::vector<BatchCommand>& commands,
             if (cmd.dispatch.groupsPerGrid[i] == 0 || cmd.dispatch.threadsPerGroup[i] == 0) {
                 return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
                                   where + "dispatch geometry has a zero dimension");
+            }
+        }
+        // H06 找茬 B1：grid 各维 ≤ 65535（Apple GPU 上限）；越界命令整批拒收，
+        // 不分配提交号、不绑任何块、不留批次记录（与其它校验失败同形）。
+        for (int i = 0; i < 3; ++i) {
+            if (cmd.dispatch.groupsPerGrid[i] > kMaxThreadgroupsPerGridDim) {
+                return makeStatus(Status::Code::InvalidArgument, kStageQueue, task, 0,
+                                  where + "dispatch grid dimension exceeds 65535");
             }
         }
         const std::uint64_t threadsPerGroup =
