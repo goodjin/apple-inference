@@ -2567,12 +2567,15 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
 //                    引擎只写位置 [pos, pos+T) 的行，前缀 [0, pos) 不被改写；
 //                    discard 把 [分支点, high_water) 行清零（回到「位置 ≥ position
 //                    的行恒为 0」的未分支不变式）。快照内存 = 0。
-//   Ssm           —— 分支时把每个 SSM/PLE 层的活跃状态缓冲（cur 指向的那一个；
-//                    ping-pong 另一缓冲是旧值、引擎不读）拷进一块连续快照缓冲；
-//                    discard 拷回活跃缓冲并恢复 cur 指针。快照内存 =
-//                    n_ssm层 × [n_v_heads, head_dim, head_dim] f32（60 MiB @ 主模型）。
-//   Conv          —— 同 Ssm：快照 SSM conv 历史 + PLE conv 历史的活跃缓冲，
-//                    discard 拷回并恢复 ssm_conv_cur / ple_hist_cur。
+//   Ssm           —— 分支时把每个 SSM/PLE 层的活跃状态缓冲（cur 指向的那一个）
+//                    拷进一块连续快照缓冲（只存一份）；discard 时把快照同时写回
+//                    两块 ping-pong 缓冲并恢复 cur 指针——不变式：discard 后两块
+//                    ping-pong 缓冲均等于分支时刻活跃缓冲，cur=分支时刻活跃。
+//                    快照内存 = n_ssm层 × [n_v_heads, head_dim, head_dim] f32
+//                    （60 MiB @ 主模型；discard 多一次同量 memcpy）。
+//   Conv          —— 同 Ssm：快照 SSM conv 历史 + PLE conv 历史的活跃缓冲（一份），
+//                    discard 把快照同时写回两块 ping-pong 缓冲并恢复
+//                    ssm_conv_cur / ple_hist_cur（不变式同 Ssm）。
 //   Sample        —— 不存快照：discard 时 position 回到分支点、tokens_seen
 //                    截断到分支点（便宜状态，O(1) 重算/截断）。
 
@@ -2852,17 +2855,21 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
                              static_cast<std::uint32_t>(g.idx_dim), p, hw);
         }
     }
-    // 2) SSM state：拷回分支时的活跃缓冲并恢复 cur 指针。
+    // 2) SSM state：把分支时刻活跃缓冲的快照同时写回两块 ping-pong 缓冲，并恢复
+    //    cur 指针。不变式：discard 后两块 ping-pong 缓冲均等于分支时刻活跃缓冲；
+    //    cur = 分支时刻活跃（非活跃缓冲不再残留推进后的值）。
     if (mask & kQwen4expStateSsm) {
         std::uint64_t off = 0;
         for (std::size_t li = 0; li < nl; ++li) {
             const auto& v = views[li];
             if (v.stateBytes == 0) continue;
             const bool cur = tx.ssm_snap_cur[li] != 0;
-            void* dst = cur ? v.stateB : v.stateA;
+            void* dstLive = cur ? v.stateB : v.stateA;
+            void* dstOther = cur ? v.stateA : v.stateB;
             if (tx.ssm_snap_ptr != nullptr) {
-                std::memcpy(dst, static_cast<const std::uint8_t*>(tx.ssm_snap_ptr) + off,
-                            static_cast<std::size_t>(v.stateBytes));
+                const auto* src = static_cast<const std::uint8_t*>(tx.ssm_snap_ptr) + off;
+                std::memcpy(dstLive, src, static_cast<std::size_t>(v.stateBytes));
+                std::memcpy(dstOther, src, static_cast<std::size_t>(v.stateBytes));
             }
             off += v.stateBytes;
         }
@@ -2870,17 +2877,20 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
         releaseSnap(pool, &tx.ssm_snap, &tx.ssm_snap_ptr, &tx.ssm_snap_bytes);
         tx.ssm_snap_cur.clear();
     }
-    // 3) conv 历史：拷回 SSM conv 与 PLE conv 活跃缓冲并恢复 cur 指针。
+    // 3) conv 历史：把快照同时写回 SSM conv 与 PLE conv 历史的两块 ping-pong 缓冲，
+    //    并恢复 cur 指针（不变式同 SSM state）。
     if (mask & kQwen4expStateConv) {
         std::uint64_t off = 0;
         for (std::size_t li = 0; li < nl; ++li) {
             const auto& v = views[li];
             if (v.convBytes == 0) continue;
             const bool cur = tx.conv_snap_ssm_cur[li] != 0;
-            void* dst = cur ? v.convB : v.convA;
+            void* dstLive = cur ? v.convB : v.convA;
+            void* dstOther = cur ? v.convA : v.convB;
             if (tx.conv_snap_ptr != nullptr) {
-                std::memcpy(dst, static_cast<const std::uint8_t*>(tx.conv_snap_ptr) + off,
-                            static_cast<std::size_t>(v.convBytes));
+                const auto* src = static_cast<const std::uint8_t*>(tx.conv_snap_ptr) + off;
+                std::memcpy(dstLive, src, static_cast<std::size_t>(v.convBytes));
+                std::memcpy(dstOther, src, static_cast<std::size_t>(v.convBytes));
             }
             off += v.convBytes;
         }
@@ -2888,10 +2898,12 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
             const auto& v = views[li];
             if (v.histBytes == 0) continue;
             const bool cur = tx.conv_snap_ple_cur[li] != 0;
-            void* dst = cur ? v.histB : v.histA;
+            void* dstLive = cur ? v.histB : v.histA;
+            void* dstOther = cur ? v.histA : v.histB;
             if (tx.conv_snap_ptr != nullptr) {
-                std::memcpy(dst, static_cast<const std::uint8_t*>(tx.conv_snap_ptr) + off,
-                            static_cast<std::size_t>(v.histBytes));
+                const auto* src = static_cast<const std::uint8_t*>(tx.conv_snap_ptr) + off;
+                std::memcpy(dstLive, src, static_cast<std::size_t>(v.histBytes));
+                std::memcpy(dstOther, src, static_cast<std::size_t>(v.histBytes));
             }
             off += v.histBytes;
         }

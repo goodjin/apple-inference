@@ -27,7 +27,10 @@
 //      - real_txn_discard_equals_origin：discard 后状态与「从未分支（停在原点）」
 //        逐位一致（KV/indexer 全缓冲、SSM/conv/PLE 活跃缓冲+cur、position/
 //        tokens_seen）；
-//      - real_txn_mixed_accept_8：8 种混合掩码（逐状态混合接受）逐状态对参考一致；
+//      - real_txn_mixed_accept_13：13 种混合掩码（逐状态混合接受，含每种单类型
+//        discard 其余 accept 的 5 组）逐状态对参考一致；
+//      - real_txn_consistent_partial_accept：一致部分接受 m=1,2（branch(All)→推进3→
+//        accept(All)→commit 滚动重放到 m）后续生成与「直接推进 m 步再续生成」逐位一致；
 //      - real_txn_continue_generate：accept / discard 后续贪心生成与无分支路径
 //        token 序列与逐步 logits 逐位一致。
 //
@@ -1144,6 +1147,353 @@ void testOfflineMemoryCost(Fx& fx, const Qwen4expPlan& plan) {
 }
 
 // ---------------------------------------------------------------------------
+// A6. 找茬 B1 对抗：discard 后再次 branch/推进（奇偶步）、discard→fork→推进
+// ---------------------------------------------------------------------------
+// 背景（找茬 I01-findings B1）：discard 只恢复活跃缓冲 + cur，非活跃 ping-pong
+// 缓冲留着推进后的值。本用例用合法调用序（branch→推进 k1（奇/偶）→discard→
+// 再 branch→推进→与「无第一次分支直接推进同样净步数」逐位比；以及 discard→
+// fork→branch→推进）验证 cur 与缓冲是否脱钩。
+void testOfflineRepushAfterDiscard(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "txn_offline_repush_after_discard";
+    const std::uint32_t bits[2] = {kSsm, kConv};
+    const char* bitNames[2] = {"Ssm", "Conv"};
+    const std::int32_t adv1[1] = {501};
+    const std::int32_t adv2[1] = {502};
+    const std::int32_t fill[4] = {601, 602, 603, 604};
+    Qwen4expSession origin, ref1, ref2;
+    bool ok = true;
+    std::string why;
+    if (!engine::open_qwen4exp_session(fx.pool, plan, 32, origin).ok() ||
+        !engine::open_qwen4exp_session(fx.pool, plan, 32, ref1).ok() ||
+        !engine::open_qwen4exp_session(fx.pool, plan, 32, ref2).ok()) {
+        report(name, false, "open 会话失败");
+        return;
+    }
+    makeOriginState(origin, plan, 4, 51);
+    if (!forkSession(fx, plan, origin, ref1, &why) ||
+        !forkSession(fx, plan, origin, ref2, &why) ||
+        !simulateAdvance(ref1, plan, adv1, 1) || !simulateAdvance(ref2, plan, adv1, 1) ||
+        !simulateAdvance(ref2, plan, adv2, 1)) {
+        ok = false;
+        why = "reference 准备失败: " + why;
+    }
+    int cases = 0;
+    for (int bi = 0; bi < 2 && ok; ++bi) {
+        for (int k1 = 1; k1 <= 4 && ok; ++k1) {
+            // 路径 A：branch → 推进 k1（1..4 覆盖奇偶）→ discard → 再 branch →
+            // 推进 1（对拍直接推进 1）→ 再推进 1（对拍直接推进 2）
+            Qwen4expSession s;
+            if (!engine::open_qwen4exp_session(fx.pool, plan, 32, s).ok() ||
+                !forkSession(fx, plan, origin, s, &why)) {
+                ok = false;
+                why = "open/fork s 失败: " + why;
+                break;
+            }
+            const std::uint32_t bm = bits[bi] | kSample;  // 同时回退采样位置，保持「一致组合」
+            HybridStatus st = engine::branch_qwen4exp_session(fx.pool, plan, s, bm);
+            if (ok && (!st.ok() || !simulateAdvance(s, plan, fill, static_cast<std::uint32_t>(k1)) ||
+                       !(st = engine::discard_qwen4exp_session(fx.pool, plan, s, bm)).ok())) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " branch/推进/discard 失败: " + st.message;
+                break;
+            }
+            bool matched = false;
+            std::string m = compareState(bits[bi], s, origin, plan, &matched);
+            if (!matched) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " discard 后活跃状态 != 原点: " + m;
+                break;
+            }
+            st = engine::branch_qwen4exp_session(fx.pool, plan, s, bm);
+            if (!st.ok() || !simulateAdvance(s, plan, adv1, 1)) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " 再 branch+推进失败: " + st.message;
+                break;
+            }
+            matched = false;
+            m = compareState(bits[bi], s, ref1, plan, &matched);
+            if (!matched) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " 再 branch 后推进 1 步 != 无第一次分支直接推进 1 步: " + m;
+                break;
+            }
+            if (!simulateAdvance(s, plan, adv2, 1)) {
+                ok = false;
+                why = "simulateAdvance(adv2) 失败";
+                break;
+            }
+            matched = false;
+            m = compareState(bits[bi], s, ref2, plan, &matched);
+            if (!matched) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " 再 branch 后推进 2 步 != 无第一次分支直接推进 2 步: " + m;
+                break;
+            }
+            engine::release_qwen4exp_session(fx.pool, &s);
+
+            // 路径 B：branch → 推进 k1 → discard → fork（拷贝 cur 指向的缓冲）→
+            // 再 branch → 推进 1（对拍直接推进 1）
+            Qwen4expSession t, t2;
+            if (!engine::open_qwen4exp_session(fx.pool, plan, 32, t).ok() ||
+                !engine::open_qwen4exp_session(fx.pool, plan, 32, t2).ok() ||
+                !forkSession(fx, plan, origin, t, &why)) {
+                ok = false;
+                why = "open/fork t 失败: " + why;
+                engine::release_qwen4exp_session(fx.pool, &t2);
+                engine::release_qwen4exp_session(fx.pool, &t);
+                break;
+            }
+            const std::uint32_t bmT = bits[bi] | kSample;
+            st = engine::branch_qwen4exp_session(fx.pool, plan, t, bmT);
+            if (!st.ok() || !simulateAdvance(t, plan, fill, static_cast<std::uint32_t>(k1)) ||
+                !(st = engine::discard_qwen4exp_session(fx.pool, plan, t, bmT)).ok()) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " 路径B branch/推进/discard 失败: " + st.message;
+                engine::release_qwen4exp_session(fx.pool, &t2);
+                engine::release_qwen4exp_session(fx.pool, &t);
+                break;
+            }
+            if (!forkSession(fx, plan, t, t2, &why)) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " 路径B discard 后 fork 失败: " + why;
+                engine::release_qwen4exp_session(fx.pool, &t2);
+                engine::release_qwen4exp_session(fx.pool, &t);
+                break;
+            }
+            st = engine::branch_qwen4exp_session(fx.pool, plan, t2, bmT);
+            if (!st.ok() || !simulateAdvance(t2, plan, adv1, 1)) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " 路径B 再 branch+推进失败: " + st.message;
+            } else {
+                matched = false;
+                m = compareState(bits[bi], t2, ref1, plan, &matched);
+                if (!matched) {
+                    ok = false;
+                    why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                          " 路径B discard→fork→branch→推进 1 步 != 直接推进 1 步: " + m;
+                }
+            }
+            engine::release_qwen4exp_session(fx.pool, &t2);
+            engine::release_qwen4exp_session(fx.pool, &t);
+            ++cases;
+        }
+    }
+    report(name, ok, why,
+           ok ? ("cases=" + std::to_string(cases) +
+                 "（Ssm/Conv × k1=1..4 奇偶；路径A discard→再branch→推进1/2；"
+                 "路径B discard→fork→branch→推进1）与无第一次分支直接推进逐位一致")
+              : "");
+    engine::release_qwen4exp_session(fx.pool, &ref2);
+    engine::release_qwen4exp_session(fx.pool, &ref1);
+    engine::release_qwen4exp_session(fx.pool, &origin);
+}
+
+// ---------------------------------------------------------------------------
+// A7. 找茬 B1 不变量：discard 后两块 ping-pong 缓冲都等于分支时刻活跃缓冲
+// ---------------------------------------------------------------------------
+// 不变式（修复后）：discard 后两块 ping-pong 缓冲均等于分支时刻活跃缓冲；
+// cur = 分支时刻活跃。修复前只恢复活跃缓冲（非活跃缓冲残留推进后的值）→ 本用例 RED。
+void testOfflineDiscardRestoresBothBuffers(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "txn_offline_discard_both_pingpong_buffers";
+    const std::uint32_t bits[3] = {kSsm, kConv, kAll};
+    const char* bitNames[3] = {"Ssm", "Conv", "All"};
+    const std::int32_t fill[4] = {801, 802, 803, 804};
+    Qwen4expSession origin;
+    bool ok = true;
+    std::string why;
+    if (!engine::open_qwen4exp_session(fx.pool, plan, 32, origin).ok()) {
+        report(name, false, "open 会话失败");
+        return;
+    }
+    makeOriginState(origin, plan, 4, 61);
+    int cases = 0;
+    for (int bi = 0; bi < 3 && ok; ++bi) {
+        for (int k1 = 1; k1 <= 3 && ok; ++k1) {
+            Qwen4expSession s;
+            if (!engine::open_qwen4exp_session(fx.pool, plan, 32, s).ok() ||
+                !forkSession(fx, plan, origin, s, &why)) {
+                ok = false;
+                why = "open/fork s 失败: " + why;
+                break;
+            }
+            HybridStatus st = engine::branch_qwen4exp_session(fx.pool, plan, s, bits[bi]);
+            if (!st.ok() || !simulateAdvance(s, plan, fill, static_cast<std::uint32_t>(k1)) ||
+                !(st = engine::discard_qwen4exp_session(fx.pool, plan, s, bits[bi])).ok()) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " branch/推进/discard 失败: " + st.message;
+                engine::release_qwen4exp_session(fx.pool, &s);
+                break;
+            }
+            if (s.txn.mask != 0) {
+                ok = false;
+                why = "discard 后活动位未清";
+                engine::release_qwen4exp_session(fx.pool, &s);
+                break;
+            }
+            std::vector<LayerView> vs, vo;
+            if (!collectViews(s, plan, vs) || !collectViews(origin, plan, vo)) {
+                ok = false;
+                why = "views 解析失败";
+            } else if ((bits[bi] & kSsm) && s.ssm_state_cur != origin.ssm_state_cur) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " discard 后 ssm_state_cur 未恢复";
+            } else if ((bits[bi] & kConv) &&
+                       (s.ssm_conv_cur != origin.ssm_conv_cur ||
+                        s.ple_hist_cur != origin.ple_hist_cur)) {
+                ok = false;
+                why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                      " discard 后 conv/ple cur 未恢复";
+            } else {
+                for (int il = 0; il < plan.layer_count() && ok; ++il) {
+                    const std::size_t li = static_cast<std::size_t>(il);
+                    const LayerView& a = vs[li];
+                    const LayerView& b = vo[li];
+                    if ((bits[bi] & kSsm) && a.stateBytes != 0) {
+                        // 分支时刻活跃缓冲 = origin 的 cur 指向缓冲；两块都应等于它
+                        const void* live = origin.ssm_state_cur[li] ? b.stateB : b.stateA;
+                        if (std::memcmp(a.stateA, live,
+                                        static_cast<std::size_t>(a.stateBytes)) != 0 ||
+                            std::memcmp(a.stateB, live,
+                                        static_cast<std::size_t>(a.stateBytes)) != 0) {
+                            ok = false;
+                            why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                                  " 层 " + std::to_string(il) +
+                                  " discard 后两块 ping-pong 状态缓冲未同时等于分支时刻活跃缓冲";
+                        }
+                    }
+                    if (ok && (bits[bi] & kConv) && a.convBytes != 0) {
+                        const void* live =
+                            origin.ssm_conv_cur[li] ? b.convB : b.convA;
+                        if (std::memcmp(a.convA, live,
+                                        static_cast<std::size_t>(a.convBytes)) != 0 ||
+                            std::memcmp(a.convB, live,
+                                        static_cast<std::size_t>(a.convBytes)) != 0) {
+                            ok = false;
+                            why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                                  " 层 " + std::to_string(il) +
+                                  " discard 后两块 conv ping-pong 缓冲未同时等于分支时刻活跃缓冲";
+                        }
+                    }
+                    if (ok && (bits[bi] & kConv) && a.histBytes != 0) {
+                        const void* live =
+                            origin.ple_hist_cur[li] ? b.histB : b.histA;
+                        if (std::memcmp(a.histA, live,
+                                        static_cast<std::size_t>(a.histBytes)) != 0 ||
+                            std::memcmp(a.histB, live,
+                                        static_cast<std::size_t>(a.histBytes)) != 0) {
+                            ok = false;
+                            why = std::string(bitNames[bi]) + " k1=" + std::to_string(k1) +
+                                  " 层 " + std::to_string(il) +
+                                  " discard 后两块 PLE 历史 ping-pong 缓冲未同时等于分支时刻活跃缓冲";
+                        }
+                    }
+                }
+                if (ok && bits[bi] == kAll) {
+                    bool matched = false;
+                    const std::string m =
+                        compareState(kKv | kIdx | kSample, s, origin, plan, &matched);
+                    if (!matched) {
+                        ok = false;
+                        why = "All k1=" + std::to_string(k1) +
+                              " discard 后 KV/indexer/sample 未逐位等于分支前: " + m;
+                    }
+                }
+            }
+            ++cases;
+            engine::release_qwen4exp_session(fx.pool, &s);
+        }
+    }
+    report(name, ok, why,
+           ok ? ("cases=" + std::to_string(cases) +
+                 "（Ssm/Conv/All × k1=1..3）discard 后两块 ping-pong 缓冲均等于分支时刻活跃缓冲、"
+                 "cur=分支时刻活跃；All 同时 KV/indexer/sample 逐位 == 分支前")
+              : "");
+    engine::release_qwen4exp_session(fx.pool, &origin);
+}
+
+// ---------------------------------------------------------------------------
+// A8. 找茬 N3：accept 后同类型再 branch 从新 position 起算
+// ---------------------------------------------------------------------------
+
+void testOfflineRebranchAfterAccept(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "txn_offline_rebranch_after_accept";
+    const std::uint32_t bits[5] = {kKv, kSsm, kConv, kIdx, kSample};
+    const char* bitNames[5] = {"Kv", "Ssm", "Conv", "Indexer", "Sample"};
+    const std::int32_t a1[1] = {701};
+    const std::int32_t a2[1] = {702};
+    const std::int32_t a3[1] = {703};
+    const std::int32_t a4[1] = {704};
+    Qwen4expSession origin, ref6;
+    bool ok = true;
+    std::string why;
+    if (!engine::open_qwen4exp_session(fx.pool, plan, 32, origin).ok() ||
+        !engine::open_qwen4exp_session(fx.pool, plan, 32, ref6).ok()) {
+        report(name, false, "open 会话失败");
+        return;
+    }
+    makeOriginState(origin, plan, 4, 71);
+    if (!forkSession(fx, plan, origin, ref6, &why) || !simulateAdvance(ref6, plan, a1, 1) ||
+        !simulateAdvance(ref6, plan, a2, 1)) {
+        ok = false;
+        why = "ref6 准备失败: " + why;
+    }
+    for (int bi = 0; bi < 5 && ok; ++bi) {
+        Qwen4expSession s;
+        if (!engine::open_qwen4exp_session(fx.pool, plan, 32, s).ok() ||
+            !forkSession(fx, plan, origin, s, &why)) {
+            ok = false;
+            why = "open/fork s 失败: " + why;
+            break;
+        }
+        HybridStatus st = engine::branch_qwen4exp_session(fx.pool, plan, s, bits[bi]);
+        if (!st.ok() || !simulateAdvance(s, plan, a1, 1) || !simulateAdvance(s, plan, a2, 1) ||
+            !(st = engine::accept_qwen4exp_session(fx.pool, plan, s, bits[bi])).ok()) {
+            ok = false;
+            why = std::string(bitNames[bi]) + " 第一轮 branch/推进/accept 失败: " + st.message;
+            engine::release_qwen4exp_session(fx.pool, &s);
+            break;
+        }
+        // accept 后同类型再 branch：应从新 position=6 起算
+        st = engine::branch_qwen4exp_session(fx.pool, plan, s, bits[bi]);
+        if (!st.ok()) {
+            ok = false;
+            why = std::string(bitNames[bi]) + " accept 后同类型再 branch 失败: " + st.message;
+            engine::release_qwen4exp_session(fx.pool, &s);
+            break;
+        }
+        if (!simulateAdvance(s, plan, a3, 1) || !simulateAdvance(s, plan, a4, 1) ||
+            !(st = engine::discard_qwen4exp_session(fx.pool, plan, s, bits[bi])).ok()) {
+            ok = false;
+            why = std::string(bitNames[bi]) + " 第二轮推进/discard 失败: " + st.message;
+            engine::release_qwen4exp_session(fx.pool, &s);
+            break;
+        }
+        bool matched = false;
+        const std::string m = compareState(bits[bi], s, ref6, plan, &matched);
+        if (!matched) {
+            ok = false;
+            why = std::string(bitNames[bi]) + " accept→再branch→推进→discard != 新分支点(位置6): " + m;
+        }
+        engine::release_qwen4exp_session(fx.pool, &s);
+    }
+    report(name, ok, why,
+           ok ? "五状态各自 branch@4→推进2→accept→再 branch@6→推进2→discard == 位置6 参考"
+              : "");
+    engine::release_qwen4exp_session(fx.pool, &ref6);
+    engine::release_qwen4exp_session(fx.pool, &origin);
+}
+
+// ---------------------------------------------------------------------------
 // 离线入口
 // ---------------------------------------------------------------------------
 
@@ -1154,7 +1504,9 @@ void testOffline(const std::string& specPath) {
                                "txn_offline_state_ssm",     "txn_offline_state_conv",
                                "txn_offline_state_indexer", "txn_offline_state_sample",
                                "txn_offline_mixed_32",      "txn_offline_independent_branch_positions",
-                               "txn_offline_memory_cost"};
+                               "txn_offline_memory_cost",   "txn_offline_repush_after_discard",
+                               "txn_offline_discard_both_pingpong_buffers",
+                               "txn_offline_rebranch_after_accept"};
         for (const char* n : names) skip(n, "spec.json 不存在: " + specPath);
         return;
     }
@@ -1164,7 +1516,9 @@ void testOffline(const std::string& specPath) {
                                "txn_offline_state_ssm",     "txn_offline_state_conv",
                                "txn_offline_state_indexer", "txn_offline_state_sample",
                                "txn_offline_mixed_32",      "txn_offline_independent_branch_positions",
-                               "txn_offline_memory_cost"};
+                               "txn_offline_memory_cost",   "txn_offline_repush_after_discard",
+                               "txn_offline_discard_both_pingpong_buffers",
+                               "txn_offline_rebranch_after_accept"};
         for (const char* n : names) skip(n, "设备不可用");
         return;
     }
@@ -1180,6 +1534,9 @@ void testOffline(const std::string& specPath) {
     testOfflineMixed(fx, plan);
     testOfflineIndependentBranchPositions(fx, plan);
     testOfflineMemoryCost(fx, plan);
+    testOfflineRepushAfterDiscard(fx, plan);
+    testOfflineDiscardRestoresBothBuffers(fx, plan);
+    testOfflineRebranchAfterAccept(fx, plan);
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,8 +1594,9 @@ bool bitsEqual(const float* a, const float* b, std::size_t n) {
 }
 
 void testReal(const std::string& specPath, const std::string& modelDir) {
-    const char* realNames[4] = {"real_txn_branch_accept_equals_direct",
-                                "real_txn_discard_equals_origin", "real_txn_mixed_accept_8",
+    const char* realNames[5] = {"real_txn_branch_accept_equals_direct",
+                                "real_txn_discard_equals_origin", "real_txn_mixed_accept_13",
+                                "real_txn_consistent_partial_accept",
                                 "real_txn_continue_generate"};
     std::string why;
     std::error_code ec;
@@ -1410,9 +1768,11 @@ void testReal(const std::string& specPath, const std::string& modelDir) {
         }
     }
 
-    // ---- 3) 混合接受 8 组合（真实模型；在 direct 仍停在 pos=4 时比较） ----
+    // ---- 3) 混合接受 13 组合（真实模型；在 direct 仍停在 pos=4 时比较）----
+    // 现有 8 组 + 找茬 B2 补差集：每种单类型 discard、其余 accept 的 5 组
+    // （All\Sample 与现有 Kv|Ssm|Conv|Idx 同，保留重复项以凑齐 5 组口径）。
     {
-        const std::uint32_t masks[8] = {
+        const std::uint32_t masks[13] = {
             0,
             kAll,
             kKv | kIdx | kSample,
@@ -1421,8 +1781,13 @@ void testReal(const std::string& specPath, const std::string& modelDir) {
             kKv | kSsm | kConv | kIdx,
             kKv | kConv | kSample,
             kSsm | kIdx | kSample,
+            kAll & ~kKv,
+            kAll & ~kSsm,
+            kAll & ~kConv,
+            kAll & ~kIdx,
+            kAll & ~kSample,
         };
-        for (int mi = 0; mi < 8 && okMixed; ++mi) {
+        for (int mi = 0; mi < 13 && okMixed; ++mi) {
             const std::uint32_t mask = masks[mi];
             Qwen4expSession s;
             if (!openSession(s)) {
@@ -1477,6 +1842,133 @@ void testReal(const std::string& specPath, const std::string& modelDir) {
                 }
             }
             engine::release_qwen4exp_session(fx.pool, &s);
+        }
+    }
+
+    // ---- 3b) 一致部分接受（找茬 B2）：branch(All)→推进 k=3→accept(All)→
+    //          commit 滚动重放到 m（m=1,2）→续生成 4 步，与「直接推进 m 步再续生成」
+    //          token 序列与逐步 logits 逐位一致（一致组合 = 所有状态类型停在
+    //          同一推进量 m）。 ----
+    bool okPartial = true;
+    std::string whyPartial;
+    std::string infoPartial;
+    {
+        for (int mi = 0; mi < 2 && okPartial; ++mi) {
+            const std::uint32_t m = static_cast<std::uint32_t>(mi + 1);  // m=1,2
+            const std::uint32_t target = 1 + m;                          // s0.position = 1
+            Qwen4expSession ref, s;
+            if (!openSession(ref) || !forkSession(fx, plan, s0, ref, &err)) {
+                okPartial = false;
+                whyPartial = "ref open/fork: " + err;
+                break;
+            }
+            // 参考：fork(s0) 直接推进 m 步，再贪心续生成 4 步
+            std::vector<float> last;
+            bool refOk = true;
+            for (std::uint32_t k = 0; k < m && refOk; ++k) {
+                if (!appendOne(ref, draft[k], tb, lb, last, err)) {
+                    refOk = false;
+                    whyPartial = "ref append(m=" + std::to_string(m) + "): " + err;
+                }
+            }
+            std::vector<std::int32_t> refToks;
+            std::vector<std::vector<float>> refLogits;
+            for (int k = 0; k < 4 && refOk; ++k) {
+                refLogits.push_back(last);
+                const std::int32_t tok = argmaxRow(last.data(), vocab);
+                refToks.push_back(tok);
+                if (k + 1 < 4 && !appendOne(ref, tok, tb, lb, last, err)) {
+                    refOk = false;
+                    whyPartial = "ref continue(m=" + std::to_string(m) + "): " + err;
+                }
+            }
+            if (!refOk) {
+                engine::release_qwen4exp_session(fx.pool, &ref);
+                okPartial = false;
+                break;
+            }
+            if (!openSession(s) || !forkSession(fx, plan, s0, s, &err)) {
+                okPartial = false;
+                whyPartial = "open/fork s: " + err;
+                engine::release_qwen4exp_session(fx.pool, &ref);
+                break;
+            }
+            st = engine::branch_qwen4exp_session(fx.pool, plan, s, kAll);
+            if (!st.ok()) {
+                okPartial = false;
+                whyPartial = "branch(All): " + st.message;
+            }
+            for (int k = 0; k < 3 && okPartial; ++k) {
+                std::vector<float> row;
+                if (!appendOne(s, draft[k], tb, lb, row, err)) {
+                    okPartial = false;
+                    whyPartial = err;
+                }
+            }
+            if (okPartial) {
+                st = engine::accept_qwen4exp_session(fx.pool, plan, s, kAll);
+                if (!st.ok() || s.txn.mask != 0) {
+                    okPartial = false;
+                    whyPartial = "accept(All): " + st.message;
+                }
+            }
+            // commit 滚动重放到 target=1+m：重放 m 步，状态 == 直接推进 m 步
+            std::uint32_t replayed = 99;
+            Buf commitLogits;
+            if (okPartial) {
+                if (!tb.allocFloats(vocab, commitLogits, err)) {
+                    okPartial = false;
+                    whyPartial = err;
+                } else {
+                    st = engine::commit_qwen4exp_session(fx.cache, fx.queues, fx.pool, plan,
+                                                         weights, s, s0, target, &replayed,
+                                                         commitLogits.id);
+                    if (!st.ok() || replayed != m || s.position != target) {
+                        okPartial = false;
+                        whyPartial = "commit(target=" + std::to_string(target) +
+                                     "): " + st.message + " replayed=" +
+                                     std::to_string(replayed) + " pos=" +
+                                     std::to_string(s.position);
+                    }
+                }
+            }
+            // 续生成 4 步：逐步 logits 与 token 序列对拍参考
+            if (okPartial) {
+                std::vector<float> row(static_cast<const float*>(commitLogits.ptr),
+                                       static_cast<const float*>(commitLogits.ptr) + vocab);
+                for (int k = 0; k < 4 && okPartial; ++k) {
+                    if (!bitsEqual(row.data(), refLogits[static_cast<std::size_t>(k)].data(),
+                                   vocab)) {
+                        okPartial = false;
+                        whyPartial = "m=" + std::to_string(m) + " 续生成第 " +
+                                     std::to_string(k) + " 步 logits 与直接推进 m 步不逐位一致";
+                        break;
+                    }
+                    const std::int32_t tok = argmaxRow(row.data(), vocab);
+                    if (tok != refToks[static_cast<std::size_t>(k)]) {
+                        okPartial = false;
+                        whyPartial = "m=" + std::to_string(m) + " 续生成第 " +
+                                     std::to_string(k) + " 步 token 不一致";
+                        break;
+                    }
+                    if (k + 1 < 4) {
+                        if (!appendOne(s, tok, tb, lb, row, err)) {
+                            okPartial = false;
+                            whyPartial = err;
+                        }
+                    }
+                }
+            }
+            if (okPartial && s.position != ref.position) {
+                okPartial = false;
+                whyPartial = "m=" + std::to_string(m) + " 续生成后 position 不一致";
+            }
+            engine::release_qwen4exp_session(fx.pool, &s);
+            engine::release_qwen4exp_session(fx.pool, &ref);
+        }
+        if (okPartial) {
+            infoPartial = "consistent_partial m=1,2（branch(All)→推进3→accept(All)→commit 重放到 m→"
+                          "续生成4步）：token 序列与逐步 logits 逐位 == 直接推进 m 步再续生成";
         }
     }
 
@@ -1556,7 +2048,9 @@ void testReal(const std::string& specPath, const std::string& modelDir) {
     info = meta;
     report("real_txn_branch_accept_equals_direct", okAccept, whyAccept, okAccept ? info : "");
     report("real_txn_discard_equals_origin", okDiscard, whyDiscard, okDiscard ? info : "");
-    report("real_txn_mixed_accept_8", okMixed, whyMixed, okMixed ? info : "");
+    report("real_txn_mixed_accept_13", okMixed, whyMixed, okMixed ? info : "");
+    report("real_txn_consistent_partial_accept", okPartial, whyPartial,
+           okPartial ? infoPartial : "");
     report("real_txn_continue_generate", okContinue, whyContinue, okContinue ? info : "");
 
     engine::release_qwen4exp_session(fx.pool, &rDis);

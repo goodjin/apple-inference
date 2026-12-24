@@ -332,14 +332,32 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
 // 每状态策略（详见 .runs/I01/REPORT.md §1）：
 //   Kv / Indexer：按位置 COW —— 分支不拷贝；引擎只写位置 [pos, pos+T) 的行，
 //     弃分支时把分支期间写过的行清零（回到从未分支的零尾不变式），零快照内存。
-//   Ssm：分支时把每层活跃状态缓冲逐层快照（ping-pong 另一缓冲是旧值、引擎不读），
-//     弃分支时拷回并恢复 cur 指针；快照内存 = n_ssm层 × 2 MiB（max_ctx 无关）。
-//   Conv：分支时快照每层活跃 conv 历史（SSM conv + PLE conv 历史），弃分支时
-//     拷回并恢复 cur 指针；快照内存 ≈ 3.1 MiB（max_ctx 无关）。
+//   Ssm：分支时把每层活跃状态缓冲逐层快照一份（快照内存 = n_ssm层 × 2 MiB，
+//     max_ctx 无关）；discard 时把该快照同时写回两块 ping-pong 缓冲并恢复 cur
+//     指针。不变式：discard 后两块 ping-pong 缓冲均等于分支时刻活跃缓冲；
+//     cur = 分支时刻活跃（找茬 B1 修复：非活跃缓冲不再残留推进后的值）。
+//   Conv：同 Ssm——快照每层活跃 conv 历史（SSM conv + PLE conv 历史，≈3.1 MiB）；
+//     discard 把快照同时写回两块 ping-pong 缓冲并恢复 ssm_conv_cur / ple_hist_cur。
 //   Sample：不存快照，记分支点 position，弃分支时 O(1) 截断 tokens_seen/position。
 // 语义红线：discard 后状态与从未分支逐位一致；accept 后与不分支直接推进逐位一致；
 // branch 本身不改任何状态缓冲（只读状态 + 分配快照缓冲）。
 // 默认 mask==0 为 no-op；session.txn.mask 默认 0 时 append/fork/commit 走 G10 原路径。
+//
+// 一致性契约（找茬 B2）：
+//   - 「一致组合」= 所有状态类型接受/丢弃到同一推进量（I02 验证器的用法：接受 m 个
+//     token 时各类型一起停在同一 position；可用 commit 滚动重放到 m 做到）。一致组合
+//     的会话继续 append/生成与「不分支直接推进到同一 position」逐位一致。
+//   - 「不一致组合」= 部分类型接受、部分丢弃（逐状态混合接受，如接受 Sample 丢弃
+//     Kv：position 前进而 KV 恢复到分支点；或接受 Kv 丢弃 Sample：position 回退而
+//     KV 保留已接受行）。这类会话各状态的有效长度/有效尾按各类型的 accept/discard
+//     规则独立就位（引擎只保证状态缓冲本身按规则就位），其继续使用的语义由调用方
+//     负责——引擎不维护跨状态的「有效长度相等」不变量（混合接受后「位置 ≥ position
+//     的行恒为 0」不再成立，下一次 append 从当前 position 覆盖写入）。
+//   - 同步前提（找茬 N2）：discard 对 KV 行清零、对 SSM/conv 写回是 CPU 直写
+//     Shared 缓冲；调用前须确保该会话无在途 GPU 工作（当前 append 同步 submit+wait，
+//     紧跟 append 调用天然满足；接入异步路径需先 drain）。
+//   - 活动分支期间 fork/commit 一律拒收（先 accept/discard；I02 验证中途需 fork
+//     检查点时先收分支）。
 inline constexpr std::uint32_t kQwen4expStateKv = 1u << 0;
 inline constexpr std::uint32_t kQwen4expStateSsm = 1u << 1;
 inline constexpr std::uint32_t kQwen4expStateConv = 1u << 2;
@@ -364,6 +382,8 @@ HybridStatus accept_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& p
 
 // 取消分支：mask 选中的状态类型恢复到分支点（与从未分支逐位一致），丢弃分支
 // 记录。mask 必须是当前活动分支位的子集；mask==0 no-op。
+// Ssm/Conv：两块 ping-pong 缓冲均写回分支时刻活跃缓冲，cur=分支时刻活跃；
+// Kv/Indexer：分支期间写过的行清零；Sample：position/tokens_seen 回分支点。
 HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                       Qwen4expSession& session, std::uint32_t mask = 0,
                                       std::string_view task = "i01.txn");
