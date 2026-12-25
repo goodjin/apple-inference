@@ -10,12 +10,15 @@
 #ifndef RT_H04_SWITCH_HPP
 #define RT_H04_SWITCH_HPP
 
+#include "force_baseline.hpp"
+
 #include <cstdlib>
 
 namespace rt {
 
 // 只认 "1"（与 QWEN4EXP_PROFILE 的判定同形：v[0]=='1' && v[1]=='\0'）。
 inline bool h04SimdgroupEnabled() {
+    if (forceBaselineEnabled()) return false;  // K04 强制基线：全部优化关闭
     const char* v = std::getenv("QWEN4EXP_H04_SIMDGROUP");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }

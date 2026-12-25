@@ -14,6 +14,7 @@
 //   - 续起：页表共享 + 快照写回会话两块 ping-pong 缓冲（不变式同 I01 discard：两块
 //     都等于快照、cur=检查点 cur）+ position/tokens_seen 截断点。
 #include "qwen4exp_prefix.hpp"
+#include "force_baseline.hpp"
 
 #include <cstdlib>
 #include <functional>
@@ -68,7 +69,7 @@ HybridStatus runtimeError(const rt::Status& rs, const std::string& object, std::
 // 解析开关 QWEN4EXP_PREFIX（默认 0=关；非法值 → InvalidArgument）。
 HybridStatus parsePrefixEnv(bool* outEnabled, std::string_view task) {
     bool on = false;
-    if (const char* env = std::getenv("QWEN4EXP_PREFIX")) {
+    if (const char* env = rt::forceBaselineEnabled() ? nullptr : std::getenv("QWEN4EXP_PREFIX")) {
         if (env[0] == '\0' || std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
             std::strcmp(env, "off") == 0) {
             on = false;

@@ -57,6 +57,7 @@
 // position = 已追加 prompt 前缀 + 已输出数、tokens_seen = prompt 前缀 + 已输出 token，
 // 剩余 prompt 块不再追加（J04c 口径；J04bc 用例覆盖跨线程 request_cancel × 分块）。
 #include "qwen4exp_scheduler.hpp"
+#include "force_baseline.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -118,6 +119,10 @@ std::int32_t argmaxRow(const float* row, std::uint32_t vocab) {
 HybridStatus qwen4exp_scheduler_enabled(bool* out, std::string_view task) {
     if (out == nullptr) return invalidArg("out", "out 不能为空", task);
     bool on = false;
+    if (rt::forceBaselineEnabled()) {
+        *out = false;  // K04 强制基线：调度器关闭
+        return okStatus(task);
+    }
     if (const char* env = std::getenv("QWEN4EXP_SCHEDULER")) {
         if (env[0] == '\0' || std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
             std::strcmp(env, "off") == 0) {
@@ -168,7 +173,7 @@ HybridStatus qwen4exp_sched_policy_from_env(Qwen4expSchedPolicy* out, std::strin
 HybridStatus qwen4exp_prefill_chunk_size(std::uint32_t* out, std::string_view task) {
     if (out == nullptr) return invalidArg("out", "out 不能为空", task);
     std::uint32_t chunk = 0;
-    if (const char* env = std::getenv("QWEN4EXP_PREFILL_CHUNK")) {
+    if (const char* env = rt::forceBaselineEnabled() ? nullptr : std::getenv("QWEN4EXP_PREFILL_CHUNK")) {
         if (env[0] != '\0') {
             std::uint64_t v = 0;
             for (const char* p = env; *p != '\0'; ++p) {

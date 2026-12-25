@@ -14,6 +14,7 @@
 #include "queue.hpp"
 #include "tokenizer.hpp"
 #include "profile.hpp"
+#include "force_baseline.hpp"
 
 #include <chrono>
 #include <csignal>
@@ -135,6 +136,7 @@ SpecCliEnv parseSpecCliEnv() {
     SpecCliEnv e;
     const char* v = std::getenv("QWEN4EXP_SPEC");
     e.specOn = (v != nullptr && v[0] == '1' && v[1] == '\0');
+    if (rt::forceBaselineEnabled()) e.specOn = false;  // K04 强制基线：投机关闭
     if (const char* kv = std::getenv("QWEN4EXP_SPEC_K")) {
         std::int64_t n = 0;
         if (parseInt64(kv, &n) && n >= 1 && n <= 8) {

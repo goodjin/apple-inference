@@ -1,0 +1,436 @@
+{
+  "version": 1,
+  "model": "Qwen4-35B-A3B-Q4_K_M",
+  "protocol": "K04 autotune 场景矩阵：4 维（phase 冷热 / mem 内存水位 J03 live÷quota / fp 联合指纹 spec+model+tune 表 / load 1 分钟 loadavg）× 2 档 = 16 场景键必须齐全；场景 → 配置（tune 9 开关组合 + H06 阈值 + serve 并发/队列 + J03 驱逐/压力 + 草稿源）。表加载时静态校验卡层守卫（H06 需 H02|H05；H04+H05 需 H06；J03 压力需驱逐），任一违反整表拒载。env 优先级：QWEN4EXP_FORCE_BASELINE=1 > 显式 env > 场景表 > 默认基线。",
+  "tune_table": "engine/qwen4exp_tune_table.json",
+  "fingerprint": {
+    "spec_md5": "6eb106dd78d9a1f48aed2c8a5f67e14f",
+    "model": "Qwen4-35B-A3B-Q4_K_M",
+    "tune_table_md5": "665d4633c0b477483e085f69e37c6b3a",
+    "device": "Apple M5 Max (40 GPU cores), macOS 26.5.2",
+    "built_from": "main a47525f + task/K04 (autotune)",
+    "max_ctx": "4096"
+  },
+  "thresholds": {
+    "pressure_high_ratio": 0.7,
+    "load_high": 6.0
+  },
+  "scenarios": [
+    {
+      "key": "phase=cold;mem=low;fp=match;load=low",
+      "profile": "cold_warmup",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 1,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 1,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 8,
+      "serve": {
+        "max_concurrent": 1,
+        "max_queue": 4
+      },
+      "j03": {
+        "evict": 1,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "冷启动（权重加载后首个请求尚未完成）：保守 warmup 组合 = H07 decode_t1 推荐（H05_BATCH + H03 HC/RESNORM/ROPE_CACHE；不含 H04/H06），serve 并发 1/4，J03 驱逐开、压力降级关，草稿源关；首个请求成功后重新评估热态。"
+    },
+    {
+      "key": "phase=cold;mem=low;fp=match;load=high",
+      "profile": "cold_warmup",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 1,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 1,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 8,
+      "serve": {
+        "max_concurrent": 1,
+        "max_queue": 4
+      },
+      "j03": {
+        "evict": 1,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "冷启动（权重加载后首个请求尚未完成）：保守 warmup 组合 = H07 decode_t1 推荐（H05_BATCH + H03 HC/RESNORM/ROPE_CACHE；不含 H04/H06），serve 并发 1/4，J03 驱逐开、压力降级关，草稿源关；首个请求成功后重新评估热态。"
+    },
+    {
+      "key": "phase=cold;mem=low;fp=mismatch;load=low",
+      "profile": "baseline",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 0,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 0,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 0,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 0,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 0,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "联合指纹失配（spec / 模型 / tune 表任一变化）：强制基线——全部优化关闭（9 开关全 0、MIN_TOKENS=0、J03 关、草稿源 off），serve 默认 2/8。"
+    },
+    {
+      "key": "phase=cold;mem=low;fp=mismatch;load=high",
+      "profile": "baseline",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 0,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 0,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 0,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 0,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 0,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "联合指纹失配（spec / 模型 / tune 表任一变化）：强制基线——全部优化关闭（9 开关全 0、MIN_TOKENS=0、J03 关、草稿源 off），serve 默认 2/8。"
+    },
+    {
+      "key": "phase=cold;mem=high;fp=match;load=low",
+      "profile": "pressure",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 1,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 8,
+      "serve": {
+        "max_concurrent": 1,
+        "max_queue": 2
+      },
+      "j03": {
+        "evict": 1,
+        "pressure": 1
+      },
+      "draft_source": "off",
+      "reason": "内存高压（J03 水位 live/quota ≥ 0.70）：关 H04/H06 与 H03_FUSE_ROPE_CACHE 等带额外缓存/临时缓冲的候选（组合 = H05_BATCH + H03 HC/RESNORM），serve 并发 1/2，J03 驱逐 + 三级压力降级开，草稿源关。"
+    },
+    {
+      "key": "phase=cold;mem=high;fp=match;load=high",
+      "profile": "pressure",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 1,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 8,
+      "serve": {
+        "max_concurrent": 1,
+        "max_queue": 2
+      },
+      "j03": {
+        "evict": 1,
+        "pressure": 1
+      },
+      "draft_source": "off",
+      "reason": "内存高压（J03 水位 live/quota ≥ 0.70）：关 H04/H06 与 H03_FUSE_ROPE_CACHE 等带额外缓存/临时缓冲的候选（组合 = H05_BATCH + H03 HC/RESNORM），serve 并发 1/2，J03 驱逐 + 三级压力降级开，草稿源关。"
+    },
+    {
+      "key": "phase=cold;mem=high;fp=mismatch;load=low",
+      "profile": "baseline",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 0,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 0,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 0,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 0,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 0,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "联合指纹失配（spec / 模型 / tune 表任一变化）：强制基线——全部优化关闭（9 开关全 0、MIN_TOKENS=0、J03 关、草稿源 off），serve 默认 2/8。"
+    },
+    {
+      "key": "phase=cold;mem=high;fp=mismatch;load=high",
+      "profile": "baseline",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 0,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 0,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 0,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 0,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 0,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "联合指纹失配（spec / 模型 / tune 表任一变化）：强制基线——全部优化关闭（9 开关全 0、MIN_TOKENS=0、J03 关、草稿源 off），serve 默认 2/8。"
+    },
+    {
+      "key": "phase=warm;mem=low;fp=match;load=low",
+      "profile": "aggressive",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 1,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 1,
+        "H05_BATCH": 1,
+        "H06_GROUP": 1
+      },
+      "min_tokens": 8,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 1,
+        "pressure": 0
+      },
+      "draft_source": "lookup",
+      "reason": "热态 + 内存低压 + load 低（激进档）：H07 prefill_t64/t256 推荐组合（H05_BATCH+H06_GROUP+H03 HC/RESNORM/ROPE_CACHE+H04_SIMDGROUP），serve 并发 2/8（默认），草稿源 lookup（纯 CPU 零权重）。"
+    },
+    {
+      "key": "phase=warm;mem=low;fp=match;load=high",
+      "profile": "conservative",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 1,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 1,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 8,
+      "serve": {
+        "max_concurrent": 1,
+        "max_queue": 4
+      },
+      "j03": {
+        "evict": 1,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "热态 + 内存低压 + load 高（保守档）：关闭 H04/H06 等重候选，tune 组合回到 H07 decode_t1 推荐（H05_BATCH + H03 HC/RESNORM/ROPE_CACHE），serve 并发 1/4，草稿源关。"
+    },
+    {
+      "key": "phase=warm;mem=low;fp=mismatch;load=low",
+      "profile": "baseline",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 0,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 0,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 0,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 0,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 0,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "联合指纹失配（spec / 模型 / tune 表任一变化）：强制基线——全部优化关闭（9 开关全 0、MIN_TOKENS=0、J03 关、草稿源 off），serve 默认 2/8。"
+    },
+    {
+      "key": "phase=warm;mem=low;fp=mismatch;load=high",
+      "profile": "baseline",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 0,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 0,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 0,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 0,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 0,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "联合指纹失配（spec / 模型 / tune 表任一变化）：强制基线——全部优化关闭（9 开关全 0、MIN_TOKENS=0、J03 关、草稿源 off），serve 默认 2/8。"
+    },
+    {
+      "key": "phase=warm;mem=high;fp=match;load=low",
+      "profile": "pressure",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 1,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 8,
+      "serve": {
+        "max_concurrent": 1,
+        "max_queue": 2
+      },
+      "j03": {
+        "evict": 1,
+        "pressure": 1
+      },
+      "draft_source": "off",
+      "reason": "内存高压（J03 水位 live/quota ≥ 0.70）：关 H04/H06 与 H03_FUSE_ROPE_CACHE 等带额外缓存/临时缓冲的候选（组合 = H05_BATCH + H03 HC/RESNORM），serve 并发 1/2，J03 驱逐 + 三级压力降级开，草稿源关。"
+    },
+    {
+      "key": "phase=warm;mem=high;fp=match;load=high",
+      "profile": "pressure",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 1,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 1,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 1,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 8,
+      "serve": {
+        "max_concurrent": 1,
+        "max_queue": 2
+      },
+      "j03": {
+        "evict": 1,
+        "pressure": 1
+      },
+      "draft_source": "off",
+      "reason": "内存高压（J03 水位 live/quota ≥ 0.70）：关 H04/H06 与 H03_FUSE_ROPE_CACHE 等带额外缓存/临时缓冲的候选（组合 = H05_BATCH + H03 HC/RESNORM），serve 并发 1/2，J03 驱逐 + 三级压力降级开，草稿源关。"
+    },
+    {
+      "key": "phase=warm;mem=high;fp=mismatch;load=low",
+      "profile": "baseline",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 0,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 0,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 0,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 0,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 0,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "联合指纹失配（spec / 模型 / tune 表任一变化）：强制基线——全部优化关闭（9 开关全 0、MIN_TOKENS=0、J03 关、草稿源 off），serve 默认 2/8。"
+    },
+    {
+      "key": "phase=warm;mem=high;fp=mismatch;load=high",
+      "profile": "baseline",
+      "combo": {
+        "H02_PACK": 0,
+        "H03_FUSE_HC": 0,
+        "H03_FUSE_GATE": 0,
+        "H03_FUSE_RESNORM": 0,
+        "H03_FUSE_ROPE_CACHE": 0,
+        "H03_FUSE_OUTARGMAX": 0,
+        "H04_SIMDGROUP": 0,
+        "H05_BATCH": 0,
+        "H06_GROUP": 0
+      },
+      "min_tokens": 0,
+      "serve": {
+        "max_concurrent": 2,
+        "max_queue": 8
+      },
+      "j03": {
+        "evict": 0,
+        "pressure": 0
+      },
+      "draft_source": "off",
+      "reason": "联合指纹失配（spec / 模型 / tune 表任一变化）：强制基线——全部优化关闭（9 开关全 0、MIN_TOKENS=0、J03 关、草稿源 off），serve 默认 2/8。"
+    }
+  ]
+}

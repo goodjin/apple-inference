@@ -38,6 +38,7 @@
 #include "q4_1_cpu.hpp"
 #include "qwen4exp_kernels_hc.hpp"
 #include "qwen4exp_kernels_moe.hpp"
+#include "force_baseline.hpp"
 #include "h05_switch.hpp"
 #include "qwen4exp_kernels_qsa.hpp"
 #include "qwen4exp_scheduler.hpp"  // J04a：generate 的 QWEN4EXP_SCHEDULER=1 路径
@@ -1228,7 +1229,8 @@ bool parseU32Strict(const char* text, std::uint32_t* out) {
 HybridStatus parsePagedEnv(std::uint32_t max_ctx, bool* outPaged, std::uint32_t* outPageTokens,
                            std::string_view task) {
     bool paged = false;
-    if (const char* env = std::getenv("QWEN4EXP_PAGED")) {
+    const char* pagedEnv = rt::forceBaselineEnabled() ? nullptr : std::getenv("QWEN4EXP_PAGED");
+    if (const char* env = pagedEnv) {
         if (env[0] == '\0' || std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
             std::strcmp(env, "off") == 0) {
             paged = false;
@@ -3400,6 +3402,7 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
 }
 
 bool qwen4exp_spec_enabled() {
+    if (rt::forceBaselineEnabled()) return false;  // K04 强制基线：投机关闭
     const char* v = std::getenv("QWEN4EXP_SPEC");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }

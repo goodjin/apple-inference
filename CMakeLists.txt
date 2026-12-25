@@ -2135,6 +2135,7 @@ add_test(NAME qwen4exp_qsa_attn_selftest COMMAND qwen4exp_qsa_attn_selftest)
 target_sources(a04 PRIVATE
   src/qwen4exp_cmd.cpp
   engine/qwen4exp_tune.cpp
+  engine/qwen4exp_autotune.cpp
   engine/qwen4exp.cpp
   engine/qwen4exp_plan.cpp
   engine/qwen4exp_hc.cpp
@@ -3209,6 +3210,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_serve_test.cpp")
   add_executable(qwen4exp_serve_selftest
     tests/engine/qwen4exp_serve_test.cpp
     src/qwen4exp_serve.cpp
+    engine/qwen4exp_autotune.cpp
+    engine/qwen4exp_tune.cpp
     engine/qwen4exp.cpp
     engine/qwen4exp_scheduler.cpp
     engine/qwen4exp_prefix.cpp
@@ -3244,4 +3247,40 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_serve_test.cpp")
   target_compile_definitions(qwen4exp_serve_selftest PRIVATE
     J05_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME qwen4exp_serve_selftest COMMAND qwen4exp_serve_selftest)
+endif()
+
+# --- K04 autotune : 合并场景选择表（场景检测 → 配置决策 + 不兼容防护 + 强制基线）-----
+# 任务卡 docs/engine/tasks/K.md K04 行「合并场景选择表，覆盖冷启动、内存压力、版本变化和
+# 温度；验收：验证不会选择不兼容计划，保留强制基线路径」。
+# engine/qwen4exp_autotune.{hpp,cpp} : 4 维场景键（phase 冷热 / mem 内存水位 / fp 联合指纹 /
+#   load 环境负荷）× 2 档 = 16 场景 → 配置（tune 9 开关组合 + H06 阈值 + serve 并发/队列 +
+#   J03 驱逐/压力 + 草稿源）；表加载静态守卫校验（H06 需 H02|H05；H04+H05 需 H06；
+#   J03_PRESSURE 需 J03_EVICT）+ 决策层收敛；优先级 FORCE_BASELINE > 显式 env > 表 > 默认；
+#   决策 JSON（/health autotune + stderr 日志）。
+# engine/qwen4exp_scenario_table.json : 16 场景矩阵（冷启动 warmup / 激进 / 保守 / 内存高压 /
+#   指纹失配基线五档）；fingerprint 联合 spec_md5 + model + tune_table_md5。
+# runtime/force_baseline.hpp : QWEN4EXP_FORCE_BASELINE=1 全局强制基线（各优化开关读取点）。
+# src/qwen4exp_serve.{hpp,cpp} : serve 接线（仅 QWEN4EXP_AUTOTUNE=1；启动冷态决策 + 运行期
+#   场景变化重决策；/health.autotune 字段，默认不出现 = 零变化）。
+# k04_autotune_selftest : 验收套件（tests/engine/qwen4exp_autotune_test.cpp）：场景矩阵选择、
+#   联合指纹失配→基线、强制基线全关、env 优先级链、坏表拒载（守卫/缺场景/重复/未知字段…）、
+#   决策收敛、env 应用、观测 JSON、默认零变化。
+target_compile_definitions(a04 PRIVATE K04_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_autotune_test.cpp")
+  target_compile_definitions(qwen4exp_serve_selftest PRIVATE
+    K04_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+  add_executable(k04_autotune_selftest
+    tests/engine/qwen4exp_autotune_test.cpp
+    engine/qwen4exp_autotune.cpp
+    engine/qwen4exp_tune.cpp)
+  target_compile_options(k04_autotune_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_include_directories(k04_autotune_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(k04_autotune_selftest PRIVATE
+    K04_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    K04_SPEC_FILE="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json"
+    K04_TUNE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/engine/qwen4exp_tune_table.json")
+  add_test(NAME k04_autotune_selftest COMMAND k04_autotune_selftest)
 endif()

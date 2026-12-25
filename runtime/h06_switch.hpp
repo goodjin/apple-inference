@@ -38,6 +38,7 @@ inline constexpr std::uint32_t kH06DefaultMinTokens = 8;
 
 // 只认 "1"（与 QWEN4EXP_H05_BATCH 的判定同形）。
 inline bool h06GroupRequested() {
+    if (forceBaselineEnabled()) return false;  // K04 强制基线：全部优化关闭
     const char* v = std::getenv("QWEN4EXP_H06_GROUP");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }

@@ -7,6 +7,7 @@
 
 #include "gemm.hpp"
 #include "gemv.hpp"
+#include "force_baseline.hpp"
 #include "h05_switch.hpp"
 #include "profile.hpp"
 
@@ -264,6 +265,7 @@ std::uint32_t ceilDiv(std::uint32_t a, std::uint32_t b) { return (a + b - 1u) / 
 // QWEN4EXP_PROFILE 的取值口径）。每次 mul_mat_id 调用现读环境（每层每 token
 // 只调 3 次，开销可忽略），测试可在同一进程内切换两态对拍。
 bool h02PackEnabled() {
+    if (rt::forceBaselineEnabled()) return false;  // K04 强制基线：全部优化关闭
     const char* v = std::getenv("QWEN4EXP_H02_PACK");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }

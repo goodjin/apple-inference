@@ -210,6 +210,12 @@ class Server {
     std::uint32_t activeRequests() const;  // 已打开会话/已提交调度的请求数
     PrefixStats prefixStats() const;       // J-wire 前缀三态/登记/驱逐累计观测（线程安全）
 
+    // K04 autotune 观测：把决策 JSON 对象（含场景键/选中配置/依据/历史）设为 /health 的
+    // "autotune" 字段。仅 QWEN4EXP_AUTOTUNE=1 时由 serveMain 设置；空串（默认）= 字段不
+    // 出现 → 默认 /health 与 J05 逐字节一致（零变化）。
+    void setAutotuneStatus(const std::string& json);
+    std::string autotuneStatus() const;
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

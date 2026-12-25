@@ -1015,6 +1015,12 @@ bool parseTuneOverrideEnv(TuneOverride* out, std::string* error) {
 
 TuneCombo tuneEffectiveCombo(const TuneEntry& entry, const TuneOverride& ov,
                              std::uint32_t* minTokens) {
+    // K04 强制基线：QWEN4EXP_FORCE_BASELINE=1 → 组合全关、阈值 0（压过表项/override）。
+    if (const char* fb = std::getenv("QWEN4EXP_FORCE_BASELINE");
+        fb != nullptr && fb[0] == '1' && fb[1] == '\0') {
+        if (minTokens != nullptr) *minTokens = 0;
+        return tuneComboAllOff();
+    }
     TuneCombo c = entry.combo;
     if (ov.allOff) c = tuneComboAllOff();
     for (int i = 0; i < kTuneSwitchCount; ++i) {
