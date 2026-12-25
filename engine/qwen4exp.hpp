@@ -302,6 +302,9 @@ struct Qwen4expSession {
     std::vector<rt::BufferId> ssm_conv_b;
     std::vector<rt::BufferId> ssm_state_a;
     std::vector<rt::BufferId> ssm_state_b;
+    // K03：SSM state 双缓冲的 CPU 视图（allocZero 返回的 Shared 指针；f16 舍入用）。
+    std::vector<void*> ssm_state_cpu_a;
+    std::vector<void*> ssm_state_cpu_b;
     std::vector<std::uint8_t> ssm_conv_cur;   // 0=a 1=b（当前历史在哪个缓冲）
     std::vector<std::uint8_t> ssm_state_cur;
     // PLE 层：conv 历史 [hist_len, hc_dim]

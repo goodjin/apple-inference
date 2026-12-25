@@ -39,6 +39,7 @@
 #include "qwen4exp_kernels_hc.hpp"
 #include "qwen4exp_kernels_moe.hpp"
 #include "h05_switch.hpp"
+#include "qwen4exp_precision.hpp"  // K03：分层精度实验开关（默认全关）
 #include "qwen4exp_kernels_qsa.hpp"
 #include "qwen4exp_scheduler.hpp"  // J04a：generate 的 QWEN4EXP_SCHEDULER=1 路径
 #include "profile.hpp"
@@ -1328,6 +1329,11 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
         HybridStatus envSt = parsePagedEnv(max_ctx, &paged, &pageTokens, task);
         if (!envSt.ok()) return envSt;
     }
+    // K03：精度实验只对非分页会话（默认路径）生效；分页会话 + 任一 K03 开关 → 拒收。
+    if (paged && k03::precision_switches().any()) {
+        return invalidArg("QWEN4EXP_K03_*",
+                          "K03 精度实验只支持非分页会话（QWEN4EXP_PAGED 须关）", task);
+    }
     if (paged) {
         for (int il = 0; il < hp.block_count; ++il) {
             if (plan.layer_kind(il) != Qwen4expLayerKind::Attn) continue;
@@ -1372,6 +1378,8 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
     s.ssm_conv_b.assign(nl, 0);
     s.ssm_state_a.assign(nl, 0);
     s.ssm_state_b.assign(nl, 0);
+    s.ssm_state_cpu_a.assign(nl, nullptr);  // K03：SSM state f16 舍入用的 CPU 视图
+    s.ssm_state_cpu_b.assign(nl, nullptr);
     s.ssm_conv_cur.assign(nl, 0);
     s.ssm_state_cur.assign(nl, 0);
     s.ple_hist_a.assign(nl, 0);
@@ -1473,9 +1481,11 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
             if (!st.ok()) return fail(st);
             const std::uint64_t stateBytes = static_cast<std::uint64_t>(g.ssm_v_heads) *
                                              g.ssm_head_dim * g.ssm_head_dim * sizeof(float);
-            st = allocZero(stateBytes, "ssm_state_a", &s.ssm_state_a[li], nullptr);
+            st = allocZero(stateBytes, "ssm_state_a", &s.ssm_state_a[li],
+                           &s.ssm_state_cpu_a[li]);
             if (!st.ok()) return fail(st);
-            st = allocZero(stateBytes, "ssm_state_b", &s.ssm_state_b[li], nullptr);
+            st = allocZero(stateBytes, "ssm_state_b", &s.ssm_state_b[li],
+                           &s.ssm_state_cpu_b[li]);
             if (!st.ok()) return fail(st);
             if (kind == Qwen4expLayerKind::Ple) {
                 const std::uint64_t pleBytes = hist_len * g.hc_dim * sizeof(float);
@@ -1776,6 +1786,7 @@ HybridStatus runSsmBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
     bool stateCur = session.ssm_state_cur[li] != 0;
     rt::BufferId stateIn = stateCur ? session.ssm_state_b[li] : session.ssm_state_a[li];
     rt::BufferId stateNext = stateCur ? session.ssm_state_a[li] : session.ssm_state_b[li];
+    const bool ssmF16 = k03::precision_switches().ssm_f16;  // K03（默认关）
     std::vector<float> outAll(static_cast<std::size_t>(tokens * v_hd));
     {
         RT_PROFILE_SCOPE("ssm.recurrent_loop");
@@ -1806,6 +1817,20 @@ HybridStatus runSsmBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
                 return fromGdn(gs, task);
             }
             std::swap(stateIn, stateNext);
+            // K03 SSM_F16：刚写出的 stateNext（swap 后的 stateIn）按 f16 存储语义舍入；
+            // 下一步递推读到的即 float(half(state))，与 f16 存储逐位等价（见 precision 头）。
+            if (ssmF16) {
+                void* sp = (stateIn == session.ssm_state_a[li]) ? session.ssm_state_cpu_a[li]
+                                                                : session.ssm_state_cpu_b[li];
+                if (sp == nullptr) {
+                    sc.finishError(false);
+                    return invalidArg("QWEN4EXP_K03_SSM_F16",
+                                      "SSM state 无 CPU 视图（非分页会话才支持）", task);
+                }
+                k03::round_f16_inplace(static_cast<float*>(sp),
+                                       static_cast<std::size_t>(g.ssm_v_heads) * g.ssm_head_dim *
+                                           g.ssm_head_dim);
+            }
             {
                 RT_PROFILE_SCOPE("ssm.rec_cpu_out");
                 std::memcpy(outAll.data() + static_cast<std::size_t>(t * v_hd), op,
@@ -1853,6 +1878,9 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                           int il, rt::BufferId cur, rt::BufferId block_out, std::uint32_t tokens,
                           std::uint32_t pos_start, Scratch& sc, std::string_view task) {
     const std::size_t li = static_cast<std::size_t>(il);
+    const k03::PrecisionSwitches k03sw = k03::precision_switches();  // K03（默认全关）
+    const bool kvF16 = k03sw.kv_f16;
+    const bool idxF16 = k03sw.idx_f16;
     // N2（J01 评审）：错误出口统一走 finishFail——与 PLE/SSM/FFN 子块同口径：在途
     // （Timeout/Cancelled）保留本次 Scratch 缓冲不释放，其余错误立即归还。
     auto finishFail = [&](const HybridStatus& e) -> HybridStatus {
@@ -2132,10 +2160,14 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
             }
         } else {
             for (std::uint32_t t = 0; t < tokens; ++t) {
-                std::memcpy(static_cast<float*>(session.indexer_cache_cpu[li]) +
-                                static_cast<std::size_t>(pos_start + t) * g.idx_dim,
+                float* dstRow = static_cast<float*>(session.indexer_cache_cpu[li]) +
+                                static_cast<std::size_t>(pos_start + t) * g.idx_dim;
+                std::memcpy(dstRow,
                             static_cast<const float*>(idxkP) + static_cast<std::size_t>(t) * g.idx_dim,
                             static_cast<std::size_t>(g.idx_dim) * sizeof(float));
+                // K03 IDX_F16：indexer raw k 按 f16 存储语义舍入（写入即舍入；池化内核读到的
+                // 即 float(half(x))，与 f16 存储逐位等价）。
+                if (idxF16) k03::round_f16_inplace(dstRow, static_cast<std::size_t>(g.idx_dim));
             }
         }
     }
@@ -2396,6 +2428,28 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
             }
         }
     }
+    }
+
+    // K03 KV_F16：本批写入的 KV 行 [pos_start, pos_start+tokens) 按 f16 存储语义舍入。
+    // 后续 append 读 KV 时看到 float(half(x))；批内当前 token 读输入 f32 k/v（现内核数据流）。
+    if (kvF16) {
+        if (session.paged || session.kv_state_cpu[li] == nullptr) {
+            return finishFail(invalidArg("QWEN4EXP_K03_KV_F16",
+                                         "KV 无 CPU 视图（非分页会话才支持）", task));
+        }
+        float* kv = static_cast<float*>(session.kv_state_cpu[li]);
+        const std::size_t hd = static_cast<std::size_t>(g.head_dim);
+        const std::size_t ctx = static_cast<std::size_t>(session.max_ctx);
+        const std::size_t kvh = static_cast<std::size_t>(g.n_kv_head);
+        for (std::uint32_t t = 0; t < tokens; ++t) {
+            const std::size_t pos = static_cast<std::size_t>(pos_start + t);
+            for (std::size_t kind = 0; kind < 2; ++kind) {
+                for (std::size_t h = 0; h < kvh; ++h) {
+                    k03::round_f16_inplace(
+                        kv + ((kind * kvh + h) * ctx + pos) * hd, hd);
+                }
+            }
+        }
     }
 
     // 5) attn_output 投影 → block_out [T, n_embd]
@@ -2667,6 +2721,8 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     RT_PROFILE_SCOPE("layer.total");
     const auto kind = plan.layer_kind(il);
     const Qwen4expLayerWeights& lw = weights.layers[static_cast<std::size_t>(il)];
+    const bool hcF16 = k03::precision_switches().hc_f16;  // K03（默认关）
+    const std::size_t hcStreamFloats = static_cast<std::size_t>(tokens) * g.hc_dim;
     Scratch sc(pool);
 
     rt::BufferId hcIn = res_hc;
@@ -2685,8 +2741,9 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (kind == Qwen4expLayerKind::Ple) {
         HybridStatus st = okStatus(task);
         rt::BufferId pleOut = 0;
+        void* pleOutP = nullptr;
         st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.hc_dim), "ple.out", task,
-                      &pleOut, nullptr);
+                      &pleOut, &pleOutP);
         if (!st.ok()) return st;
         st = runPleBlock(cache, queues, pool, plan, weights, session, il, hcIn, token_ids, tokens,
                          pos_start, pleOut, task);
@@ -2694,6 +2751,8 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
             sc.finishError(statusInFlight(st));
             return st;
         }
+        // K03 HC_F16：PLE 注入写出的残差流按 f16 存储语义舍入。
+        if (hcF16) k03::round_f16_inplace(static_cast<float*>(pleOutP), hcStreamFloats);
         hcIn = pleOut;
     }
 
@@ -2793,8 +2852,9 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
 
     // 4) attn 侧 HC combine（residual = hcIn，用 attn 侧 inject）
     rt::BufferId res2 = 0;
+    void* res2P = nullptr;
     st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.hc_dim), "hc.res2", task,
-                  &res2, nullptr);
+                  &res2, &res2P);
     if (!st.ok()) return st;
     HcCombineParams cp;
     cp.n_embd = static_cast<std::uint32_t>(g.n_embd);
@@ -2824,6 +2884,8 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
         h03_observer_report(il, H03ObsKind::CombineAttnXn, static_cast<const float*>(xnFfnHost),
                             hcDimTotal);
     }
+    // K03 HC_F16：attn 侧 combine 写出的残差流（res2 = ffn 侧 mix/residual 的输入）按 f16 舍入。
+    if (hcF16) k03::round_f16_inplace(static_cast<float*>(res2P), hcStreamFloats);
 
     // 5) ffn 侧 HC mix（独立的 ffn 侧权重）
     rt::BufferId cur2 = 0, injectFfn = 0;
@@ -2946,10 +3008,13 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
                                   const std::int32_t* token_ids, std::uint32_t tokens,
                                   std::uint32_t pos_start, std::string_view task,
                                   const Qwen4expLayerExport& export_spec,
-                                  const Qwen4expAcceptCapture* capture = nullptr) {
+                                  const Qwen4expAcceptCapture* capture = nullptr,
+                                  void* res_hc_out_host = nullptr) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (hp.block_count <= 0) return invalidArg("block_count", "层数非法", task);
+    const bool hcF16 = k03::precision_switches().hc_f16;  // K03（默认关）
+    const std::size_t hcStreamFloats = static_cast<std::size_t>(tokens) * g.hc_dim;
     if (res_hc_in == 0 || res_hc_out == 0 || res_hc_in == res_hc_out) {
         return invalidArg("res_hc", "缓冲为 0 或相同", task);
     }
@@ -2966,10 +3031,23 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
     const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
     Scratch sc(pool);
     rt::BufferId tmpA = 0, tmpB = 0;
-    HybridStatus st = sc.alloc(bytes, "stack.a", task, &tmpA, nullptr);
+    void* tmpAP = nullptr;
+    void* tmpBP = nullptr;
+    HybridStatus st = sc.alloc(bytes, "stack.a", task, &tmpA, &tmpAP);
     if (!st.ok()) return st;
-    st = sc.alloc(bytes, "stack.b", task, &tmpB, nullptr);
+    st = sc.alloc(bytes, "stack.b", task, &tmpB, &tmpBP);
     if (!st.ok()) return st;
+    // K03 HC_F16：残差流（层间 res_hc）按 f16 存储语义舍入——每层 ffn 侧 combine 写出后舍入。
+    // res_hc_out（末层输出 / 逻辑输入）的 CPU 视图由调用方给；直调 run_qwen4exp_stack 时
+    // 为 nullptr，仅中间层（stack.a/b）被舍入（实验测量走 append/generate 路径，视图齐全）。
+    auto roundStreamIfOn = [&](rt::BufferId id) {
+        if (!hcF16) return;
+        void* p = nullptr;
+        if (id == tmpA) p = tmpAP;
+        else if (id == tmpB) p = tmpBP;
+        else if (id == res_hc_out) p = res_hc_out_host;
+        if (p != nullptr) k03::round_f16_inplace(static_cast<float*>(p), hcStreamFloats);
+    };
     rt::BufferId xnA = 0, xnB = 0;
     void* xnAP = nullptr;
     void* xnBP = nullptr;
@@ -3007,6 +3085,7 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
             sc.finishError(statusInFlight(st));
             return st;
         }
+        roundStreamIfOn(dst);  // K03 HC_F16：本层输出残差流 f16 舍入
         in = dst;
         outA = (outA == tmpA) ? tmpB : tmpA;
         if (fuseNext) {
@@ -3227,6 +3306,7 @@ HybridStatus appendCore(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buff
                         Qwen4expSession& session, const std::int32_t* token_ids,
                         std::uint32_t tokens, rt::BufferId logits_out, rt::BufferId resA,
                         void* resAP, rt::BufferId resB, std::string_view task,
+                        void* resBP = nullptr,
                         std::int32_t* argmaxHost = nullptr,
                         const Qwen4expLayerExport& export_spec = Qwen4expLayerExport{},
                         const Qwen4expNextnHook* nextn = nullptr,
@@ -3306,8 +3386,13 @@ HybridStatus appendCore(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buff
         copyToBuf(resAP, resHost.data(), resHost.size() * sizeof(float));
     }
 
+    // K03 HC_F16：嵌入写出的残差流（resA）按 f16 存储语义舍入。
+    if (k03::precision_switches().hc_f16) {
+        k03::round_f16_inplace(static_cast<float*>(resAP),
+                               static_cast<std::size_t>(tokens) * g.hc_dim);
+    }
     st = runLayerChain(cache, queues, pool, plan, weights, session, resA, resB, token_ids,
-                       tokens, posStart, task, export_spec, capture);
+                       tokens, posStart, task, export_spec, capture, resBP);
     if (!st.ok()) return st;
     // I07：捕获本批 trunk 末层输出 res_hc [tokens, hc_dim]（MTP nextn 的 pending_h 回退用）。
     if (capture != nullptr && capture->trunk_buf != 0) {
@@ -3379,12 +3464,13 @@ static HybridStatus appendImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
     rt::BufferId resA = 0, resB = 0;
     void* resAP = nullptr;
+    void* resBP = nullptr;
     HybridStatus st = sc.alloc(bytes, "append.res_a", task, &resA, &resAP);
     if (!st.ok()) return st;
-    st = sc.alloc(bytes, "append.res_b", task, &resB, nullptr);
+    st = sc.alloc(bytes, "append.res_b", task, &resB, &resBP);
     if (!st.ok()) return st;
     return appendCore(cache, queues, pool, plan, weights, session, token_ids, tokens, logits_out,
-                      resA, resAP, resB, task, argmaxHost, export_spec, nextn, capture);
+                      resA, resAP, resB, task, resBP, argmaxHost, export_spec, nextn, capture);
 }
 
 HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
@@ -3416,6 +3502,7 @@ struct Qwen4expBlockExecutor {
     rt::BufferId resA = 0;
     rt::BufferId resB = 0;
     void* resAP = nullptr;
+    void* resBP = nullptr;
     rt::BufferId logits = 0;
     void* logitsP = nullptr;
     std::uint64_t res_bytes = 0;
@@ -3463,10 +3550,11 @@ HybridStatus ensureExecCapacity(Qwen4expBlockExecutor& ex, std::uint32_t tokens,
         static_cast<std::uint64_t>(tokens) * ex.vocab * sizeof(float);
     rt::BufferId newA = 0, newB = 0, newL = 0;
     void* pA = nullptr;
+    void* pB = nullptr;
     void* pL = nullptr;
     HybridStatus st = allocExecBuffer(*ex.pool, resBytes, &newA, &pA, "block.res_a", task);
     if (!st.ok()) return st;
-    st = allocExecBuffer(*ex.pool, resBytes, &newB, nullptr, "block.res_b", task);
+    st = allocExecBuffer(*ex.pool, resBytes, &newB, &pB, "block.res_b", task);
     if (!st.ok()) {
         ex.pool->release(newA, "j04.scheduler");
         return st;
@@ -3483,6 +3571,7 @@ HybridStatus ensureExecCapacity(Qwen4expBlockExecutor& ex, std::uint32_t tokens,
     ex.resA = newA;
     ex.resAP = pA;
     ex.resB = newB;
+    ex.resBP = pB;
     ex.logits = newL;
     ex.logitsP = pL;
     ex.block_tokens = tokens;
@@ -3580,7 +3669,7 @@ HybridStatus qwen4exp_run_block(rt::PipelineCache& cache, rt::QueueSet& queues,
     HybridStatus st = ensureExecCapacity(exec, tokens, task);
     if (!st.ok()) return st;
     st = appendCore(cache, queues, pool, plan, weights, session, token_ids, tokens, exec.logits,
-                    exec.resA, exec.resAP, exec.resB, task);
+                    exec.resA, exec.resAP, exec.resB, task, exec.resBP);
     if (!st.ok()) return st;
     ++exec.blocks_run;
     exec.last_tokens = tokens;
