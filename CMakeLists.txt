@@ -2535,12 +2535,16 @@ endif()
 #   （本地 socket 起服务再连：端点/错误/UTF-8 SSE/取消/断连回收/并发交替/排队
 #   上限/幂等/优雅关停/仅 loopback 绑定；合成小模型，短生成控时长）。
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_serve_test.cpp")
-  target_sources(a04 PRIVATE src/qwen4exp_serve.cpp)
+  # J-wire：serve 接线 J02 前缀 / J03 驱逐 → a04 与 serve selftest 追加这两个模块。
+  target_sources(a04 PRIVATE src/qwen4exp_serve.cpp
+    engine/qwen4exp_prefix.cpp engine/qwen4exp_evict.cpp)
   add_executable(qwen4exp_serve_selftest
     tests/engine/qwen4exp_serve_test.cpp
     src/qwen4exp_serve.cpp
     engine/qwen4exp.cpp
     engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_prefix.cpp
+    engine/qwen4exp_evict.cpp
     engine/qwen4exp_plan.cpp
     engine/qwen4exp_hc.cpp
     engine/qwen4exp_ple.cpp

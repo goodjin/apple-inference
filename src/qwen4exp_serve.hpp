@@ -56,6 +56,11 @@ class QueueSet;
 class BufferPool;
 }  // namespace rt
 
+namespace engine {
+class Qwen4expPrefixIndex;
+class Qwen4expEvictor;
+}  // namespace engine
+
 namespace a04 {
 namespace serve {
 
@@ -85,6 +90,29 @@ struct ServeConfig {
     std::string model_id = "qwen4-35b-a3b";
     std::int32_t eos_id = 248046;
     bool start_ready = true;  // false：先监听（/health 报 loading，其余 503），权重加载后 setReady(true)
+
+    // ---- J-wire：J02 前缀 / J03 驱逐接线（默认全关 = J05 现状零变化）----
+    // prefix_enabled=false（默认；serveMain 按 env QWEN4EXP_PREFIX 解析）：serve 完全不调
+    // 前缀/驱逐 API，请求里的 "domain" 字段按未知字段拒绝（400 unsupported_parameter），
+    // 响应/快照/块日志与 J05 逐字节一致。
+    // prefix_enabled=true 时：只有「请求带 domain 字段」或「prefix_default_domain 非空
+    // （env QWEN4EXP_PREFIX_DOMAIN）」的请求才走前缀路径；两者都空 = 不启用（隐私红线：
+    // 默认域为空不启用前缀）。跨域不复用由 J02 索引按 domain 分区保证。
+    bool prefix_enabled = false;
+    std::string prefix_default_domain;  // env QWEN4EXP_PREFIX_DOMAIN；空 = 无默认域
+    // 指纹（J02 N1；构造见 src/qwen4exp_prefix_fp.hpp）：
+    //   prefix_model = prefix_model_fingerprint_from_spec(spec.json 原文字节)
+    //   prefix_templ = prefix_templ_fingerprint(plan.hparams(), eos_id)
+    // 两项在 prefix_enabled 时必须非空（否则带 domain 的请求返回 500 prefix_not_configured）。
+    std::string prefix_model;
+    std::string prefix_templ;
+    // 可选注入（测试/嵌入）：外部创建的前缀索引与 evictor（非拥有，生命周期须覆盖
+    // Server；同一时刻只有一个 Server 的调度线程访问它们——单写者口径同 J02/J03）。
+    // nullptr 且 prefix_enabled → Server 自建并拥有。prefix_evictor 非空要求
+    // prefix_index 非空。prefix_evictor 为 null 而 prefix_index 非空 → Server 在该索引
+    // 上自建 evictor（拥有）。
+    engine::Qwen4expPrefixIndex* prefix_index = nullptr;
+    engine::Qwen4expEvictor* prefix_evictor = nullptr;
 };
 
 // 请求终态快照（测试/观测用；终态后保留在 completed 表里）。
@@ -100,6 +128,27 @@ struct RequestSnapshot {
     bool cancel_requested = false;
     std::string error_code;
     std::string error_message;
+    // J-wire 前缀观测（prefix_enabled 且本请求带域时才非空/非 0；其余 = 空/0）。
+    std::string prefix_domain;           // 生效隔离域（请求 domain 或默认域）
+    std::string prefix_outcome;          // computed_new | resumed_from_checkpoint | recomputed_after_eviction | disabled
+    std::string prefix_lookup;           // J02 lookup outcome：disabled|hit|domain_miss|fingerprint_miss|no_match|no_checkpoint|hash_collision
+    std::uint32_t prefix_seeded_tokens = 0;  // 命中续起的 L（= 省下的 prefill 前向步数）
+    std::uint64_t prefix_checkpoint_id = 0;  // 命中的检查点 id（未命中 0）
+};
+
+// 前缀接线累计观测（线程安全；Server::prefixStats()）。三态计数来自 J03
+// Qwen4expEvictor::open_session_with_prefix 的分类结果（serve 调度线程每次 open 后透出）。
+struct PrefixStats {
+    bool enabled = false;                     // Server 是否挂了前缀索引
+    std::uint64_t requests = 0;               // 走前缀 open 的请求数（带域）
+    std::uint64_t computed_new = 0;           // 三态：新算
+    std::uint64_t resumed = 0;                // 三态：命中检查点续起
+    std::uint64_t recomputed_after_eviction = 0;  // 三态：被 J03 驱逐后重算
+    std::uint64_t seeded_tokens_total = 0;    // 命中续起累计省下的 prefill 步数（Σ L）
+    std::uint64_t registrations = 0;          // 成功登记的检查点数
+    std::uint64_t register_rejected = 0;      // 登记被拒（J02 上限/J03 压力第 3 级；非错误）
+    std::uint64_t checkpoints = 0;            // 当前存活检查点数（最近一次同步）
+    std::uint64_t evictions = 0;              // J03 累计驱逐的检查点数（无引用 + 活跃）
 };
 
 struct BlockLogEntry {
@@ -144,6 +193,7 @@ class Server {
     std::uint64_t jobsCompleted() const;
     std::uint64_t requestsRejected() const;
     std::uint32_t activeRequests() const;  // 已打开会话/已提交调度的请求数
+    PrefixStats prefixStats() const;       // J-wire 前缀三态/登记/驱逐累计观测（线程安全）
 
   private:
     struct Impl;

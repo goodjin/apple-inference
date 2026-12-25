@@ -44,6 +44,9 @@
 #include "qwen4exp_serve.hpp"
 
 #include "qwen4exp.hpp"
+#include "qwen4exp_evict.hpp"
+#include "qwen4exp_prefix.hpp"
+#include "qwen4exp_prefix_fp.hpp"
 #include "qwen4exp_scheduler.hpp"
 
 #include "attention.hpp"
@@ -3343,6 +3346,764 @@ void testIdempotencyWindow(Fx& fx, Synth& sm) {
     report(name, ok, why, info);
 }
 
+// ---------------------------------------------------------------------------
+// J-wire：J02 前缀 / J03 驱逐接线（合成模型；env 由各用例自己设）
+// ---------------------------------------------------------------------------
+
+std::string patChars(std::size_t n) {
+    std::string s;
+    for (std::size_t i = 0; i < n; ++i) s.push_back(static_cast<char>('a' + (i % 26)));
+    return s;
+}
+
+// promptTextOf(content) = "user: " + content + "\n"；fakeEncode 1 字节 = 1 token
+// → prompt token 数 = 7 + content.size()。
+std::string contentForPromptTokens(std::size_t promptTokens) {
+    return promptTokens >= 8 ? patChars(promptTokens - 7) : std::string();
+}
+
+std::string chatBodyDomain(const std::string& content, int maxTokens, bool stream,
+                           const std::string& requestId, const std::string& domain,
+                           bool includeDomain) {
+    std::string b =
+        "{\"model\":\"synth-qwen4exp\",\"messages\":[{\"role\":\"user\",\"content\":" +
+        jstr(content) + "}]";
+    b += ",\"max_tokens\":" + std::to_string(maxTokens);
+    if (stream) b += ",\"stream\":true";
+    if (!requestId.empty()) b += ",\"request_id\":\"" + requestId + "\"";
+    if (includeDomain) b += ",\"domain\":" + jstr(domain);
+    b += "}";
+    return b;
+}
+
+a04::serve::ServeConfig prefixCfg(const Synth& sm) {
+    a04::serve::ServeConfig c = baseCfg();
+    c.max_ctx = 128;
+    c.max_concurrent = 2;
+    c.max_queue = 8;
+    c.default_max_tokens = 3;
+    c.prefix_enabled = true;
+    c.prefix_model = "qwen4exp-spec-md5:synth-jwire-model";
+    c.prefix_templ = a04::serve::prefix_templ_fingerprint(sm.plan.hparams(), c.eos_id);
+    return c;
+}
+
+const TJ* planPrefix(const TJ& j) {
+    const TJ* plan = j.get("plan");
+    return plan != nullptr ? plan->get("prefix") : nullptr;
+}
+
+// 开关关（默认）= J05 现状零变化：domain 字段按未知字段拒绝；无 domain 请求照常；
+// 响应 plan 无 prefix 字段；prefixStats().enabled=false。
+void testPrefixOff(Fx& fx, Synth& sm) {
+    const std::string name = "serve_prefix_off_zero_change";
+    EnvGuard e1("QWEN4EXP_PREFIX", nullptr);
+    EnvGuard e2("QWEN4EXP_PAGED", nullptr);
+    EnvGuard e3("QWEN4EXP_J03_EVICT", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e5("QWEN4EXP_PREFIX_DOMAIN", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, baseCfg(),
+                           fakeHooks());
+    std::string err;
+    if (!srv.start(&err)) {
+        report(name, false, "start 失败: " + err);
+        return;
+    }
+    const std::uint16_t port = srv.port();
+    const HttpResponse r1 = httpDo(port, "POST", "/v1/chat/completions",
+                                   chatBodyDomain("hello", 2, false, "off-1", "tenant-x", true));
+    expect(r1.status == 400, "开关关时 domain 字段应按未知字段拒绝 400，实际 " +
+                                 std::to_string(r1.status));
+    expect(errorCode(r1.body) == "unsupported_parameter",
+           "开关关 domain → unsupported_parameter，实际 " + errorCode(r1.body));
+    const HttpResponse r2 =
+        httpDo(port, "POST", "/v1/chat/completions", chatBody("hello", 2, false, "off-2"));
+    expect(r2.status == 200, "开关关普通请求应 200");
+    TJ j2;
+    std::string jerr;
+    expect(tparse(r2.body, &j2, &jerr), "off-2 JSON: " + jerr);
+    const TJ* plan = j2.get("plan");
+    expect(plan != nullptr && plan->get("prefix") == nullptr,
+           "开关关响应 plan 不应出现 prefix 字段");
+    const a04::serve::PrefixStats ps = srv.prefixStats();
+    expect(!ps.enabled && ps.requests == 0 && ps.registrations == 0 && ps.checkpoints == 0,
+           "开关关 prefixStats 全 0 / enabled=false");
+    expect(waitActiveZero(srv, 5000) && liveBytes(fx) == baseline, "开关关池水位回基线");
+    info = "QWEN4EXP_PREFIX 未设：domain 字段 400 unsupported_parameter；普通请求 200 且 plan 无 prefix；prefixStats 全 0";
+    srv.stop();
+    report(name, ok, why, info);
+}
+
+// 验收 1：同域同前缀两请求——第二个命中检查点（三态=resumed_from_checkpoint、省下的
+// 预填步数=64 观测），响应 token 与从头算逐位一致；异域 → computed_new（domain_miss）；
+// 默认域（env QWEN4EXP_PREFIX_DOMAIN）与请求 domain 字段两条路径；SSE done 同口径。
+void testPrefixHitThreeState(Fx& fx, Synth& sm) {
+    const std::string name = "serve_prefix_hit_three_state";
+    EnvGuard e1("QWEN4EXP_PREFIX", "1");
+    EnvGuard e2("QWEN4EXP_PAGED", "1");
+    EnvGuard e3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_EVICT", nullptr);
+    EnvGuard e5("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e6("QWEN4EXP_PREFILL_CHUNK", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    const std::string c64 = contentForPromptTokens(64);
+    const std::string c96 = c64 + "\n" + patChars(31);  // prompt 96：前 64 token == prompt(c64)
+    expect(fakeEncode(promptTextOf(c64)).size() == 64, "夹具：c64 prompt 应 64 token");
+    expect(fakeEncode(promptTextOf(c96)).size() == 96, "夹具：c96 prompt 应 96 token");
+    std::vector<std::int32_t> ref64, ref96;
+    std::string rwhy;
+    if (!referenceTokens(fx, sm, c64, 3, &ref64, rwhy) ||
+        !referenceTokens(fx, sm, c96, 3, &ref96, rwhy)) {
+        report(name, false, "reference 失败: " + rwhy);
+        return;
+    }
+    {
+        a04::serve::ServeConfig cfg = prefixCfg(sm);
+        cfg.prefix_default_domain = "tenant-default";  // env 默认域路径
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                               fakeHooks());
+        std::string err;
+        if (!srv.start(&err)) {
+            report(name, false, "start 失败: " + err);
+            return;
+        }
+        const std::uint16_t port = srv.port();
+
+        // r1：不带 domain 字段 → 默认域 tenant-default；新算并在预填完成（L=64）登记检查点
+        const HttpResponse r1 = httpDo(port, "POST", "/v1/chat/completions",
+                                       chatBodyDomain(c64, 3, false, "pf-1", "", false));
+        expect(r1.status == 200, "r1 应 200，实际 " + std::to_string(r1.status) + " " + r1.body);
+        TJ j1;
+        std::string jerr1;
+        expect(tparse(r1.body, &j1, &jerr1), "r1 JSON: " + jerr1);
+        expect(tjTokenIds(j1.get("token_ids")) == ref64, "r1 token 与直通参照逐位一致");
+        const TJ* p1 = planPrefix(j1);
+        expect(p1 != nullptr, "r1 plan.prefix 应存在（默认域生效）");
+        expect(p1 != nullptr && tjStr(p1->get("domain")) == "tenant-default",
+               "r1 prefix.domain=默认域 tenant-default");
+        expect(p1 != nullptr && tjStr(p1->get("outcome")) == "computed_new",
+               "r1 三态=computed_new");
+        expect(p1 != nullptr && tjStr(p1->get("lookup")) == "domain_miss",
+               "r1 lookup=domain_miss（空索引）");
+        expect(p1 != nullptr && tjInt(p1->get("seeded_tokens")) == 0 &&
+                   tjInt(p1->get("saved_prefill_steps")) == 0 &&
+                   tjInt(p1->get("checkpoint_id")) == 0,
+               "r1 seeded/saved/checkpoint_id 全 0");
+        expect(waitActiveZero(srv, 5000), "r1 后活动归零");
+        {
+            const a04::serve::PrefixStats st = srv.prefixStats();
+            expect(st.enabled && st.requests == 1 && st.computed_new == 1 && st.resumed == 0 &&
+                       st.registrations == 1 && st.checkpoints == 1,
+                   "r1 后 stats：requests=1 computed_new=1 registrations=1 checkpoints=1");
+        }
+
+        // r2：显式 domain=tenant-default，prompt 96（前 64 命中）→ 续起，只预填剩余 32
+        const std::size_t logBefore2 = srv.blockLog().size();
+        const std::uint64_t jobsBefore2 = srv.jobsSubmitted();
+        const HttpResponse r2 = httpDo(
+            port, "POST", "/v1/chat/completions",
+            chatBodyDomain(c96, 3, false, "pf-2", "tenant-default", true));
+        expect(r2.status == 200, "r2 应 200，实际 " + std::to_string(r2.status) + " " + r2.body);
+        TJ j2;
+        std::string jerr2;
+        expect(tparse(r2.body, &j2, &jerr2), "r2 JSON: " + jerr2);
+        expect(tjTokenIds(j2.get("token_ids")) == ref96,
+               "r2 token 与从头算参照逐位一致（命中不改数值）");
+        const TJ* p2 = planPrefix(j2);
+        expect(p2 != nullptr && tjStr(p2->get("outcome")) == "resumed_from_checkpoint",
+               "r2 三态=resumed_from_checkpoint");
+        expect(p2 != nullptr && tjStr(p2->get("lookup")) == "hit", "r2 lookup=hit");
+        expect(p2 != nullptr && tjInt(p2->get("seeded_tokens")) == 64, "r2 seeded_tokens=64");
+        expect(p2 != nullptr && tjInt(p2->get("saved_prefill_steps")) == 64,
+               "r2 saved_prefill_steps=64");
+        expect(p2 != nullptr && tjInt(p2->get("checkpoint_id")) > 0, "r2 checkpoint_id>0");
+        {
+            const std::uint64_t job2 = jobsBefore2 + 1;
+            const std::vector<a04::serve::BlockLogEntry> log = srv.blockLog();
+            std::uint64_t prefill = 0;
+            int pre = 0;
+            int dec = 0;
+            bool other = false;
+            for (std::size_t i = logBefore2; i < log.size(); ++i) {
+                if (log[i].job != job2) {
+                    other = true;
+                    continue;
+                }
+                if (log[i].kind == 0) {
+                    prefill += log[i].tokens;
+                    ++pre;
+                } else if (log[i].kind == 1) {
+                    ++dec;
+                }
+            }
+            expect(!other && pre == 1 && prefill == 32 && dec == 2,
+                   "r2 块日志：1 个预填块 32 token + 2 个 decode 块（预填步数 96→32，省 64）");
+        }
+
+        // r3：异 domain（tenant-other）→ 不命中（domain_miss）→ 三态 computed_new
+        const HttpResponse r3 = httpDo(
+            port, "POST", "/v1/chat/completions",
+            chatBodyDomain(c96, 3, false, "pf-3", "tenant-other", true));
+        expect(r3.status == 200, "r3 应 200，实际 " + std::to_string(r3.status));
+        TJ j3;
+        std::string jerr3;
+        expect(tparse(r3.body, &j3, &jerr3), "r3 JSON: " + jerr3);
+        expect(tjTokenIds(j3.get("token_ids")) == ref96, "r3 token 与参照逐位一致");
+        const TJ* p3 = planPrefix(j3);
+        expect(p3 != nullptr && tjStr(p3->get("outcome")) == "computed_new" &&
+                   tjStr(p3->get("lookup")) == "domain_miss" &&
+                   tjInt(p3->get("seeded_tokens")) == 0 && tjInt(p3->get("checkpoint_id")) == 0,
+               "r3 异域：computed_new / domain_miss / seeded=0");
+
+        // r4：SSE 同域同前缀 → 续起；done 事件 plan.prefix 与快照字段同口径
+        {
+            SseReader rd;
+            expect(rd.open(port, chatBodyDomain(c96, 3, true, "pf-4", "tenant-default", true)),
+                   "r4 SSE 连接失败");
+            std::string ev;
+            std::string data;
+            std::string doneData;
+            bool gotDone = false;
+            for (int guard = 0; guard < 200 && rd.nextEvent(&ev, &data); ++guard) {
+                if (ev == "done") {
+                    doneData = data;
+                    gotDone = true;
+                    break;
+                }
+            }
+            expect(gotDone, "r4 SSE 应收到 done");
+            TJ jd;
+            std::string jderr;
+            expect(tparse(doneData, &jd, &jderr), "r4 done JSON: " + jderr);
+            expect(tjTokenIds(jd.get("token_ids")) == ref96, "r4 SSE token 与参照逐位一致");
+            const TJ* p4 = planPrefix(jd);
+            expect(p4 != nullptr && tjStr(p4->get("outcome")) == "resumed_from_checkpoint" &&
+                       tjInt(p4->get("seeded_tokens")) == 64,
+                   "r4 SSE done.plan.prefix：resumed_from_checkpoint / seeded=64");
+            a04::serve::RequestSnapshot snap4;
+            expect(srv.snapshot("pf-4", &snap4) &&
+                       snap4.prefix_outcome == "resumed_from_checkpoint" &&
+                       snap4.prefix_seeded_tokens == 64 && snap4.prefix_lookup == "hit" &&
+                       snap4.prefix_domain == "tenant-default",
+                   "r4 快照前缀字段：resumed/seeded=64/hit/domain");
+        }
+        expect(waitActiveZero(srv, 5000), "全部完成后活动归零");
+        {
+            const a04::serve::PrefixStats fin = srv.prefixStats();
+            expect(fin.requests == 4 && fin.computed_new == 2 && fin.resumed == 2 &&
+                       fin.seeded_tokens_total == 128 && fin.registrations == 1 &&
+                       fin.checkpoints == 1 && fin.evictions == 0,
+                   "最终 stats：requests=4 computed_new=2 resumed=2 seeded_total=128 "
+                   "registrations=1 checkpoints=1 evictions=0");
+        }
+        info = "r1 默认域 computed_new→登记 L=64；r2 resumed seeded=64 预填 32（省 64 步）token "
+               "逐位==从头算；r3 异域 domain_miss→computed_new；r4 SSE resumed；stats 2/2/0";
+        srv.stop();
+    }
+    expect(liveBytes(fx) == baseline, "Server 销毁后检查点释放，池回基线");
+    report(name, ok, why, info);
+}
+
+// 验收 2：异 domain / 变模板 → 不命中（三态=computed_new；lookup=domain_miss /
+// fingerprint_miss）+ 指纹构造函数单测（templ 要素清单、model=spec MD5 与 H07 同源）。
+// 变模板用共享索引注入构造：s1(T1) 登记 → s2(T2) fingerprint_miss → s3(T1) 命中。
+void testPrefixGuards(Fx& fx, Synth& sm) {
+    const std::string name = "serve_prefix_domain_template_guards";
+    EnvGuard e1("QWEN4EXP_PREFIX", "1");
+    EnvGuard e2("QWEN4EXP_PAGED", "1");
+    EnvGuard e3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_EVICT", nullptr);
+    EnvGuard e5("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e6("QWEN4EXP_PREFILL_CHUNK", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    // ---- 指纹构造函数单测 ----
+    const engine::Qwen4expHparams& hp = sm.plan.hparams();
+    const std::string T1 = a04::serve::prefix_templ_fingerprint(hp, 248046);
+    expect(T1.size() <= engine::kQwen4expPrefixFingerprintMaxBytes, "templ 指纹 <= 256 字节");
+    expect(a04::serve::prefix_templ_fingerprint(hp, 248047) != T1, "EOS 变 → templ 指纹不同");
+    {
+        engine::Qwen4expHparams h2 = hp;
+        h2.ple_ngram_size += 1;
+        expect(a04::serve::prefix_templ_fingerprint(h2, 248046) != T1,
+               "PLE ngram 变 → templ 指纹不同");
+        h2 = hp;
+        h2.ple_conv_kernel += 1;
+        expect(a04::serve::prefix_templ_fingerprint(h2, 248046) != T1,
+               "PLE conv kernel 变 → templ 指纹不同");
+        h2 = hp;
+        h2.ple_eos_token_id += 1;
+        expect(a04::serve::prefix_templ_fingerprint(h2, 248046) != T1,
+               "PLE eos 变 → templ 指纹不同");
+    }
+    expect(a04::serve::md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e", "md5('') 向量");
+    expect(a04::serve::md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72", "md5('abc') 向量");
+    expect(a04::serve::prefix_model_fingerprint_from_spec("abc") ==
+               "qwen4exp-spec-md5:900150983cd24fb0d6963f7d28e17f72",
+           "model 指纹 = qwen4exp-spec-md5: + MD5");
+    {
+        std::ifstream sf(std::string(J05_REPO_ROOT) + "/.runs/G01/qwen4-main.spec.json",
+                         std::ios::binary);
+        std::ostringstream ss;
+        if (sf) ss << sf.rdbuf();
+        const std::string spec = ss.str();
+        if (!spec.empty()) {
+            expect(a04::serve::prefix_model_fingerprint_from_spec(spec) ==
+                       "qwen4exp-spec-md5:6eb106dd78d9a1f48aed2c8a5f67e14f",
+                   "真 spec.json 的 MD5 == H07 fingerprint.spec_md5（6eb106dd…）");
+        }
+    }
+
+    const std::uint64_t baseline = liveBytes(fx);
+    const std::string c64 = contentForPromptTokens(64);
+    const std::string c96 = c64 + "\n" + patChars(31);
+    std::vector<std::int32_t> ref64, ref96;
+    std::string rwhy;
+    if (!referenceTokens(fx, sm, c64, 3, &ref64, rwhy) ||
+        !referenceTokens(fx, sm, c96, 3, &ref96, rwhy)) {
+        report(name, false, "reference 失败: " + rwhy);
+        return;
+    }
+    {
+        engine::Qwen4expPrefixIndex idx(fx.pool);
+        engine::Qwen4expEvictor ev(fx.pool, idx);
+        // s1（模板 T1）：r1 登记 L=64
+        {
+            a04::serve::ServeConfig cfg = prefixCfg(sm);
+            cfg.prefix_index = &idx;
+            cfg.prefix_evictor = &ev;
+            cfg.prefix_templ = T1;
+            a04::serve::Server s1(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                                  fakeHooks());
+            std::string err;
+            if (!s1.start(&err)) {
+                expect(false, "s1 start 失败: " + err);
+            } else {
+                // 默认域为空：不带 domain 字段的请求不启用前缀（无 plan.prefix、不计入三态）
+                const HttpResponse r0 = httpDo(
+                    s1.port(), "POST", "/v1/chat/completions",
+                    chatBody(c64, 3, false, "tg-0"));
+                expect(r0.status == 200, "tg-0（无 domain、默认域空）应 200，实际 " +
+                                             std::to_string(r0.status));
+                TJ j0;
+                std::string jerr0;
+                expect(tparse(r0.body, &j0, &jerr0), "tg-0 JSON: " + jerr0);
+                expect(tjTokenIds(j0.get("token_ids")) == ref64, "tg-0 token 与参照一致");
+                expect(planPrefix(j0) == nullptr, "tg-0 默认域为空：plan 无 prefix 字段");
+                expect(waitActiveZero(s1, 5000), "tg-0 后活动归零");
+                {
+                    const a04::serve::PrefixStats s0 = s1.prefixStats();
+                    expect(s0.enabled && s0.requests == 0 && s0.registrations == 0 &&
+                               s0.checkpoints == 0,
+                           "tg-0 默认域为空：prefixStats 不计数（requests/registrations=0）");
+                }
+                const HttpResponse r1 = httpDo(
+                    s1.port(), "POST", "/v1/chat/completions",
+                    chatBodyDomain(c64, 3, false, "tg-1", "tenant-t", true));
+                expect(r1.status == 200, "s1 r1 应 200，实际 " + std::to_string(r1.status));
+                TJ j1;
+                std::string jerr1;
+                expect(tparse(r1.body, &j1, &jerr1), "tg-1 JSON: " + jerr1);
+                expect(tjTokenIds(j1.get("token_ids")) == ref64, "tg-1 token 与参照一致");
+                const TJ* p1 = planPrefix(j1);
+                expect(p1 != nullptr && tjStr(p1->get("outcome")) == "computed_new" &&
+                           tjStr(p1->get("lookup")) == "domain_miss",
+                       "tg-1 computed_new / domain_miss");
+                expect(waitActiveZero(s1, 5000), "tg-1 后活动归零");
+                const a04::serve::PrefixStats st = s1.prefixStats();
+                expect(st.registrations == 1 && st.checkpoints == 1, "tg-1 登记 1 个检查点");
+                s1.stop();
+            }
+        }
+        // s2（模板 T1+"-v2"，同索引同域）：变模板 → fingerprint_miss → computed_new；
+        // 异域 → domain_miss → computed_new
+        {
+            a04::serve::ServeConfig cfg = prefixCfg(sm);
+            cfg.prefix_index = &idx;
+            cfg.prefix_evictor = &ev;
+            cfg.prefix_templ = T1 + "-v2";
+            a04::serve::Server s2(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                                  fakeHooks());
+            std::string err;
+            if (!s2.start(&err)) {
+                expect(false, "s2 start 失败: " + err);
+            } else {
+                const HttpResponse r2 = httpDo(
+                    s2.port(), "POST", "/v1/chat/completions",
+                    chatBodyDomain(c96, 3, false, "tg-2", "tenant-t", true));
+                expect(r2.status == 200, "s2 r2 应 200，实际 " + std::to_string(r2.status));
+                TJ j2;
+                std::string jerr2;
+                expect(tparse(r2.body, &j2, &jerr2), "tg-2 JSON: " + jerr2);
+                expect(tjTokenIds(j2.get("token_ids")) == ref96, "tg-2 token 与参照逐位一致");
+                const TJ* p2 = planPrefix(j2);
+                expect(p2 != nullptr && tjStr(p2->get("outcome")) == "computed_new" &&
+                           tjStr(p2->get("lookup")) == "fingerprint_miss" &&
+                           tjInt(p2->get("seeded_tokens")) == 0 &&
+                           tjInt(p2->get("checkpoint_id")) == 0,
+                       "变模板：computed_new / fingerprint_miss / seeded=0");
+                const HttpResponse r3 = httpDo(
+                    s2.port(), "POST", "/v1/chat/completions",
+                    chatBodyDomain(c96, 3, false, "tg-3", "tenant-u", true));
+                expect(r3.status == 200, "s2 r3 应 200，实际 " + std::to_string(r3.status));
+                TJ j3;
+                std::string jerr3;
+                expect(tparse(r3.body, &j3, &jerr3), "tg-3 JSON: " + jerr3);
+                expect(tjTokenIds(j3.get("token_ids")) == ref96, "tg-3 token 与参照逐位一致");
+                const TJ* p3 = planPrefix(j3);
+                expect(p3 != nullptr && tjStr(p3->get("outcome")) == "computed_new" &&
+                           tjStr(p3->get("lookup")) == "domain_miss",
+                       "异域：computed_new / domain_miss");
+                expect(waitActiveZero(s2, 5000), "s2 后活动归零");
+                s2.stop();
+            }
+        }
+        // s3（模板 T1 回来，同索引同域）：证明未命中原因是模板指纹不同 → 此时命中
+        {
+            a04::serve::ServeConfig cfg = prefixCfg(sm);
+            cfg.prefix_index = &idx;
+            cfg.prefix_evictor = &ev;
+            cfg.prefix_templ = T1;
+            a04::serve::Server s3(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                                  fakeHooks());
+            std::string err;
+            if (!s3.start(&err)) {
+                expect(false, "s3 start 失败: " + err);
+            } else {
+                const HttpResponse r4 = httpDo(
+                    s3.port(), "POST", "/v1/chat/completions",
+                    chatBodyDomain(c96, 3, false, "tg-4", "tenant-t", true));
+                expect(r4.status == 200, "s3 r4 应 200，实际 " + std::to_string(r4.status));
+                TJ j4;
+                std::string jerr4;
+                expect(tparse(r4.body, &j4, &jerr4), "tg-4 JSON: " + jerr4);
+                expect(tjTokenIds(j4.get("token_ids")) == ref96, "tg-4 token 与参照逐位一致");
+                const TJ* p4 = planPrefix(j4);
+                expect(p4 != nullptr && tjStr(p4->get("outcome")) == "resumed_from_checkpoint" &&
+                           tjStr(p4->get("lookup")) == "hit" &&
+                           tjInt(p4->get("seeded_tokens")) == 64,
+                       "同模板同域：resumed_from_checkpoint / hit / seeded=64");
+                expect(waitActiveZero(s3, 5000), "s3 后活动归零");
+                s3.stop();
+            }
+        }
+    }
+    expect(liveBytes(fx) == baseline, "索引/evictor 销毁后池回基线");
+    info = "指纹：md5 向量 + spec MD5==6eb106dd…（H07 同源）+ templ 要素变化各不同；"
+           "s1 computed_new→登记；s2 变模板 fingerprint_miss→computed_new、异域 domain_miss→computed_new；"
+           "s3 同模板 resumed";
+    report(name, ok, why, info);
+}
+
+// 验收 4：J03 驱逐链——注入压力（live=0.75×quota → 第 1 级）LRU 驱逐无引用检查点后，
+// 同域同前缀新请求 → recomputed_after_eviction（全量重算 96 token）。
+void testPrefixEvictionRecompute(Fx& fx, Synth& sm) {
+    const std::string name = "serve_prefix_eviction_recompute";
+    EnvGuard e1("QWEN4EXP_PREFIX", "1");
+    EnvGuard e2("QWEN4EXP_PAGED", "1");
+    EnvGuard e3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_EVICT", "1");
+    EnvGuard e5("QWEN4EXP_J03_PRESSURE", "1");
+    EnvGuard e6("QWEN4EXP_J03_QUOTA_BYTES", nullptr);
+    EnvGuard e7("QWEN4EXP_PREFILL_CHUNK", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    const std::string c64 = contentForPromptTokens(64);
+    const std::string c96 = c64 + "\n" + patChars(31);
+    std::vector<std::int32_t> ref64, ref96;
+    std::string rwhy;
+    if (!referenceTokens(fx, sm, c64, 3, &ref64, rwhy) ||
+        !referenceTokens(fx, sm, c96, 3, &ref96, rwhy)) {
+        report(name, false, "reference 失败: " + rwhy);
+        return;
+    }
+    {
+        engine::Qwen4expPrefixIndex idx(fx.pool);
+        engine::Qwen4expEvictor ev(fx.pool, idx);
+        expect(ev.enabled() && ev.pressure_enabled(),
+               "evictor 应 enabled+pressure（env J03_EVICT=1/J03_PRESSURE=1）");
+        {
+            a04::serve::ServeConfig cfg = prefixCfg(sm);
+            cfg.prefix_index = &idx;
+            cfg.prefix_evictor = &ev;
+            a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                                   fakeHooks());
+            std::string err;
+            if (!srv.start(&err)) {
+                report(name, false, "start 失败: " + err);
+                return;
+            }
+            const std::uint16_t port = srv.port();
+            const HttpResponse r1 = httpDo(
+                port, "POST", "/v1/chat/completions",
+                chatBodyDomain(c64, 3, false, "ev-1", "tenant-e", true));
+            expect(r1.status == 200, "ev-1 应 200，实际 " + std::to_string(r1.status) + " " + r1.body);
+            TJ j1;
+            std::string jerr1;
+            expect(tparse(r1.body, &j1, &jerr1), "ev-1 JSON: " + jerr1);
+            expect(tjTokenIds(j1.get("token_ids")) == ref64, "ev-1 token 与参照一致");
+            const TJ* p1 = planPrefix(j1);
+            expect(p1 != nullptr && tjStr(p1->get("outcome")) == "computed_new" &&
+                       tjStr(p1->get("lookup")) == "domain_miss",
+                   "ev-1 computed_new / domain_miss");
+            expect(waitActiveZero(srv, 5000), "ev-1 后活动归零");
+            {
+                const std::vector<std::uint64_t> ids = idx.checkpoint_ids();
+                expect(ids.size() == 1, "ev-1 后索引应有 1 个检查点，实际 " +
+                                            std::to_string(ids.size()));
+                const a04::serve::PrefixStats st = srv.prefixStats();
+                expect(st.registrations == 1 && st.checkpoints == 1 && st.requests == 1,
+                       "ev-1 后 stats：registrations=1 checkpoints=1 requests=1");
+            }
+            // 注入压力：live = 0.75 × quota（≥0.70 第 1 级、<0.85 第 2 级）→ LRU 驱逐无引用检查点
+            const engine::Qwen4expPressureResult pr = ev.apply_pressure(75ull << 20, 100ull << 20);
+            expect(pr.evaluated && pr.level == 1 && pr.level1_evicted == 1,
+                   "注入压力 75%：level=" + std::to_string(pr.level) + " level1_evicted=" +
+                       std::to_string(pr.level1_evicted) + "（应 level=1 / 驱逐 1）");
+            expect(idx.checkpoint_count() == 0, "驱逐后检查点应 0");
+            // 新请求同域同前缀 → 未命中但曾被驱逐 → recomputed_after_eviction（全量重算）
+            const std::size_t logBefore = srv.blockLog().size();
+            const std::uint64_t jobsBefore = srv.jobsSubmitted();
+            const HttpResponse r2 = httpDo(
+                port, "POST", "/v1/chat/completions",
+                chatBodyDomain(c96, 3, false, "ev-2", "tenant-e", true));
+            expect(r2.status == 200, "ev-2 应 200，实际 " + std::to_string(r2.status));
+            TJ j2;
+            std::string jerr2;
+            expect(tparse(r2.body, &j2, &jerr2), "ev-2 JSON: " + jerr2);
+            expect(tjTokenIds(j2.get("token_ids")) == ref96, "ev-2 token 与从头算参照逐位一致");
+            const TJ* p2 = planPrefix(j2);
+            expect(p2 != nullptr && tjStr(p2->get("outcome")) == "recomputed_after_eviction",
+                   "ev-2 三态=recomputed_after_eviction");
+            expect(p2 != nullptr && tjStr(p2->get("lookup")) == "domain_miss" &&
+                       tjInt(p2->get("seeded_tokens")) == 0 &&
+                       tjInt(p2->get("checkpoint_id")) == 0,
+                   "ev-2 lookup=domain_miss / seeded=0 / checkpoint_id=0");
+            {
+                const std::uint64_t job2 = jobsBefore + 1;
+                const std::vector<a04::serve::BlockLogEntry> log = srv.blockLog();
+                std::uint64_t prefill = 0;
+                int pre = 0;
+                int dec = 0;
+                for (std::size_t i = logBefore; i < log.size(); ++i) {
+                    if (log[i].job != job2) continue;
+                    if (log[i].kind == 0) {
+                        prefill += log[i].tokens;
+                        ++pre;
+                    } else if (log[i].kind == 1) {
+                        ++dec;
+                    }
+                }
+                expect(pre == 1 && prefill == 96 && dec == 2,
+                       "ev-2 全量重算：1 个预填块 96 token + 2 decode（不是续起的 32）");
+            }
+            expect(waitActiveZero(srv, 5000), "ev-2 后活动归零");
+            {
+                const a04::serve::PrefixStats fin = srv.prefixStats();
+                expect(fin.requests == 2 && fin.computed_new == 1 &&
+                           fin.recomputed_after_eviction == 1 && fin.resumed == 0 &&
+                           fin.evictions >= 1 && fin.checkpoints == 0,
+                       "驱逐后 stats：computed_new=1 recomputed_after_eviction=1 resumed=0 "
+                       "evictions>=1 checkpoints=0");
+            }
+            info = "ev-1 computed_new→登记 L=64；注入压力 75% → 第 1 级 LRU 驱逐 1 个检查点；"
+                   "ev-2 同域同前缀 → recomputed_after_eviction（预填 96 全量重算）token 逐位";
+            srv.stop();
+        }
+    }
+    expect(liveBytes(fx) == baseline, "索引/evictor 销毁后池回基线");
+    report(name, ok, why, info);
+}
+
+// 验收 3：调度器×续起×分块——QWEN4EXP_PREFILL_CHUNK=16，serve 并发两会话（其一续起）；
+// 续起会话块序列 = 串行同请求的块序列（P16,P16,D1,D1），token 逐位 == 从头算参照。
+void testPrefixResumeChunkConcurrency(Fx& fx, Synth& sm) {
+    const std::string name = "serve_prefix_resume_chunk_concurrency";
+    EnvGuard e1("QWEN4EXP_PREFIX", "1");
+    EnvGuard e2("QWEN4EXP_PAGED", "1");
+    EnvGuard e3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_EVICT", nullptr);
+    EnvGuard e5("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e6("QWEN4EXP_PREFILL_CHUNK", "16");
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    const std::string c64 = contentForPromptTokens(64);
+    const std::string c96 = c64 + "\n" + patChars(31);
+    const std::string c40 = contentForPromptTokens(40);
+    std::vector<std::int32_t> ref64_2, ref96, ref40;
+    std::string rwhy;
+    if (!referenceTokens(fx, sm, c64, 2, &ref64_2, rwhy) ||
+        !referenceTokens(fx, sm, c96, 3, &ref96, rwhy) ||
+        !referenceTokens(fx, sm, c40, 3, &ref40, rwhy)) {
+        report(name, false, "reference 失败: " + rwhy);
+        return;
+    }
+    using Seg = std::pair<int, std::uint32_t>;  // (kind, tokens)
+    {
+        a04::serve::ServeConfig cfg = prefixCfg(sm);
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                               fakeHooks());
+        std::string err;
+        if (!srv.start(&err)) {
+            report(name, false, "start 失败: " + err);
+            return;
+        }
+        const std::uint16_t port = srv.port();
+        // 预热：64-token prompt，chunk=16 → 预填到 64 边界（第 4 块）登记检查点
+        const HttpResponse rw = httpDo(
+            port, "POST", "/v1/chat/completions",
+            chatBodyDomain(c64, 2, false, "cc-w", "tenant-c", true));
+        expect(rw.status == 200, "cc-w 应 200，实际 " + std::to_string(rw.status) + " " + rw.body);
+        TJ jw;
+        std::string jerrw;
+        expect(tparse(rw.body, &jw, &jerrw), "cc-w JSON: " + jerrw);
+        expect(tjTokenIds(jw.get("token_ids")) == ref64_2, "cc-w token 与参照一致");
+        const TJ* pw = planPrefix(jw);
+        expect(pw != nullptr && tjStr(pw->get("outcome")) == "computed_new",
+               "cc-w computed_new");
+        expect(waitActiveZero(srv, 5000), "cc-w 后活动归零");
+        {
+            const a04::serve::PrefixStats st = srv.prefixStats();
+            expect(st.registrations == 1 && st.checkpoints == 1,
+                   "cc-w 后应登记 1 个检查点（L=64）");
+        }
+        // 并发：A = 续起（96 token，前 64 命中，剩余 32 → [16,16]）；B = 新会话（40 token，异域）
+        const std::uint64_t jobsBefore = srv.jobsSubmitted();
+        const std::size_t logBefore = srv.blockLog().size();
+        HttpResponse ra;
+        HttpResponse rb;
+        const int fda = sendRequestRaw(port, "POST", "/v1/chat/completions",
+                                       chatBodyDomain(c96, 3, false, "cc-a", "tenant-c", true));
+        const int fdb = sendRequestRaw(port, "POST", "/v1/chat/completions",
+                                       chatBodyDomain(c40, 3, false, "cc-b", "tenant-d", true));
+        expect(fda >= 0 && fdb >= 0, "并发请求发送失败");
+        std::thread ta([&] { ra = readResponseFd(fda); });
+        std::thread tb([&] { rb = readResponseFd(fdb); });
+        ta.join();
+        tb.join();
+        expect(ra.status == 200 && rb.status == 200,
+               "并发两请求都应 200（实际 " + std::to_string(ra.status) + "/" +
+                   std::to_string(rb.status) + "）");
+        TJ ja;
+        TJ jb;
+        std::string jaErr;
+        std::string jbErr;
+        expect(tparse(ra.body, &ja, &jaErr), "cc-a JSON: " + jaErr);
+        expect(tparse(rb.body, &jb, &jbErr), "cc-b JSON: " + jbErr);
+        expect(tjTokenIds(ja.get("token_ids")) == ref96,
+               "续起会话 A token 与从头算参照逐位一致");
+        expect(tjTokenIds(jb.get("token_ids")) == ref40, "新会话 B token 与参照逐位一致");
+        const TJ* pa = planPrefix(ja);
+        expect(pa != nullptr && tjStr(pa->get("outcome")) == "resumed_from_checkpoint" &&
+                   tjStr(pa->get("lookup")) == "hit" && tjInt(pa->get("seeded_tokens")) == 64,
+               "A：resumed_from_checkpoint / hit / seeded=64");
+        const TJ* pb = planPrefix(jb);
+        expect(pb != nullptr && tjStr(pb->get("outcome")) == "computed_new" &&
+                   tjStr(pb->get("lookup")) == "domain_miss",
+               "B：computed_new / domain_miss");
+        const std::uint64_t jobA = jobsBefore + 1;
+        const std::uint64_t jobB = jobsBefore + 2;
+        std::vector<Seg> seqA;
+        int switches = 0;
+        {
+            const std::vector<a04::serve::BlockLogEntry> log = srv.blockLog();
+            std::uint64_t prevJob = 0;
+            for (std::size_t i = logBefore; i < log.size(); ++i) {
+                if (log[i].job == jobA) seqA.emplace_back(log[i].kind, log[i].tokens);
+                if (log[i].job == jobA || log[i].job == jobB) {
+                    if (prevJob != 0 && log[i].job != prevJob) ++switches;
+                    prevJob = log[i].job;
+                }
+            }
+        }
+        const std::vector<Seg> wantA = {{0, 16}, {0, 16}, {1, 1}, {1, 1}};
+        expect(seqA == wantA,
+               "并发下续起会话 A 块序列 = P16,P16,D1,D1（剩余 32 分两块 + 2 decode）");
+        expect(switches >= 2, "A/B 块应交错（实际切换 " + std::to_string(switches) + " 次）");
+        expect(waitActiveZero(srv, 5000), "并发完成后活动归零");
+        // 串行复证：同一续起请求单独再跑一次 → 块序列与并发时逐项一致、token 逐位
+        const std::uint64_t jobsBefore2 = srv.jobsSubmitted();
+        const std::size_t logBefore2 = srv.blockLog().size();
+        const HttpResponse ra2 = httpDo(
+            port, "POST", "/v1/chat/completions",
+            chatBodyDomain(c96, 3, false, "cc-a2", "tenant-c", true));
+        expect(ra2.status == 200, "cc-a2 应 200，实际 " + std::to_string(ra2.status));
+        TJ ja2;
+        std::string ja2Err;
+        expect(tparse(ra2.body, &ja2, &ja2Err), "cc-a2 JSON: " + ja2Err);
+        expect(tjTokenIds(ja2.get("token_ids")) == ref96, "串行续起 token 与参照逐位一致");
+        const TJ* pa2 = planPrefix(ja2);
+        expect(pa2 != nullptr && tjStr(pa2->get("outcome")) == "resumed_from_checkpoint" &&
+                   tjInt(pa2->get("seeded_tokens")) == 64,
+               "cc-a2：resumed_from_checkpoint / seeded=64");
+        {
+            const std::uint64_t jobA2 = jobsBefore2 + 1;
+            std::vector<Seg> seqA2;
+            const std::vector<a04::serve::BlockLogEntry> log = srv.blockLog();
+            for (std::size_t i = logBefore2; i < log.size(); ++i) {
+                if (log[i].job == jobA2) seqA2.emplace_back(log[i].kind, log[i].tokens);
+            }
+            expect(seqA2 == seqA, "串行续起块序列与并发下逐项一致");
+        }
+        expect(waitActiveZero(srv, 5000), "cc-a2 后活动归零");
+        {
+            const a04::serve::PrefixStats fin = srv.prefixStats();
+            expect(fin.requests == 4 && fin.computed_new == 2 && fin.resumed == 2 &&
+                       fin.seeded_tokens_total == 128 && fin.registrations == 1 &&
+                       fin.checkpoints == 1,
+                   "最终 stats：requests=4 computed_new=2 resumed=2 seeded_total=128 "
+                   "registrations=1 checkpoints=1");
+        }
+        info = "chunk=16：预热 64-token 登记 L=64；并发 A(续起 96: P16,P16,D1,D1)+B(新 40) "
+               "块交错 " + std::to_string(switches) + " 次、token 逐位==从头算；串行续起块序列一致";
+        srv.stop();
+    }
+    expect(liveBytes(fx) == baseline, "Server 销毁后检查点释放，池回基线");
+    report(name, ok, why, info);
+}
+
 }  // namespace
 
 int main() {
@@ -3354,7 +4115,11 @@ int main() {
                                      "serve_cancel", "serve_disconnect_reclaim",
                                      "serve_concurrency_queue", "serve_graceful_shutdown",
                                      "serve_control_under_load", "serve_sse_heartbeat",
-                                     "serve_idempotency_window"};
+                                     "serve_idempotency_window", "serve_prefix_off_zero_change",
+                                     "serve_prefix_hit_three_state",
+                                     "serve_prefix_domain_template_guards",
+                                     "serve_prefix_eviction_recompute",
+                                     "serve_prefix_resume_chunk_concurrency"};
         if (!fx.device.available()) {
             for (const char* n : deviceCases) skip(n, "设备不可用");
         } else {
@@ -3374,6 +4139,18 @@ int main() {
                 testControlUnderLoad(fx, sm);
                 testSseHeartbeat(fx, sm);
                 testIdempotencyWindow(fx, sm);
+                // J-wire 前缀接线用例（max_ctx=128 的合成模型；env 各用例自设）
+                Synth sm128;
+                std::string err128;
+                if (!setupSynth(fx, cfg3(), sm128, err128, 128)) {
+                    report("serve_setup_synth_prefix", false, err128);
+                } else {
+                    testPrefixOff(fx, sm128);
+                    testPrefixHitThreeState(fx, sm128);
+                    testPrefixGuards(fx, sm128);
+                    testPrefixEvictionRecompute(fx, sm128);
+                    testPrefixResumeChunkConcurrency(fx, sm128);
+                }
             }
         }
     }

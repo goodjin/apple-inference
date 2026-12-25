@@ -4,8 +4,19 @@
 // 本文件只做协议与线程编排：解析 HTTP → tokenize → 入 J05 线程安全请求队列 →
 // 调度线程（唯一碰调度器/会话/池的线程）跑块 → 发布已确认 token → HTTP 线程写
 // 响应/SSE。api 层不做调度决策、不做前缀匹配；取消只透传 request_cancel。
+//
+// J-wire（J02 前缀 / J03 驱逐接线，默认关）：cfg.prefix_enabled（serveMain 按 env
+// QWEN4EXP_PREFIX 解析，要求 QWEN4EXP_PAGED=1）且请求带 domain（字段或
+// QWEN4EXP_PREFIX_DOMAIN 默认域）时，调度线程在会话创建时调 J03
+// open_session_with_prefix（命中则从检查点续起、只把剩余 prompt 交给调度器），块后
+// 在 64 对齐位置调 J03 register_checkpoint，会话结束 unpin；三态/登记/驱逐计数经
+// /health.prefix、响应 plan.prefix 与 Server::prefixStats() 透出。开关关 = 不建索引、
+// 不调任何前缀/驱逐 API，行为与 J05 相同。
 #include "qwen4exp_serve.hpp"
 
+#include "qwen4exp_evict.hpp"
+#include "qwen4exp_prefix.hpp"
+#include "qwen4exp_prefix_fp.hpp"
 #include "qwen4exp_scheduler.hpp"
 
 #include "buffer.hpp"
@@ -33,8 +44,10 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -570,6 +583,39 @@ bool parseUint(const std::string& text, std::uint64_t* out) {
 
 }  // namespace
 
+// J-wire：前缀观测词表（三态 = J03 Qwen4expRequestOutcome；lookup = J02 Qwen4expPrefixOutcome）。
+const char* prefixOutcomeName(engine::Qwen4expRequestOutcome o) {
+    switch (o) {
+        case engine::Qwen4expRequestOutcome::ComputedNew:
+            return "computed_new";
+        case engine::Qwen4expRequestOutcome::ResumedFromCheckpoint:
+            return "resumed_from_checkpoint";
+        case engine::Qwen4expRequestOutcome::RecomputedAfterEviction:
+            return "recomputed_after_eviction";
+    }
+    return "unknown";
+}
+
+const char* prefixLookupName(engine::Qwen4expPrefixOutcome o) {
+    switch (o) {
+        case engine::Qwen4expPrefixOutcome::Disabled:
+            return "disabled";
+        case engine::Qwen4expPrefixOutcome::Hit:
+            return "hit";
+        case engine::Qwen4expPrefixOutcome::DomainMiss:
+            return "domain_miss";
+        case engine::Qwen4expPrefixOutcome::FingerprintMiss:
+            return "fingerprint_miss";
+        case engine::Qwen4expPrefixOutcome::NoMatch:
+            return "no_match";
+        case engine::Qwen4expPrefixOutcome::NoCheckpoint:
+            return "no_checkpoint";
+        case engine::Qwen4expPrefixOutcome::HashCollision:
+            return "hash_collision";
+    }
+    return "unknown";
+}
+
 // ---------------------------------------------------------------------------
 // Server::Impl
 // ---------------------------------------------------------------------------
@@ -644,6 +690,12 @@ struct Server::Impl {
         std::uint64_t blocks_run = 0;
         std::uint32_t session_position = 0;
         std::uint64_t tokens_seen = 0;
+        // J-wire 前缀观测（受 req->m 保护；prefix_domain 空 = 本请求不走前缀）。
+        std::string prefix_domain;
+        std::string prefix_outcome;
+        std::string prefix_lookup;
+        std::uint32_t prefix_seeded_tokens = 0;
+        std::uint64_t prefix_checkpoint_id = 0;
     };
 
     // 请求登记表（线程安全）：活动 + 最近完成的（幂等重放）；完成快照与登记表**同窗口
@@ -673,10 +725,30 @@ struct Server::Impl {
 
     engine::Qwen4expScheduler sched;
 
+    // ---- J-wire：J02 前缀索引 + J03 evictor（仅调度线程访问；prefix_enabled=false 时全空）----
+    // 声明顺序：owned_index 先于 owned_evictor（evictor 析构先于索引卸钩子）。
+    std::unique_ptr<engine::Qwen4expPrefixIndex> owned_index;
+    std::unique_ptr<engine::Qwen4expEvictor> owned_evictor;
+    engine::Qwen4expPrefixIndex* prefix_index = nullptr;    // 生效索引（自有或注入）
+    engine::Qwen4expEvictor* prefix_evictor = nullptr;      // 生效 evictor（自有或注入）
+    // 累计观测（调度线程写、任意线程读 → 原子镜像）。
+    std::atomic<std::uint64_t> pf_requests{0};
+    std::atomic<std::uint64_t> pf_computed_new{0};
+    std::atomic<std::uint64_t> pf_resumed{0};
+    std::atomic<std::uint64_t> pf_recomputed{0};
+    std::atomic<std::uint64_t> pf_seeded_total{0};
+    std::atomic<std::uint64_t> pf_registrations{0};
+    std::atomic<std::uint64_t> pf_register_rejected{0};
+    std::atomic<std::uint64_t> pf_checkpoints{0};
+    std::atomic<std::uint64_t> pf_evictions{0};
+
     struct Active {
         ReqPtr req;
         engine::Qwen4expSession* session = nullptr;
         engine::Qwen4expSchedJobId job = 0;
+        bool prefix_armed = false;            // 本会话走前缀路径且 env 开 → 允许登记检查点
+        std::uint64_t pinned_checkpoint = 0;  // J03 pin（命中续起）；会话结束 unpin
+        std::uint32_t last_registered_position = 0;  // 本会话最近尝试登记的 64 对齐位置
     };
     std::vector<Active> active;  // 仅调度线程访问
 
@@ -703,6 +775,52 @@ struct Server::Impl {
         // worker 被解析与应答，不会被长连接饿死。
         if (config.workers < config.max_queue + 2) config.workers = config.max_queue + 2;
         if (config.workers < 1) config.workers = 1;
+        // J-wire：前缀接线（默认 prefix_enabled=false → 不建索引/evictor，零变化）。
+        if (config.prefix_enabled) {
+            if (config.prefix_index != nullptr) {
+                prefix_index = config.prefix_index;
+            } else {
+                owned_index = std::make_unique<engine::Qwen4expPrefixIndex>(pool);
+                prefix_index = owned_index.get();
+            }
+            if (config.prefix_evictor != nullptr) {
+                prefix_evictor = config.prefix_evictor;
+            } else {
+                owned_evictor = std::make_unique<engine::Qwen4expEvictor>(pool, *prefix_index);
+                prefix_evictor = owned_evictor.get();
+            }
+            syncPrefixStats();
+        }
+    }
+
+    // 前缀观测快照（任意线程可读：全部来自原子镜像）。
+    PrefixStats prefixStatsSnapshot() const {
+        PrefixStats s;
+        s.enabled = prefix_index != nullptr;
+        s.requests = pf_requests.load(std::memory_order_relaxed);
+        s.computed_new = pf_computed_new.load(std::memory_order_relaxed);
+        s.resumed = pf_resumed.load(std::memory_order_relaxed);
+        s.recomputed_after_eviction = pf_recomputed.load(std::memory_order_relaxed);
+        s.seeded_tokens_total = pf_seeded_total.load(std::memory_order_relaxed);
+        s.registrations = pf_registrations.load(std::memory_order_relaxed);
+        s.register_rejected = pf_register_rejected.load(std::memory_order_relaxed);
+        s.checkpoints = pf_checkpoints.load(std::memory_order_relaxed);
+        s.evictions = pf_evictions.load(std::memory_order_relaxed);
+        return s;
+    }
+
+    // 前缀观测镜像：从 evictor/index 统计同步（仅调度线程调用）。
+    void syncPrefixStats() {
+        if (prefix_evictor == nullptr || prefix_index == nullptr) return;
+        engine::Qwen4expEvictStats es;
+        prefix_evictor->stats(&es);
+        pf_requests.store(es.requests_total, std::memory_order_relaxed);
+        pf_computed_new.store(es.requests_computed_new, std::memory_order_relaxed);
+        pf_resumed.store(es.requests_resumed_checkpoint, std::memory_order_relaxed);
+        pf_recomputed.store(es.requests_recomputed_after_eviction, std::memory_order_relaxed);
+        pf_seeded_total.store(es.requests_seeded_tokens_total, std::memory_order_relaxed);
+        pf_checkpoints.store(prefix_index->checkpoint_count(), std::memory_order_relaxed);
+        pf_evictions.store(es.evicted_unreferenced + es.evicted_active, std::memory_order_relaxed);
     }
 
     ~Impl() { stop(); }
@@ -739,6 +857,11 @@ struct Server::Impl {
         s.cancel_requested = r.cancel_requested;
         s.error_code = r.error_code;
         s.error_message = r.error_message;
+        s.prefix_domain = r.prefix_domain;
+        s.prefix_outcome = r.prefix_outcome;
+        s.prefix_lookup = r.prefix_lookup;
+        s.prefix_seeded_tokens = r.prefix_seeded_tokens;
+        s.prefix_checkpoint_id = r.prefix_checkpoint_id;
         return s;
     }
 
@@ -1032,6 +1155,9 @@ struct Server::Impl {
                         // 破坏，残留 active 的 job 已不在就绪队列、不会再被调度器跑块；
                         // 这里强制按 failed 收尾并 prune→release 会话，绝不泄漏会话缓冲。
                         for (const Active& a : active) {
+                            if (a.pinned_checkpoint != 0 && prefix_evictor != nullptr) {
+                                prefix_evictor->unpin_checkpoint(a.pinned_checkpoint);
+                            }
                             sched.prune(a.job);
                             engine::release_qwen4exp_session(pool, a.session);
                             delete a.session;
@@ -1093,10 +1219,87 @@ struct Server::Impl {
         }
     }
 
+    engine::Qwen4expPrefixFingerprint prefixFingerprint(const std::string& domain) const {
+        engine::Qwen4expPrefixFingerprint fp;
+        fp.domain = domain;
+        fp.model = config.prefix_model;
+        fp.templ = config.prefix_templ;
+        fp.precision = 0;
+        return fp;
+    }
+
+    // J-wire：登记检查点（调度线程；会话每到达一个 64 对齐位置尝试一次）。
+    // 时机：预填完成后的块（首个可见输出对应的块；总 prompt 长为 64 倍数时即预填末块）——
+    // 分块预填下中间块到达 64 边界同样登记（J06 长共享前缀 + 后缀要能在前缀边界挂检查点）；
+    // decode 跨过 64 边界也登记（序列前缀同样可复用）。每会话每个位置只尝试一次；
+    // 登记是尽力而为：CapacityExceeded（J02 上限 / J03 压力第 3 级）语义 = 本次不登记、
+    // 非错误；其它失败同样不影响请求结果（前缀只是加速缓存）。
+    void maybeRegisterPrefixCheckpoint(Active& a) {
+        if (!a.prefix_armed || prefix_evictor == nullptr || prefix_index == nullptr) return;
+        const engine::Qwen4expSession* s = a.session;
+        const std::uint32_t pos = s->position;
+        if (pos < engine::kQwen4expPrefixBlockTokens) return;
+        if ((pos % engine::kQwen4expPrefixBlockTokens) != 0u) return;
+        if (pos == a.last_registered_position) return;
+        if (pos != s->tokens_seen.size()) return;  // J02 前置：position == tokens_seen.size()
+        if (!s->paged) return;                     // J02 前置：检查点只支持分页会话
+        a.last_registered_position = pos;
+        std::uint64_t id = 0;
+        const engine::HybridStatus st = prefix_evictor->register_checkpoint(
+            plan, *s, prefixFingerprint(a.req->prefix_domain), &id, "jwire.serve");
+        if (st.ok()) {
+            pf_registrations.fetch_add(1, std::memory_order_relaxed);
+        } else if (st.code == engine::HybridCode::CapacityExceeded) {
+            pf_register_rejected.fetch_add(1, std::memory_order_relaxed);
+        }
+        syncPrefixStats();
+    }
+
     void startReq(const ReqPtr& req) {
         auto* session = new engine::Qwen4expSession();
-        engine::HybridStatus st = engine::open_qwen4exp_session(pool, plan, config.max_ctx,
-                                                                *session);
+        const std::uint32_t total = static_cast<std::uint32_t>(req->prompt_ids.size());
+        const bool prefixUsed = prefix_evictor != nullptr && !req->prefix_domain.empty();
+        std::uint32_t seeded = 0;
+        std::string outcomeStr;
+        std::string lookupStr;
+        std::uint64_t hitCheckpoint = 0;
+        std::uint64_t pinned = 0;
+        engine::HybridStatus st;
+        if (prefixUsed) {
+            if (config.prefix_model.empty() || config.prefix_templ.empty()) {
+                delete session;
+                finishNoSession(req, ReqState::Failed, "error", false, "prefix_not_configured",
+                                "prefix enabled but prefix_model/prefix_templ is empty");
+                return;
+            }
+            engine::Qwen4expEvictor::OpenResult pres;
+            if (total >= 2) {
+                // 可续起前缀必须严格短于 prompt：L ≤ P−1（至少剩 1 个 token，续算才能
+                // 产出 logits；L == P 的检查点无法直接生成下一 token）→ 以 P−1 个 token 查表。
+                st = prefix_evictor->open_session_with_prefix(
+                    pool, plan, prefixFingerprint(req->prefix_domain), req->prompt_ids.data(),
+                    total - 1, config.max_ctx, *session, &pres, "jwire.serve");
+            } else {
+                st = engine::open_qwen4exp_session(pool, plan, config.max_ctx, *session);
+                if (st.ok()) {
+                    pres.outcome = engine::Qwen4expRequestOutcome::ComputedNew;
+                    pres.prefix.lookup.outcome = engine::Qwen4expPrefixOutcome::NoMatch;
+                }
+            }
+            if (st.ok()) {
+                outcomeStr = prefixOutcomeName(pres.outcome);
+                lookupStr = prefixLookupName(pres.prefix.lookup.outcome);
+                seeded = pres.prefix.seeded_tokens;
+                hitCheckpoint = pres.prefix.lookup.checkpoint_id;
+                if (pres.pinned) pinned = pres.pinned_checkpoint_id;
+                if (pres.prefix.lookup.outcome == engine::Qwen4expPrefixOutcome::Disabled) {
+                    outcomeStr = "disabled";  // env QWEN4EXP_PREFIX 关：不续起、不登记
+                    lookupStr = "disabled";
+                }
+            }
+        } else {
+            st = engine::open_qwen4exp_session(pool, plan, config.max_ctx, *session);
+        }
         if (!st.ok()) {
             delete session;
             finishNoSession(req, ReqState::Failed, "error", false, "session_open_failed",
@@ -1104,10 +1307,13 @@ struct Server::Impl {
             return;
         }
         engine::Qwen4expSchedJobId job = engine::kQwen4expSchedInvalidJob;
-        st = sched.submit(*session, req->prompt_ids.data(),
-                          static_cast<std::uint32_t>(req->prompt_ids.size()), config.eos_id,
+        // 续起会话（position = L）：只把剩余 prompt [L, P) 交给调度器（J-int：submit 接受 position>0）。
+        st = sched.submit(*session, req->prompt_ids.data() + seeded, total - seeded, config.eos_id,
                           req->max_tokens, false, &job);
         if (!st.ok()) {
+            if (pinned != 0 && prefix_evictor != nullptr) {
+                prefix_evictor->unpin_checkpoint(pinned);
+            }
             engine::release_qwen4exp_session(pool, session);
             delete session;
             finishNoSession(req, ReqState::Failed, "error", false, "submit_failed", st.message);
@@ -1118,13 +1324,24 @@ struct Server::Impl {
             std::lock_guard<std::mutex> lk(req->m);
             req->job_id = job;
             req->state = ReqState::Running;
-            req->prompt_tokens = static_cast<std::uint32_t>(req->prompt_ids.size());
+            req->prompt_tokens = total;
+            req->prefix_outcome = outcomeStr;
+            req->prefix_lookup = lookupStr;
+            req->prefix_seeded_tokens = seeded;
+            req->prefix_checkpoint_id = hitCheckpoint;
             cancelNow = req->cancel_requested;
         }
         if (cancelNow) sched.request_cancel(job);  // 竞态：取消先于 job_id 可见
-        active.push_back(Active{req, session, job});
+        Active act;
+        act.req = req;
+        act.session = session;
+        act.job = job;
+        act.prefix_armed = prefixUsed && outcomeStr != "disabled";
+        act.pinned_checkpoint = pinned;
+        active.push_back(act);
         active_count.store(static_cast<std::uint32_t>(active.size()), std::memory_order_release);
         jobs_submitted.fetch_add(1, std::memory_order_relaxed);
+        if (prefixUsed) syncPrefixStats();
     }
 
     void publishTokens(const Active& a) {
@@ -1161,8 +1378,10 @@ struct Server::Impl {
     void publishAndFinalize() {
         captureBlockLog();
         for (std::size_t i = 0; i < active.size();) {
-            const Active a = active[i];
+            Active a = active[i];
             publishTokens(a);
+            // J-wire：块后登记检查点（先于 finalize——预填块即终态时也要能登记）。
+            maybeRegisterPrefixCheckpoint(a);
             engine::Qwen4expSchedState st = engine::Qwen4expSchedState::Queued;
             const bool have = sched.job_state(a.job, &st);
             if (!have || st != engine::Qwen4expSchedState::Queued) {
@@ -1171,6 +1390,7 @@ struct Server::Impl {
                 active_count.store(static_cast<std::uint32_t>(active.size()),
                                    std::memory_order_release);
             } else {
+                active[i].last_registered_position = a.last_registered_position;
                 ++i;
             }
         }
@@ -1229,7 +1449,11 @@ struct Server::Impl {
         sched.job_blocks_run(a.job, &blocks);
         const std::uint32_t pos = a.session->position;
         const std::uint64_t seen = a.session->tokens_seen.size();
-        // 结束顺序：prune(job)（归还块执行器 Scratch）→ release 会话（全部状态缓冲归池）。
+        // 结束顺序：J03 解 pin（会话引用释放，检查点留给 LRU 驱逐）→ prune(job)（归还块
+        // 执行器 Scratch）→ release 会话（全部状态缓冲归池）。
+        if (a.pinned_checkpoint != 0 && prefix_evictor != nullptr) {
+            prefix_evictor->unpin_checkpoint(a.pinned_checkpoint);
+        }
         sched.prune(a.job);
         engine::release_qwen4exp_session(pool, a.session);
         delete a.session;
@@ -1394,8 +1618,23 @@ struct Server::Impl {
                            ",\"jobs_submitted\":" +
                            std::to_string(jobs_submitted.load(std::memory_order_relaxed)) +
                            ",\"jobs_completed\":" +
-                           std::to_string(jobs_completed.load(std::memory_order_relaxed)) +
-                           ",\"detail\":" + jsonStr(detail) + "}";
+                           std::to_string(jobs_completed.load(std::memory_order_relaxed));
+        // J-wire：前缀三态/登记/驱逐累计观测（仅 prefix_enabled 时出现；开关关与 J05 相同）。
+        if (config.prefix_enabled) {
+            const PrefixStats ps = prefixStatsSnapshot();
+            body += ",\"prefix\":{\"enabled\":" + std::string(ps.enabled ? "true" : "false") +
+                    ",\"requests\":" + std::to_string(ps.requests) +
+                    ",\"computed_new\":" + std::to_string(ps.computed_new) +
+                    ",\"resumed\":" + std::to_string(ps.resumed) +
+                    ",\"recomputed_after_eviction\":" +
+                    std::to_string(ps.recomputed_after_eviction) +
+                    ",\"seeded_tokens_total\":" + std::to_string(ps.seeded_tokens_total) +
+                    ",\"registrations\":" + std::to_string(ps.registrations) +
+                    ",\"register_rejected\":" + std::to_string(ps.register_rejected) +
+                    ",\"checkpoints\":" + std::to_string(ps.checkpoints) +
+                    ",\"evictions\":" + std::to_string(ps.evictions) + "}";
+        }
+        body += ",\"detail\":" + jsonStr(detail) + "}";
         sendResponse(fd, 200, "application/json; charset=utf-8", body);
     }
 
@@ -1488,6 +1727,7 @@ struct Server::Impl {
         std::vector<std::int32_t> ids;
         std::uint32_t max_tokens = 0;
         bool stream = false;
+        std::string domain;  // J-wire：生效隔离域（空 = 本请求不走前缀）
     };
 
     static bool validRequestId(const std::string& s) {
@@ -1503,7 +1743,8 @@ struct Server::Impl {
         return true;
     }
 
-    std::string makePayloadKey(const std::vector<std::int32_t>& ids, std::uint32_t maxTokens) const {
+    std::string makePayloadKey(const std::vector<std::int32_t>& ids, std::uint32_t maxTokens,
+                               const std::string& domain = std::string()) const {
         std::string k = std::to_string(ids.size());
         k.push_back(':');
         for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -1511,6 +1752,7 @@ struct Server::Impl {
             k += std::to_string(ids[i]);
         }
         k += "|mt=" + std::to_string(maxTokens);
+        if (!domain.empty()) k += "|dom=" + domain;
         return k;
     }
 
@@ -1538,6 +1780,9 @@ struct Server::Impl {
                 k == "request_id") {
                 continue;
             }
+            // J-wire：仅 prefix_enabled 时接受可选隔离域 "domain"（开关关 = 未知字段拒绝，
+            // 与 J05 现状逐字节一致）。
+            if (k == "domain" && config.prefix_enabled) continue;
             sendError(fd, 400, "unsupported_parameter",
                       "field '" + k + "' is not supported (greedy-only local service)");
             return;
@@ -1637,6 +1882,26 @@ struct Server::Impl {
         } else {
             requestId = "srv-" + std::to_string(id_seq.fetch_add(1, std::memory_order_relaxed) + 1);
         }
+        // J-wire：可选隔离域（请求字段 domain 优先；缺省/空 → 服务默认域 prefix_default_domain；
+        // 两者都空 → 本请求不走前缀。开关关时 domain 恒空）。
+        std::string effectiveDomain;
+        if (config.prefix_enabled) {
+            std::string bodyDomain;
+            if (const JVal* dv = v.find("domain")) {
+                if (dv->type != JVal::Str) {
+                    sendError(fd, 400, "invalid_request", "domain must be a string");
+                    return;
+                }
+                bodyDomain = dv->s;
+                if (bodyDomain.size() > engine::kQwen4expPrefixFingerprintMaxBytes ||
+                    bodyDomain.find('\0') != std::string::npos) {
+                    sendError(fd, 400, "invalid_request",
+                              "domain must be <= 256 bytes and contain no NUL");
+                    return;
+                }
+            }
+            effectiveDomain = !bodyDomain.empty() ? bodyDomain : config.prefix_default_domain;
+        }
         // tokenize（钩子互斥）
         std::vector<std::int32_t> ids;
         std::string encErr;
@@ -1674,7 +1939,8 @@ struct Server::Impl {
         p.ids = std::move(ids);
         p.max_tokens = maxTokens;
         p.stream = stream;
-        p.payload_key = makePayloadKey(p.ids, maxTokens);
+        p.domain = effectiveDomain;
+        p.payload_key = makePayloadKey(p.ids, maxTokens, p.domain);
         ReqPtr reqPtr;
         const int rc = submitChat(p, &reqPtr);
         if (rc == 409) {
@@ -1721,6 +1987,7 @@ struct Server::Impl {
         req->stream = p.stream;
         req->created_unix = static_cast<std::uint64_t>(::time(nullptr));
         req->prompt_tokens = static_cast<std::uint32_t>(p.ids.size());
+        req->prefix_domain = p.domain;
         registry[p.id] = req;
         ++outstanding_count;
         outstanding_atomic.store(outstanding_count, std::memory_order_release);
@@ -1734,11 +2001,23 @@ struct Server::Impl {
     }
 
     std::string planJson(const RequestSnapshot& s) const {
-        return "{\"model\":" + jsonStr(config.model_id) +
-               ",\"max_ctx\":" + std::to_string(config.max_ctx) +
-               ",\"policy\":\"round_robin\",\"blocks_run\":" + std::to_string(s.blocks_run) +
-               ",\"session_position\":" + std::to_string(s.session_position) +
-               ",\"tokens_seen\":" + std::to_string(s.tokens_seen) + "}";
+        std::string o = "{\"model\":" + jsonStr(config.model_id) +
+                        ",\"max_ctx\":" + std::to_string(config.max_ctx) +
+                        ",\"policy\":\"round_robin\",\"blocks_run\":" +
+                        std::to_string(s.blocks_run) +
+                        ",\"session_position\":" + std::to_string(s.session_position) +
+                        ",\"tokens_seen\":" + std::to_string(s.tokens_seen);
+        // J-wire：前缀三态观测（仅本请求走了前缀路径才出现；开关关/无域 = 响应与 J05 相同）。
+        if (!s.prefix_outcome.empty()) {
+            o += ",\"prefix\":{\"domain\":" + jsonStr(s.prefix_domain) +
+                 ",\"outcome\":" + jsonStr(s.prefix_outcome) +
+                 ",\"lookup\":" + jsonStr(s.prefix_lookup) +
+                 ",\"seeded_tokens\":" + std::to_string(s.prefix_seeded_tokens) +
+                 ",\"saved_prefill_steps\":" + std::to_string(s.prefix_seeded_tokens) +
+                 ",\"checkpoint_id\":" + std::to_string(s.prefix_checkpoint_id) + "}";
+        }
+        o += "}";
+        return o;
     }
 
     std::string tokenIdsJson(const std::vector<std::int32_t>& toks) const {
@@ -2075,6 +2354,8 @@ std::uint32_t Server::activeRequests() const {
     return impl_->active_count.load(std::memory_order_acquire);
 }
 
+PrefixStats Server::prefixStats() const { return impl_->prefixStatsSnapshot(); }
+
 // ---------------------------------------------------------------------------
 // `a04 serve` 子命令
 // ---------------------------------------------------------------------------
@@ -2104,7 +2385,10 @@ void printServeUsage(const char* program) {
                  "       (effective = max(workers, max_queue + 2)), QWEN4EXP_SERVE_MAX_QUEUE (1..64),\n"
                  "       QWEN4EXP_SERVE_MAX_CONCURRENT, QWEN4EXP_SERVE_MAX_BODY,\n"
                  "       QWEN4EXP_SERVE_HEARTBEAT_MS (default 10000; 0 = off),\n"
-                 "       QWEN4EXP_SERVE_HOST (only 127.0.0.1)\n",
+                 "       QWEN4EXP_SERVE_HOST (only 127.0.0.1)\n"
+                 "       QWEN4EXP_PREFIX=1 (default 0; needs QWEN4EXP_PAGED=1) enables J02 prefix\n"
+                 "       resume; QWEN4EXP_PREFIX_DOMAIN = default isolation domain (empty = only\n"
+                 "       requests carrying a \"domain\" field use prefix)\n",
                  program);
 }
 
@@ -2157,6 +2441,46 @@ int serveMain(int argc, char** argv) {
         if (!envUint("QWEN4EXP_SERVE_MAX_BODY", 64u * 1024u * 1024u, &v))
             return a04::kExitInvalidUsage;
         if (v != 0) cfg.max_body_bytes = static_cast<std::size_t>(v);
+    }
+    // J-wire：前缀开关（默认 0 = 关：serve 完全不调前缀/驱逐 API，行为与 J05 相同）。
+    {
+        auto envSwitch = [](const char* name, bool* out) -> bool {
+            *out = false;
+            const char* v = std::getenv(name);
+            if (v == nullptr || v[0] == '\0') return true;
+            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+                std::strcmp(v, "off") == 0) {
+                return true;
+            }
+            if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                std::strcmp(v, "on") == 0) {
+                *out = true;
+                return true;
+            }
+            std::fprintf(stderr, "a04 serve: %s 非法值: '%s'（应为 0 或 1）\n", name, v);
+            return false;
+        };
+        if (!envSwitch("QWEN4EXP_PREFIX", &cfg.prefix_enabled)) return a04::kExitInvalidUsage;
+        if (const char* dom = std::getenv("QWEN4EXP_PREFIX_DOMAIN")) {
+            cfg.prefix_default_domain = dom;
+            if (cfg.prefix_default_domain.size() > engine::kQwen4expPrefixFingerprintMaxBytes ||
+                cfg.prefix_default_domain.find('\0') != std::string::npos) {
+                std::fprintf(stderr,
+                             "a04 serve: QWEN4EXP_PREFIX_DOMAIN 非法（须 <= 256 字节且无 NUL）\n");
+                return a04::kExitInvalidUsage;
+            }
+        }
+        if (cfg.prefix_enabled) {
+            // J02 契约：检查点续起只支持分页会话（QWEN4EXP_PAGED=1）；不静默退化，启动即报。
+            bool paged = false;
+            if (!envSwitch("QWEN4EXP_PAGED", &paged)) return a04::kExitInvalidUsage;
+            if (!paged) {
+                std::fprintf(stderr,
+                             "a04 serve: QWEN4EXP_PREFIX=1 需要 QWEN4EXP_PAGED=1"
+                             "（J02 前缀续起只支持分页会话）\n");
+                return a04::kExitInvalidUsage;
+            }
+        }
     }
 
     for (int i = 2; i < argc; ++i) {
@@ -2269,6 +2593,23 @@ int serveMain(int argc, char** argv) {
     const engine::Qwen4expHparams& hp = plan.hparams();
     if (!hp.model_label.empty()) cfg.model_id = hp.model_label;
     if (eosId < 0) eosId = hp.eos_id;
+
+    // J-wire：前缀指纹（J02 N1；构造见 src/qwen4exp_prefix_fp.hpp）。model = spec.json 原文
+    // MD5（与 H07 tune 表 fingerprint.spec_md5 同源）；templ = 固定要素清单（chat 模板 /
+    // tokenizer / BOS·EOS / PLE n-gram / KV·indexer dtype）。
+    if (cfg.prefix_enabled) {
+        std::ifstream sf(specPath, std::ios::binary);
+        std::ostringstream ss;
+        if (sf) ss << sf.rdbuf();
+        const std::string specBytes = ss.str();
+        if (specBytes.empty()) {
+            std::fprintf(stderr, "a04 serve: 读取 spec 失败（前缀 model 指纹）: %s\n",
+                         specPath.c_str());
+            return a04::kExitRuntimeError;
+        }
+        cfg.prefix_model = prefix_model_fingerprint_from_spec(specBytes);
+        cfg.prefix_templ = prefix_templ_fingerprint(hp, cfg.eos_id);
+    }
 
     // 分词器（与 generate-qwen4exp 同口径：QWEN4EXP_TOK_MODEL 优先，否则逐分片尝试）
     auto tokenizer = std::make_shared<tok::Tokenizer>();
