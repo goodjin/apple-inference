@@ -27,6 +27,7 @@ import http.client
 import json
 import os
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -728,7 +729,9 @@ def phase_verify(args, out: Path) -> int:
             st = sorted(ttfts)
             t0s = [rec.get("t0", 0.0) for rec in recs]
             burst_summary = {
-                "ttft_s_min": st[0], "ttft_s_median": st[len(st) // 2], "ttft_s_max": st[-1],
+                # 8 个值的中位数 = 中间两数均值（statistics.median；勿取 st[len//2] = 上中位）
+                "ttft_s_min": st[0], "ttft_s_median": round(statistics.median(st), 3),
+                "ttft_s_max": st[-1],
                 "wait_blocks_sorted": waits,
                 "arrival_spread_s": round(max(t0s) - min(t0s), 3) if t0s else None,
                 "loadavg": burst_doc.get("loadavg"),
