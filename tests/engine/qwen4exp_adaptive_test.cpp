@@ -1159,6 +1159,214 @@ void testSynthTruncateStateGate() {
 }
 
 // ---------------------------------------------------------------------------
+// A1b. synth_truncate_failure_releases_snapshots：截断失败出口释放分支快照（池水位断言）
+//   注入四类失败（m==0 缺 inactive 快照 / replay 缺层输入捕获 / target 越界 / inactive
+//   槽为 0），每次失败后池 liveCount 必须回到「捕获缓冲 + 会话自身缓冲」基线（branch 的
+//   ssm_snap/conv_snap 已释放、inFlight=0、txn 清零）；另给一条成功截断作正向对照。
+// ---------------------------------------------------------------------------
+
+void testSynthTruncateFailureReleasesSnapshots() {
+    Fx fx;
+    if (!fx.device.available()) {
+        skip("synth_truncate_failure_releases_snapshots", "设备不可用");
+        return;
+    }
+    Synth sy;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sy, err)) {
+        report("synth_truncate_failure_releases_snapshots", false, "setupSynth: " + err);
+        return;
+    }
+    const Qwen4expPlan& plan = sy.plan;
+    const engine::Qwen4expWeights& weights = sy.weights;
+    const engine::Qwen4expHparams& hp = plan.hparams();
+    const std::uint32_t maxCtx = 64;
+    const std::vector<std::int32_t> prompt = {3, 17, 25, 41};
+    const std::vector<std::int32_t> batch = {5, 9, 13, 21};
+    const std::uint32_t k = static_cast<std::uint32_t>(batch.size());
+    const int nl = plan.layer_count();
+    const std::uint32_t vocab = static_cast<std::uint32_t>(hp.n_vocab);
+    const std::uint64_t ssmInBytes = static_cast<std::uint64_t>(k) * hp.n_embd * sizeof(float);
+    const std::uint64_t layerBytes = static_cast<std::uint64_t>(k) * hp.hc_dim * sizeof(float);
+    const std::uint64_t stateBytes =
+        static_cast<std::uint64_t>(hp.ssm_dt_rank) * hp.ssm_state * hp.ssm_state * sizeof(float);
+    const std::uint64_t convBytes =
+        static_cast<std::uint64_t>(hp.ssm_d_conv - 1) * hp.ssm_conv_dim * sizeof(float);
+    const std::uint64_t pleBytes =
+        static_cast<std::uint64_t>(hp.ple_conv_kernel > 0 ? hp.ple_conv_kernel - 1 : 0) *
+        static_cast<std::uint64_t>(hp.ple_ngram_size > 0 ? hp.ple_ngram_size : 0) * hp.hc_dim *
+        sizeof(float);
+
+    struct Case {
+        const char* tag;
+        std::uint32_t targetOff;  // target = p + targetOff
+        bool withInactive;        // capture.inactive_bufs 是否给
+        bool zeroInactive;        // inactive_bufs 句柄全 0（m==0 时缺快照）
+        int dropLayerBuf;         // 该层 layer_bufs 置 0（replay 失败注入）
+        bool expectOk;            // true = 正向对照（正常截断）
+    };
+    const Case cases[] = {
+        {"m0_no_inactive", 0, false, false, -1, false},
+        {"replay_missing_layer_capture", 2, true, false, 0, false},
+        {"target_out_of_range", k + 3, true, false, -1, false},
+        {"m0_zero_inactive", 0, true, true, -1, false},
+        {"ok_truncate_m2", 2, true, false, -1, true},
+    };
+    bool allOk = true;
+    std::string fail, detail;
+    for (const Case& c : cases) {
+        Qwen4expSession S;
+        std::vector<float> lastLogits;
+        if (!prefillSession(fx, plan, weights, S, maxCtx, prompt, lastLogits)) {
+            allOk = false;
+            fail += std::string(c.tag) + ": prefill 失败;";
+            continue;
+        }
+        const std::uint32_t p = S.position;
+        std::vector<rt::BufferId> layerBufs(static_cast<std::size_t>(nl), 0);
+        std::vector<rt::BufferId> pleInBufs(static_cast<std::size_t>(nl), 0);
+        std::vector<rt::BufferId> inactive(static_cast<std::size_t>(nl) * 3, 0);
+        std::vector<rt::BufferId> owned;
+        bool allocOk = true;
+        for (int il = 0; il < nl && allocOk; ++il) {
+            const Qwen4expLayerKind kind = plan.layer_kind(il);
+            if (kind == Qwen4expLayerKind::Attn) continue;
+            if (il != c.dropLayerBuf) {
+                rt::BufferId id = 0;
+                void* ptr = nullptr;
+                if (!allocBuf(fx.pool, ssmInBytes, id, ptr, err)) {
+                    allocOk = false;
+                    break;
+                }
+                owned.push_back(id);
+                layerBufs[static_cast<std::size_t>(il)] = id;
+            }
+            if (kind == Qwen4expLayerKind::Ple) {
+                rt::BufferId id = 0;
+                void* ptr = nullptr;
+                if (!allocBuf(fx.pool, layerBytes, id, ptr, err)) {
+                    allocOk = false;
+                    break;
+                }
+                owned.push_back(id);
+                pleInBufs[static_cast<std::size_t>(il)] = id;
+            }
+            if (c.withInactive && !c.zeroInactive) {
+                for (int which = 0; which < 3 && allocOk; ++which) {
+                    if (which == 2 && kind != Qwen4expLayerKind::Ple) continue;
+                    const std::uint64_t nb =
+                        which == 0 ? stateBytes : (which == 1 ? convBytes : pleBytes);
+                    if (nb == 0) continue;
+                    rt::BufferId id = 0;
+                    void* ptr = nullptr;
+                    if (!allocBuf(fx.pool, nb, id, ptr, err)) {
+                        allocOk = false;
+                        break;
+                    }
+                    owned.push_back(id);
+                    inactive[static_cast<std::size_t>(il) * 3 + static_cast<std::size_t>(which)] = id;
+                }
+            }
+        }
+        rt::BufferId trunk = 0;
+        void* tp = nullptr;
+        if (allocOk && !allocBuf(fx.pool, layerBytes, trunk, tp, err)) allocOk = false;
+        if (!allocOk) {
+            allOk = false;
+            fail += " [" + std::string(c.tag) + ": 捕获缓冲分配失败: " + err + "]";
+            for (rt::BufferId id : owned) fx.pool.release(id, "i07.test");
+            if (trunk != 0) fx.pool.release(trunk, "i07.test");
+            engine::release_qwen4exp_session(fx.pool, &S);
+            continue;
+        }
+        const std::uint64_t liveCapture = fx.pool.stats().liveCount;
+        engine::Qwen4expAcceptCapture cap;
+        cap.layer_bufs = layerBufs.data();
+        cap.ple_in_bufs = pleInBufs.data();
+        cap.trunk_buf = trunk;
+        cap.nextn_pending_buf = 0;
+        cap.inactive_bufs = c.withInactive ? inactive.data() : nullptr;
+        cap.tokens = k;
+        bool ok = true;
+        std::string w;
+        HybridStatus st =
+            engine::branch_qwen4exp_session(fx.pool, plan, S, engine::kQwen4expStateAll, "i07.test");
+        if (!st.ok()) {
+            ok = false;
+            w = "branch 失败: " + st.message;
+        } else if (fx.pool.stats().liveCount != liveCapture + 2) {
+            ok = false;
+            w = "branch 后池 live 数 " + std::to_string(fx.pool.stats().liveCount) +
+                " != 捕获后基线+2";
+        }
+        if (ok) {
+            rt::BufferId lid = 0;
+            void* lp = nullptr;
+            rt::Bytes ob = 0;
+            rt::BufferDesc d;
+            d.bytes = static_cast<std::uint64_t>(k) * vocab * sizeof(float);
+            d.access = rt::Access::ReadWrite;
+            if (fx.pool.allocate(d, lid, lp, ob, "i07.test").code != rt::Status::Code::Ok) {
+                ok = false;
+                w = "批量 logits 缓冲分配失败";
+            } else {
+                st = engine::append_qwen4exp_session(fx.cache, fx.queues, fx.pool, plan, weights, S,
+                                                     batch.data(), k, lid, "i07.test",
+                                                     engine::Qwen4expLayerExport{}, nullptr, &cap);
+                fx.pool.release(lid, "i07.test");
+                if (!st.ok()) {
+                    ok = false;
+                    w = "批量 append 失败: " + st.message;
+                }
+            }
+        }
+        if (ok) {
+            const std::uint32_t target = p + c.targetOff;
+            const HybridStatus ts = engine::truncate_qwen4exp_session(
+                fx.cache, fx.queues, fx.pool, plan, weights, S, target, cap, "i07.test");
+            if (c.expectOk != ts.ok()) {
+                ok = false;
+                w = std::string("truncate 期望 ") + (c.expectOk ? "成功" : "失败") + "，实际 " +
+                    (ts.ok() ? "成功" : "失败(" + ts.message + ")");
+            } else if (c.expectOk && S.position != target) {
+                ok = false;
+                w = "成功截断后 position != target";
+            }
+        }
+        // 失败或成功之后：分支快照都必须已释放（池水位回到捕获后基线）。
+        const rt::BufferStats after = fx.pool.stats();
+        if (ok) {
+            if (after.liveCount != liveCapture) {
+                ok = false;
+                w = "池 live 数 " + std::to_string(after.liveCount) + " != 捕获后基线 " +
+                    std::to_string(liveCapture) + "（分支快照泄漏）";
+            } else if (after.inFlightCount != 0) {
+                ok = false;
+                w = "池仍有在途块 inFlight=" + std::to_string(after.inFlightCount);
+            } else if (S.txn.mask != 0 || S.txn.ssm_snap != 0 || S.txn.conv_snap != 0 ||
+                       S.txn.ssm_snap_ptr != nullptr || S.txn.conv_snap_ptr != nullptr) {
+                ok = false;
+                w = "分支事务未清（mask/snap 句柄残留）";
+            }
+        }
+        for (rt::BufferId id : owned) fx.pool.release(id, "i07.test");
+        fx.pool.release(trunk, "i07.test");
+        if (ok && fx.pool.stats().liveCount !=
+                      liveCapture - static_cast<std::uint64_t>(owned.size() + 1)) {
+            ok = false;
+            w = "释放捕获缓冲后池 live 数异常";
+        }
+        engine::release_qwen4exp_session(fx.pool, &S);
+        if (!ok) {
+            allOk = false;
+            fail += " [" + std::string(c.tag) + ": " + w + "]";
+        }
+        detail += std::string(c.tag) + (ok ? ":ok " : ":FAIL ");
+    }
+    report("synth_truncate_failure_releases_snapshots", allOk, fail, detail);
+}
+
+// ---------------------------------------------------------------------------
 // A2. synth_truncate_generate_hard_gate：投机循环 truncate == G10（tokens + 逐位 logits）
 // ---------------------------------------------------------------------------
 
@@ -2126,6 +2334,7 @@ int main(int argc, char** argv) {
     }
     if (doSynth) {
         testSynthTruncateStateGate();
+        testSynthTruncateFailureReleasesSnapshots();
         testSynthTruncateGenerateHardGate();
         testSynthTruncateRopeCache();
     }

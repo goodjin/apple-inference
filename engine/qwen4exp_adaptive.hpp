@@ -114,12 +114,12 @@ public:
     // 自适应驱动层据此开关该源的胶水（MTP nextn hook / DFlash 特征喂入）——停用/永不选的
     // 源不付每步的胶水成本（停用成本口径：停用 = 不再花它的每步成本，只付一次性加载）。
     bool sourceEligible(const std::string& source) const;
-    bool sourceActive(const std::string& source) const;
     std::uint32_t windowRounds(int cand) const;   // 窗口内观测轮数
     std::uint32_t windowDrafted(int cand) const;  // 窗口内草稿 token 数
     std::uint32_t windowAccepted(int cand) const; // 窗口内接受 token 数
     double windowAcceptRate(int cand) const;      // 窗口接受率（无样本 → 0）
-    double expectedAccepted(int cand, double p) const;  // E[m] = Σ_{i=1..k} p^i
+    // E[m] = Σ_{i=1..k} p^i 在 adaptive_predicted_rate（自由函数）里按候选现算；
+    // 这里不另设成员（原 expectedAccepted 无调用者，评审 N7 后删除）。
     double predictedTokensPerSec(int cand) const;       // 成本模型预测（无样本 → 0）
     double offTokensPerSec() const { return 1.0 / cost_.step_sec; }
     bool isDisabled(int cand) const;              // 当前在退避期内

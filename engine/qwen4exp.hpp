@@ -478,7 +478,9 @@ struct Qwen4expAcceptCapture {
 //   主状态（KV/indexer 行、SSM state/conv 历史/PLE 历史含双缓冲与 cur、position、
 //   tokens_seen）与「从 p 直接推进 m=target−p 步」逐位一致；H03 rope 缓存保留
 //   [0, target/ratio) 已缓存块（行未变，仍有效），其余作废待重算。
-// 失败时 session 状态不保证（同 commit 口径）。
+// 失败时 session 状态不保证（同 commit 口径）：**所有失败出口都释放分支快照**
+//   （ssm_snap / conv_snap，照 accept(All) 的释放口径）并清除 kQwen4expStateAll 位——
+//   失败后分支作废、不泄漏快照；调用方须 discard / 重开 / 重新 branch 后再用。
 HybridStatus truncate_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
                                        rt::BufferPool& pool, const Qwen4expPlan& plan,
                                        const Qwen4expWeights& weights, Qwen4expSession& session,

@@ -100,17 +100,6 @@ double AdaptiveSelector::windowAcceptRate(int cand) const {
     return static_cast<double>(windowAccepted(cand)) / static_cast<double>(d);
 }
 
-double AdaptiveSelector::expectedAccepted(int cand, double p) const {
-    const std::uint32_t k = cands_[static_cast<std::size_t>(cand)].k;
-    double em = 0.0;
-    double pw = 1.0;
-    for (std::uint32_t i = 0; i < k; ++i) {
-        pw *= p;
-        em += pw;
-    }
-    return em;
-}
-
 double AdaptiveSelector::predictedTokensPerSec(int cand) const {
     if (!hasEnoughSamples(cand)) return 0.0;
     return adaptive_predicted_rate(cands_[static_cast<std::size_t>(cand)], windowAcceptRate(cand),
@@ -122,10 +111,6 @@ bool AdaptiveSelector::sourceEligible(const std::string& source) const {
         if (cands_[i].source == source && !isDisabled(static_cast<int>(i))) return true;
     }
     return false;
-}
-
-bool AdaptiveSelector::sourceActive(const std::string& source) const {
-    return active_ >= 0 && cands_[static_cast<std::size_t>(active_)].source == source;
 }
 
 bool AdaptiveSelector::isDisabled(int cand) const {

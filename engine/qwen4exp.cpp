@@ -3639,15 +3639,25 @@ static HybridStatus replaySsmState(rt::PipelineCache& cache, rt::QueueSet& queue
     {
         const rt::Status cs =
             rt::moe_copy_bytes(cache, queues, convSnap, convBase, 0, 0, convStateBytes, task);
-        if (cs.code != rt::Status::Code::Ok) return runtimeError(cs, "i07.conv_base", task);
+        if (cs.code != rt::Status::Code::Ok) {
+            // 在途（Timeout/Cancelled）时不归还 sc 的缓冲（照 runSsmBlock 主路径口径）。
+            sc.finishError(statusInFlight(runtimeError(cs, "i07.conv_base", task)));
+            return runtimeError(cs, "i07.conv_base", task);
+        }
     }
     auto convStepTo = [&](std::uint32_t tokens, rt::BufferId dst, const char* what) -> HybridStatus {
         gs = gdn_conv_step(cache, queues, proj.qkv, convBase, lw.ssm_conv1d, convOut, convScratch,
                            convDim, kernel, tokens, task);
-        if (!gs.ok()) return fromGdn(gs, task);
+        if (!gs.ok()) {
+            sc.finishError(statusInFlight(fromGdn(gs, task)));
+            return fromGdn(gs, task);
+        }
         const rt::Status cs =
             rt::moe_copy_bytes(cache, queues, convScratch, dst, 0, 0, convStateBytes, task);
-        if (cs.code != rt::Status::Code::Ok) return runtimeError(cs, what, task);
+        if (cs.code != rt::Status::Code::Ok) {
+            sc.finishError(statusInFlight(runtimeError(cs, what, task)));
+            return runtimeError(cs, what, task);
+        }
         return okStatus(task);
     };
     const bool actCur = convCur ^ ((m & 1u) != 0);
@@ -3670,7 +3680,10 @@ static HybridStatus replaySsmState(rt::PipelineCache& cache, rt::QueueSet& queue
     std::vector<float> vAll(static_cast<std::size_t>(m * vHd));
     gs = gdn_prepare_qkv(static_cast<const float*>(convOutPtr), dims, g.eps, qAll.data(),
                          kAll.data(), vAll.data(), task);
-    if (!gs.ok()) return fromGdn(gs, task);
+    if (!gs.ok()) {
+        sc.finishError(statusInFlight(fromGdn(gs, task)));
+        return fromGdn(gs, task);
+    }
 
     // 3) 逐 token AR 递推（state 双缓冲；两块均已恢复为分支点状态，cur = 分支点 cur）。
     rt::BufferId qb = 0, kb = 0, vb = 0, gateB = 0, betaB = 0, outB = 0;
@@ -3747,26 +3760,39 @@ static HybridStatus replayPleState(rt::PipelineCache& cache, rt::QueueSet& queue
     {
         const rt::Status cs =
             rt::moe_copy_bytes(cache, queues, snapBuf, histBase, 0, 0, histBytes, task);
-        if (cs.code != rt::Status::Code::Ok) return runtimeError(cs, "i07.ple_hist_base", task);
+        if (cs.code != rt::Status::Code::Ok) {
+            // 在途（Timeout/Cancelled）时不归还 sc 的缓冲（照 runPleBlock 主路径口径）。
+            sc.finishError(statusInFlight(runtimeError(cs, "i07.ple_hist_base", task)));
+            return runtimeError(cs, "i07.ple_hist_base", task);
+        }
     }
     const std::int32_t* tok = session.tokens_seen.data() + pos_start;
     auto copyHist = [&](rt::BufferId dst) -> HybridStatus {
         const rt::Status cs =
             rt::moe_copy_bytes(cache, queues, histScratch, dst, 0, 0, histBytes, task);
-        if (cs.code != rt::Status::Code::Ok) return runtimeError(cs, "i07.ple_hist", task);
+        if (cs.code != rt::Status::Code::Ok) {
+            sc.finishError(statusInFlight(runtimeError(cs, "i07.ple_hist", task)));
+            return runtimeError(cs, "i07.ple_hist", task);
+        }
         return okStatus(task);
     };
     const bool actCur = c0 ^ ((m & 1u) != 0);
     st = pleStateUpdate(cache, queues, pool, plan, weights, session, il, cur, tok, m, pos_start,
                         histBase, histScratch, out, task);
-    if (!st.ok()) return st;
+    if (!st.ok()) {
+        sc.finishError(statusInFlight(st));
+        return st;
+    }
     st = copyHist(actCur ? session.ple_hist_b[li] : session.ple_hist_a[li]);
     if (!st.ok()) return st;
     if (m >= 2) {
         const bool inactCur = c0 ^ (((m - 1u) & 1u) != 0);
         st = pleStateUpdate(cache, queues, pool, plan, weights, session, il, cur, tok, m - 1,
                             pos_start, histBase, histScratch, out, task);
-        if (!st.ok()) return st;
+        if (!st.ok()) {
+            sc.finishError(statusInFlight(st));
+            return st;
+        }
         st = copyHist(inactCur ? session.ple_hist_b[li] : session.ple_hist_a[li]);
         if (!st.ok()) return st;
     }
@@ -3790,30 +3816,50 @@ HybridStatus truncate_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& q
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (session.max_ctx == 0 || session.n_layer != plan.layer_count()) {
+        // 会话与 plan 不匹配也要释放可能残留的分支快照（失败出口一律不泄漏）。
+        auto& badTx = session.txn;
+        releaseSnap(pool, &badTx.ssm_snap, &badTx.ssm_snap_ptr, &badTx.ssm_snap_bytes);
+        badTx.ssm_snap_cur.clear();
+        releaseSnap(pool, &badTx.conv_snap, &badTx.conv_snap_ptr, &badTx.conv_snap_bytes);
+        badTx.conv_snap_ssm_cur.clear();
+        badTx.conv_snap_ple_cur.clear();
+        badTx.mask &= ~kQwen4expStateAll;
         return invalidArg("session", "会话未 open 或与 plan 不匹配", task);
     }
     auto& tx = session.txn;
+    // 失败出口统一释放分支快照（照 accept(All) 的释放口径）：截断失败后会话状态未定义，
+    // 分支作废——不保留可回退的分支点，也不泄漏 ssm_snap / conv_snap（失败路径不再有
+    // 悬空的快照句柄；下次 branch 不会覆盖旧快照指针）。所有失败 return 都经 fail(...)。
+    auto fail = [&](HybridStatus st) -> HybridStatus {
+        releaseSnap(pool, &tx.ssm_snap, &tx.ssm_snap_ptr, &tx.ssm_snap_bytes);
+        tx.ssm_snap_cur.clear();
+        releaseSnap(pool, &tx.conv_snap, &tx.conv_snap_ptr, &tx.conv_snap_bytes);
+        tx.conv_snap_ssm_cur.clear();
+        tx.conv_snap_ple_cur.clear();
+        tx.mask &= ~kQwen4expStateAll;
+        return st;
+    };
     if (tx.mask != kQwen4expStateAll) {
-        return invalidArg("txn", "截断式接受要求 branch(All) 的活动分支", task);
+        return fail(invalidArg("txn", "截断式接受要求 branch(All) 的活动分支", task));
     }
     const std::uint32_t p = tx.branch_pos[4];
     if (tx.branch_pos[0] != p || tx.branch_pos[3] != p) {
-        return invalidArg("txn", "分支点不一致（需 branch(All)）", task);
+        return fail(invalidArg("txn", "分支点不一致（需 branch(All)）", task));
     }
-    if (session.position < p) return invalidArg("position", "position 早于分支点", task);
+    if (session.position < p) return fail(invalidArg("position", "position 早于分支点", task));
     if (target < p || target > session.position) {
-        return invalidArg("target", "target 必须在 [分支点, position] 内", task);
+        return fail(invalidArg("target", "target 必须在 [分支点, position] 内", task));
     }
     const std::uint32_t k = session.position - p;
     if (capture.tokens != k) {
-        return invalidArg("capture", "capture.tokens 与批量大小不一致", task);
+        return fail(invalidArg("capture", "capture.tokens 与批量大小不一致", task));
     }
     if (session.tokens_seen.size() != session.position) {
-        return invalidArg("session", "tokens_seen 与 position 不一致", task);
+        return fail(invalidArg("session", "tokens_seen 与 position 不一致", task));
     }
     std::vector<LayerStateView> views;
     if (!collectLayerStateViews(session, plan, views)) {
-        return invalidArg("session", "会话状态缓冲布局与 plan 不匹配", task);
+        return fail(invalidArg("session", "会话状态缓冲布局与 plan 不匹配", task));
     }
     const std::size_t nl = views.size();
     const std::uint32_t m = target - p;
@@ -3894,7 +3940,7 @@ HybridStatus truncate_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& q
         if (k > 1) {
             restoreConvPle();
             const HybridStatus rs = replaySequential(k, false);
-            if (!rs.ok()) return rs;
+            if (!rs.ok()) return fail(rs);
         }
     } else {
         // 1) KV / indexer：COW 部分丢弃——清零 [target, end) 行，保留已接受的 [p, target) 行。
@@ -3933,8 +3979,9 @@ HybridStatus truncate_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& q
             // 全错（截断到分支点）：把非活跃 ping-pong 缓冲恢复成批量前的样子（= 直接推进 0 步
             // 的状态），使终态与「直接推进 0 步」逐位一致（含非活跃缓冲）。
             if (capture.inactive_bufs == nullptr) {
-                return invalidArg("capture", "m==0 截断需要 capture.inactive_bufs（非活跃缓冲快照）",
-                                  task);
+                return fail(invalidArg("capture",
+                                       "m==0 截断需要 capture.inactive_bufs（非活跃缓冲快照）",
+                                       task));
             }
             for (std::size_t li = 0; li < nl; ++li) {
                 const auto& v = views[li];
@@ -3944,39 +3991,45 @@ HybridStatus truncate_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& q
                                                                            : session.ssm_conv_b[li];
                 if (v.stateBytes != 0) {
                     const rt::BufferId snap = capture.inactive_bufs[li * 3 + 0];
-                    if (snap == 0) return invalidArg("capture", "缺少非活跃 state 快照", task);
+                    if (snap == 0) {
+                        return fail(invalidArg("capture", "缺少非活跃 state 快照", task));
+                    }
                     const rt::Status cs = rt::moe_copy_bytes(cache, queues, snap, stOther, 0, 0,
                                                              v.stateBytes, task);
                     if (cs.code != rt::Status::Code::Ok) {
-                        return runtimeError(cs, "i07.restore_inactive_state", task);
+                        return fail(runtimeError(cs, "i07.restore_inactive_state", task));
                     }
                 }
                 if (v.convBytes != 0) {
                     const rt::BufferId snap = capture.inactive_bufs[li * 3 + 1];
-                    if (snap == 0) return invalidArg("capture", "缺少非活跃 conv 快照", task);
+                    if (snap == 0) {
+                        return fail(invalidArg("capture", "缺少非活跃 conv 快照", task));
+                    }
                     const rt::Status cs = rt::moe_copy_bytes(cache, queues, snap, cvOther, 0, 0,
                                                              v.convBytes, task);
                     if (cs.code != rt::Status::Code::Ok) {
-                        return runtimeError(cs, "i07.restore_inactive_conv", task);
+                        return fail(runtimeError(cs, "i07.restore_inactive_conv", task));
                     }
                 }
                 if (v.histBytes != 0) {
                     const rt::BufferId snap = capture.inactive_bufs[li * 3 + 2];
-                    if (snap == 0) return invalidArg("capture", "缺少非活跃 PLE 历史快照", task);
+                    if (snap == 0) {
+                        return fail(invalidArg("capture", "缺少非活跃 PLE 历史快照", task));
+                    }
                     const rt::BufferId phOther = session.ple_hist_cur[li] != 0
                                                      ? session.ple_hist_a[li]
                                                      : session.ple_hist_b[li];
                     const rt::Status cs = rt::moe_copy_bytes(cache, queues, snap, phOther, 0, 0,
                                                              v.histBytes, task);
                     if (cs.code != rt::Status::Code::Ok) {
-                        return runtimeError(cs, "i07.restore_inactive_ple", task);
+                        return fail(runtimeError(cs, "i07.restore_inactive_ple", task));
                     }
                 }
             }
         } else {
             // 重放 m 个 token 的状态更新段（只跑 SSM/PLE 层的状态更新，不跑 ATTN/MoE/输出头）。
             const HybridStatus rs = replaySequential(m, true);
-            if (!rs.ok()) return rs;
+            if (!rs.ok()) return fail(rs);
         }
     }
     // 3) 释放分支快照（等价 accept(All)）；Sample：position / tokens_seen 截断到 target。
