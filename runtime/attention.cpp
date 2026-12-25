@@ -654,6 +654,13 @@ kernel void attention_qsa_decode_main(device const float* q [[buffer(0)]],
 }
 )METAL";
 
+// J01：参数块尾部追加字段（既有字段与 offset 0..31 一字不动；旧内核只读 0..31，
+// 旧路径 row_stride 默认 = max_ctx，语义不变）。
+//   offset 32 row_stride u32（KV 行跨距：旧路径 = max_ctx；页化 = 页 token 数）
+//   offset 36 page_base  u32（页化：kv_page 的全局起始位置）
+//   offset 40 top_start  u32（页化：本段 top_k 起点）
+//   offset 44 top_count  u32（页化：本段 top_k 项数）
+//   offset 48 flags      u32（页化：kAttentionQsaPagedFirst / Last）
 struct QsaAttentionParamBlock {
     std::uint32_t n_heads = 0;
     std::uint32_t n_kv_heads = 0;
@@ -663,8 +670,13 @@ struct QsaAttentionParamBlock {
     std::uint32_t seq_len = 0;    // prefill: seq_len；decode: 1
     std::uint32_t top_width = 0;
     std::uint32_t scaleBits = 0;
+    std::uint32_t row_stride = 0;
+    std::uint32_t page_base = 0;
+    std::uint32_t top_start = 0;
+    std::uint32_t top_count = 0;
+    std::uint32_t flags = 0;
 };
-static_assert(sizeof(QsaAttentionParamBlock) == 32, "QSA 参数块必须是 32 字节");
+static_assert(sizeof(QsaAttentionParamBlock) == 52, "QSA 参数块必须是 52 字节");
 static_assert(offsetof(QsaAttentionParamBlock, n_heads) == 0, "n_heads 必须在 offset 0");
 static_assert(offsetof(QsaAttentionParamBlock, n_kv_heads) == 4, "n_kv_heads 必须在 offset 4");
 static_assert(offsetof(QsaAttentionParamBlock, head_dim) == 8, "head_dim 必须在 offset 8");
@@ -673,6 +685,11 @@ static_assert(offsetof(QsaAttentionParamBlock, pos) == 16, "pos 必须在 offset
 static_assert(offsetof(QsaAttentionParamBlock, seq_len) == 20, "seq_len 必须在 offset 20");
 static_assert(offsetof(QsaAttentionParamBlock, top_width) == 24, "top_width 必须在 offset 24");
 static_assert(offsetof(QsaAttentionParamBlock, scaleBits) == 28, "scaleBits 必须在 offset 28");
+static_assert(offsetof(QsaAttentionParamBlock, row_stride) == 32, "row_stride 必须在 offset 32");
+static_assert(offsetof(QsaAttentionParamBlock, page_base) == 36, "page_base 必须在 offset 36");
+static_assert(offsetof(QsaAttentionParamBlock, top_start) == 40, "top_start 必须在 offset 40");
+static_assert(offsetof(QsaAttentionParamBlock, top_count) == 44, "top_count 必须在 offset 44");
+static_assert(offsetof(QsaAttentionParamBlock, flags) == 48, "flags 必须在 offset 48");
 
 // 分层校验（评审 N1）：engine/qwen4exp_qsa.cpp:validateSparseGeom 与本函数的
 // 规则重复是信任边界（engine 拦 stage="engine"、runtime 拦 stage="queue"，
@@ -759,6 +776,7 @@ Status attention_qsa_prefill(PipelineCache& cache, QueueSet& queues, BufferId q,
     block.pos = pos_start;
     block.seq_len = seq_len;
     block.top_width = top_width;
+    block.row_stride = max_ctx;  // J01：旧路径行跨距 = max_ctx（语义不变）
     std::memcpy(&block.scaleBits, &scale, sizeof(block.scaleBits));
     unsigned char bytes[sizeof(QsaAttentionParamBlock)];
     std::memcpy(bytes, &block, sizeof(bytes));
@@ -815,6 +833,7 @@ Status attention_qsa_decode(PipelineCache& cache, QueueSet& queues, BufferId q, 
     block.pos = pos;
     block.seq_len = 1;
     block.top_width = top_width;
+    block.row_stride = max_ctx;  // J01：旧路径行跨距 = max_ctx（语义不变）
     std::memcpy(&block.scaleBits, &scale, sizeof(block.scaleBits));
     unsigned char bytes[sizeof(QsaAttentionParamBlock)];
     std::memcpy(bytes, &block, sizeof(bytes));
@@ -835,6 +854,334 @@ Status attention_qsa_decode(PipelineCache& cache, QueueSet& queues, BufferId q, 
 
     return submitAndWait(cache, queues, kAttentionQsaDecodeMsl, "attention_qsa_decode_main",
                          std::move(args), bytes, sizeof(bytes), dispatch, task);
+}
+
+// ---- J01：QSA 稀疏注意力的分页变体（纯追加；见 attention.hpp 的 J01 段） ----
+
+constexpr const char* kAttentionQsaKvWritePagedMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+uint f04_load_u32(device const uchar* p, uint off) {
+    return uint(p[off]) | (uint(p[off + 1]) << 8) | (uint(p[off + 2]) << 16) |
+           (uint(p[off + 3]) << 24);
+}
+
+// 参数块（偏移）：0 n_kv_heads、4 head_dim、8 row_stride、12 row。
+// 页布局 [2, n_kv_heads, row_stride, head_dim] f32（行主序）；把 k/v 的第 row 行写进页。
+kernel void attention_qsa_kv_write_paged_main(device const float* k [[buffer(0)]],
+                                              device const float* v [[buffer(1)]],
+                                              device float* kv_page [[buffer(2)]],
+                                              device const uchar* pbuf [[buffer(3)]],
+                                              uint3 tgid [[threadgroup_position_in_grid]],
+                                              uint3 tpos [[thread_position_in_threadgroup]]) {
+    const uint n_kv_heads = f04_load_u32(pbuf, 0);
+    const uint head_dim = f04_load_u32(pbuf, 4);
+    const uint row_stride = f04_load_u32(pbuf, 8);
+    const uint row = f04_load_u32(pbuf, 12);
+    const uint h = tgid.y;
+    const uint d = tpos.x;
+    if (h >= n_kv_heads || d >= head_dim || row >= row_stride) {
+        return;
+    }
+    const uint src = h * head_dim + d;
+    const uint dst_k = (h * row_stride + row) * head_dim + d;
+    const uint dst_v = ((n_kv_heads + h) * row_stride + row) * head_dim + d;
+    kv_page[dst_k] = k[src];
+    kv_page[dst_v] = v[src];
+}
+)METAL";
+
+constexpr const char* kAttentionQsaPagedMsl = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+uint f04_load_u32(device const uchar* p, uint off) {
+    return uint(p[off]) | (uint(p[off + 1]) << 8) | (uint(p[off + 2]) << 16) |
+           (uint(p[off + 3]) << 24);
+}
+
+// 页化稀疏注意力的一段：对 top_k[top_start, top_start+top_count) 顺序累加到
+// state（[n_heads, 3, head_dim] f32：每头 acc/m/l 三行按列 d 独立存放，线程 d 只
+// 读写自己的列，段间无跨线程共享；l==0 表示无可见 cell）。
+// 页内寻址：行 = cell − page_base；跨距 row_stride。flags bit0=First、bit1=Last。
+kernel void attention_qsa_paged_main(device const float* q [[buffer(0)]],
+                                     device const float* kv_page [[buffer(1)]],
+                                     device const uint* top_k [[buffer(2)]],
+                                     device float* state [[buffer(3)]],
+                                     device float* out [[buffer(4)]],
+                                     device const uchar* pbuf [[buffer(5)]],
+                                     uint3 tgid [[threadgroup_position_in_grid]],
+                                     uint3 tpos [[thread_position_in_threadgroup]]) {
+    const uint n_heads = f04_load_u32(pbuf, 0);
+    const uint n_kv_heads = f04_load_u32(pbuf, 4);
+    const uint head_dim = f04_load_u32(pbuf, 8);
+    const uint pos = f04_load_u32(pbuf, 16);
+    const float scale = as_type<float>(f04_load_u32(pbuf, 28));
+    const uint row_stride = f04_load_u32(pbuf, 32);
+    const uint page_base = f04_load_u32(pbuf, 36);
+    const uint top_start = f04_load_u32(pbuf, 40);
+    const uint top_count = f04_load_u32(pbuf, 44);
+    const uint flags = f04_load_u32(pbuf, 48);
+
+    const uint h = tgid.y;
+    const uint d = tpos.x;
+    if (h >= n_heads || d >= head_dim) {
+        return;
+    }
+    const bool first = (flags & 1u) != 0u;
+    const bool last = (flags & 2u) != 0u;
+
+    const uint group = n_heads / n_kv_heads;
+    const uint kvh = h / group;
+    const uint q_base = h * head_dim;
+    const uint st_base = h * 3 * head_dim;
+
+    float acc = 0.0f;
+    float m = 0.0f;
+    float l = 0.0f;
+    bool have = false;
+    if (!first) {
+        acc = state[st_base + d];
+        m = state[st_base + head_dim + d];
+        l = state[st_base + 2 * head_dim + d];
+        have = l != 0.0f;
+    }
+
+    for (uint i = 0; i < top_count; ++i) {
+        const uint c = top_k[top_start + i];
+        if (c > pos) {
+            continue;  // 因果遮罩（与既有内核一致）
+        }
+        const uint row = c - page_base;
+        const uint k_base = (kvh * row_stride + row) * head_dim;
+        float dot = 0.0f;
+        for (uint dd = 0; dd < head_dim; ++dd) {
+            dot += q[q_base + dd] * kv_page[k_base + dd];
+        }
+        const float s = dot * scale;
+        const uint v_base = ((n_kv_heads + kvh) * row_stride + row) * head_dim;
+        const float v_val = kv_page[v_base + d];
+
+        if (!have) {
+            m = s;
+            l = 1.0f;
+            acc = v_val;
+            have = true;
+        } else if (s > m) {
+            const float alpha = metal::exp(m - s);
+            acc = acc * alpha + v_val;
+            l = l * alpha + 1.0f;
+            m = s;
+        } else {
+            const float w = metal::exp(s - m);
+            acc += w * v_val;
+            l += w;
+        }
+    }
+
+    state[st_base + d] = acc;
+    state[st_base + head_dim + d] = m;
+    state[st_base + 2 * head_dim + d] = have ? l : 0.0f;
+    if (last) {
+        out[q_base + d] = have ? acc / l : 0.0f;
+    }
+}
+)METAL";
+
+struct QsaKvWritePagedParamBlock {
+    std::uint32_t n_kv_heads = 0;
+    std::uint32_t head_dim = 0;
+    std::uint32_t row_stride = 0;
+    std::uint32_t row = 0;
+};
+static_assert(sizeof(QsaKvWritePagedParamBlock) == 16, "KV 页写参数块必须是 16 字节");
+
+Status qsaPagedValidate(std::string_view task, const char* kernel, std::uint32_t n_heads,
+                        std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                        std::uint32_t row_stride, std::uint32_t page_base, std::uint32_t pos,
+                        std::uint32_t top_start, std::uint32_t top_count,
+                        std::uint32_t top_width, std::uint32_t flags, float scale) {
+    if (n_heads == 0 || n_heads > kAttentionMaxHeads || n_kv_heads == 0 ||
+        n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0u || head_dim == 0 ||
+        head_dim > kAttentionMaxHeadDim) {
+        return invalidArgument(task, std::string(kernel) + ": invalid attention shape");
+    }
+    if (row_stride == 0 || row_stride > kAttentionMaxCtx) {
+        return invalidArgument(task, std::string(kernel) + ": row_stride must be in [1, 2^24]");
+    }
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        return invalidArgument(task, std::string(kernel) + ": scale must be finite and > 0");
+    }
+    if ((flags & ~(kAttentionQsaPagedFirst | kAttentionQsaPagedLast)) != 0u) {
+        return invalidArgument(task, std::string(kernel) + ": unknown flags");
+    }
+    if (top_count == 0 || top_start > top_width || top_count > top_width - top_start) {
+        return invalidArgument(task,
+                               std::string(kernel) + ": top_start + top_count must be <= top_width");
+    }
+    if (page_base > pos) {
+        return invalidArgument(task, std::string(kernel) + ": page_base must be <= pos");
+    }
+    const std::uint64_t kvElements = 2ull * static_cast<std::uint64_t>(n_kv_heads) *
+                                     static_cast<std::uint64_t>(row_stride) *
+                                     static_cast<std::uint64_t>(head_dim);
+    const std::uint64_t qElements = static_cast<std::uint64_t>(n_heads) *
+                                    static_cast<std::uint64_t>(head_dim);
+    const std::uint64_t stElements = 3ull * static_cast<std::uint64_t>(n_heads) *
+                                     static_cast<std::uint64_t>(head_dim);
+    if (kvElements > kMaxUintIndex || qElements > kMaxUintIndex || stElements > kMaxUintIndex) {
+        return invalidArgument(task, std::string(kernel) + ": element count exceeds 2^32-1");
+    }
+    return ok();
+}
+
+Status qsaPagedAttend(PipelineCache& cache, QueueSet& queues, const char* kernelName,
+                      BufferId q, BufferId kv_page, BufferId top_k, BufferId out,
+                      BufferId state, std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                      std::uint32_t head_dim, std::uint32_t row_stride,
+                      std::uint32_t page_base, std::uint32_t pos, std::uint32_t top_start,
+                      std::uint32_t top_count, std::uint32_t top_width, std::uint32_t flags,
+                      float scale, std::string_view task) {
+    QsaAttentionParamBlock block;
+    block.n_heads = n_heads;
+    block.n_kv_heads = n_kv_heads;
+    block.head_dim = head_dim;
+    block.max_ctx = row_stride;  // 页化：容量 = 页 token 数（旧内核不用此字段做跨距以外的解释）
+    block.pos = pos;
+    block.seq_len = 1;
+    block.top_width = top_width;
+    std::memcpy(&block.scaleBits, &scale, sizeof(block.scaleBits));
+    block.row_stride = row_stride;
+    block.page_base = page_base;
+    block.top_start = top_start;
+    block.top_count = top_count;
+    block.flags = flags;
+    unsigned char bytes[sizeof(QsaAttentionParamBlock)];
+    std::memcpy(bytes, &block, sizeof(bytes));
+
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(q, Access::Read));
+    args.push_back(bufferArg(kv_page, Access::Read));
+    args.push_back(bufferArg(top_k, Access::Read));
+    args.push_back(bufferArg(state, Access::ReadWrite));
+    args.push_back(bufferArg(out, Access::ReadWrite));
+
+    Dispatch dispatch;
+    dispatch.groupsPerGrid[0] = 1;
+    dispatch.groupsPerGrid[1] = n_heads;
+    dispatch.groupsPerGrid[2] = 1;
+    dispatch.threadsPerGroup[0] = head_dim;
+    dispatch.threadsPerGroup[1] = 1;
+    dispatch.threadsPerGroup[2] = 1;
+
+    return submitAndWait(cache, queues, kAttentionQsaPagedMsl, kernelName, std::move(args), bytes,
+                         sizeof(bytes), dispatch, task);
+}
+
+Status attention_qsa_kv_write_paged(PipelineCache& cache, QueueSet& queues, BufferId k,
+                                    BufferId v, BufferId kv_page, std::uint32_t n_kv_heads,
+                                    std::uint32_t head_dim, std::uint32_t row_stride,
+                                    std::uint32_t row, std::string_view task) {
+    const char* kernel = "attention_qsa_kv_write_paged";
+    if (n_kv_heads == 0 || n_kv_heads > kAttentionMaxHeads) {
+        return invalidArgument(task, std::string(kernel) + ": n_kv_heads must be in [1, 1024]");
+    }
+    if (head_dim == 0 || head_dim > kAttentionMaxHeadDim) {
+        return invalidArgument(task, std::string(kernel) + ": head_dim must be in [1, 256]");
+    }
+    if (row_stride == 0 || row_stride > kAttentionMaxCtx) {
+        return invalidArgument(task, std::string(kernel) + ": row_stride must be in [1, 2^24]");
+    }
+    if (row >= row_stride) {
+        return invalidArgument(task, std::string(kernel) + ": row must be < row_stride");
+    }
+    const BufferId ids[3] = {k, v, kv_page};
+    if (!allDistinct(ids, 3)) {
+        return invalidArgument(task, std::string(kernel) + ": k, v and kv_page must be distinct");
+    }
+    const std::uint64_t kvElements = 2ull * static_cast<std::uint64_t>(n_kv_heads) *
+                                     static_cast<std::uint64_t>(row_stride) *
+                                     static_cast<std::uint64_t>(head_dim);
+    if (kvElements > kMaxUintIndex) {
+        return invalidArgument(task, std::string(kernel) + ": element count exceeds 2^32-1");
+    }
+
+    QsaKvWritePagedParamBlock block;
+    block.n_kv_heads = n_kv_heads;
+    block.head_dim = head_dim;
+    block.row_stride = row_stride;
+    block.row = row;
+    unsigned char bytes[sizeof(QsaKvWritePagedParamBlock)];
+    std::memcpy(bytes, &block, sizeof(bytes));
+
+    std::vector<KernelArgDesc> args;
+    args.push_back(bufferArg(k, Access::Read));
+    args.push_back(bufferArg(v, Access::Read));
+    args.push_back(bufferArg(kv_page, Access::ReadWrite));
+
+    Dispatch dispatch;
+    dispatch.groupsPerGrid[0] = 1;
+    dispatch.groupsPerGrid[1] = n_kv_heads;
+    dispatch.groupsPerGrid[2] = 1;
+    dispatch.threadsPerGroup[0] = head_dim;
+    dispatch.threadsPerGroup[1] = 1;
+    dispatch.threadsPerGroup[2] = 1;
+
+    return submitAndWait(cache, queues, kAttentionQsaKvWritePagedMsl,
+                         "attention_qsa_kv_write_paged_main", std::move(args), bytes, sizeof(bytes),
+                         dispatch, task);
+}
+
+Status attention_qsa_prefill_paged(PipelineCache& cache, QueueSet& queues, BufferId q,
+                                   BufferId k, BufferId v, BufferId kv_page, BufferId top_k,
+                                   BufferId out, BufferId state, std::uint32_t n_heads,
+                                   std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                                   std::uint32_t row_stride, std::uint32_t page_base,
+                                   std::uint32_t pos, std::uint32_t top_start,
+                                   std::uint32_t top_count, std::uint32_t top_width,
+                                   std::uint32_t flags, float scale, std::string_view task) {
+    const char* kernel = "attention_qsa_prefill_paged";
+    Status st = qsaPagedValidate(task, kernel, n_heads, n_kv_heads, head_dim, row_stride,
+                                 page_base, pos, top_start, top_count, top_width, flags, scale);
+    if (st.code != Status::Code::Ok) return st;
+    const BufferId all[7] = {q, k, v, kv_page, top_k, out, state};
+    if (!allDistinct(all, 7)) {
+        return invalidArgument(task, std::string(kernel) + ": buffers must be distinct");
+    }
+    if ((pos - page_base) >= row_stride) {
+        return invalidArgument(task, std::string(kernel) +
+                                         ": pos must lie inside the page [page_base, page_base+row_stride)");
+    }
+    // 1) 写本 token 的 k/v 行（页内行 = pos − page_base）。
+    st = attention_qsa_kv_write_paged(cache, queues, k, v, kv_page, n_kv_heads, head_dim,
+                                      row_stride, pos - page_base, task);
+    if (st.code != Status::Code::Ok) return st;
+    // 2) 对 top_k 段做稀疏注意力累加。
+    return qsaPagedAttend(cache, queues, "attention_qsa_paged_main", q, kv_page, top_k, out,
+                          state, n_heads, n_kv_heads, head_dim, row_stride, page_base, pos,
+                          top_start, top_count, top_width, flags, scale, task);
+}
+
+Status attention_qsa_decode_paged(PipelineCache& cache, QueueSet& queues, BufferId q,
+                                  BufferId kv_page, BufferId top_k, BufferId out,
+                                  BufferId state, std::uint32_t n_heads,
+                                  std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                                  std::uint32_t row_stride, std::uint32_t page_base,
+                                  std::uint32_t pos, std::uint32_t top_start,
+                                  std::uint32_t top_count, std::uint32_t top_width,
+                                  std::uint32_t flags, float scale, std::string_view task) {
+    const char* kernel = "attention_qsa_decode_paged";
+    Status st = qsaPagedValidate(task, kernel, n_heads, n_kv_heads, head_dim, row_stride,
+                                 page_base, pos, top_start, top_count, top_width, flags, scale);
+    if (st.code != Status::Code::Ok) return st;
+    const BufferId ids[5] = {q, kv_page, top_k, out, state};
+    if (!allDistinct(ids, 5)) {
+        return invalidArgument(task, std::string(kernel) + ": buffers must be distinct");
+    }
+    return qsaPagedAttend(cache, queues, "attention_qsa_paged_main", q, kv_page, top_k, out,
+                          state, n_heads, n_kv_heads, head_dim, row_stride, page_base, pos,
+                          top_start, top_count, top_width, flags, scale, task);
 }
 
 }  // namespace rt
