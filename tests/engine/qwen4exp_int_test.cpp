@@ -1744,6 +1744,267 @@ void testSynthDflashAnchorAlignment() {
            "correct=" + std::to_string(okCorrect) + " wrong=" + std::to_string(okWrong), detail);
 }
 
+// I-fix：H03 rope cache × I01 事务语义（合成栈 cfg4：SSM/ATTN/PLE，ATTN 在中间层，ratio=4）。
+// 口径写死：rope cache 是可按块重算的派生加速缓存，不参与逐状态 branch/accept/discard
+// 快照——branch / accept / discard 后已缓存块数清零（作废），下一次 append 从块 0 重算
+// （缓存不保证跨分支一致性，恢复后首趟重算）；输出与无分支路径逐位一致。
+void testSynthRopeCacheTxnSemantics() {
+    Fx fx;
+    if (!fx.device.available()) {
+        skip("synth_rope_cache_txn", "设备不可用");
+        return;
+    }
+    // cfg4：ATTN 在中间层（层 0 SSM、层 1 ATTN、层 2 PLE）——rope cache 的 clear_ranges
+    // 登记若插在层间（旧实现），I01 固定布局逐层视图立即错位；尾随追加后才成立。
+    SynthCfg cfg;
+    cfg.block_count = 3;
+    cfg.recurrent = {1, 0, 1};
+    cfg.ratios = {0, 4, 0};
+    cfg.ple_layers = {2};
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg, sm, err)) {
+        report("synth_rope_cache_txn", false, err);
+        return;
+    }
+    const auto& hp = sm.plan.hparams();
+    const std::uint32_t vocab = static_cast<std::uint32_t>(hp.n_vocab);
+    const std::uint32_t maxCtx = 512;
+    const std::uint32_t N = 24;  // 6 个池化块（ratio=4）
+    const std::uint32_t P = 9;   // 分支点（块 2 已缓存）
+    const std::uint32_t K = 5;   // 分支内推进 5 步（块 3 已缓存）
+    std::vector<std::int32_t> seq(N);
+    for (std::uint32_t i = 0; i < N; ++i) {
+        seq[i] = static_cast<std::int32_t>((i * 11u + 5u) % vocab);
+    }
+    int attnLayer = -1;
+    for (int il = 0; il < sm.plan.layer_count(); ++il) {
+        if (sm.plan.layer_kind(il) == Qwen4expLayerKind::Attn) attnLayer = il;
+    }
+    if (attnLayer != 1) {
+        report("synth_rope_cache_txn", false, "合成配置 ATTN 层不在中间（il=" +
+                                                 std::to_string(attnLayer) + "）");
+        return;
+    }
+    const std::size_t ali = static_cast<std::size_t>(attnLayer);
+    // RopeCache 开关：测试钩子直接置位（作用域结束复位 -1 = 重新读 env）。
+    engine::h03_set_switch(engine::H03Switch::RopeCache, 1);
+    struct Restore {
+        ~Restore() { engine::h03_set_switch(engine::H03Switch::RopeCache, -1); }
+    } restore;
+
+    rt::BufferId lb = 0;
+    void* lp = nullptr;
+    if (!allocBuf(fx.pool, static_cast<std::uint64_t>(vocab) * sizeof(float), lb, lp, err)) {
+        report("synth_rope_cache_txn", false, err);
+        return;
+    }
+    // 单步 T=1 append 并取该步 logits 行。
+    auto step = [&](Qwen4expSession& s, std::int32_t tok, std::vector<float>& row,
+                    std::string& why) -> bool {
+        const HybridStatus st = engine::append_qwen4exp_session(
+            fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s, &tok, 1, lb, "ifix.rope");
+        if (!st.ok()) {
+            why = "append: " + st.message;
+            return false;
+        }
+        const float* p = static_cast<const float*>(lp);
+        row.assign(p, p + vocab);
+        return true;
+    };
+    auto rowsBitEqual = [](const std::vector<float>& a, const std::vector<float>& b) -> bool {
+        return a.size() == b.size() &&
+               (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+    };
+    auto stateEqual = [&](const Qwen4expSession& a, const Qwen4expSession& b,
+                          std::string& why) -> bool {
+        if (a.position != b.position) { why = "position"; return false; }
+        if (a.tokens_seen != b.tokens_seen) { why = "tokens_seen"; return false; }
+        if (a.ssm_conv_cur != b.ssm_conv_cur || a.ssm_state_cur != b.ssm_state_cur ||
+            a.ple_hist_cur != b.ple_hist_cur) { why = "ping-pong cur"; return false; }
+        if (a.h03_pooled_rope_blocks != b.h03_pooled_rope_blocks) { why = "rope_blocks"; return false; }
+        if (a.clear_ranges.size() != b.clear_ranges.size()) { why = "clear_ranges size"; return false; }
+        for (std::size_t i = 0; i < a.clear_ranges.size(); ++i) {
+            if (a.clear_ranges[i].bytes != b.clear_ranges[i].bytes) {
+                why = "range bytes " + std::to_string(i);
+                return false;
+            }
+            if (std::memcmp(a.clear_ranges[i].ptr, b.clear_ranges[i].ptr,
+                            static_cast<std::size_t>(a.clear_ranges[i].bytes)) != 0) {
+                why = "range content " + std::to_string(i);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::string why;
+    bool ok = true;
+    // 参照：无分支，T=1 逐步 append N 步（rope cache 全程命中/增量重算）。
+    Qwen4expSession ref;
+    HybridStatus st = engine::open_qwen4exp_session(fx.pool, sm.plan, maxCtx, ref, "ifix.rope");
+    if (!st.ok()) {
+        report("synth_rope_cache_txn", false, "open: " + st.message);
+        return;
+    }
+    std::vector<std::vector<float>> refRows;
+    for (std::uint32_t i = 0; i < N && ok; ++i) {
+        std::vector<float> row;
+        ok = step(ref, seq[i], row, why);
+        if (ok) refRows.push_back(std::move(row));
+    }
+    if (ok && ref.h03_pooled_rope_blocks[ali] != N / 4) {
+        ok = false;
+        why = "参照缓存块数 " + std::to_string(ref.h03_pooled_rope_blocks[ali]) + " != " +
+              std::to_string(N / 4);
+    }
+
+    // 情形 A：branch(All) → 推进 K 步 → discard(All) → 重放剩余 → 与参照逐位一致。
+    Qwen4expSession sA;
+    if (ok) {
+        st = engine::open_qwen4exp_session(fx.pool, sm.plan, maxCtx, sA, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "open A: " + st.message; }
+    }
+    for (std::uint32_t i = 0; i < P && ok; ++i) {
+        std::vector<float> row;
+        ok = step(sA, seq[i], row, why) && rowsBitEqual(row, refRows[i]);
+        if (!ok && why.empty()) why = "A 前缀 logits 与参照不一致 i=" + std::to_string(i);
+    }
+    if (ok && sA.h03_pooled_rope_blocks[ali] != P / 4) {
+        ok = false;
+        why = "A 分支前缓存块数 " + std::to_string(sA.h03_pooled_rope_blocks[ali]);
+    }
+    if (ok) {
+        st = engine::branch_qwen4exp_session(fx.pool, sm.plan, sA, engine::kQwen4expStateAll, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "A branch: " + st.message; }
+    }
+    if (ok && sA.h03_pooled_rope_blocks[ali] != 0) {
+        ok = false;
+        why = "A branch 后缓存未作废（不快照/不参与事务，应清零重算）";
+    }
+    for (std::uint32_t i = P; i < P + K && ok; ++i) {
+        std::vector<float> row;
+        ok = step(sA, seq[i], row, why) && rowsBitEqual(row, refRows[i]);
+        if (!ok && why.empty()) why = "A 分支内 logits 与参照不一致 i=" + std::to_string(i);
+    }
+    if (ok && sA.h03_pooled_rope_blocks[ali] != (P + K) / 4) {
+        ok = false;
+        why = "A 分支内缓存块数 " + std::to_string(sA.h03_pooled_rope_blocks[ali]);
+    }
+    if (ok) {
+        st = engine::discard_qwen4exp_session(fx.pool, sm.plan, sA, engine::kQwen4expStateAll, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "A discard: " + st.message; }
+    }
+    if (ok && sA.h03_pooled_rope_blocks[ali] != 0) {
+        ok = false;
+        why = "A discard 后缓存未作废（不快照：不恢复分支前的块数）";
+    }
+    for (std::uint32_t i = P; i < N && ok; ++i) {
+        std::vector<float> row;
+        ok = step(sA, seq[i], row, why) && rowsBitEqual(row, refRows[i]);
+        if (!ok && why.empty()) why = "A 重放 logits 与参照不一致 i=" + std::to_string(i);
+        if (ok && i == P && sA.h03_pooled_rope_blocks[ali] != (P + 1) / 4) {
+            ok = false;
+            why = "A 恢复后首趟未从块 0 重算（blocks=" +
+                  std::to_string(sA.h03_pooled_rope_blocks[ali]) + "）";
+        }
+    }
+    if (ok) {
+        std::string sw;
+        if (!stateEqual(sA, ref, sw)) { ok = false; why = "A 终态与参照不一致: " + sw; }
+    }
+    engine::release_qwen4exp_session(fx.pool, &sA);
+
+    // 情形 B：branch(All) → 推进 K 步 → accept(All) → 续跑剩余 → 与参照逐位一致。
+    Qwen4expSession sB;
+    if (ok) {
+        st = engine::open_qwen4exp_session(fx.pool, sm.plan, maxCtx, sB, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "open B: " + st.message; }
+    }
+    for (std::uint32_t i = 0; i < P && ok; ++i) {
+        std::vector<float> row;
+        ok = step(sB, seq[i], row, why) && rowsBitEqual(row, refRows[i]);
+        if (!ok && why.empty()) why = "B 前缀 logits 与参照不一致 i=" + std::to_string(i);
+    }
+    if (ok) {
+        st = engine::branch_qwen4exp_session(fx.pool, sm.plan, sB, engine::kQwen4expStateAll, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "B branch: " + st.message; }
+    }
+    if (ok && sB.h03_pooled_rope_blocks[ali] != 0) {
+        ok = false;
+        why = "B branch 后缓存未作废";
+    }
+    for (std::uint32_t i = P; i < P + K && ok; ++i) {
+        std::vector<float> row;
+        ok = step(sB, seq[i], row, why) && rowsBitEqual(row, refRows[i]);
+        if (!ok && why.empty()) why = "B 分支内 logits 与参照不一致 i=" + std::to_string(i);
+    }
+    if (ok) {
+        st = engine::accept_qwen4exp_session(fx.pool, sm.plan, sB, engine::kQwen4expStateAll, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "B accept: " + st.message; }
+    }
+    if (ok && sB.h03_pooled_rope_blocks[ali] != 0) {
+        ok = false;
+        why = "B accept 后缓存未作废（accept 后下一 append 应重算）";
+    }
+    for (std::uint32_t i = P + K; i < N && ok; ++i) {
+        std::vector<float> row;
+        ok = step(sB, seq[i], row, why) && rowsBitEqual(row, refRows[i]);
+        if (!ok && why.empty()) why = "B 续跑 logits 与参照不一致 i=" + std::to_string(i);
+    }
+    if (ok) {
+        std::string sw;
+        if (!stateEqual(sB, ref, sw)) { ok = false; why = "B 终态与参照不一致: " + sw; }
+    }
+    engine::release_qwen4exp_session(fx.pool, &sB);
+
+    // 情形 C：fork（检查点恢复）不拷贝 rope cache → 子会话首趟从块 0 重算，输出逐位同参照。
+    Qwen4expSession sC, ckC;
+    if (ok) {
+        st = engine::open_qwen4exp_session(fx.pool, sm.plan, maxCtx, sC, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "open C: " + st.message; }
+    }
+    for (std::uint32_t i = 0; i < P && ok; ++i) {
+        std::vector<float> row;
+        ok = step(sC, seq[i], row, why) && rowsBitEqual(row, refRows[i]);
+        if (!ok && why.empty()) why = "C 前缀 logits 与参照不一致 i=" + std::to_string(i);
+    }
+    if (ok) {
+        st = engine::open_qwen4exp_session(fx.pool, sm.plan, maxCtx, ckC, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "open ckC: " + st.message; }
+    }
+    if (ok) {
+        st = engine::fork_qwen4exp_session(fx.pool, sm.plan, sC, ckC, "ifix.rope");
+        if (!st.ok()) { ok = false; why = "C fork: " + st.message; }
+    }
+    if (ok && ckC.h03_pooled_rope_blocks[ali] != 0) {
+        ok = false;
+        why = "C fork 后子会话缓存未作废（不随 fork 拷贝，应清零重算）";
+    }
+    for (std::uint32_t i = P; i < N && ok; ++i) {
+        std::vector<float> row;
+        ok = step(ckC, seq[i], row, why) && rowsBitEqual(row, refRows[i]);
+        if (!ok && why.empty()) why = "C fork 后 logits 与参照不一致 i=" + std::to_string(i);
+        if (ok && i == P && ckC.h03_pooled_rope_blocks[ali] != (P + 1) / 4) {
+            ok = false;
+            why = "C fork 恢复后首趟未从块 0 重算（blocks=" +
+                  std::to_string(ckC.h03_pooled_rope_blocks[ali]) + "）";
+        }
+    }
+    if (ok) {
+        std::string sw;
+        if (!stateEqual(ckC, ref, sw)) { ok = false; why = "C 终态与参照不一致: " + sw; }
+    }
+    engine::release_qwen4exp_session(fx.pool, &sC);
+    engine::release_qwen4exp_session(fx.pool, &ckC);
+    engine::release_qwen4exp_session(fx.pool, &ref);
+    fx.pool.release(lb, "ifix.rope");
+    report("synth_rope_cache_txn", ok, why,
+           "P=" + std::to_string(P) + " K=" + std::to_string(K) + " N=" + std::to_string(N) +
+               " blocks: ref=" + std::to_string(N / 4) +
+               "（branch/accept/discard/fork 后清零→首趟重算；logits 与终态全缓冲逐位同参照）");
+}
+
 void testSynthSwitchMatrix() {
     Fx fx;
     if (!fx.device.available()) {
@@ -2375,6 +2636,7 @@ int main(int argc, char** argv) {
         testSynthDflashClosedLoop();
         testSynthDflashAnchorAlignment();
         testSynthSwitchMatrix();
+        testSynthRopeCacheTxnSemantics();
     }
     if (doReal) {
         RealEnv R;

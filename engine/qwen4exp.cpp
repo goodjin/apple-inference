@@ -1240,8 +1240,15 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
     const std::uint64_t hist_len = static_cast<std::uint64_t>(g.ple_kernel > 0 ? g.ple_kernel - 1 : 0) *
                                    static_cast<std::uint64_t>(g.ple_ngram > 0 ? g.ple_ngram : 0);
 
+    // I-fix（H03 rope cache × I01 布局）：H03 ④ 的 h03_pooled_rope 是可按块重算的派生
+    // 加速缓存，不属于逐层状态，**不登记进 clear_ranges**。I01 的 collectLayerStateViews
+    // 按固定布局逐层消费 clear_ranges（Attn 2 项 kv/idx、SSM 4 项、PLE 6 项，只容忍
+    // 尾随附加项）——层间插入 rope cache 会让后续层全部错位；完全不登记则布局与 plan
+    // 恒等。clear/fork/commit 也不再整块拷贝/清零该缓存：凡恢复（clear/fork/commit/
+    // branch/accept/discard）都把已缓存块数清零，下一次 append 从块 0 重算
+    // （语义见 invalidateRopeCache）。
     auto allocZero = [&](std::uint64_t bytes, const std::string& name, rt::BufferId* id,
-                         void** ptr) -> HybridStatus {
+                         void** ptr, bool registerClear = true) -> HybridStatus {
         rt::BufferDesc desc;
         desc.bytes = bytes;
         desc.access = rt::Access::ReadWrite;
@@ -1253,7 +1260,7 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
         std::memset(p, 0, static_cast<std::size_t>(outBytes));
         *id = bid;
         if (ptr != nullptr) *ptr = p;
-        s.clear_ranges.push_back({p, outBytes});
+        if (registerClear) s.clear_ranges.push_back({p, outBytes});
         return okStatus(task);
     };
 
@@ -1288,7 +1295,9 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
                 }
                 const std::uint64_t cacheBytes = capBlocks * g.idx_dim * sizeof(float);
                 void* cachePtr = nullptr;
-                st = allocZero(cacheBytes, "h03_pooled_rope", &s.h03_pooled_rope[li], &cachePtr);
+                // registerClear=false：派生加速缓存不进 clear_ranges（见上）。
+                st = allocZero(cacheBytes, "h03_pooled_rope", &s.h03_pooled_rope[li], &cachePtr,
+                               false);
                 if (!st.ok()) return fail(st);
                 s.h03_pooled_rope_cpu[li] = cachePtr;
                 s.h03_pooled_rope_cap[li] = static_cast<std::uint32_t>(capBlocks);
@@ -1922,8 +1931,13 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
                 // H03 ④（QWEN4EXP_H03_FUSE_ROPE_CACHE）：已完成块 b 的 pooled rope 只取决于
                 // 该块的 indexer key（不随位置增长变化），按块缓存进 session；每步只算
                 // [cached_blocks, n_blocks) 的新块，score 直接读缓存缓冲。
+                // I-fix（nextn × rope cache SIGSEGV 根因）：I04 的 run_nextn 用合成 view
+                // 会话（n_layer=1，只填 kv/indexer 槽）复用本函数，h03_pooled_rope* 为空
+                // 向量；越界索引 [0] 会解引用空 data 指针。这里按 size 守卫：合成会话
+                // 没有 rope cache 缓冲 → 不走缓存路径（与「未分配 = 关」同义）。
                 const bool useCache =
-                    h03_enabled(H03Switch::RopeCache) && session.h03_pooled_rope[li] != 0;
+                    h03_enabled(H03Switch::RopeCache) && li < session.h03_pooled_rope.size() &&
+                    session.h03_pooled_rope[li] != 0;
                 if (useCache) {
                     if (n_blocks > session.h03_pooled_rope_cap[li]) {
                         return invalidArg("h03_pooled_rope", "n_blocks 超过缓存的块数上限", task);
@@ -2972,7 +2986,9 @@ HybridStatus fork_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
     dst.ssm_conv_cur = src.ssm_conv_cur;
     dst.ssm_state_cur = src.ssm_state_cur;
     dst.ple_hist_cur = src.ple_hist_cur;
-    dst.h03_pooled_rope_blocks = src.h03_pooled_rope_blocks;
+    // H03 rope cache 不随 fork/commit 拷贝（不在 clear_ranges 里）：已缓存块数清零 →
+    // 目标会话下一次 append 从块 0 重算（见 invalidateRopeCache 的语义说明）。
+    std::fill(dst.h03_pooled_rope_blocks.begin(), dst.h03_pooled_rope_blocks.end(), 0);
     return okStatus(task);
 }
 
@@ -3160,6 +3176,15 @@ void releaseSnap(rt::BufferPool& pool, rt::BufferId* id, void** ptr, std::uint64
     *bytes = 0;
 }
 
+// H03 ④ rope cache 在 I01 事务下的语义（I-fix 写死）：它是可按块重算的派生加速缓存，
+// 不参与任何快照（不登记 clear_ranges；逐状态快照/清零只覆盖逐层固定布局）。
+// branch / accept / discard 后一律作废（已缓存块数清零）→ 下一次 append 从块 0 重算
+// （缓存不保证跨分支一致性，恢复后首趟重算）；数值与无缓存路径逐位一致
+// （缓存命中 vs 重算逐位同一口径）。clear / fork / commit 同样以「清零块数」作废。
+void invalidateRopeCache(Qwen4expSession& session) {
+    std::fill(session.h03_pooled_rope_blocks.begin(), session.h03_pooled_rope_blocks.end(), 0);
+}
+
 }  // namespace
 
 HybridStatus branch_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
@@ -3266,6 +3291,8 @@ HybridStatus branch_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& p
         tx.conv_snap_ssm_cur = session.ssm_conv_cur;
         tx.conv_snap_ple_cur = session.ple_hist_cur;
     }
+    // H03 rope cache：分支即作废（不快照、不参与逐状态恢复；见 invalidateRopeCache）。
+    invalidateRopeCache(session);
     tx.mask |= branch_mask;
     return okStatus(task);
 }
@@ -3294,6 +3321,8 @@ HybridStatus accept_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& p
         tx.conv_snap_ssm_cur.clear();
         tx.conv_snap_ple_cur.clear();
     }
+    // H03 rope cache：accept 后作废 → 下一次 append 首趟重算（见 invalidateRopeCache）。
+    invalidateRopeCache(session);
     tx.mask &= ~mask;
     return okStatus(task);
 }
@@ -3408,6 +3437,8 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
         session.position = p;
         session.tokens_seen.resize(p);
     }
+    // H03 rope cache：discard 后作废 → 下一次 append 从块 0 重算（见 invalidateRopeCache）。
+    invalidateRopeCache(session);
     tx.mask &= ~mask;
     return okStatus(task);
 }
