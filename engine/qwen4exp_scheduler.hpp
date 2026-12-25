@@ -1,19 +1,23 @@
-// engine/qwen4exp_scheduler.hpp —— J04a/J04b：调度器（单调度线程 + 就绪队列 + 块粒度
-// 轮转 + 策略 rr/weighted/aging + 同模型分批 + 取消标记 + 块日志/TTFT 观测）。
+// engine/qwen4exp_scheduler.hpp —— J04a/J04b/J04c：调度器（单调度线程 + 就绪队列 + 块粒度
+// 轮转 + 策略 rr/weighted/aging + 同模型分批 + 预填分块 + 取消标记 + 块日志/TTFT 观测）。
 //
 // 权威设计：docs/engine/design/J-engine.md v2 §5.1（并发模型：单调度线程 + 单一
 // QueueSet + 块粒度交替）、§5.2（策略）、§5.3（公平性口径）、§5.4（与 I02 的关系）。
 // 任务卡：docs/engine/tasks/J.md J04「实现同模型分批、分块预填与轮转调度，分三卡」。
 //
 // 三卡切分（本任务书口径）：
-//   - J04a（已完成）：可重入块步骤拆分（qwen4exp_run_block + 会话级 Scratch 跨块保持）
+//   - J04a：可重入块步骤拆分（qwen4exp_run_block + 会话级 Scratch 跨块保持）
 //     + 调度骨架（就绪队列、单线程调度循环、块粒度最简 round-robin、取消标记、
 //     公平性/权重钩子）；开关 QWEN4EXP_SCHEDULER 默认 0 = 现单会话直通路径零变化。
-//   - J04b（本卡）：策略细化——加权轮转（weight 生效）、老化防饿死（§5.3 口径）、
+//   - J04b：策略细化——加权轮转（weight 生效）、老化防饿死（§5.3 口径）、
 //     同模型分批（模型句柄，§5.2）、TTFT 首块等待观测（进 block_log）；策略由
 //     env QWEN4EXP_SCHED_POLICY = rr | weighted | aging 选择（默认 rr = J04a 现状）。
-//   - J04c（下一卡）：预填分块——长 prompt 切 T=32/64 块逐块 append、块间插入
-//     其他会话的块、块长调参。
+//   - J04c：预填分块——长 prompt 按 env QWEN4EXP_PREFILL_CHUNK 切块逐块 append
+//     （默认 0 = 整段 prompt 一块 = J04a 现状）、块间可切换会话（短会话的
+//     decode 块可插进长会话的预填块之间）、块日志带时序（start_ns/elapsed_ns 观测
+//     「长请求不饿死短请求」在 prefill 阶段的兑现）。分块预填与整块逐位一致
+//     （G10 real_chunk_prefill 已在 engine 层证明；调度器层分块+切换+Scratch 复用
+//     的一致性由 J04c 用例验证）。
 //
 // 策略（J04b；env QWEN4EXP_SCHED_POLICY，未设/空 = rr）：
 //   - rr       ：最简 round-robin（就绪队列 FIFO，每会话每轮一块）——J04a 现状，默认零变化。
@@ -34,7 +38,19 @@
 // 等待块数 = 出队时逻辑时钟 − ready_since（执行中不计等待，J-engine §5.3）。
 // TTFT 观测：block_log 每条含 model / first_block / wait_blocks；first_block=true 的
 // 条目的 wait_blocks 即该 job 的首块排队延迟（排队 TTFT，块数口径）。J05 的 /health 等
-// 对外观测从 block_log 取；计时口径（毫秒）由 J05/J06 负责（本卡不做计时结论）。
+// 对外观测从 block_log 取；计时口径（毫秒）由 J05/J06 负责（J04b 不做计时结论）。
+//
+// 分块预填（J04c）× 策略（J04b）组合口径（J04bc 写死）：
+//   - 中间预填块回队 = 一次普通回队：本块已按出队时的 wait_blocks 计入 pass 增量
+//     （pass 累计保留、不重置）；随后 pushReady 把 ready_since 重置为当前逻辑时钟
+//     （clock 已含本块）并重发入队序号，下一块出队时 wait_blocks 从 0 重新计。
+//     aging 的有效权重 = weight × (1 + 本次就绪等待块数)。
+//   - 分块不破坏 weighted 块配额：每个预填块与 decode 块一样按 weight 记一块（块粒度
+//     配额，不区分块大小）；weight=2 vs 1 的块配额比在分块下仍 ≈2:1。
+//   - 防饿死界（J04b 报告 §2：kBoundRr=1 / kBoundWeighted=4 / kBoundAging=2）的适用
+//     模型：仅在「短会话轮流到达、同一时刻至多一个活跃短会话」的构造下写死（长会话
+//     先到、短会话完成即提交下一个）。分块下同一构造的界由 J04bc 组合用例复测；
+//     几十 Agent 同时到达 / 持续到达的突发模型不在该界的保证范围，留 J06 复测后再写死。
 //
 // 并发模型（v2 定稿）：单调度线程串行驱动所有会话的块步骤（GPU 队列唯一串行点的
 // 软件镜像）；一个「块」= 一次 append 调用（qwen4exp_run_block，内部照旧
@@ -46,9 +62,11 @@
 // 之后、消费本步 logits 之前）。正在执行的块跑完（不中断在途批次、不碰其他会话的
 // 块）；若取消置位时会话在就绪队列等待，它的下一块照常执行（只把上一个已输出
 // token 追加进状态、不产出新输出），随后在消费该块 logits 前停。可见输出不增；
-// 会话终态 position = prompt + 已输出数、tokens_seen = prompt + 已输出 token，与
-// 直通路径在同一检查点取消时逐位一致；已输出 token 保留、不再输出（contracts
-// §Result「取消后不再输出」）。
+// 会话终态 position = 已追加 prompt token 数 + 已输出数、tokens_seen = prompt 前缀 +
+// 已输出 token，与直通路径在同一检查点取消时逐位一致（chunk=0 时已追加 = 整段
+// prompt，即 J04a 口径）；已输出 token 保留、不再输出（contracts §Result「取消后
+// 不再输出」）。J04c 分块（chunk>0）时中间预填块后同样检查取消：取消在块边界生效，
+// prompt 剩余块不再追加（终态 position = 已追加的 prompt 前缀长度，tokens 空）。
 //
 // 开关 QWEN4EXP_SCHEDULER（默认 0）：
 //   0/false/off/未设：generate_qwen4exp 走现单会话直通路径（零变化）；
@@ -70,6 +88,18 @@ namespace engine {
 // 开关解析（env QWEN4EXP_SCHEDULER，默认 0）。非法值 → InvalidArgument
 // （object="QWEN4EXP_SCHEDULER"）。
 HybridStatus qwen4exp_scheduler_enabled(bool* out, std::string_view task = "j04.scheduler");
+
+// J04c：预填分块大小解析（env QWEN4EXP_PREFILL_CHUNK，默认 0）。
+//   未设 / 空 / "0"：0 = 整段 prompt 一个 PrefillChunk 块（J04a 现状，零变化）；
+//   >0             ：按该 token 数切分预填块（每块 ≤ chunk，最后一块可为余数）；
+//                    必须为 4 的正整数倍（QSA compress_ratio=4 / 页对齐约束），
+//                    非 4 倍数（1/3/5/6/…）、非数字、负数、溢出 → InvalidArgument
+//                    （object="QWEN4EXP_PREFILL_CHUNK"），submit 拒收且不建 job。
+//   chunk ≥ prompt 长度 → 退整块（一次 PrefillChunk T=prompt_tokens）。
+// 建议块 ≥ 8：H06 的聚组阈值按单次 moe_experts 调用的 tokens 计，块太小会削弱聚组。
+// 只在 submit 读取（调度器路径）；QWEN4EXP_SCHEDULER 关时 generate 直通路径不读它。
+HybridStatus qwen4exp_prefill_chunk_size(std::uint32_t* out,
+                                         std::string_view task = "j04.scheduler");
 
 using Qwen4expSchedJobId = std::uint32_t;  // 0 = 无效
 inline constexpr Qwen4expSchedJobId kQwen4expSchedInvalidJob = 0;
@@ -102,7 +132,10 @@ inline constexpr std::uint32_t kQwen4expSchedMaxWeight = 64;
 HybridStatus qwen4exp_sched_policy_from_env(Qwen4expSchedPolicy* out,
                                             std::string_view task = "j04.scheduler");
 
-// 块日志（观测：块次序/公平性/同模型分批/TTFT 断言用）：每次成功执行的块追加一条。
+// 块日志（观测：块次序/公平性/同模型分批/TTFT/时序断言用）：每次成功执行的块追加一条。
+// J04c 起带时序（start_ns 为 steady_clock 纳秒时刻、elapsed_ns 为块耗时）：用于观测
+// 长会话预填块之间插入短会话块（短请求在 prefill 阶段不被饿死）。分块预填时每个
+// 预填块一条（kind=PrefillChunk、tokens=该块大小）。
 struct Qwen4expSchedBlockLog {
     Qwen4expSchedJobId job = 0;
     Qwen4expBlockKind kind = Qwen4expBlockKind::PrefillChunk;
@@ -110,6 +143,8 @@ struct Qwen4expSchedBlockLog {
     std::uint32_t model = 0;        // 模型句柄（submit 的 model；默认 0）
     bool first_block = false;       // 该 job 的首块（TTFT 观测点）
     std::uint32_t wait_blocks = 0;  // 本块出队前就绪等待的块数（逻辑时钟差）
+    std::uint64_t start_ns = 0;     // 块开始时刻（steady_clock 纳秒，J04c 观测）
+    std::uint64_t elapsed_ns = 0;   // 块耗时（纳秒，J04c 观测）
 };
 
 // 调度器（单线程驱动；非线程安全，除 request_cancel / cancel_requested 外须在
@@ -135,15 +170,21 @@ class Qwen4expScheduler {
     // position==0（与 generate_qwen4exp 同口径）。
     // 线程：submit 只允许在调度线程调用（ready 就绪队列无锁；J05 须知：HTTP 线程
     // 要入队需经 J05 自己的线程安全请求队列/加锁，或推动 J04 给调度器加锁）。
-    // 预填块 = 整段 prompt（一次 append，T=prompt_tokens；分块留 J04c）。
-    // 每个 job 由调度器创建一个块执行器（会话级 Scratch，容量 = prompt_tokens）。
+    // 预填块：QWEN4EXP_PREFILL_CHUNK=0（默认）→ 整段 prompt 一块（一次 append，
+    // T=prompt_tokens，J04a 现状）；>0 且 < prompt_tokens → 按该块大小切分（中间块
+    // 跑完回就绪队列尾，块间可切换会话；最后一块的末行 logits 预测第一个生成 token）；
+    // chunk ≥ prompt_tokens → 退整块。chunk 非法 → InvalidArgument（不建 job）。
+    // 每个 job 由调度器创建一个块执行器（会话级 Scratch，容量 = 块上限：分块时为
+    // chunk，否则 prompt_tokens）——logits 缓冲是 [块上限, vocab]（J04a 找茬 N5）。
     // should_cancel 可选（与 generate_qwen4exp 同口径：每块完成后、消费该块 logits
-    // 之前检查）。out_id 可空。
+    // 之前检查；chunk>0 时每个预填块完成后各调用一次——中间预填块后命中即取消，剩余
+    // prompt 块不再追加）。out_id 可空。
     // weight（J04b）：块配额权重，合法范围 1..kQwen4expSchedMaxWeight；rr 策略只接受 1
-    // （其他值 InvalidArgument）；weighted/aging 下 weight>1 获得更多块配额（虚拟轮转）。
+    // （其他值 InvalidArgument）；weighted/aging 下 weight>1 获得更多块配额（虚拟轮转；
+    // 分块预填下按块计，中间预填块同样计入配额）。
     // model（J04b）：模型句柄（默认 0 = 单模型）；同模型分批——pickNext 优先当前模型的
     // 就绪 job，跨模型才切换（合成句柄用于多模型用例；单模型下恒 0、行为不变）。
-    // 失败（参数非法/策略 env 非法/执行器分配失败）不建 job、不入队。
+    // 失败（参数非法/策略 env 非法/chunk env 非法/执行器分配失败）不建 job、不入队。
     HybridStatus submit(Qwen4expSession& session, const std::int32_t* prompt_ids,
                         std::uint32_t prompt_tokens, std::int32_t eos_id,
                         std::uint32_t max_tokens, bool collect_logits,
@@ -165,8 +206,8 @@ class Qwen4expScheduler {
     bool cancel_requested(Qwen4expSchedJobId id) const;
 
     // 单线程驱动：就绪队列非空 → 取队首会话跑一块（预填块或 decode 块）并做块后处理
-    // （取消检查 → 消费 logits → argmax → 结束判定或回队尾）；返回是否执行了一步。
-    // 队列空 → false。
+    // （取消检查 → [中间预填块：回队尾，不消费 logits] → 消费 logits → argmax →
+    // 结束判定或回队尾）；返回是否执行了一步。队列空 → false。
     bool step(std::string_view task = "j04.scheduler");
     // 驱动到就绪队列空；返回本次 run 中第一个失败 job 的错误（无失败 → Ok）。
     // 失败后仍把其余就绪会话跑完（失败不影响同批）；drain 阶段的后续失败只记在各自
