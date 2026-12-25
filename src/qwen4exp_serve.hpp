@@ -14,6 +14,12 @@
 //   POST /v1/chat/completions           聊天（stream:false 完整 JSON；stream:true SSE）
 //   POST /v1/cancel                     {"request_id":"..."} 取消（200 确认）
 //   DELETE /v1/chat/completions/{id}    同上（路径形式）
+//   GET  /debug/blocks                  J06 观测（仅 prefix_enabled 时存在；开关关 = 404 不变）：
+//                                       块日志（含 request_id/first_block/wait_blocks/start_ns/
+//                                       elapsed_ns）、pool_live_bytes、prefix 计数
+//   POST /debug/pressure                J06 测试钩子（仅 prefix_enabled 时存在）：{"live_bytes",
+//                                       "quota_bytes"} → 调度线程执行 J03 apply_pressure
+//                                       （保持 evictor 单写者）并返回压力评估结果
 // 错误：统一 JSON {"error":{"code","message","status"}}；未实现字段明确拒绝
 // （400 unsupported_parameter），不宣称 OpenAI 完全兼容。
 //
@@ -155,6 +161,15 @@ struct BlockLogEntry {
     std::uint32_t job = 0;
     int kind = 0;  // Qwen4expBlockKind：0 预填 / 1 decode / 2 投机
     std::uint32_t tokens = 0;
+    // ---- J06 观测扩展（追加字段；既有调用方按前三个字段读，不受影响）----
+    // 调度器块日志的时序/公平性字段（J04b/J04c）：first_block 的首块 wait_blocks =
+    // 该请求首块排队延迟（排队 TTFT，块数口径）；start_ns/elapsed_ns 为 steady_clock
+    // 纳秒时刻/块耗时；request_id 为 serve 侧请求号（调度线程按 job 映射）。
+    bool first_block = false;
+    std::uint32_t wait_blocks = 0;
+    std::uint64_t start_ns = 0;
+    std::uint64_t elapsed_ns = 0;
+    std::string request_id;
 };
 
 // 常驻服务（一个实例 = 一个监听端口 + 调度线程 + 工作线程池）。不拥有

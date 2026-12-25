@@ -755,6 +755,17 @@ struct Server::Impl {
     std::mutex log_mu;
     std::vector<BlockLogEntry> block_log_snapshot;
 
+    // J06：调试压力注入（仅 prefix_enabled 时经 POST /debug/pressure 暴露）。
+    // J03 的 apply_pressure 是单写者接口 → 必须由调度线程执行：HTTP 线程登记样本并
+    // 唤醒调度线程（q_cv），调度线程在循环顶部执行并把结果写回（dbg_cv 唤醒 HTTP 线程）。
+    std::mutex dbg_mu;
+    std::condition_variable dbg_cv;
+    std::atomic<bool> dbg_pressure_pending{false};
+    std::atomic<bool> dbg_pressure_done{false};
+    std::uint64_t dbg_pressure_live = 0;   // 受 dbg_mu 保护（置 pending 前写）
+    std::uint64_t dbg_pressure_quota = 0;  // 同上
+    engine::Qwen4expPressureResult dbg_pressure_result;  // 受 dbg_mu 保护
+
     Impl(rt::PipelineCache& c, rt::QueueSet& q, rt::BufferPool& p, const engine::Qwen4expPlan& pl,
          const engine::Qwen4expWeights& w, ServeConfig cfg, TokenizerHooks h)
         : cache(c),
@@ -1130,11 +1141,34 @@ struct Server::Impl {
     // 调度线程：J05 请求队列 → submit → step 循环 → 发布/回收。
     void schedulerLoop() {
         for (;;) {
+            // J06：调试压力注入（在调度线程执行 apply_pressure，保持 J03 evictor 单写者）。
+            if (dbg_pressure_pending.load(std::memory_order_acquire)) {
+                std::uint64_t live = 0;
+                std::uint64_t quota = 0;
+                {
+                    std::lock_guard<std::mutex> dl(dbg_mu);
+                    live = dbg_pressure_live;
+                    quota = dbg_pressure_quota;
+                }
+                engine::Qwen4expPressureResult r;
+                if (prefix_evictor != nullptr) r = prefix_evictor->apply_pressure(live, quota);
+                {
+                    std::lock_guard<std::mutex> dl(dbg_mu);
+                    dbg_pressure_result = r;
+                }
+                syncPrefixStats();
+                dbg_pressure_pending.store(false, std::memory_order_release);
+                dbg_pressure_done.store(true, std::memory_order_release);
+                dbg_cv.notify_all();
+            }
             std::vector<ReqPtr> incoming;
             bool stop = false;
             {
                 std::unique_lock<std::mutex> lk(q_mu);
-                q_cv.wait(lk, [&] { return !pending.empty() || sched_stop; });
+                q_cv.wait(lk, [&] {
+                    return !pending.empty() || sched_stop ||
+                           dbg_pressure_pending.load(std::memory_order_acquire);
+                });
                 stop = sched_stop;
                 while (!pending.empty()) {
                     incoming.push_back(pending.front());
@@ -1338,6 +1372,10 @@ struct Server::Impl {
         act.job = job;
         act.prefix_armed = prefixUsed && outcomeStr != "disabled";
         act.pinned_checkpoint = pinned;
+        // J06：续起会话的起点 L 本身就是检查点位置——记入 last_registered_position，
+        // 避免并发轮里「尚未跑第一块」的续起会话在别的会话块后被重复登记（同位置替换 =
+        // 白拷一次 63 MiB 快照，且使 registrations/checkpoint_id 随调度次序漂移）。
+        act.last_registered_position = seeded;
         active.push_back(act);
         active_count.store(static_cast<std::uint32_t>(active.size()), std::memory_order_release);
         jobs_submitted.fetch_add(1, std::memory_order_relaxed);
@@ -1404,8 +1442,22 @@ struct Server::Impl {
         if (log.size() <= log_copied) return;
         std::lock_guard<std::mutex> lk(log_mu);
         for (std::size_t i = log_copied; i < log.size(); ++i) {
-            block_log_snapshot.push_back(
-                BlockLogEntry{log[i].job, static_cast<int>(log[i].kind), log[i].tokens});
+            BlockLogEntry e;
+            e.job = static_cast<std::uint32_t>(log[i].job);
+            e.kind = static_cast<int>(log[i].kind);
+            e.tokens = log[i].tokens;
+            e.first_block = log[i].first_block;
+            e.wait_blocks = log[i].wait_blocks;
+            e.start_ns = log[i].start_ns;
+            e.elapsed_ns = log[i].elapsed_ns;
+            // job → request_id：captureBlockLog 在 finalizeTerminal 之前调用，active 仍含该 job。
+            for (const Active& a : active) {
+                if (a.job == log[i].job) {
+                    e.request_id = a.req->id;
+                    break;
+                }
+            }
+            block_log_snapshot.push_back(std::move(e));
         }
         log_copied = log.size();
     }
@@ -1589,7 +1641,127 @@ struct Server::Impl {
             handleCancelId(fd, id);
             return;
         }
+        // J06：观测/测试钩子（仅 prefix_enabled 时存在；开关关 → 与 J05 相同的 404）。
+        if (config.prefix_enabled && req.path == "/debug/blocks") {
+            if (req.method != "GET") {
+                sendError(fd, 405, "method_not_allowed", "use GET /debug/blocks",
+                          "Allow: GET\r\n");
+                return;
+            }
+            handleDebugBlocks(fd);
+            return;
+        }
+        if (config.prefix_enabled && req.path == "/debug/pressure") {
+            if (req.method != "POST") {
+                sendError(fd, 405, "method_not_allowed", "use POST /debug/pressure",
+                          "Allow: POST\r\n");
+                return;
+            }
+            handleDebugPressure(fd, req);
+            return;
+        }
         sendError(fd, 404, "not_found", "unknown path: " + req.path);
+    }
+
+    // J06：块日志 + 池水位 + prefix 计数（GET /debug/blocks；仅 prefix_enabled）。
+    void handleDebugBlocks(int fd) {
+        std::vector<BlockLogEntry> log;
+        {
+            std::lock_guard<std::mutex> lk(log_mu);
+            log = block_log_snapshot;
+        }
+        const PrefixStats ps = prefixStatsSnapshot();
+        std::string b = "{\"blocks\":[";
+        for (std::size_t i = 0; i < log.size(); ++i) {
+            if (i != 0) b += ",";
+            b += "{\"job\":" + std::to_string(log[i].job) +
+                 ",\"request_id\":" + jsonStr(log[i].request_id) +
+                 ",\"kind\":" + std::to_string(log[i].kind) +
+                 ",\"tokens\":" + std::to_string(log[i].tokens) +
+                 ",\"first_block\":" + (log[i].first_block ? "true" : "false") +
+                 ",\"wait_blocks\":" + std::to_string(log[i].wait_blocks) +
+                 ",\"start_ns\":" + std::to_string(log[i].start_ns) +
+                 ",\"elapsed_ns\":" + std::to_string(log[i].elapsed_ns) + "}";
+        }
+        b += "],\"pool_live_bytes\":" +
+             std::to_string(static_cast<std::uint64_t>(pool.stats().liveBytes)) +
+             ",\"prefix\":{\"enabled\":" + std::string(ps.enabled ? "true" : "false") +
+             ",\"requests\":" + std::to_string(ps.requests) +
+             ",\"computed_new\":" + std::to_string(ps.computed_new) +
+             ",\"resumed\":" + std::to_string(ps.resumed) +
+             ",\"recomputed_after_eviction\":" + std::to_string(ps.recomputed_after_eviction) +
+             ",\"seeded_tokens_total\":" + std::to_string(ps.seeded_tokens_total) +
+             ",\"registrations\":" + std::to_string(ps.registrations) +
+             ",\"register_rejected\":" + std::to_string(ps.register_rejected) +
+             ",\"checkpoints\":" + std::to_string(ps.checkpoints) +
+             ",\"evictions\":" + std::to_string(ps.evictions) + "}}";
+        sendResponse(fd, 200, "application/json; charset=utf-8", b);
+    }
+
+    // J06：压力注入（POST /debug/pressure；仅 prefix_enabled）——样本交给调度线程执行
+    // J03 apply_pressure（evictor 单写者），HTTP 线程等待结果。
+    void handleDebugPressure(int fd, const HttpRequest& req) {
+        JVal v;
+        std::string err;
+        if (!JParser(req.body).parse(&v, &err) || v.type != JVal::Obj) {
+            sendError(fd, 400, "invalid_json", "request body must be a JSON object: " + err);
+            return;
+        }
+        for (const auto& kv : v.obj) {
+            if (kv.first != "live_bytes" && kv.first != "quota_bytes") {
+                sendError(fd, 400, "unsupported_parameter",
+                          "field '" + kv.first + "' is not supported");
+                return;
+            }
+        }
+        const JVal* lv = v.find("live_bytes");
+        const JVal* qv = v.find("quota_bytes");
+        if (lv == nullptr || qv == nullptr || lv->type != JVal::Num || qv->type != JVal::Num ||
+            !lv->isInt || !qv->isInt || lv->i < 0 || qv->i < 0) {
+            sendError(fd, 400, "invalid_request",
+                      "live_bytes and quota_bytes (non-negative integers) are required");
+            return;
+        }
+        if (prefix_evictor == nullptr) {
+            sendError(fd, 503, "prefix_not_configured", "prefix evictor is not available");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> dl(dbg_mu);
+            dbg_pressure_live = static_cast<std::uint64_t>(lv->i);
+            dbg_pressure_quota = static_cast<std::uint64_t>(qv->i);
+            dbg_pressure_done.store(false, std::memory_order_release);
+            dbg_pressure_pending.store(true, std::memory_order_release);
+        }
+        q_cv.notify_all();
+        engine::Qwen4expPressureResult r;
+        {
+            std::unique_lock<std::mutex> dl(dbg_mu);
+            dbg_cv.wait(dl, [&] { return dbg_pressure_done.load(std::memory_order_acquire); });
+            r = dbg_pressure_result;
+        }
+        const PrefixStats ps = prefixStatsSnapshot();
+        std::string b =
+            "{\"evaluated\":" + std::string(r.evaluated ? "true" : "false") +
+            ",\"level_before\":" + std::to_string(r.level_before) +
+            ",\"level\":" + std::to_string(r.level) +
+            ",\"level1_evicted\":" + std::to_string(r.level1_evicted) +
+            ",\"level2_evicted\":" + std::to_string(r.level2_evicted) +
+            ",\"nodes_removed\":" + std::to_string(r.nodes_removed) +
+            ",\"register_rejected\":" + std::string(r.register_rejected ? "true" : "false") +
+            ",\"snapshot_paused\":" + std::string(r.snapshot_paused ? "true" : "false") +
+            ",\"live_bytes\":" + std::to_string(r.live_bytes) +
+            ",\"quota_bytes\":" + std::to_string(r.quota_bytes) +
+            ",\"checkpoint_overhead_bytes\":" + std::to_string(r.checkpoint_overhead_bytes) +
+            ",\"prefix\":{\"requests\":" + std::to_string(ps.requests) +
+            ",\"computed_new\":" + std::to_string(ps.computed_new) +
+            ",\"resumed\":" + std::to_string(ps.resumed) +
+            ",\"recomputed_after_eviction\":" + std::to_string(ps.recomputed_after_eviction) +
+            ",\"seeded_tokens_total\":" + std::to_string(ps.seeded_tokens_total) +
+            ",\"registrations\":" + std::to_string(ps.registrations) +
+            ",\"checkpoints\":" + std::to_string(ps.checkpoints) +
+            ",\"evictions\":" + std::to_string(ps.evictions) + "}}";
+        sendResponse(fd, 200, "application/json; charset=utf-8", b);
     }
 
     void handleHealth(int fd) {

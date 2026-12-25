@@ -88,6 +88,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -3438,6 +3439,14 @@ void testPrefixOff(Fx& fx, Synth& sm) {
     const a04::serve::PrefixStats ps = srv.prefixStats();
     expect(!ps.enabled && ps.requests == 0 && ps.registrations == 0 && ps.checkpoints == 0,
            "开关关 prefixStats 全 0 / enabled=false");
+    {
+        const HttpResponse dbg = httpDo(port, "GET", "/debug/blocks", "");
+        expect(dbg.status == 404, "开关关 /debug/blocks 应 404（与 J05 未知路径一致），实际 " +
+                                      std::to_string(dbg.status));
+        const HttpResponse prs = httpDo(port, "POST", "/debug/pressure", "{}");
+        expect(prs.status == 404, "开关关 /debug/pressure 应 404，实际 " +
+                                      std::to_string(prs.status));
+    }
     expect(waitActiveZero(srv, 5000) && liveBytes(fx) == baseline, "开关关池水位回基线");
     info = "QWEN4EXP_PREFIX 未设：domain 字段 400 unsupported_parameter；普通请求 200 且 plan 无 prefix；prefixStats 全 0";
     srv.stop();
@@ -4104,6 +4113,679 @@ void testPrefixResumeChunkConcurrency(Fx& fx, Synth& sm) {
     report(name, ok, why, info);
 }
 
+// ---------------------------------------------------------------------------
+// J06：负载级用例（agents —— 共享前缀多 Agent / 完全不同前缀 / 突发 / 驱逐链）
+// ---------------------------------------------------------------------------
+
+// 共享前缀 Agent 的 prompt（合成模型口径，fakeEncode 1 字节 = 1 token）：
+// promptTextOf = "user: " + content + "\n" → prompt token = 7 + content.size()。
+// content = patChars(57)（前 64 个 prompt token 的共享前缀）+ "\n" + patChars(24) + 区分字符
+// → prompt = 90 token，8 个 Agent 的 token[0:64] 完全相同、后缀互不相同。
+std::string agentContent(int i) {
+    return patChars(57) + "\n" + patChars(24) + std::string(1, static_cast<char>('A' + i));
+}
+
+// 完全不同前缀的 prompt：content 73 字节 → prompt 80 token；首字节即不同 → token[0:64] 互异。
+std::string disjointContent(int i) {
+    return std::string(1, static_cast<char>('a' + i)) + patChars(72);
+}
+
+// N 个请求背靠背送出（先全部 connect+send，再并发读响应），返回响应。
+std::vector<HttpResponse> concurrentDo(std::uint16_t port,
+                                       const std::vector<std::string>& bodies) {
+    const std::size_t n = bodies.size();
+    std::vector<int> fds(n, -1);
+    for (std::size_t i = 0; i < n; ++i) {
+        fds[i] = sendRequestRaw(port, "POST", "/v1/chat/completions", bodies[i]);
+    }
+    std::vector<HttpResponse> out(n);
+    std::vector<std::thread> ths;
+    for (std::size_t i = 0; i < n; ++i) {
+        ths.emplace_back([&, i] {
+            if (fds[i] >= 0) out[i] = readResponseFd(fds[i]);
+        });
+    }
+    for (auto& t : ths) t.join();
+    return out;
+}
+
+// J06 负载一：共享前缀多 Agent（N=4/8 × 串行/并发）。预期：首个 Agent computed_new + 在
+// L=64 登记检查点，后续全部 resumed_from_checkpoint（seeded/saved=64，省 64 步预填）；
+// 逐请求 token 与独立运行（直通 generate 参照）逐位一致；块序列预填只算剩余 token。
+void testAgentsSharedPrefixLoad(Fx& fx, Synth& sm) {
+    const std::string name = "serve_agents_shared_prefix_load";
+    EnvGuard e1("QWEN4EXP_PREFIX", "1");
+    EnvGuard e2("QWEN4EXP_PAGED", "1");
+    EnvGuard e3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_EVICT", "1");
+    EnvGuard e5("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e6("QWEN4EXP_PREFILL_CHUNK", "16");
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    std::vector<std::string> content(8);
+    std::vector<std::vector<std::int32_t>> ref(8);
+    for (int i = 0; i < 8; ++i) {
+        content[i] = agentContent(i);
+        std::string rwhy;
+        if (!referenceTokens(fx, sm, content[i], 3, &ref[i], rwhy)) {
+            report(name, false, "reference 失败: " + rwhy);
+            return;
+        }
+    }
+    expect(fakeEncode(promptTextOf(content[0])).size() == 90, "夹具：Agent prompt 应 90 token");
+    {
+        a04::serve::ServeConfig cfg = prefixCfg(sm);
+        cfg.max_concurrent = 8;
+        cfg.max_queue = 16;
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                               fakeHooks());
+        std::string err;
+        if (!srv.start(&err)) {
+            report(name, false, "start 失败: " + err);
+            return;
+        }
+        const std::uint16_t port = srv.port();
+        struct Round {
+            const char* name;
+            int n;
+            bool serial;
+        };
+        const Round rounds[] = {{"A4-serial", 4, true},
+                                {"A4-concurrent", 4, false},
+                                {"A8-serial", 8, true},
+                                {"A8-concurrent", 8, false}};
+        int resumed = 0;
+        int computed = 0;
+        for (const Round& rd : rounds) {
+            const std::size_t logBefore = srv.blockLog().size();
+            std::vector<std::string> ids(static_cast<std::size_t>(rd.n));
+            std::vector<std::string> bodies(static_cast<std::size_t>(rd.n));
+            for (int i = 0; i < rd.n; ++i) {
+                ids[static_cast<std::size_t>(i)] =
+                    std::string(rd.name) + "-a" + std::to_string(i);
+                bodies[static_cast<std::size_t>(i)] = chatBodyDomain(
+                    content[static_cast<std::size_t>(i)], 3, false,
+                    ids[static_cast<std::size_t>(i)], "tenant-a", true);
+            }
+            std::vector<HttpResponse> rs;
+            if (rd.serial) {
+                rs.resize(static_cast<std::size_t>(rd.n));
+                for (int i = 0; i < rd.n; ++i) {
+                    rs[static_cast<std::size_t>(i)] =
+                        httpDo(port, "POST", "/v1/chat/completions",
+                               bodies[static_cast<std::size_t>(i)]);
+                }
+            } else {
+                rs = concurrentDo(port, bodies);
+            }
+            for (int i = 0; i < rd.n; ++i) {
+                const std::size_t u = static_cast<std::size_t>(i);
+                const std::string rid = std::string(rd.name) + " a" + std::to_string(i);
+                expect(rs[u].status == 200, rid + " 应 200，实际 " + std::to_string(rs[u].status));
+                TJ j;
+                std::string jerr;
+                expect(tparse(rs[u].body, &j, &jerr), rid + " JSON: " + jerr);
+                expect(tjTokenIds(j.get("token_ids")) == ref[u],
+                       rid + " token 与独立运行参照逐位一致");
+                const TJ* p = planPrefix(j);
+                expect(p != nullptr, rid + " 应带 plan.prefix");
+                if (p == nullptr) continue;
+                const bool firstEver = (std::string(rd.name) == "A4-serial" && i == 0);
+                if (firstEver) {
+                    expect(tjStr(p->get("outcome")) == "computed_new" &&
+                               tjStr(p->get("lookup")) == "domain_miss" &&
+                               tjInt(p->get("seeded_tokens")) == 0 &&
+                               tjInt(p->get("saved_prefill_steps")) == 0 &&
+                               tjInt(p->get("checkpoint_id")) == 0,
+                           rid + "：computed_new / domain_miss / seeded=0 / ckpt=0");
+                    ++computed;
+                } else {
+                    expect(tjStr(p->get("outcome")) == "resumed_from_checkpoint" &&
+                               tjStr(p->get("lookup")) == "hit" &&
+                               tjInt(p->get("seeded_tokens")) == 64 &&
+                               tjInt(p->get("saved_prefill_steps")) == 64 &&
+                               tjInt(p->get("checkpoint_id")) > 0,
+                           rid + "：resumed_from_checkpoint / hit / seeded=64 / saved=64 / ckpt>0");
+                    ++resumed;
+                }
+            }
+            // 块序列：按 request_id 归组；预填只算剩余 token（续起 26 = 16+10；首条 90）。
+            const std::vector<a04::serve::BlockLogEntry> log = srv.blockLog();
+            for (int i = 0; i < rd.n; ++i) {
+                const std::string rid = std::string(rd.name) + "-a" + std::to_string(i);
+                const bool firstEver = (std::string(rd.name) == "A4-serial" && i == 0);
+                std::vector<int> kinds;
+                std::vector<std::uint32_t> toks;
+                std::vector<std::uint32_t> waits;
+                for (std::size_t k = logBefore; k < log.size(); ++k) {
+                    if (log[k].request_id != rid) continue;
+                    kinds.push_back(log[k].kind);
+                    toks.push_back(log[k].tokens);
+                    waits.push_back(log[k].wait_blocks);
+                    if (kinds.size() == 1) {
+                        expect(log[k].first_block, rid + " 首块应带 first_block=true");
+                    }
+                }
+                std::vector<int> wantKinds;
+                std::vector<std::uint32_t> wantToks;
+                if (firstEver) {
+                    wantToks = {16, 16, 16, 16, 16, 10};
+                } else {
+                    wantToks = {16, 10};
+                }
+                // max_tokens=3：首 token 来自预填块 logits，之后 2 个 decode 块（与既有 J-wire 用例同口径）
+                for (std::size_t q = 0; q < wantToks.size(); ++q) wantKinds.push_back(0);
+                for (int q = 0; q < 2; ++q) wantKinds.push_back(1);
+                for (int q = 0; q < 2; ++q) wantToks.push_back(1);
+                expect(kinds == wantKinds && toks == wantToks,
+                       rid + " 块序列应为预填 " +
+                           (firstEver ? std::string("16,16,16,16,16,10") : std::string("16,10")) +
+                           " + 2 个 decode 块（预填只算剩余 token）");
+                if (rd.serial) {
+                    expect(!waits.empty() && waits[0] == 0, rid + " 串行首块 wait_blocks 应 0");
+                } else {
+                    expect(!waits.empty() && waits[0] < static_cast<std::uint32_t>(rd.n),
+                           rid + " 并发首块 wait_blocks 应在 [0, N) 内（rr 轮转）");
+                }
+            }
+            if (!rd.serial) {
+                int switches = 0;
+                std::string prev;
+                for (std::size_t k = logBefore; k < log.size(); ++k) {
+                    if (log[k].request_id.rfind(std::string(rd.name) + "-", 0) != 0) continue;
+                    if (!prev.empty() && log[k].request_id != prev) ++switches;
+                    prev = log[k].request_id;
+                }
+                expect(switches >= rd.n,
+                       std::string(rd.name) + "：块应交错（切换 " + std::to_string(switches) +
+                           " < " + std::to_string(rd.n) + "）");
+            }
+        }
+        expect(waitActiveZero(srv, 5000), "全部完成后活动归零");
+        {
+            const a04::serve::PrefixStats st = srv.prefixStats();
+            expect(st.enabled && st.requests == 24 && st.computed_new == 1 && st.resumed == 23 &&
+                       st.seeded_tokens_total == 23ull * 64 && st.registrations == 1 &&
+                       st.checkpoints == 1 && st.evictions == 0,
+                   "stats：requests=24 computed_new=1 resumed=23 seeded_total=1472 "
+                   "registrations=1 checkpoints=1 evictions=0（实际 " +
+                       std::to_string(st.requests) + "/" + std::to_string(st.computed_new) + "/" +
+                       std::to_string(st.resumed) + "/" + std::to_string(st.seeded_tokens_total) +
+                       "/" + std::to_string(st.registrations) + "/" +
+                       std::to_string(st.checkpoints) + "）");
+        }
+        // /debug/blocks：块日志（带 request_id/first_block/wait_blocks/时序）+ 池水位 + prefix 计数
+        {
+            const HttpResponse dbg = httpDo(port, "GET", "/debug/blocks", "");
+            expect(dbg.status == 200, "/debug/blocks 应 200，实际 " + std::to_string(dbg.status));
+            TJ j;
+            std::string jerr;
+            expect(tparse(dbg.body, &j, &jerr), "/debug/blocks JSON: " + jerr);
+            const TJ* blocks = j.get("blocks");
+            expect(blocks != nullptr && blocks->t == TJ::Arr &&
+                       blocks->a.size() == srv.blockLog().size(),
+                   "/debug/blocks.blocks 条数应等于 Server::blockLog()");
+            expect(tjInt(j.get("pool_live_bytes")) > 0, "/debug/blocks.pool_live_bytes 应 > 0");
+            const TJ* pf = j.get("prefix");
+            expect(pf != nullptr && tjInt(pf->get("requests")) == 24 &&
+                       tjInt(pf->get("resumed")) == 23,
+                   "/debug/blocks.prefix 计数与 prefixStats 同口径");
+            if (blocks != nullptr && blocks->t == TJ::Arr && !blocks->a.empty()) {
+                bool sawTiming = false;
+                for (const TJ& b : blocks->a) {
+                    if (tjStr(b.get("request_id")) == "A4-serial-a0" &&
+                        tjInt(b.get("elapsed_ns")) > 0 && tjInt(b.get("start_ns")) > 0) {
+                        sawTiming = true;
+                    }
+                }
+                expect(sawTiming, "/debug/blocks 应含 request_id 映射与 start_ns/elapsed_ns 时序");
+            }
+        }
+        (void)computed;
+        (void)resumed;
+        info = "A4串行/A4并发/A8串行/A8并发 24 请求：token 逐位==独立参照；首条 computed_new→"
+               "登记 L=64，其余 23 条 resumed seeded/saved=64；块序列续起 16,10+2 decode；"
+               "并发轮块交错；stats 24/1/23 seeded_total=1472";
+        srv.stop();
+    }
+    expect(liveBytes(fx) == baseline, "Server 销毁后检查点释放，池回基线");
+    report(name, ok, why, info);
+}
+
+// J06 负载二：完全不同前缀（N=4/8；同域/异域；串行/并发）。预期：全部 computed_new、
+// seeded=0、零命中（domain_miss / fingerprint_miss / no_match）；异域零共享；token 逐位。
+void testAgentsDisjointPrefixLoad(Fx& fx, Synth& sm) {
+    const std::string name = "serve_agents_disjoint_prefix_load";
+    EnvGuard e1("QWEN4EXP_PREFIX", "1");
+    EnvGuard e2("QWEN4EXP_PAGED", "1");
+    EnvGuard e3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_EVICT", "1");
+    EnvGuard e5("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e6("QWEN4EXP_PREFILL_CHUNK", "16");
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    std::vector<std::string> content(8);
+    std::vector<std::vector<std::int32_t>> ref(8);
+    for (int i = 0; i < 8; ++i) {
+        content[i] = disjointContent(i);
+        std::string rwhy;
+        if (!referenceTokens(fx, sm, content[i], 3, &ref[i], rwhy)) {
+            report(name, false, "reference 失败: " + rwhy);
+            return;
+        }
+    }
+    expect(fakeEncode(promptTextOf(content[0])).size() == 80, "夹具：B 类 prompt 应 80 token");
+    {
+        a04::serve::ServeConfig cfg = prefixCfg(sm);
+        cfg.max_concurrent = 8;
+        cfg.max_queue = 16;
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                               fakeHooks());
+        std::string err;
+        if (!srv.start(&err)) {
+            report(name, false, "start 失败: " + err);
+            return;
+        }
+        const std::uint16_t port = srv.port();
+        auto lookupOk = [](const std::string& l) {
+            return l == "domain_miss" || l == "fingerprint_miss" || l == "no_match";
+        };
+        // 同一域：N=4 串行 + N=8 并发（各 Agent 各自不同 prompt）
+        const char* sameNames[] = {"B4-same-serial", "B8-same-concurrent"};
+        const int sameN[] = {4, 8};
+        for (int r = 0; r < 2; ++r) {
+            const int n = sameN[r];
+            std::vector<std::string> ids(static_cast<std::size_t>(n));
+            std::vector<std::string> bodies(static_cast<std::size_t>(n));
+            // 每轮用独立同域（tenant-b / tenant-b2）：同域内各 Agent 前缀完全不同 → 零命中；
+            // 若复用上一轮域，重复的 prompt 会（应当）命中——那是「同 prompt 复用」不是 B 类负载。
+            const std::string sameDom = (r == 0) ? "tenant-b" : "tenant-b2";
+            for (int i = 0; i < n; ++i) {
+                ids[static_cast<std::size_t>(i)] =
+                    std::string(sameNames[r]) + "-b" + std::to_string(i);
+                bodies[static_cast<std::size_t>(i)] = chatBodyDomain(
+                    content[static_cast<std::size_t>(i)], 3, false,
+                    ids[static_cast<std::size_t>(i)], sameDom, true);
+            }
+            std::vector<HttpResponse> rs;
+            if (r == 0) {
+                rs.resize(static_cast<std::size_t>(n));
+                for (int i = 0; i < n; ++i) {
+                    rs[static_cast<std::size_t>(i)] =
+                        httpDo(port, "POST", "/v1/chat/completions",
+                               bodies[static_cast<std::size_t>(i)]);
+                }
+            } else {
+                rs = concurrentDo(port, bodies);
+            }
+            for (int i = 0; i < n; ++i) {
+                const std::size_t u = static_cast<std::size_t>(i);
+                const std::string rid = std::string(sameNames[r]) + " b" + std::to_string(i);
+                expect(rs[u].status == 200, rid + " 应 200，实际 " + std::to_string(rs[u].status));
+                TJ j;
+                std::string jerr;
+                expect(tparse(rs[u].body, &j, &jerr), rid + " JSON: " + jerr);
+                expect(tjTokenIds(j.get("token_ids")) == ref[u],
+                       rid + " token 与独立运行参照逐位一致");
+                const TJ* p = planPrefix(j);
+                expect(p != nullptr, rid + " 应带 plan.prefix");
+                if (p == nullptr) continue;
+                expect(tjStr(p->get("outcome")) == "computed_new" &&
+                           lookupOk(tjStr(p->get("lookup"))) &&
+                           tjInt(p->get("seeded_tokens")) == 0 &&
+                           tjInt(p->get("saved_prefill_steps")) == 0 &&
+                           tjInt(p->get("checkpoint_id")) == 0,
+                       rid + "：B 类应 computed_new / 无命中 / seeded=0 / ckpt=0（实际 " +
+                           tjStr(p->get("outcome")) + "/" + tjStr(p->get("lookup")) + "）");
+            }
+        }
+        // 异域：N=4 串行（各自独立域）+ N=8 并发（各自独立域）
+        for (int r = 0; r < 2; ++r) {
+            const int n = (r == 0) ? 4 : 8;
+            const std::string rn = (r == 0) ? "B4-diff-serial" : "B8-diff-concurrent";
+            std::vector<std::string> ids(static_cast<std::size_t>(n));
+            std::vector<std::string> bodies(static_cast<std::size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                ids[static_cast<std::size_t>(i)] = rn + "-b" + std::to_string(i);
+                bodies[static_cast<std::size_t>(i)] = chatBodyDomain(
+                    content[static_cast<std::size_t>(i)], 3, false,
+                    ids[static_cast<std::size_t>(i)], rn + "-dom" + std::to_string(i), true);
+            }
+            std::vector<HttpResponse> rs;
+            if (r == 0) {
+                rs.resize(static_cast<std::size_t>(n));
+                for (int i = 0; i < n; ++i) {
+                    rs[static_cast<std::size_t>(i)] =
+                        httpDo(port, "POST", "/v1/chat/completions",
+                               bodies[static_cast<std::size_t>(i)]);
+                }
+            } else {
+                rs = concurrentDo(port, bodies);
+            }
+            for (int i = 0; i < n; ++i) {
+                const std::size_t u = static_cast<std::size_t>(i);
+                const std::string rid = rn + " b" + std::to_string(i);
+                TJ j;
+                std::string jerr;
+                expect(rs[u].status == 200 && tparse(rs[u].body, &j, &jerr), rid + " 响应 JSON");
+                expect(tjTokenIds(j.get("token_ids")) == ref[u],
+                       rid + " token 与独立运行参照逐位一致");
+                const TJ* p = planPrefix(j);
+                expect(p != nullptr && tjStr(p->get("outcome")) == "computed_new" &&
+                           tjStr(p->get("lookup")) == "domain_miss" &&
+                           tjInt(p->get("seeded_tokens")) == 0 &&
+                           tjInt(p->get("checkpoint_id")) == 0,
+                       rid + "：异域应 computed_new / domain_miss / seeded=0（异域零共享）");
+            }
+        }
+        // 异域零共享探针：b0 的 prompt 在别人的域 → 不命中；回到自己的域 tenant-b 同 prompt
+        // → 命中（seeded=64，证明检查点在域内完好）。
+        {
+            const HttpResponse r1 = httpDo(
+                port, "POST", "/v1/chat/completions",
+                chatBodyDomain(content[0], 3, false, "cross-1", "tenant-other", true));
+            TJ j1;
+            std::string e1s;
+            expect(r1.status == 200 && tparse(r1.body, &j1, &e1s), "cross-1 JSON");
+            const TJ* p1 = planPrefix(j1);
+            expect(p1 != nullptr && tjStr(p1->get("outcome")) == "computed_new" &&
+                       tjStr(p1->get("lookup")) == "domain_miss" &&
+                       tjInt(p1->get("seeded_tokens")) == 0,
+                   "异域探针：b0 prompt 在 tenant-other 应 computed_new/domain_miss（零共享）");
+            const HttpResponse r2 = httpDo(
+                port, "POST", "/v1/chat/completions",
+                chatBodyDomain(content[0], 3, false, "cross-2", "tenant-b", true));
+            TJ j2;
+            std::string e2s;
+            expect(r2.status == 200 && tparse(r2.body, &j2, &e2s), "cross-2 JSON");
+            expect(tjTokenIds(j2.get("token_ids")) == ref[0], "cross-2 token 与参照逐位一致");
+            const TJ* p2 = planPrefix(j2);
+            expect(p2 != nullptr && tjStr(p2->get("outcome")) == "resumed_from_checkpoint" &&
+                       tjInt(p2->get("seeded_tokens")) == 64 &&
+                       tjInt(p2->get("checkpoint_id")) > 0,
+                   "同域同 prompt 复访：resumed_from_checkpoint / seeded=64（检查点在域内完好）");
+        }
+        expect(waitActiveZero(srv, 5000), "全部完成后活动归零");
+        {
+            const a04::serve::PrefixStats st = srv.prefixStats();
+            expect(st.requests == 26 && st.computed_new == 25 && st.resumed == 1 &&
+                       st.recomputed_after_eviction == 0 && st.seeded_tokens_total == 64 &&
+                       st.registrations == 25 && st.checkpoints == 25 && st.evictions == 0,
+                   "stats：requests=26 computed_new=25 resumed=1 seeded_total=64 "
+                   "registrations=25 checkpoints=25 evictions=0（实际 " +
+                       std::to_string(st.requests) + "/" + std::to_string(st.computed_new) +
+                       "/" + std::to_string(st.resumed) + "/" +
+                       std::to_string(st.seeded_tokens_total) + "/" +
+                       std::to_string(st.registrations) + "/" + std::to_string(st.checkpoints) + "）");
+        }
+        info = "B4同域串行/B8同域并发/B4异域串行/B8异域并发 24 请求全 computed_new 零命中、"
+               "token 逐位==独立参照；异域探针 domain_miss、同域复访 resumed seeded=64；"
+               "stats 26/25/1 registrations=25 checkpoints=25";
+        srv.stop();
+    }
+    expect(liveBytes(fx) == baseline, "Server 销毁后检查点释放，池回基线");
+    report(name, ok, why, info);
+}
+
+// J06 负载三：N=8 同时提交的突发到达（J04bc B3 的复测——块日志 first_block/wait_blocks）。
+// 8 个完全不同前缀的请求同时入队（max_concurrent=8 全激活）：rr 下首块 wait_blocks 应为
+// 0..7 各一次（无饿死：每个请求的首块都在前 8 块内开始）；token 仍逐位==独立参照。
+void testAgentsBurstWait(Fx& fx, Synth& sm) {
+    const std::string name = "serve_agents_burst_wait";
+    EnvGuard e1("QWEN4EXP_PREFIX", "1");
+    EnvGuard e2("QWEN4EXP_PAGED", "1");
+    EnvGuard e3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_EVICT", "1");
+    EnvGuard e5("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e6("QWEN4EXP_PREFILL_CHUNK", "16");
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    std::vector<std::string> content(8);
+    std::vector<std::vector<std::int32_t>> ref(8);
+    for (int i = 0; i < 8; ++i) {
+        content[i] = disjointContent(i);
+        std::string rwhy;
+        if (!referenceTokens(fx, sm, content[i], 3, &ref[i], rwhy)) {
+            report(name, false, "reference 失败: " + rwhy);
+            return;
+        }
+    }
+    {
+        a04::serve::ServeConfig cfg = prefixCfg(sm);
+        cfg.max_concurrent = 8;
+        cfg.max_queue = 16;
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                               fakeHooks());
+        std::string err;
+        if (!srv.start(&err)) {
+            report(name, false, "start 失败: " + err);
+            return;
+        }
+        const std::uint16_t port = srv.port();
+        std::vector<std::string> ids(8);
+        std::vector<std::string> bodies(8);
+        for (int i = 0; i < 8; ++i) {
+            ids[static_cast<std::size_t>(i)] = "burst-b" + std::to_string(i);
+            bodies[static_cast<std::size_t>(i)] = chatBodyDomain(
+                content[static_cast<std::size_t>(i)], 3, false,
+                ids[static_cast<std::size_t>(i)], "tenant-burst", true);
+        }
+        const std::vector<HttpResponse> rs = concurrentDo(port, bodies);
+        for (int i = 0; i < 8; ++i) {
+            const std::size_t u = static_cast<std::size_t>(i);
+            const std::string rid = "burst b" + std::to_string(i);
+            expect(rs[u].status == 200, rid + " 应 200，实际 " + std::to_string(rs[u].status));
+            TJ j;
+            std::string jerr;
+            expect(tparse(rs[u].body, &j, &jerr), rid + " JSON");
+            expect(tjTokenIds(j.get("token_ids")) == ref[u],
+                   rid + " token 与独立运行参照逐位一致");
+            const TJ* p = planPrefix(j);
+            expect(p != nullptr && tjStr(p->get("outcome")) == "computed_new" &&
+                       tjInt(p->get("seeded_tokens")) == 0,
+                   rid + "：新域 burst 应 computed_new / seeded=0");
+        }
+        expect(waitActiveZero(srv, 5000), "burst 完成后活动归零");
+        const std::vector<a04::serve::BlockLogEntry> log = srv.blockLog();
+        std::vector<std::uint32_t> firstWaits;
+        int switches = 0;
+        std::string prev;
+        int firstBlockSeen = 0;
+        std::vector<std::string> first8;
+        for (const auto& e : log) {
+            if (e.request_id.rfind("burst-", 0) != 0) continue;
+            if (!prev.empty() && e.request_id != prev) ++switches;
+            prev = e.request_id;
+            if (e.first_block) {
+                ++firstBlockSeen;
+                firstWaits.push_back(e.wait_blocks);
+                if (first8.size() < 8) first8.push_back(e.request_id);
+            }
+        }
+        expect(firstBlockSeen == 8, "burst：first_block 条目应 8 个，实际 " +
+                                        std::to_string(firstBlockSeen));
+        std::sort(firstWaits.begin(), firstWaits.end());
+        const std::vector<std::uint32_t> want = {0, 1, 2, 3, 4, 5, 6, 7};
+        expect(firstWaits == want,
+               "burst：首块 wait_blocks 应为 0..7 各一次（rr 逻辑时钟），实际 size=" +
+                   std::to_string(firstWaits.size()));
+        expect(first8.size() == 8 && std::set<std::string>(first8.begin(), first8.end()).size() == 8,
+               "burst：前 8 个首块应覆盖全部 8 个请求（无饿死）");
+        expect(switches >= 8, "burst：8 会话块应交错（切换 " + std::to_string(switches) + "）");
+        std::size_t totalBlocks = 0;
+        for (const auto& e : log) {
+            if (e.request_id.rfind("burst-", 0) == 0) ++totalBlocks;
+        }
+        expect(totalBlocks == 56, "burst：块总数应 56（8×(5 预填+2 decode)），实际 " +
+                                      std::to_string(totalBlocks));
+        {
+            const a04::serve::PrefixStats st = srv.prefixStats();
+            expect(st.requests == 8 && st.computed_new == 8 && st.resumed == 0 &&
+                       st.registrations == 8 && st.checkpoints == 8,
+                   "burst stats：requests=8 computed_new=8 resumed=0 registrations=8 checkpoints=8");
+        }
+        info = "burst N=8（max_concurrent=8，新域，异前缀）：全部 computed_new、token 逐位==参照；"
+               "首块 wait_blocks 排序 0..7、前 8 首块覆盖 8 请求、切换 " +
+               std::to_string(switches) + " 次、共 56 块（B3 复测：rr 界 N−1=7 未突破）";
+        srv.stop();
+    }
+    expect(liveBytes(fx) == baseline, "Server 销毁后检查点释放，池回基线");
+    report(name, ok, why, info);
+}
+
+// J06 负载四：驱逐链（J03 apply_pressure 经 /debug/pressure 注入）——a0 登记 → 压力第 1 级
+// LRU 驱逐 → a1 recomputed_after_eviction（全量重算，token 逐位）→ a2 重新命中（seeded=64）。
+void testAgentsEvictionLoad(Fx& fx, Synth& sm) {
+    const std::string name = "serve_agents_eviction_load";
+    EnvGuard e1("QWEN4EXP_PREFIX", "1");
+    EnvGuard e2("QWEN4EXP_PAGED", "1");
+    EnvGuard e3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e4("QWEN4EXP_J03_EVICT", "1");
+    EnvGuard e5("QWEN4EXP_J03_PRESSURE", "1");
+    EnvGuard e6("QWEN4EXP_J03_QUOTA_BYTES", nullptr);
+    EnvGuard e7("QWEN4EXP_PREFILL_CHUNK", "16");
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    const std::uint64_t baseline = liveBytes(fx);
+    std::vector<std::string> content(3);
+    std::vector<std::vector<std::int32_t>> ref(3);
+    for (int i = 0; i < 3; ++i) {
+        content[i] = agentContent(i);
+        std::string rwhy;
+        if (!referenceTokens(fx, sm, content[i], 3, &ref[i], rwhy)) {
+            report(name, false, "reference 失败: " + rwhy);
+            return;
+        }
+    }
+    {
+        a04::serve::ServeConfig cfg = prefixCfg(sm);
+        cfg.max_concurrent = 8;
+        cfg.max_queue = 16;
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, cfg,
+                               fakeHooks());
+        std::string err;
+        if (!srv.start(&err)) {
+            report(name, false, "start 失败: " + err);
+            return;
+        }
+        const std::uint16_t port = srv.port();
+        auto doReq = [&](int i, const std::string& rid, const char* wantOutcome,
+                         std::uint32_t wantSeed, const char* wantLookup) {
+            const HttpResponse r = httpDo(port, "POST", "/v1/chat/completions",
+                                          chatBodyDomain(content[static_cast<std::size_t>(i)], 3,
+                                                         false, rid, "tenant-ev", true));
+            expect(r.status == 200, rid + " 应 200，实际 " + std::to_string(r.status));
+            TJ j;
+            std::string jerr;
+            expect(tparse(r.body, &j, &jerr), rid + " JSON");
+            expect(tjTokenIds(j.get("token_ids")) == ref[static_cast<std::size_t>(i)],
+                   rid + " token 与独立运行参照逐位一致");
+            const TJ* p = planPrefix(j);
+            expect(p != nullptr && tjStr(p->get("outcome")) == wantOutcome &&
+                       tjInt(p->get("seeded_tokens")) == static_cast<long long>(wantSeed) &&
+                       (wantLookup == nullptr || tjStr(p->get("lookup")) == wantLookup),
+                   rid + "：期望 " + std::string(wantOutcome) + "/seeded=" +
+                       std::to_string(wantSeed) + "，实际 " +
+                       (p != nullptr ? tjStr(p->get("outcome")) + "/" +
+                                           std::to_string(tjInt(p->get("seeded_tokens"))) +
+                                           "/" + tjStr(p->get("lookup"))
+                                     : std::string("null")));
+        };
+        doReq(0, "ev-load-1", "computed_new", 0, "domain_miss");
+        expect(waitActiveZero(srv, 5000), "ev-1 后活动归零");
+        {
+            const a04::serve::PrefixStats st = srv.prefixStats();
+            expect(st.registrations == 1 && st.checkpoints == 1, "ev-1 后 registrations=1 checkpoints=1");
+        }
+        // 压力注入（75% / 100MiB → 第 1 级 LRU 驱逐无引用检查点）
+        const std::string pbody =
+            "{\"live_bytes\":" + std::to_string(75ull << 20) +
+            ",\"quota_bytes\":" + std::to_string(100ull << 20) + "}";
+        const HttpResponse pr = httpDo(port, "POST", "/debug/pressure", pbody);
+        expect(pr.status == 200, "/debug/pressure 应 200，实际 " + std::to_string(pr.status) +
+                                     " " + pr.body);
+        TJ pj;
+        std::string pjerr;
+        expect(tparse(pr.body, &pj, &pjerr), "/debug/pressure JSON: " + pjerr);
+        expect(pj.get("evaluated") != nullptr && pj.get("evaluated")->b &&
+                   tjInt(pj.get("level")) == 1 && tjInt(pj.get("level1_evicted")) >= 1,
+               "/debug/pressure：evaluated=true / level=1 / level1_evicted>=1");
+        {
+            const a04::serve::PrefixStats st = srv.prefixStats();
+            expect(st.checkpoints == 0 && st.evictions >= 1,
+                   "压力后：checkpoints=0 evictions>=1（实际 " + std::to_string(st.checkpoints) +
+                       "/" + std::to_string(st.evictions) + "）");
+        }
+        doReq(1, "ev-load-2", "recomputed_after_eviction", 0, nullptr);
+        {
+            // a1 全量重算（90 token 预填：16,16,16,16,16,10）+ 3 decode，并在 L=64 重新登记
+            const std::vector<a04::serve::BlockLogEntry> log = srv.blockLog();
+            std::vector<std::uint32_t> pre;
+            int dec = 0;
+            for (const auto& e : log) {
+                if (e.request_id != "ev-load-2") continue;
+                if (e.kind == 0) pre.push_back(e.tokens);
+                if (e.kind == 1) ++dec;
+            }
+            const std::vector<std::uint32_t> wantPre = {16, 16, 16, 16, 16, 10};
+            expect(pre == wantPre && dec == 2,
+                   "ev-load-2：驱逐后全量重算（预填 90 = 16×5+10，不是续起的 26）+ 2 decode");
+        }
+        expect(waitActiveZero(srv, 5000), "ev-2 后活动归零");
+        doReq(2, "ev-load-3", "resumed_from_checkpoint", 64, "hit");
+        expect(waitActiveZero(srv, 5000), "ev-3 后活动归零");
+        {
+            const a04::serve::PrefixStats st = srv.prefixStats();
+            expect(st.requests == 3 && st.computed_new == 1 && st.resumed == 1 &&
+                       st.recomputed_after_eviction == 1 && st.seeded_tokens_total == 64 &&
+                       st.checkpoints == 1 && st.evictions >= 1,
+                   "驱逐链 stats：requests=3 computed_new=1 resumed=1 recomputed=1 seeded_total=64 "
+                   "checkpoints=1 evictions>=1（实际 " +
+                       std::to_string(st.requests) + "/" + std::to_string(st.computed_new) + "/" +
+                       std::to_string(st.resumed) + "/" + std::to_string(st.recomputed_after_eviction) +
+                       "/" + std::to_string(st.seeded_tokens_total) + "/" +
+                       std::to_string(st.checkpoints) + "/" + std::to_string(st.evictions) + "）");
+        }
+        info = "驱逐链（合成模型）：a0 computed_new→登记；/debug/pressure 75%/100MiB → level=1 "
+               "LRU 驱逐；a1 recomputed_after_eviction 全量重算 90 token、token 逐位==参照；"
+               "a2 resumed seeded=64（重新登记后恢复命中）";
+        srv.stop();
+    }
+    expect(liveBytes(fx) == baseline, "Server 销毁后检查点释放，池回基线");
+    report(name, ok, why, info);
+}
+
 }  // namespace
 
 int main() {
@@ -4119,7 +4801,11 @@ int main() {
                                      "serve_prefix_hit_three_state",
                                      "serve_prefix_domain_template_guards",
                                      "serve_prefix_eviction_recompute",
-                                     "serve_prefix_resume_chunk_concurrency"};
+                                     "serve_prefix_resume_chunk_concurrency",
+                                     "serve_agents_shared_prefix_load",
+                                     "serve_agents_disjoint_prefix_load",
+                                     "serve_agents_burst_wait",
+                                     "serve_agents_eviction_load"};
         if (!fx.device.available()) {
             for (const char* n : deviceCases) skip(n, "设备不可用");
         } else {
@@ -4150,6 +4836,11 @@ int main() {
                     testPrefixGuards(fx, sm128);
                     testPrefixEvictionRecompute(fx, sm128);
                     testPrefixResumeChunkConcurrency(fx, sm128);
+                    // J06 负载级用例（agents 两类负载 / 突发 / 驱逐链）
+                    testAgentsSharedPrefixLoad(fx, sm128);
+                    testAgentsDisjointPrefixLoad(fx, sm128);
+                    testAgentsBurstWait(fx, sm128);
+                    testAgentsEvictionLoad(fx, sm128);
                 }
             }
         }
