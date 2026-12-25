@@ -45,6 +45,30 @@
 //        （token 序列 + step_logits memcmp==0）；
 //      - real_cancel_in_flight：真模型上另一线程在 decode 块执行中取消 A——块跑完
 //        （position 推进）后停止、B 与串行逐位一致。
+//   D. J04c 预填分块（env QWEN4EXP_PREFILL_CHUNK）：
+//      - sched_prefill_chunk_env（离线）：env 契约——未设/空/0 = 整段一块（J04a 现状）；
+//        4 的倍数（4/8/16/32/64/128/12/0008）合法；1/3/5/6/7/10、负数、+号、空白、
+//        非数字、小数、溢出 → InvalidArgument；
+//      - sched_prefill_chunk_numeric：T=64 切 8/16/32/64 块 + T=40 切 16（[16,16,8]，
+//        块边界在页边界 32）/24（[24,16]）+ chunk>prompt 退整块 + chunk=0/未设（J04a
+//        现状）+ paged 会话（页 32）chunk=16 跨页边界：tokens + step_logits + 终态
+//        position/tokens_seen 与整块逐位一致；SCHEDULER=1+PREFILL_CHUNK=16 端到端逐位；
+//      - sched_prefill_chunk_boundaries：chunk=4/8/12/16/24/32/64/128/0/未设 的块序列
+//        与逐位；chunk>prompt 长度退整块；chunk==prompt 一块；非法 chunk（1/2/3/5/6/7/
+//        10/-4/+8/" 8"/"8 "/abc/4.0/4294967296）submit 拒收（InvalidArgument，object=
+//        QWEN4EXP_PREFILL_CHUNK）且不建 job/不入队/不分配执行器/会话不动；
+//      - sched_prefill_chunk_interleave：A 预填 4 块之间插入 B 的预填 + decode 块——
+//        块序严格 A P16 / B P3 / A P16 / B D / A P16 / B D / A P16 / B D / A D×3；
+//        A 终态与无插值（整块串行）逐位一致、B 正常完成且与串行逐位一致；块日志
+//        start_ns/elapsed_ns 单调不重叠（时序观测：B 首 token 在 A 第 1 块后产出、
+//        B 的首个 decode 块插在 A 第 2/4 块之后）；
+//      - sched_prefill_chunk_scratch：池水位——chunk=16 时执行器容量 = 16（logits
+//        [16,64]，不是 [64,64]）；6 块执行期间每步池 liveBytes 不变（0 分配/0 释放）；
+//        prune 归还回会话基线；chunk=0 容量 = prompt_tokens（J04a 不变）；
+//      - sched_prefill_chunk_cancel：分块预填中途取消（should_cancel 第 1/2 次命中）——
+//        取消在块边界生效：position = 已追加 prompt 前缀长度（16/32）、tokens_seen =
+//        prompt 前缀、tokens 空、剩余块不追加；同批 B 不受扰且与串行逐位一致；
+//        chunk=0 时第 1 次命中 = 整段预填后停（position=prompt，J04a 口径）。
 //
 // 退出码：0 全过、2 用法错误、4 有失败、5 无用例（src/exit_codes.h）。
 #include "qwen4exp.hpp"
@@ -1013,6 +1037,59 @@ void testEnvContract() {
     }
     report(name, ok, why,
            ok ? "未设/空/0/false/off = 关；1/true/on = 开；其他值 InvalidArgument；默认关"
+              : "");
+}
+
+// ---------------------------------------------------------------------------
+// A2. J04c 预填分块 env 契约（离线）
+// ---------------------------------------------------------------------------
+
+void testPrefillChunkEnv() {
+    const std::string name = "sched_prefill_chunk_env";
+    bool ok = true;
+    std::string why;
+    struct Case {
+        const char* value;
+        bool valid;
+        std::uint32_t expect;
+    };
+    const Case cases[] = {
+        {nullptr, true, 0},    {"", true, 0},        {"0", true, 0},        {"4", true, 4},
+        {"8", true, 8},        {"16", true, 16},     {"32", true, 32},      {"64", true, 64},
+        {"128", true, 128},    {"12", true, 12},     {"0008", true, 8},     {"1", false, 0},
+        {"3", false, 0},       {"5", false, 0},      {"6", false, 0},       {"7", false, 0},
+        {"10", false, 0},      {"-4", false, 0},     {"+4", false, 0},      {" 8", false, 0},
+        {"8 ", false, 0},      {"abc", false, 0},    {"8x", false, 0},      {"4.0", false, 0},
+        {"4294967296", false, 0}, {"99999999999999999999", false, 0},
+    };
+    for (const Case& c : cases) {
+        EnvGuard g("QWEN4EXP_PREFILL_CHUNK", c.value);
+        std::uint32_t chunk = 999;
+        engine::HybridStatus st = engine::qwen4exp_prefill_chunk_size(&chunk);
+        const std::string label =
+            std::string("env=") + (c.value != nullptr ? c.value : "<unset>");
+        if (c.valid) {
+            if (!st.ok() || chunk != c.expect) {
+                ok = false;
+                why = label + " 解析不符（st=" + std::string(engine::to_string(st.code)) +
+                      " chunk=" + std::to_string(chunk) + " 应 " + std::to_string(c.expect) + "）";
+                break;
+            }
+        } else if (st.ok() || st.code != engine::HybridCode::InvalidArgument ||
+                   st.object != "QWEN4EXP_PREFILL_CHUNK") {
+            ok = false;
+            why = label + " 应 InvalidArgument（object=QWEN4EXP_PREFILL_CHUNK）";
+            break;
+        }
+    }
+    engine::HybridStatus stNull = engine::qwen4exp_prefill_chunk_size(nullptr);
+    if (ok && (stNull.ok() || stNull.code != engine::HybridCode::InvalidArgument)) {
+        ok = false;
+        why = "out==nullptr 应 InvalidArgument";
+    }
+    report(name, ok, why,
+           ok ? "未设/空/0 = 0（整段一块，J04a 现状）；4 的倍数（4/8/12/16/32/64/128）合法；"
+                "1/3/5/6/7/10/负数/+号/空白/非数字/小数/溢出 → InvalidArgument"
               : "");
 }
 
@@ -2503,6 +2580,894 @@ void testMultiFailureDrain(Fx& fx) {
 }
 
 // ---------------------------------------------------------------------------
+// B10. J04c 预填分块（env QWEN4EXP_PREFILL_CHUNK）：数值不变性 / 块大小边界 /
+//      块间切换 / Scratch 池水位 / 取消边界
+// ---------------------------------------------------------------------------
+
+// 期望的预填块切分（chunk=0 或 chunk ≥ prompt → 整段一块）。
+std::vector<std::uint32_t> expectedChunkSizes(std::uint32_t promptTokens, std::uint32_t chunk) {
+    std::vector<std::uint32_t> out;
+    if (chunk == 0 || chunk >= promptTokens) {
+        out.push_back(promptTokens);
+        return out;
+    }
+    for (std::uint32_t off = 0; off < promptTokens; off += chunk) {
+        out.push_back(std::min(chunk, promptTokens - off));
+    }
+    return out;
+}
+
+// 合成 token id 序列（id ∈ [0, 64)，满足合成模型 n_vocab=64）。
+std::vector<std::int32_t> makePrompt(std::uint32_t n, int seed) {
+    std::vector<std::int32_t> p(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        p[i] = (static_cast<int>(i) * 7 + seed) % 64;
+    }
+    return p;
+}
+
+struct ChunkRun {
+    engine::Qwen4expGenerateResult result;
+    std::uint32_t position = 0;
+    std::vector<std::int32_t> tokens_seen;
+    std::vector<engine::Qwen4expSchedBlockLog> log;
+    std::uint64_t blocks_run = 0;
+    engine::Qwen4expSchedState state = engine::Qwen4expSchedState::Queued;
+};
+
+// 单会话调度器运行（chunkEnv = QWEN4EXP_PREFILL_CHUNK 的值，nullptr = 不设；
+// paged = QWEN4EXP_PAGED=1）。返回 false 表示 submit/run 失败（why 写原因）。
+bool runSchedChunk(Fx& fx, Synth& sm, const std::vector<std::int32_t>& prompt,
+                   const char* chunkEnv, bool paged, std::int32_t eos, std::uint32_t max_tokens,
+                   bool collect, ChunkRun& out, std::string& why) {
+    EnvGuard gc("QWEN4EXP_PREFILL_CHUNK", chunkEnv);
+    EnvGuard gp("QWEN4EXP_PAGED", paged ? "1" : nullptr);
+    Qwen4expSession s;
+    if (!openSess(fx, sm.plan, sm.max_ctx, s, why)) return false;
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    engine::Qwen4expSchedJobId id = 0;
+    engine::HybridStatus st = sched.submit(
+        s, prompt.data(), static_cast<std::uint32_t>(prompt.size()), eos, max_tokens, collect, &id);
+    if (!st.ok()) {
+        why = "submit 失败: " + st.message;
+        engine::release_qwen4exp_session(fx.pool, &s);
+        return false;
+    }
+    st = sched.run();
+    const auto* r = sched.job_result(id);
+    if (r == nullptr) {
+        why = "job_result 为空";
+        engine::release_qwen4exp_session(fx.pool, &s);
+        return false;
+    }
+    out.result = *r;
+    out.position = s.position;
+    out.tokens_seen = s.tokens_seen;
+    out.log = sched.block_log();
+    sched.job_blocks_run(id, &out.blocks_run);
+    sched.job_state(id, &out.state);
+    if (!st.ok()) why = "run 失败: " + st.message;
+    sched.prune(id);
+    engine::release_qwen4exp_session(fx.pool, &s);
+    return st.ok();
+}
+
+// 单会话块日志：前 wantChunks.size() 条为期望的预填块序列（kind=PrefillChunk、
+// tokens=该块大小），之后全是 DecodeStep(T=1)。
+bool checkPrefillChunkLog(const std::vector<engine::Qwen4expSchedBlockLog>& log,
+                          const std::vector<std::uint32_t>& wantChunks, std::string& why) {
+    if (log.size() < wantChunks.size()) {
+        why = "块日志条数 " + std::to_string(log.size()) + " 少于期望预填块数 " +
+              std::to_string(wantChunks.size());
+        return false;
+    }
+    for (std::size_t i = 0; i < wantChunks.size(); ++i) {
+        if (log[i].kind != engine::Qwen4expBlockKind::PrefillChunk ||
+            log[i].tokens != wantChunks[i]) {
+            why = "预填块日志第 " + std::to_string(i) + " 条不符（期望 PrefillChunk tokens=" +
+                  std::to_string(wantChunks[i]) + "，实际 kind=" + engine::to_string(log[i].kind) +
+                  " tokens=" + std::to_string(log[i].tokens) + "）";
+            return false;
+        }
+    }
+    for (std::size_t i = wantChunks.size(); i < log.size(); ++i) {
+        if (log[i].kind != engine::Qwen4expBlockKind::DecodeStep || log[i].tokens != 1u) {
+            why = "预填块之后的块日志第 " + std::to_string(i) + " 条应为 DecodeStep tokens=1";
+            return false;
+        }
+    }
+    return true;
+}
+
+void testPrefillChunkNumeric(Fx& fx) {
+    const std::string name = "sched_prefill_chunk_numeric";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err, 512)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 4;
+    const std::vector<std::int32_t> p64 = makePrompt(64, 3);
+    const std::vector<std::int32_t> p40 = makePrompt(40, 5);
+
+    // 整块参照（直通 generate，开关关）：T=64 与 T=40。
+    engine::Qwen4expGenerateResult ref64, ref40;
+    std::uint32_t posRef64 = 0, posRef40 = 0;
+    std::vector<std::int32_t> seenRef64, seenRef40;
+    if (ok && !directRun(fx, sm, p64, eos, maxTok, true, ref64, &posRef64, &seenRef64, {}, why)) {
+        ok = false;
+    }
+    if (ok && !directRun(fx, sm, p40, eos, maxTok, true, ref40, &posRef40, &seenRef40, {}, why)) {
+        ok = false;
+    }
+    if (ok && (ref64.tokens.size() != maxTok || ref40.tokens.size() != maxTok)) {
+        ok = false;
+        why = "整块参照 token 数不符";
+    }
+
+    struct Case {
+        const char* tag;
+        const std::vector<std::int32_t>* prompt;
+        const engine::Qwen4expGenerateResult* ref;
+        std::uint32_t refPos;
+        const std::vector<std::int32_t>* refSeen;
+        const char* chunkEnv;
+        std::uint32_t chunkNum;
+    };
+    const Case cases[] = {
+        {"T=64 chunk=8", &p64, &ref64, posRef64, &seenRef64, "8", 8},
+        {"T=64 chunk=16（边界含 32 页边界）", &p64, &ref64, posRef64, &seenRef64, "16", 16},
+        {"T=64 chunk=32（边界=32 页边界）", &p64, &ref64, posRef64, &seenRef64, "32", 32},
+        {"T=64 chunk=64（整块）", &p64, &ref64, posRef64, &seenRef64, "64", 64},
+        {"T=64 chunk=0（J04a 现状）", &p64, &ref64, posRef64, &seenRef64, "0", 0},
+        {"T=64 chunk 未设（J04a 现状）", &p64, &ref64, posRef64, &seenRef64, nullptr, 0},
+        {"T=40 chunk=16（[16,16,8] 边界含 32）", &p40, &ref40, posRef40, &seenRef40, "16", 16},
+        {"T=40 chunk=24（[24,16]）", &p40, &ref40, posRef40, &seenRef40, "24", 24},
+        {"T=40 chunk=128（>prompt 退整块）", &p40, &ref40, posRef40, &seenRef40, "128", 128},
+        {"T=40 chunk=40（==prompt 一块）", &p40, &ref40, posRef40, &seenRef40, "40", 40},
+    };
+    for (const Case& c : cases) {
+        if (!ok) break;
+        ChunkRun got;
+        std::string cwhy;
+        if (!runSchedChunk(fx, sm, *c.prompt, c.chunkEnv, false, eos, maxTok, true, got, cwhy)) {
+            ok = false;
+            why = std::string(c.tag) + ": " + cwhy;
+            break;
+        }
+        const std::vector<std::uint32_t> wantChunks =
+            expectedChunkSizes(static_cast<std::uint32_t>(c.prompt->size()), c.chunkNum);
+        if (got.state != engine::Qwen4expSchedState::Done) {
+            ok = false;
+            why = std::string(c.tag) + ": 应 Done";
+            break;
+        }
+        if (!resultsEqual(got.result, *c.ref, cwhy)) {
+            ok = false;
+            why = std::string(c.tag) + ": 与整块不逐位: " + cwhy;
+            break;
+        }
+        if (got.position != c.refPos || got.tokens_seen != *c.refSeen) {
+            ok = false;
+            why = std::string(c.tag) + ": 终态 position/tokens_seen 与整块不同";
+            break;
+        }
+        if (!checkPrefillChunkLog(got.log, wantChunks, cwhy)) {
+            ok = false;
+            why = std::string(c.tag) + ": " + cwhy;
+            break;
+        }
+        if (got.blocks_run != wantChunks.size() + (maxTok - 1)) {
+            ok = false;
+            why = std::string(c.tag) + ": blocks_run=" + std::to_string(got.blocks_run) +
+                  " 应 = " + std::to_string(wantChunks.size() + (maxTok - 1));
+            break;
+        }
+    }
+
+    // paged 会话（页 32）× chunk=16：块边界 16/32/48/64 跨页边界 32；与 paged 整块逐位，
+    // 也与非 paged 整块逐位（J01：paged == 非 paged）。
+    if (ok) {
+        engine::Qwen4expGenerateResult refPaged;
+        std::uint32_t posRefPaged = 0;
+        std::vector<std::int32_t> seenRefPaged;
+        std::string cwhy;
+        {
+            EnvGuard gp("QWEN4EXP_PAGED", "1");
+            if (!directRun(fx, sm, p64, eos, maxTok, true, refPaged, &posRefPaged, &seenRefPaged,
+                           {}, cwhy)) {
+                ok = false;
+                why = "paged 整块参照: " + cwhy;
+            }
+        }
+        if (ok && !resultsEqual(refPaged, ref64, cwhy)) {
+            ok = false;
+            why = "paged 整块与非 paged 整块不逐位: " + cwhy;
+        }
+        if (ok) {
+            ChunkRun got;
+            if (!runSchedChunk(fx, sm, p64, "16", true, eos, maxTok, true, got, cwhy)) {
+                ok = false;
+                why = "paged chunk=16: " + cwhy;
+            } else if (!resultsEqual(got.result, refPaged, cwhy) ||
+                       got.position != posRefPaged || got.tokens_seen != seenRefPaged) {
+                ok = false;
+                why = "paged chunk=16 与 paged 整块不逐位: " + cwhy;
+            } else {
+                const std::vector<std::uint32_t> wantChunks = expectedChunkSizes(64, 16);
+                if (!checkPrefillChunkLog(got.log, wantChunks, cwhy)) {
+                    ok = false;
+                    why = "paged chunk=16: " + cwhy;
+                }
+            }
+        }
+    }
+
+    // 端到端开关：QWEN4EXP_SCHEDULER=1 + QWEN4EXP_PREFILL_CHUNK=16 走 generate_qwen4exp
+    // → 与 SCHEDULER=0 直通整块逐位。
+    if (ok) {
+        engine::Qwen4expGenerateResult gen;
+        std::uint32_t genPos = 0;
+        std::vector<std::int32_t> genSeen;
+        engine::HybridStatus genSt;
+        std::string cwhy;
+        {
+            EnvGuard gc("QWEN4EXP_PREFILL_CHUNK", "16");
+            if (!generateOnce(fx, sm, "1", p64, eos, maxTok, true, {}, gen, &genPos, &genSeen,
+                              &genSt)) {
+                ok = false;
+                why = "SCHEDULER=1+PREFILL_CHUNK=16 generate 失败: " + genSt.message;
+            }
+        }
+        if (ok && (!resultsEqual(gen, ref64, cwhy) || genPos != posRef64 ||
+                   genSeen != seenRef64)) {
+            ok = false;
+            why = "SCHEDULER=1+PREFILL_CHUNK=16 与直通不逐位: " + cwhy;
+        }
+    }
+
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    if (ok) {
+        info = "T=64 切 8(×8)/16(×4)/32(×2)/64(×1) 块 + T=40 切 16([16,16,8] 边界 32)/24([24,16]) "
+               "+ chunk>prompt 退整块 + chunk=0/未设（J04a）+ paged(页 32)×chunk16 跨页边界："
+               "tokens + step_logits(4×64) + 终态 position/tokens_seen 与整块逐位 memcmp==0；"
+               "SCHEDULER=1+PREFILL_CHUNK=16 端到端逐位一致";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+void testPrefillChunkBoundaries(Fx& fx) {
+    const std::string name = "sched_prefill_chunk_boundaries";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err, 128)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 3;
+    const std::vector<std::int32_t> p16 = makePrompt(16, 9);
+
+    engine::Qwen4expGenerateResult ref16;
+    std::uint32_t posRef16 = 0;
+    std::vector<std::int32_t> seenRef16;
+    if (!directRun(fx, sm, p16, eos, maxTok, true, ref16, &posRef16, &seenRef16, {}, why)) {
+        report(name, false, "整块参照: " + why);
+        engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+        return;
+    }
+
+    struct Case {
+        const char* chunkEnv;
+        std::uint32_t chunkNum;
+    };
+    const Case cases[] = {{"4", 4},     {"8", 8},    {"12", 12},   {"16", 16},
+                          {"24", 24},   {"32", 32},  {"64", 64},   {"128", 128},
+                          {"0", 0},     {nullptr, 0}};
+    for (const Case& c : cases) {
+        if (!ok) break;
+        ChunkRun got;
+        std::string cwhy;
+        if (!runSchedChunk(fx, sm, p16, c.chunkEnv, false, eos, maxTok, true, got, cwhy)) {
+            ok = false;
+            why = std::string("chunk=") + (c.chunkEnv != nullptr ? c.chunkEnv : "<unset>") + ": " +
+                  cwhy;
+            break;
+        }
+        const std::vector<std::uint32_t> wantChunks = expectedChunkSizes(16, c.chunkNum);
+        if (!resultsEqual(got.result, ref16, cwhy) || got.position != posRef16 ||
+            got.tokens_seen != seenRef16) {
+            ok = false;
+            why = std::string("chunk=") + (c.chunkEnv != nullptr ? c.chunkEnv : "<unset>") +
+                  ": 与整块不逐位: " + cwhy;
+            break;
+        }
+        if (!checkPrefillChunkLog(got.log, wantChunks, cwhy)) {
+            ok = false;
+            why = std::string("chunk=") + (c.chunkEnv != nullptr ? c.chunkEnv : "<unset>") +
+                  ": " + cwhy;
+            break;
+        }
+        if (got.blocks_run != wantChunks.size() + (maxTok - 1)) {
+            ok = false;
+            why = std::string("chunk=") + (c.chunkEnv != nullptr ? c.chunkEnv : "<unset>") +
+                  ": blocks_run 不符";
+            break;
+        }
+    }
+
+    // 非法 chunk：submit 拒收（InvalidArgument，object=QWEN4EXP_PREFILL_CHUNK），
+    // 不建 job、不入队、不分配执行器（池水位不变）、会话不动。
+    Qwen4expSession sErr;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sErr, why)) ok = false;
+    const std::uint64_t liveWithSess = fx.pool.stats().liveBytes;
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    const char* badValues[] = {"1", "2", "3", "5", "6", "7", "10", "-4",
+                               "+8", " 8", "8 ", "abc", "4.0", "4294967296"};
+    for (const char* bad : badValues) {
+        if (!ok) break;
+        EnvGuard g("QWEN4EXP_PREFILL_CHUNK", bad);
+        engine::Qwen4expSchedJobId id = 12345;
+        engine::HybridStatus st = sched.submit(sErr, p16.data(), 16u, eos, maxTok, true, &id);
+        if (st.code != engine::HybridCode::InvalidArgument ||
+            st.object != "QWEN4EXP_PREFILL_CHUNK") {
+            ok = false;
+            why = std::string("非法 chunk=\"") + bad + "\" 应 InvalidArgument（object="
+                  "QWEN4EXP_PREFILL_CHUNK），实际 code=" +
+                  std::string(engine::to_string(st.code)) + " object=" + st.object;
+            break;
+        }
+        if (id != 0 || sched.ready_count() != 0) {
+            ok = false;
+            why = std::string("非法 chunk=\"") + bad + "\" 不应建 job/入队";
+            break;
+        }
+        if (fx.pool.stats().liveBytes != liveWithSess) {
+            ok = false;
+            why = std::string("非法 chunk=\"") + bad + "\" 不应分配执行器（池水位变了）";
+            break;
+        }
+        if (sErr.position != 0 || !sErr.tokens_seen.empty()) {
+            ok = false;
+            why = std::string("非法 chunk=\"") + bad + "\" 不应改动会话";
+            break;
+        }
+    }
+    engine::release_qwen4exp_session(fx.pool, &sErr);
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    if (ok) {
+        info = "T=16：chunk=4→[4×4]、8→[8,8]、12→[12,4]、16→[16]、24/32/64/128→[16]（>prompt "
+               "退整块）、0/未设→[16]；全部与整块逐位一致；非法 1/2/3/5/6/7/10/-4/+8/\" 8\"/"
+               "\"8 \"/abc/4.0/4294967296 → InvalidArgument 且不建 job、不入队、不分配执行器"
+               "（池水位不变）、会话不动";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+void testPrefillChunkInterleave(Fx& fx) {
+    const std::string name = "sched_prefill_chunk_interleave";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err, 512)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 4;
+    const std::vector<std::int32_t> pA = makePrompt(64, 11);
+    const std::vector<std::int32_t> pB = {5, 6, 7};
+
+    // 参照：各自独占整块串行（直通 generate，chunk 未设）。
+    engine::Qwen4expGenerateResult refA, refB;
+    std::uint32_t posRefA = 0, posRefB = 0;
+    std::vector<std::int32_t> seenRefA, seenRefB;
+    if (ok && !directRun(fx, sm, pA, eos, maxTok, true, refA, &posRefA, &seenRefA, {}, why)) {
+        ok = false;
+    }
+    if (ok && !directRun(fx, sm, pB, eos, maxTok, true, refB, &posRefB, &seenRefB, {}, why)) {
+        ok = false;
+    }
+
+    EnvGuard gc("QWEN4EXP_PREFILL_CHUNK", "16");
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    Qwen4expSession sA, sB;
+    engine::Qwen4expSchedJobId idA = 0, idB = 0;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sA, why)) ok = false;
+    if (ok && !openSess(fx, sm.plan, sm.max_ctx, sB, why)) ok = false;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sA, pA.data(), 64u, eos, maxTok, true, &idA);
+        if (!st.ok()) {
+            ok = false;
+            why = "submit A 失败: " + st.message;
+        }
+    }
+    if (ok) {
+        engine::HybridStatus st = sched.submit(sB, pB.data(), 3u, eos, maxTok, true, &idB);
+        if (!st.ok()) {
+            ok = false;
+            why = "submit B 失败: " + st.message;
+        }
+    }
+    int steps = 0;
+    if (ok) {
+        while (sched.step()) ++steps;
+    }
+
+    struct Want {
+        bool isA;
+        engine::Qwen4expBlockKind kind;
+        std::uint32_t tokens;
+    };
+    const Want want[11] = {
+        {true, engine::Qwen4expBlockKind::PrefillChunk, 16},
+        {false, engine::Qwen4expBlockKind::PrefillChunk, 3},
+        {true, engine::Qwen4expBlockKind::PrefillChunk, 16},
+        {false, engine::Qwen4expBlockKind::DecodeStep, 1},
+        {true, engine::Qwen4expBlockKind::PrefillChunk, 16},
+        {false, engine::Qwen4expBlockKind::DecodeStep, 1},
+        {true, engine::Qwen4expBlockKind::PrefillChunk, 16},
+        {false, engine::Qwen4expBlockKind::DecodeStep, 1},
+        {true, engine::Qwen4expBlockKind::DecodeStep, 1},
+        {true, engine::Qwen4expBlockKind::DecodeStep, 1},
+        {true, engine::Qwen4expBlockKind::DecodeStep, 1},
+    };
+    if (ok) {
+        const auto* rA = sched.job_result(idA);
+        const auto* rB = sched.job_result(idB);
+        engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+        engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+        if (rA == nullptr || rB == nullptr || !sched.job_state(idA, &stA) ||
+            !sched.job_state(idB, &stB)) {
+            ok = false;
+            why = "job 查询失败";
+        } else if (steps != 11) {
+            ok = false;
+            why = "step 次数应为 11（A 4 预填 + 3 decode，B 1 预填 + 3 decode），实际 " +
+                  std::to_string(steps);
+        } else if (stA != engine::Qwen4expSchedState::Done || stB != engine::Qwen4expSchedState::Done) {
+            ok = false;
+            why = "A/B 应 Done";
+        } else if (!resultsEqual(*rA, refA, why)) {
+            ok = false;
+            why = "A 与无插值整块串行不逐位: " + why;
+        } else if (!resultsEqual(*rB, refB, why)) {
+            ok = false;
+            why = "B 与串行不逐位: " + why;
+        } else if (sA.position != posRefA || sA.tokens_seen != seenRefA ||
+                   sB.position != posRefB || sB.tokens_seen != seenRefB) {
+            ok = false;
+            why = "A/B 终态 position/tokens_seen 与串行不同";
+        } else {
+            const auto& log = sched.block_log();
+            if (log.size() != 11) {
+                ok = false;
+                why = "块日志条数应为 11，实际 " + std::to_string(log.size());
+            } else {
+                for (int i = 0; i < 11 && ok; ++i) {
+                    const engine::Qwen4expSchedJobId wantJob = want[i].isA ? idA : idB;
+                    if (log[static_cast<std::size_t>(i)].job != wantJob ||
+                        log[static_cast<std::size_t>(i)].kind != want[i].kind ||
+                        log[static_cast<std::size_t>(i)].tokens != want[i].tokens) {
+                        ok = false;
+                        why = "块序第 " + std::to_string(i) + " 条不符（应 A P16/B P3 交替插入 B 的 "
+                              "decode 块）";
+                    }
+                }
+                // 时序：单线程顺序执行 → 相邻块不重叠（start 单调、start[i]+elapsed[i] ≤
+                // start[i+1]）、每块耗时 > 0。
+                for (int i = 0; i < 11 && ok; ++i) {
+                    if (log[static_cast<std::size_t>(i)].elapsed_ns == 0) {
+                        ok = false;
+                        why = "块 " + std::to_string(i) + " elapsed_ns 应为正（时序记录）";
+                    }
+                }
+                for (int i = 1; i < 11 && ok; ++i) {
+                    const auto& prev = log[static_cast<std::size_t>(i - 1)];
+                    const auto& cur = log[static_cast<std::size_t>(i)];
+                    if (cur.start_ns < prev.start_ns + prev.elapsed_ns) {
+                        ok = false;
+                        why = "块时序不单调（第 " + std::to_string(i) + " 块 start 早于上一块结束）";
+                    }
+                }
+                // 观测：B 的预填块在 A 第 1 块之后、A 第 2 块之前完成（B 首 token 不必等
+                // A 整段 4 块预填）；B 的首个 decode 块插在 A 第 2 块之后、第 3 块之前。
+                if (ok) {
+                    int bPrefillDoneBeforeAChunk2 = 0;
+                    int aPrefillBeforeFirstBDecode = 0;
+                    int firstBDecodeIdx = -1;
+                    for (int i = 0; i < 11; ++i) {
+                        const auto& e = log[static_cast<std::size_t>(i)];
+                        if (e.job == idB && e.kind == engine::Qwen4expBlockKind::PrefillChunk &&
+                            i < 2) {
+                            ++bPrefillDoneBeforeAChunk2;
+                        }
+                        if (e.job == idB && e.kind == engine::Qwen4expBlockKind::DecodeStep &&
+                            firstBDecodeIdx < 0) {
+                            firstBDecodeIdx = i;
+                        }
+                        if (e.job == idA && e.kind == engine::Qwen4expBlockKind::PrefillChunk &&
+                            firstBDecodeIdx < 0) {
+                            ++aPrefillBeforeFirstBDecode;
+                        }
+                    }
+                    if (bPrefillDoneBeforeAChunk2 != 1) {
+                        ok = false;
+                        why = "B 预填块应在 A 第 1 块之后、A 第 2 块之前完成";
+                    } else if (firstBDecodeIdx != 3 || aPrefillBeforeFirstBDecode != 2) {
+                        ok = false;
+                        why = "B 首个 decode 块应插在 A 第 2/4 预填块之后（实际 idx=" +
+                              std::to_string(firstBDecodeIdx) + " A 预填块数=" +
+                              std::to_string(aPrefillBeforeFirstBDecode) + "）";
+                    } else {
+                        char buf[512];
+                        auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+                        const auto& a1 = log[0];
+                        const auto& bP = log[1];
+                        const auto& bD = log[3];
+                        double aPrefillMs = 0.0;
+                        for (int i = 0; i < 11; ++i) {
+                            const auto& e = log[static_cast<std::size_t>(i)];
+                            if (e.job == idA && e.kind == engine::Qwen4expBlockKind::PrefillChunk) {
+                                aPrefillMs += ms(e.elapsed_ns);
+                            }
+                        }
+                        std::snprintf(buf, sizeof(buf),
+                                      "A 4×P16 与 B P3/D×3 交替：块序 A P16,B P3,A P16,B D,A P16,"
+                                      "B D,A P16,B D,A D×3（11 块）；时序观测：A 预填总耗时 %.3f ms"
+                                      "（首块 %.3f ms），B 预填块 %.3f ms 在 A 第 1 块后完成（B 首 "
+                                      "token 不等 A 整段预填）；B 首个 decode 块 %.3f ms 插在 A 第 "
+                                      "2/4 预填块之后（B 4 token 完成时 A 尚有 2 个预填块未跑）；"
+                                      "A 终态与无插值整块逐位一致、B 与串行逐位一致",
+                                      aPrefillMs, ms(a1.elapsed_ns), ms(bP.elapsed_ns),
+                                      ms(bD.elapsed_ns));
+                        info = buf;
+                    }
+                }
+            }
+        }
+    }
+    sched.prune(idA);
+    sched.prune(idB);
+    engine::release_qwen4exp_session(fx.pool, &sA);
+    engine::release_qwen4exp_session(fx.pool, &sB);
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "全部释放后池 liveBytes 未回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+void testPrefillChunkScratchPool(Fx& fx) {
+    const std::string name = "sched_prefill_chunk_scratch";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err, 256)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const auto& hp = sm.plan.hparams();
+    const std::uint32_t vocab = static_cast<std::uint32_t>(hp.n_vocab);
+    const std::uint64_t hcDim = static_cast<std::uint64_t>(hp.hc) * hp.n_embd;
+    const std::uint64_t align =
+        fx.device.usableAlignment() > 0 ? fx.device.usableAlignment() : 1;
+    auto aligned = [align](std::uint64_t b) { return ((b + align - 1) / align) * align; };
+    auto footprint = [&](std::uint32_t cap) {
+        return 2 * aligned(static_cast<std::uint64_t>(cap) * hcDim * sizeof(float)) +
+               aligned(static_cast<std::uint64_t>(cap) * vocab * sizeof(float));
+    };
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 3;
+    const std::vector<std::int32_t> p64 = makePrompt(64, 13);
+
+    // 1) 分块 chunk=16：执行器容量 = 16（logits [16,64]），不是 prompt_tokens=64。
+    {
+        EnvGuard gc("QWEN4EXP_PREFILL_CHUNK", "16");
+        Qwen4expSession s;
+        if (!openSess(fx, sm.plan, sm.max_ctx, s, why)) {
+            report(name, false, why);
+            engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+            return;
+        }
+        const std::uint64_t liveSess = fx.pool.stats().liveBytes;
+        engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+        engine::Qwen4expSchedJobId id = 0;
+        engine::HybridStatus st = sched.submit(s, p64.data(), 64u, eos, maxTok, true, &id);
+        const std::uint64_t liveSubmit = fx.pool.stats().liveBytes;
+        if (!st.ok()) {
+            ok = false;
+            why = "submit(chunk=16) 失败: " + st.message;
+        } else if (liveSubmit != liveSess + footprint(16)) {
+            ok = false;
+            why = "chunk=16 提交后池水位应只多 2×res(16×hc)+logits(16×vocab)（容量=块大小 16，"
+                  "不是 prompt_tokens=64）；实际多 " +
+                  std::to_string(liveSubmit - liveSess) + "，期望 " + std::to_string(footprint(16));
+        }
+        int nsteps = 0;
+        while (ok) {
+            const std::uint64_t before = fx.pool.stats().liveBytes;
+            if (!sched.step()) break;
+            ++nsteps;
+            const std::uint64_t after = fx.pool.stats().liveBytes;
+            if (after != before || after != liveSubmit) {
+                ok = false;
+                why = "分块预填第 " + std::to_string(nsteps) +
+                      " 块执行前后池水位变化（执行器 Scratch 应跨块保持、块间不分配不释放）";
+            }
+        }
+        if (ok && nsteps != 4 + (maxTok - 1)) {
+            ok = false;
+            why = "块数应为 4 预填 + 2 decode = 6，实际 " + std::to_string(nsteps);
+        }
+        if (ok && fx.pool.stats().liveBytes != liveSubmit) {
+            ok = false;
+            why = "全部块跑完后池水位应仍等于提交后水位（无泄漏）";
+        }
+        if (ok && !sched.prune(id)) {
+            ok = false;
+            why = "Done 的 job 应可 prune";
+        }
+        if (ok && fx.pool.stats().liveBytes != liveSess) {
+            ok = false;
+            why = "prune 后执行器 Scratch 应归还池（回会话基线）";
+        }
+        engine::release_qwen4exp_session(fx.pool, &s);
+        if (ok && fx.pool.stats().liveBytes != baseLive) {
+            ok = false;
+            why = "释放会话后池 liveBytes 未回基线";
+        }
+    }
+
+    // 2) chunk=0（J04a 现状）：执行器容量 = prompt_tokens = 64。
+    if (ok) {
+        EnvGuard gc("QWEN4EXP_PREFILL_CHUNK", nullptr);
+        Qwen4expSession s;
+        if (!openSess(fx, sm.plan, sm.max_ctx, s, why)) {
+            ok = false;
+        } else {
+            const std::uint64_t liveSess = fx.pool.stats().liveBytes;
+            engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+            engine::Qwen4expSchedJobId id = 0;
+            engine::HybridStatus st = sched.submit(s, p64.data(), 64u, eos, maxTok, true, &id);
+            const std::uint64_t liveSubmit = fx.pool.stats().liveBytes;
+            if (!st.ok()) {
+                ok = false;
+                why = "submit(chunk=0) 失败: " + st.message;
+            } else if (liveSubmit != liveSess + footprint(64)) {
+                ok = false;
+                why = "chunk=0 提交后池水位应 = 会话 + 2×res(64×hc)+logits(64×vocab)（J04a 不变）";
+            }
+            int nsteps = 0;
+            while (ok) {
+                if (!sched.step()) break;
+                ++nsteps;
+                if (fx.pool.stats().liveBytes != liveSubmit) {
+                    ok = false;
+                    why = "chunk=0 块执行前后池水位变化";
+                }
+            }
+            if (ok && nsteps != 1 + (maxTok - 1)) {
+                ok = false;
+                why = "chunk=0 块数应为 1 预填 + 2 decode = 3，实际 " + std::to_string(nsteps);
+            }
+            if (ok && !sched.prune(id)) {
+                ok = false;
+                why = "chunk=0 Done job 应可 prune";
+            }
+            if (ok && fx.pool.stats().liveBytes != liveSess) {
+                ok = false;
+                why = "chunk=0 prune 后池水位应回会话基线";
+            }
+            engine::release_qwen4exp_session(fx.pool, &s);
+            if (ok && fx.pool.stats().liveBytes != baseLive) {
+                ok = false;
+                why = "chunk=0 释放会话后池 liveBytes 未回基线";
+            }
+        }
+    }
+    if (ok) {
+        info = "chunk=16：提交后池水位 = 会话 + 2×res(16×hc=" + std::to_string(hcDim) +
+               ")+logits(16×" + std::to_string(vocab) + ") = " + std::to_string(footprint(16)) +
+               " B（容量=块大小，不是 prompt_tokens）；6 块执行期间每步水位不变（0 分配/0 释放）；"
+               "prune 归还回会话基线；chunk=0 容量=prompt_tokens=64（" + std::to_string(footprint(64)) +
+               " B，J04a 不变）；释放会话后回基线";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+void testPrefillChunkCancel(Fx& fx) {
+    const std::string name = "sched_prefill_chunk_cancel";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err, 256)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 4;
+    const std::vector<std::int32_t> pA = makePrompt(64, 17);
+    const std::vector<std::int32_t> pB = {9, 10, 11};
+
+    engine::Qwen4expGenerateResult refB;
+    std::uint32_t posRefB = 0;
+    std::vector<std::int32_t> seenRefB;
+    if (!directRun(fx, sm, pB, eos, maxTok, true, refB, &posRefB, &seenRefB, {}, why)) {
+        report(name, false, "B 参照: " + why);
+        engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+        return;
+    }
+
+    // chunk=16，A 的 should_cancel 第 N 次命中（N=1/2）：取消在块边界生效——
+    // position = N×16（已追加 prompt 前缀）、tokens_seen = prompt 前缀、tokens 空；
+    // 同批 B 不受扰且与串行逐位一致。
+    for (int cancelAt = 1; cancelAt <= 2 && ok; ++cancelAt) {
+        EnvGuard gc("QWEN4EXP_PREFILL_CHUNK", "16");
+        engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+        Qwen4expSession sA, sB;
+        if (!openSess(fx, sm.plan, sm.max_ctx, sA, why) ||
+            !openSess(fx, sm.plan, sm.max_ctx, sB, why)) {
+            ok = false;
+            break;
+        }
+        int calls = 0;
+        auto shouldCancel = [&calls, cancelAt]() {
+            ++calls;
+            return calls >= cancelAt;
+        };
+        engine::Qwen4expSchedJobId idA = 0, idB = 0;
+        engine::HybridStatus st = sched.submit(sA, pA.data(), 64u, eos, maxTok, true, &idA,
+                                               shouldCancel);
+        if (!st.ok()) {
+            ok = false;
+            why = "submit A: " + st.message;
+        }
+        if (ok) {
+            st = sched.submit(sB, pB.data(), 3u, eos, maxTok, true, &idB);
+            if (!st.ok()) {
+                ok = false;
+                why = "submit B: " + st.message;
+            }
+        }
+        if (ok) {
+            while (sched.step()) {
+            }
+        }
+        if (ok) {
+            const auto* rA = sched.job_result(idA);
+            const auto* rB = sched.job_result(idB);
+            engine::Qwen4expSchedState stA = engine::Qwen4expSchedState::Queued;
+            engine::Qwen4expSchedState stB = engine::Qwen4expSchedState::Queued;
+            sched.job_state(idA, &stA);
+            sched.job_state(idB, &stB);
+            std::uint64_t bA = 0;
+            sched.job_blocks_run(idA, &bA);
+            const std::uint32_t appended = static_cast<std::uint32_t>(16 * cancelAt);
+            std::vector<std::int32_t> wantSeen(pA.begin(), pA.begin() + appended);
+            std::string cwhy;
+            if (rA == nullptr || rB == nullptr) {
+                ok = false;
+                why = "job 查询失败";
+            } else if (stA != engine::Qwen4expSchedState::Cancelled || !rA->cancelled ||
+                       rA->finish_reason != "cancelled") {
+                ok = false;
+                why = "A 应 Cancelled/finish=cancelled（第 " + std::to_string(cancelAt) + " 次命中）";
+            } else if (!rA->tokens.empty() || !rA->step_logits.empty()) {
+                ok = false;
+                why = "A 取消后不应产出 token/step_logits";
+            } else if (bA != static_cast<std::uint64_t>(cancelAt)) {
+                ok = false;
+                why = "A blocks_run 应 = " + std::to_string(cancelAt) + "，实际 " +
+                      std::to_string(bA);
+            } else if (sA.position != appended || sA.tokens_seen != wantSeen) {
+                ok = false;
+                why = "A 终态应 position=" + std::to_string(appended) +
+                      "、tokens_seen=prompt 前缀 " + std::to_string(appended) +
+                      "（取消在块边界生效、剩余 prompt 块不追加）；实际 position=" +
+                      std::to_string(sA.position);
+            } else if (stB != engine::Qwen4expSchedState::Done ||
+                       !resultsEqual(*rB, refB, cwhy) || sB.position != posRefB ||
+                       sB.tokens_seen != seenRefB) {
+                ok = false;
+                why = "A 预填中途取消后 B 应与串行逐位一致且 Done: " + cwhy;
+            } else if (calls != cancelAt) {
+                ok = false;
+                why = "A 的 should_cancel 调用次数应 = " + std::to_string(cancelAt) + "（取消后不再"
+                      "调块），实际 " + std::to_string(calls);
+            }
+        }
+        sched.prune(idA);
+        sched.prune(idB);
+        engine::release_qwen4exp_session(fx.pool, &sA);
+        engine::release_qwen4exp_session(fx.pool, &sB);
+        if (ok && fx.pool.stats().liveBytes != baseLive) {
+            ok = false;
+            why = "释放后池 liveBytes 未回基线";
+        }
+    }
+
+    // chunk=0（J04a 口径）：第 1 次命中 = 整段预填跑完后停（position=prompt=64）。
+    if (ok) {
+        EnvGuard gc("QWEN4EXP_PREFILL_CHUNK", nullptr);
+        engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+        Qwen4expSession sA;
+        if (!openSess(fx, sm.plan, sm.max_ctx, sA, why)) {
+            ok = false;
+        } else {
+            int calls = 0;
+            auto shouldCancel = [&calls]() {
+                ++calls;
+                return calls >= 1;
+            };
+            engine::Qwen4expSchedJobId idA = 0;
+            engine::HybridStatus st = sched.submit(sA, pA.data(), 64u, eos, maxTok, true, &idA,
+                                                   shouldCancel);
+            if (!st.ok()) {
+                ok = false;
+                why = "chunk=0 submit A: " + st.message;
+            } else {
+                while (sched.step()) {
+                }
+                const auto* rA = sched.job_result(idA);
+                std::uint64_t bA = 0;
+                sched.job_blocks_run(idA, &bA);
+                if (rA == nullptr || !rA->cancelled || rA->finish_reason != "cancelled" ||
+                    !rA->tokens.empty()) {
+                    ok = false;
+                    why = "chunk=0 第 1 次命中应整段预填后取消";
+                } else if (sA.position != 64 || sA.tokens_seen != pA || bA != 1) {
+                    ok = false;
+                    why = "chunk=0 取消终态应 position=prompt=64、tokens_seen=整段 prompt、1 块";
+                }
+            }
+            sched.prune(idA);
+            engine::release_qwen4exp_session(fx.pool, &sA);
+        }
+        if (ok && fx.pool.stats().liveBytes != baseLive) {
+            ok = false;
+            why = "chunk=0 释放后池 liveBytes 未回基线";
+        }
+    }
+    if (ok) {
+        info = "chunk=16：should_cancel 第 1/2 次命中 → A Cancelled、tokens/step_logits 空、"
+               "position=16/32、tokens_seen=prompt 前缀、blocks_run=1/2（剩余 prompt 块不追加）；"
+               "同批 B 与串行逐位一致且 Done；chunk=0 第 1 次命中 → position=prompt=64（J04a 口径）";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
 // C. 真实主模型（门控）
 // ---------------------------------------------------------------------------
 
@@ -2811,6 +3776,7 @@ void testRealCancelInFlight(RealCtx& rc) {
 
 int main() {
     testEnvContract();
+    testPrefillChunkEnv();
     {
         Fx fx;
         if (!fx.device.available()) {
@@ -2819,7 +3785,9 @@ int main() {
                   "sched_synth_cancel_isolation", "sched_synth_cancel_two_state_parity",
                   "sched_synth_three_session_fairness", "sched_synth_env_switch",
                   "sched_synth_threaded_cancel", "sched_synth_failure_isolation",
-                  "sched_synth_multi_failure_drain"}) {
+                  "sched_synth_multi_failure_drain", "sched_prefill_chunk_numeric",
+                  "sched_prefill_chunk_boundaries", "sched_prefill_chunk_interleave",
+                  "sched_prefill_chunk_scratch", "sched_prefill_chunk_cancel"}) {
                 skip(n, "设备不可用");
             }
         } else {
@@ -2832,6 +3800,11 @@ int main() {
             testThreadedCancel(fx);
             testFailureIsolation(fx);
             testMultiFailureDrain(fx);
+            testPrefillChunkNumeric(fx);
+            testPrefillChunkBoundaries(fx);
+            testPrefillChunkInterleave(fx);
+            testPrefillChunkScratchPool(fx);
+            testPrefillChunkCancel(fx);
         }
     }
     if (std::getenv("J04_SKIP_REAL") != nullptr) {

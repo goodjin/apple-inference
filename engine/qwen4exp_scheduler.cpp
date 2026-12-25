@@ -6,15 +6,20 @@
 // 同步）；数值语义与 generate_qwen4exp 直通路径逐位一致（同一 appendCore）。
 //
 // 每 job 的状态机（与 generate_qwen4exp 的直通循环逐点对应）：
-//   1) 预填块：run_block(PrefillChunk, prompt_ids, prompt_tokens) → 末行 logits 预测
-//      位置 prompt_tokens 的 token。
+//   1) 预填块：run_block(PrefillChunk, prompt_ids + prompt_offset, n)，其中
+//      n = min(chunk_tokens, prompt_tokens - prompt_offset)（chunk_tokens==0 时
+//      n = prompt_tokens - prompt_offset，即 J04a 整段一块）。每块跑完 prompt_offset
+//      推进 n。J04c：中间预填块（prompt_offset < prompt_tokens）只推进 offset、回
+//      就绪队列尾（块间可切换会话），不消费 logits；最后一块的末行 logits 预测位置
+//      prompt_tokens 的 token。
 //   2) 块后处理（每块跑完都做，顺序与直通循环的「循环顶」一致）：取消检查
 //      （cancel_requested 或 should_cancel）→ 若取消：finish "cancelled"（本块
-//      logits 不消费、不再输出；块内 append 已写入的状态不回退）；
-//      若 tokens.size() >= max_tokens（max_tokens==0 的空循环口径）：finish "length"；
-//      否则消费本块 logits 末行：collect_logits 时存 step_logits → argmax →
+//      logits 不消费、不再输出；块内 append 已写入的状态不回退）；中间预填块 →
+//      回队尾；若 tokens.size() >= max_tokens（max_tokens==0 的空循环口径）：
+//      finish "length"；否则消费本块 logits 末行（行 n-1：预填块 = 本块最后一个
+//      prompt token、decode 块 = 行 0）：collect_logits 时存 step_logits → argmax →
 //      eos → finish "eos"；否则 push token → 达 max_tokens → finish "length"；
-//      否则 pending_token = tok、phase 转 decode、回就绪队列尾。
+//      否则 pending_token = tok、回就绪队列尾（下一块为 decode 块）。
 //   3) decode 块：run_block(DecodeStep, &pending_token, 1) → 同上块后处理。
 //
 // 取消口径（找茬 B1 修复后，与直通 generate 同序）：取消只在「块跑完、消费 logits
@@ -27,6 +32,7 @@
 #include "qwen4exp_scheduler.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -97,6 +103,38 @@ HybridStatus qwen4exp_scheduler_enabled(bool* out, std::string_view task) {
     return okStatus(task);
 }
 
+HybridStatus qwen4exp_prefill_chunk_size(std::uint32_t* out, std::string_view task) {
+    if (out == nullptr) return invalidArg("out", "out 不能为空", task);
+    std::uint32_t chunk = 0;
+    if (const char* env = std::getenv("QWEN4EXP_PREFILL_CHUNK")) {
+        if (env[0] != '\0') {
+            std::uint64_t v = 0;
+            for (const char* p = env; *p != '\0'; ++p) {
+                if (*p < '0' || *p > '9') {
+                    return invalidArg("QWEN4EXP_PREFILL_CHUNK",
+                                      "QWEN4EXP_PREFILL_CHUNK 非法值（应为 0 或 4 的正整数倍）",
+                                      task);
+                }
+                v = v * 10 + static_cast<std::uint64_t>(*p - '0');
+                if (v > 0xFFFFFFFFull) {
+                    return invalidArg("QWEN4EXP_PREFILL_CHUNK",
+                                      "QWEN4EXP_PREFILL_CHUNK 超出 u32 范围", task);
+                }
+            }
+            // 对齐口径写死：0 = 整段一块；>0 必须为 4 的倍数（QSA compress_ratio=4 /
+            // 页对齐约束），1/3/5/6/... 等非 4 倍数一律拒收（不静默对齐）。
+            if ((v % 4u) != 0u) {
+                return invalidArg("QWEN4EXP_PREFILL_CHUNK",
+                                  "QWEN4EXP_PREFILL_CHUNK 必须为 4 的倍数（QSA/页 4 行对齐）",
+                                  task);
+            }
+            chunk = static_cast<std::uint32_t>(v);
+        }
+    }
+    *out = chunk;
+    return okStatus(task);
+}
+
 const char* to_string(Qwen4expSchedState state) {
     switch (state) {
         case Qwen4expSchedState::Queued:
@@ -133,7 +171,11 @@ struct Qwen4expScheduler::Impl {
         // state 可被 request_cancel（另一线程）读取 → 原子；其余字段由调度线程独占
         // （查询类接口在调度线程/run 返回后调用）。
         std::atomic<Qwen4expSchedState> state{Qwen4expSchedState::Queued};
-        bool prefilled = false;          // 预填块已跑完、后续为 decode 块
+        // J04c 预填分块：prompt_offset = 已追加的 prompt token 数；chunk_tokens =
+        // 有效块大小（0 = 整段 prompt 一块，J04a 现状）。prompt_offset 达到
+        // prompt_ids.size() 后后续块为 decode 块。
+        std::uint32_t prompt_offset = 0;
+        std::uint32_t chunk_tokens = 0;
         std::int32_t pending_token = 0;  // 待 decode 追加的 token
         std::uint64_t blocks_run = 0;
         Qwen4expGenerateResult result;
@@ -189,13 +231,28 @@ struct Qwen4expScheduler::Impl {
         if (job == nullptr) return false;
         // 取消检查只在块后处理里做（与直通 generate 的循环顶同序）：出队后、跑块前
         // 不查取消标记——否则会少 append 一个已输出 token，与直通终态不一致（找茬 B1）。
-        const bool prefill = !job->prefilled;
-        const Qwen4expBlockKind kind =
-            prefill ? Qwen4expBlockKind::PrefillChunk : Qwen4expBlockKind::DecodeStep;
-        const std::int32_t* toks = prefill ? job->prompt_ids.data() : &job->pending_token;
-        const std::uint32_t n = prefill ? static_cast<std::uint32_t>(job->prompt_ids.size()) : 1u;
+        const std::uint32_t promptTotal = static_cast<std::uint32_t>(job->prompt_ids.size());
+        const bool prefill = job->prompt_offset < promptTotal;
+        Qwen4expBlockKind kind = Qwen4expBlockKind::DecodeStep;
+        const std::int32_t* toks = &job->pending_token;
+        std::uint32_t n = 1u;
+        if (prefill) {
+            kind = Qwen4expBlockKind::PrefillChunk;
+            const std::uint32_t remaining = promptTotal - job->prompt_offset;
+            n = (job->chunk_tokens != 0 && job->chunk_tokens < remaining) ? job->chunk_tokens
+                                                                          : remaining;
+            toks = job->prompt_ids.data() + job->prompt_offset;
+        }
+        const auto tStart = std::chrono::steady_clock::now();
+        const std::uint64_t startNs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(tStart.time_since_epoch())
+                .count());
         HybridStatus st = qwen4exp_run_block(cache, queues, pool, plan, weights, *job->exec,
                                              *job->session, kind, toks, n, task);
+        const std::uint64_t elapsedNs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - tStart)
+                .count());
         if (!st.ok()) {
             job->state.store(Qwen4expSchedState::Failed, std::memory_order_release);
             job->status = st;
@@ -205,13 +262,21 @@ struct Qwen4expScheduler::Impl {
             }
             return true;
         }
+        if (prefill) job->prompt_offset += n;
         ++job->blocks_run;
-        block_log.push_back(Qwen4expSchedBlockLog{job->id, kind, n});
+        block_log.push_back(Qwen4expSchedBlockLog{job->id, kind, n, startNs, elapsedNs});
         // 块跑完即停（取消检查点 = 直通 generate 循环顶）：在途块不中断（上面已同步
         // 跑完，块内 append 的状态不回退），本块 logits 不消费、不再产出 token。
+        // chunk>0 时中间预填块后同样检查：取消在块边界生效，prompt 剩余块不再追加。
         if (job->cancel_requested.load(std::memory_order_acquire) ||
             (job->should_cancel && job->should_cancel())) {
             finishCancelled(job);
+            return true;
+        }
+        // J04c 中间预填块：不消费 logits（预测位置仍在 prompt 末），回就绪队列尾让
+        // 其他会话先跑一块（预填阶段也按块粒度交替）。
+        if (prefill && job->prompt_offset < promptTotal) {
+            ready.push_back(job);
             return true;
         }
         // 与 generate 同口径：max_tokens==0 时循环不进入 → 预填后直接 "length"（不消费 logits）。
@@ -240,7 +305,6 @@ struct Qwen4expScheduler::Impl {
         }
         // 尚未结束：下一块是 decode（追加刚生成的 token）→ 回就绪队列尾。
         job->pending_token = tok;
-        job->prefilled = true;
         ready.push_back(job);
         return true;
     }
@@ -274,8 +338,20 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
     if (weight != 1u) {
         return invalidArg("weight", "J04a 只支持权重 1（加权轮转留 J04b）", task);
     }
+    // J04c：预填分块大小（env QWEN4EXP_PREFILL_CHUNK，默认 0 = 整段一块）。
+    // 非法值 → 拒收（不建 job、不分配执行器）。
+    std::uint32_t chunk = 0;
+    {
+        HybridStatus cst = qwen4exp_prefill_chunk_size(&chunk, task);
+        if (!cst.ok()) return cst;
+    }
+    // 有效块大小：chunk ≥ prompt_tokens（或 0）→ 整段一块（chunk_tokens=0）；
+    // 否则按 chunk 切分。执行器容量 = 块上限（chunk 或 prompt_tokens）——分块后
+    // logits 缓冲是 [chunk, vocab]，不是 [prompt_tokens, vocab]（J04a 找茬 N5）。
+    const std::uint32_t effectiveChunk = (chunk > 0 && chunk < prompt_tokens) ? chunk : 0;
+    const std::uint32_t execCapacity = effectiveChunk > 0 ? effectiveChunk : prompt_tokens;
     Qwen4expBlockExecutor* exec = nullptr;
-    HybridStatus st = qwen4exp_block_executor_create(impl_->pool, impl_->plan, prompt_tokens,
+    HybridStatus st = qwen4exp_block_executor_create(impl_->pool, impl_->plan, execCapacity,
                                                      &exec, task);
     if (!st.ok()) return st;
     auto job = std::make_unique<Impl::Job>();
@@ -286,6 +362,7 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
     job->max_tokens = max_tokens;
     job->collect_logits = collect_logits;
     job->weight = weight;
+    job->chunk_tokens = effectiveChunk;
     job->should_cancel = should_cancel;
     job->state.store(Qwen4expSchedState::Queued, std::memory_order_release);
     job->status = okStatus(task);
