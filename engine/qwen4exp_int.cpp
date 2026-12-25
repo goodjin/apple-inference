@@ -87,6 +87,16 @@ bool feedFeaturesCb(void* ctx, const float* concat, std::uint32_t tokens, std::u
     return true;
 }
 
+// K02 重叠实验：按假设的下一轮状态产草稿（只读回调；由 generate 循环的后台线程在 verify
+// 期间调用——这里只转给 DFlashDraftSource::speculative_draft，不碰会话/事务/其他源状态）。
+bool specDraftCb(void* ctx, std::uint32_t position_hat, std::int32_t anchor_hat,
+                 DraftBlock* out) {
+    auto* g = static_cast<IntGlueCtx*>(ctx);
+    if (g == nullptr || g->dflash == nullptr || out == nullptr) return false;
+    *out = g->dflash->speculative_draft(position_hat, anchor_hat, "k02.spec");
+    return !out->tokens.empty();
+}
+
 bool beforeDraftCb(void* ctx, const Qwen4expSession& session, const float* last_logits,
                    std::uint32_t vocab, std::string* err) {
     (void)err;
@@ -349,6 +359,7 @@ HybridStatus generate_qwen4exp_spec_integrated(
             glue.export_layers = src->config().target_layer_ids;
             glue.feed_features = &feedFeaturesCb;
             glue.before_draft = &beforeDraftCb;
+            glue.spec_draft = &specDraftCb;  // K02 重叠实验：仅 QWEN4EXP_K02_OVERLAP=1 时循环才用
         }
         owned = std::move(src);
     }

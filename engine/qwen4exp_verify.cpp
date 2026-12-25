@@ -19,7 +19,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 namespace engine {
@@ -28,6 +30,23 @@ namespace {
 double nowSec() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+// K02 重叠实验开关（默认关 = 现行为零变化）：
+//   QWEN4EXP_K02_OVERLAP：恰为 "1" 才开（其余/未设 = 关；还要求胶水带 spec_draft 回调）。
+//   QWEN4EXP_K02_SPEC_S ：投机假设的接受位数 s_hat（0..6，默认 1；非法值按 1）。
+bool k02OverlapEnvEnabled() {
+    const char* v = std::getenv("QWEN4EXP_K02_OVERLAP");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+std::uint32_t k02SpecSFromEnv() {
+    const char* v = std::getenv("QWEN4EXP_K02_SPEC_S");
+    if (v == nullptr || v[0] == '\0') return 1u;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 0 || n > 6) return 1u;
+    return static_cast<std::uint32_t>(n);
 }
 
 HybridStatus okStatus(std::string_view task) {
@@ -1028,6 +1047,25 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
     // I07 接受路径开关（QWEN4EXP_ACCEPT_MODE；默认 replay = I02 现状零变化）。
     const Qwen4expAcceptMode acceptMode = qwen4exp_accept_mode_from_env();
     const bool truncMode = (acceptMode == Qwen4expAcceptMode::Truncate);
+    // K02 重叠态（默认关）：胶水带 spec_draft + QWEN4EXP_K02_OVERLAP=1 才启用。
+    const bool k02Active =
+        (glue != nullptr && glue->spec_draft != nullptr) && k02OverlapEnvEnabled();
+    const std::uint32_t k02SpecS = k02Active ? k02SpecSFromEnv() : 0u;
+    // 上一次 verify 期间投机产出、且假设已成立的下一轮草稿（命中时本轮采用）。
+    DraftBlock k02Pending;
+    bool k02PendingValid = false;
+    std::uint32_t k02PendingPos = 0;
+    // 一轮的投机草稿任务（主线程起线程 → verify（GPU）并发 → join → 轮末判定）。
+    struct K02SpecJob {
+        bool started = false;
+        std::uint32_t positionHat = 0;
+        std::int32_t anchorHat = 0;
+        double spawnStart = 0.0, spawnEnd = 0.0;
+        double threadStart = 0.0, threadEnd = 0.0;
+        double joinBegin = 0.0, joinEnd = 0.0;
+        DraftBlock block;
+        std::thread thread;
+    };
     std::uint32_t generated = 0;
     std::uint64_t roundCount = 0;
     std::string finishReason = "length";
@@ -1052,6 +1090,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
 
         DraftBlock draft;
         double draftWall = 0.0;
+        bool k02SpecUsed = false;
         if (kReq >= 1) {
             const double dT0 = nowSec();
             if (glue != nullptr && glue->before_draft != nullptr) {
@@ -1063,9 +1102,20 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
                                                ? glue->prompt_hidden_ptr(glue->ctx, session)
                                                : 0;
             const PromptState ps{session.tokens_seen, hiddenPtr, session.position};
-            draft = source->draft(ps, plan, task);
-            draftWall = nowSec() - dT0;
-            ++out.stats.draft_calls;
+            if (k02Active && k02PendingValid && k02PendingPos == session.position) {
+                // K02 命中采用：草稿已在上一轮 verify（GPU）期间由后台线程算好，本轮不付草稿
+                // 墙钟、不调 source->draft()（不碰会话/事务状态）。
+                draft = std::move(k02Pending);
+                k02Pending = DraftBlock{};
+                k02PendingValid = false;
+                k02SpecUsed = true;
+                ++out.stats.k02_used;
+            } else {
+                k02PendingValid = false;
+                draft = source->draft(ps, plan, task);
+                draftWall = nowSec() - dT0;
+                ++out.stats.draft_calls;
+            }
         }
         out.stats.draft_wall_sec += draftWall;
         if (draft.tokens.size() > kReq) {
@@ -1091,6 +1141,29 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
             st = fork_qwen4exp_session(pool, plan, session, checkpoint, task);
             if (!st.ok()) return st;
         }
+        // K02 重叠态：verify（GPU）开始前起后台线程，按假设 H(s_hat) 产「下一轮」草稿——
+        // 本轮 accept s_hat 位 → 下一轮位置 p_hat = p + s_hat + 1、anchor_hat =
+        // draft.tokens[s_hat + 1]（草稿自己对位置 p_hat 的预测）。线程只读源上下文（不碰
+        // 会话/验证窗口的事务状态）；主线程 verify 返回后立即 join（在 feed_features 写源
+        // 上下文之前），轮末按实际 position/anchor 判定假设成立与否。
+        K02SpecJob k02Job;
+        if (k02Active && !draft.tokens.empty() &&
+            draft.tokens.size() > static_cast<std::size_t>(k02SpecS + 1u)) {
+            k02Job.positionHat = p + k02SpecS + 1u;
+            k02Job.anchorHat = draft.tokens[k02SpecS + 1u];
+            k02Job.spawnStart = nowSec();
+            const Qwen4expSpecGlue* gcue = glue;
+            k02Job.thread = std::thread([&k02Job, gcue]() {
+                k02Job.threadStart = nowSec();
+                DraftBlock b;
+                const bool okSpec =
+                    gcue->spec_draft(gcue->ctx, k02Job.positionHat, k02Job.anchorHat, &b);
+                k02Job.block = (okSpec && !b.tokens.empty()) ? std::move(b) : DraftBlock{};
+                k02Job.threadEnd = nowSec();
+            });
+            k02Job.spawnEnd = nowSec();
+            k02Job.started = true;
+        }
         VerifyOptions vo;
         vo.eos_id = eos_id;
         vo.emit_budget = (max_tokens - generated == 0) ? 1u : (max_tokens - generated);
@@ -1104,8 +1177,30 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         const double vT0 = nowSec();
         st = verify_draft(cache, queues, pool, plan, weights, session, checkpoint, draft,
                           last_logits.data(), vr, vo, task);
-        const double vSec = nowSec() - vT0;
+        const double vEnd = nowSec();
+        if (k02Job.started) {
+            k02Job.joinBegin = nowSec();
+            k02Job.thread.join();
+            k02Job.joinEnd = nowSec();
+        }
+        const double vSec = vEnd - vT0;
         if (!st.ok()) return st;
+        // K02：本轮投机 job 的计账公共部分；drop 用于「判定前生成就结束」的出口（预算/eos）。
+        auto k02JoinBlock = [&]() -> double {
+            return (k02Job.threadEnd > k02Job.joinBegin) ? (k02Job.threadEnd - k02Job.joinBegin)
+                                                         : 0.0;
+        };
+        auto k02Drop = [&]() {
+            if (!k02Job.started) return;
+            const double threadWall = k02Job.threadEnd - k02Job.threadStart;
+            out.stats.k02_jobs += 1;
+            out.stats.k02_dropped += 1;
+            out.stats.k02_spec_wall_sec += threadWall;
+            out.stats.k02_join_wait_sec += k02JoinBlock();
+            out.stats.k02_overlap_wall_sec +=
+                std::min(threadWall, std::max(0.0, vEnd - k02Job.threadStart));
+            out.stats.k02_spawn_wall_sec += (k02Job.spawnEnd - k02Job.spawnStart);
+        };
         out.stats.verify_ops += 1;
         out.stats.verify_wall_sec += vSec;
         out.stats.replay_steps += vr.replayed;
@@ -1163,6 +1258,9 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         rec.truncate_steps = vr.truncate_steps;
         rec.truncate_wall_sec = vr.truncate_wall_sec;
         rec.draft_wall_sec = draftWall;
+        rec.k02_spec_used = k02SpecUsed;
+        rec.k02_spec_started = k02Job.started;
+        rec.k02_join_wait_sec = k02Job.started ? k02JoinBlock() : 0.0;
 
         const std::uint32_t s = vr.accepted;
         bool stopNow = false;
@@ -1186,6 +1284,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
             }
         }
         if (stopNow) {
+            k02Drop();
             rec.position_after = session.position;
             recordRound(rec);
             break;
@@ -1195,6 +1294,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
             // 照 G10：step_logits 先记下预测 eos 的这一行，再停止（eos 不产出、不消费）。
             if (config.collect_step_logits) out.step_logits.push_back(vr.bonus_logits);
             finishReason = "eos";
+            k02Drop();
             rec.position_after = session.position;
             recordRound(rec);
             break;
@@ -1208,6 +1308,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         ++generated;
         if (generated >= max_tokens) {
             finishReason = "length";
+            k02Drop();
             rec.position_after = session.position;
             recordRound(rec);
             break;
@@ -1234,6 +1335,37 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         }
         std::memcpy(last_logits.data(), rowOut.ptr,
                     static_cast<std::size_t>(vocab) * sizeof(float));
+        // K02：纠正 append 之后实际下一轮状态已定（session.position 与 last_logits）→ 判定
+        // 本轮 verify 期间投机草稿的假设是否成立：成立 → 下一轮采用（命中）；否则作废并计入
+        // 错误分支浪费。判定本身不改会话/草稿源状态。
+        if (k02Job.started) {
+            const double threadWall = k02Job.threadEnd - k02Job.threadStart;
+            const std::int32_t actualAnchor = argmaxRow(last_logits.data(), vocab);
+            const bool k02Hit = (!k02Job.block.tokens.empty()) && (vr.advanced == k02SpecS) &&
+                                (session.position == k02Job.positionHat) &&
+                                (actualAnchor == k02Job.anchorHat);
+            out.stats.k02_jobs += 1;
+            out.stats.k02_spec_wall_sec += threadWall;
+            out.stats.k02_join_wait_sec += k02JoinBlock();
+            out.stats.k02_overlap_wall_sec +=
+                std::min(threadWall, std::max(0.0, vEnd - k02Job.threadStart));
+            out.stats.k02_spawn_wall_sec += (k02Job.spawnEnd - k02Job.spawnStart);
+            rec.k02_spec_hit = k02Hit;
+            if ((vr.advanced == k02SpecS) && (session.position == k02Job.positionHat)) {
+                out.stats.k02_pos_match += 1;
+            }
+            if (actualAnchor == k02Job.anchorHat) out.stats.k02_anchor_match += 1;
+            if (k02Hit) {
+                out.stats.k02_hits += 1;
+                out.stats.k02_saved_wall_sec += (threadWall - k02JoinBlock());
+                k02Pending = std::move(k02Job.block);
+                k02PendingPos = k02Job.positionHat;
+                k02PendingValid = true;
+            } else {
+                out.stats.k02_misses += 1;
+                out.stats.k02_wasted_wall_sec += threadWall;
+            }
+        }
         rec.position_after = session.position;
         recordRound(rec);
     }

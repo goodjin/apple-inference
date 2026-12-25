@@ -288,6 +288,11 @@ struct Qwen4expSpecGlue {
                          std::uint32_t vocab, std::string* err) = nullptr;
     // I07 自适应：每轮结束后回调（可选；nullptr = 不观测）。只读观测，不改循环行为。
     void (*on_round)(void* ctx, const Qwen4expRoundObservation& obs) = nullptr;
+    // K02 重叠实验（可选；nullptr = 不观测、不启用重叠）：按「假设的下一轮状态」产草稿的
+    // 只读回调——由后台线程在 verify（GPU）期间调用，实现必须只读、不改源/会话状态
+    // （见 DFlashDraftSource::speculative_draft）。仅当 QWEN4EXP_K02_OVERLAP=1 时循环才用。
+    bool (*spec_draft)(void* ctx, std::uint32_t position_hat, std::int32_t anchor_hat,
+                       DraftBlock* out) = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -344,6 +349,11 @@ struct Qwen4expSpecRound {
     double truncate_wall_sec = 0.0;      // 截断（清行 + 快照恢复 + 状态重放）墙钟
     double draft_wall_sec = 0.0;         // source->draft() 墙钟
     double round_wall_sec = 0.0;         // 本轮总墙钟（draft + verify + 产出 + 纠正 append）
+    // ---- K02 重叠实验（纯追加；重叠关时恒 false/0）----
+    bool k02_spec_used = false;          // 本轮草稿来自上一轮 verify 期间的投机（命中采用）
+    bool k02_spec_started = false;       // 本轮 verify 期间发起了下一轮投机草稿线程
+    bool k02_spec_hit = false;           // 本轮发起的投机假设成立（下一轮可用）
+    double k02_join_wait_sec = 0.0;      // 本轮主线程 join 等投机线程的额外阻塞墙钟
 };
 
 struct Qwen4expSpecStats {
@@ -364,6 +374,20 @@ struct Qwen4expSpecStats {
     double truncate_wall_sec = 0.0;      // 截断累计墙钟
     double draft_wall_sec = 0.0;         // source->draft() 累计墙钟
     double prefill_wall_sec = 0.0;       // prefill append 墙钟（decode 循环 = generate_wall_sec − 本项）
+    // ---- K02 重叠实验（纯追加；重叠关时恒 0）----
+    std::uint64_t k02_jobs = 0;          // 发起的投机草稿线程数（每次 verify 至多 1 个）
+    std::uint64_t k02_hits = 0;          // 假设成立（下一轮位置+anchor 一致）的投机草稿数
+    std::uint64_t k02_misses = 0;        // 假设不成立、作废的投机草稿数
+    std::uint64_t k02_dropped = 0;       // 已发起但生成在判定前结束（预算/eos）的投机草稿数
+    std::uint64_t k02_used = 0;          // 实际被下一轮采用的投机草稿数（≤ hits）
+    std::uint64_t k02_pos_match = 0;     // 假设的位置成立（advanced == s_hat）的 job 数
+    std::uint64_t k02_anchor_match = 0;  // 假设的 anchor 成立（下一轮 anchor == anchor_hat）的 job 数
+    double k02_spec_wall_sec = 0.0;      // 投机草稿线程墙钟合计（全部 job）
+    double k02_wasted_wall_sec = 0.0;    // 作废（miss）的投机草稿墙钟合计 = 错误分支浪费
+    double k02_join_wait_sec = 0.0;      // 主线程 join 额外阻塞墙钟合计（> verify 窗口的部分）
+    double k02_saved_wall_sec = 0.0;     // 命中时藏进 verify 窗口的墙钟合计（thread_wall − join_block）
+    double k02_overlap_wall_sec = 0.0;   // 投机线程与 verify 实际并发重叠的墙钟合计
+    double k02_spawn_wall_sec = 0.0;     // 起线程的调用开销合计（std::thread 构造）
 };
 
 struct Qwen4expSpecResult {

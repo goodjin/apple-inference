@@ -217,17 +217,24 @@ public:
     // 要求 position == context_length()；block_tokens==0 → block_size，否则 ∈ [2, block_size]
     // （块内因果 + 2-tap 零填充移位卷积 → 前 block_tokens 行的输出与整块前向的对应行
     //  逐位相同，尾块截断只算需要的行）。输出 out_hidden [block_tokens, hidden]。
+    // K02（重叠实验，纯追加）：pad_rows > 0 表示位置 [ctx_len_, ctx_len_+pad_rows) 的上下文
+    // KV 尚未知，按零向量占位（score 0、value 0）；此时要求 position == ctx_len_ + pad_rows。
+    // pad_rows == 0 时与既有语义逐位相同（要求 position == context_length()）。
     bool forward_block(std::int32_t anchor_token, std::uint32_t position,
                        const DFlashTargetHooks& hooks, std::vector<float>* out_hidden,
-                       std::string* err = nullptr, std::uint32_t block_tokens = 0) const;
+                       std::string* err = nullptr, std::uint32_t block_tokens = 0,
+                       std::uint32_t pad_rows = 0) const;
 
     // 块预测 → DraftBlock（source="dflash"）：tokens[0]=anchor，tokens[1..] = selector
     // 贪心路径；max_block==0 → block_size，否则 min(max_block, block_size)（≤ block_size）。
     // block_len = 实际预测位数（含 anchor）；只对需要的 slot 跑 lm_head top-k 与
     // selector（max_block < block_size 时少算尾 slot，不浪费）。要求同 forward_block。
+    // pad_rows：K02 重叠实验的零占位上下文行数（要求 position == ctx_len_ + pad_rows；
+    // 0 = 既有语义）。
     bool predict_block(std::int32_t anchor_token, std::uint32_t position,
                        const DFlashTargetHooks& hooks, DraftBlock* out,
-                       std::string* err = nullptr, std::uint32_t max_block = 0) const;
+                       std::string* err = nullptr, std::uint32_t max_block = 0,
+                       std::uint32_t pad_rows = 0) const;
 
 private:
     struct LayerTensors {
@@ -313,6 +320,15 @@ public:
                      std::string_view task = "i.draft") override;
     std::uint32_t max_block() const override;
     bool available() const override;
+
+    // K02（重叠实验，纯追加）：按「假设的下一轮状态」产草稿——只读、不改本对象任何状态
+    // （可在后台线程与主线程的 verify（GPU）并发调用；调用方保证期间没有 append_context
+    // 在写上下文）。position_hat >= context_length()；缺的上下文行（
+    // [context_length(), position_hat)）按零向量占位（score 0 / value 0，见 forward_block
+    // 的 pad_rows）。anchor_hat = 假设的主模型下一轮 anchor。不可用/越界/position_hat 落后
+    // 于上下文 → 返回空块。结果确定性（同输入两次逐位相同）。
+    DraftBlock speculative_draft(std::uint32_t position_hat, std::int32_t anchor_hat,
+                                 std::string_view task = "k02.spec") const;
 
     const DFlashModelConfig& config() const { return model_cfg_; }
     const DFlashForward& forward() const { return fwd_; }
