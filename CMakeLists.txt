@@ -2521,3 +2521,51 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_scheduler_test.cpp"
     J04_MODEL_DIR_DEFAULT="${J04_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_scheduler_selftest COMMAND qwen4exp_scheduler_selftest)
 endif()
+
+# --- J05.api : 本地端口服务（HTTP/1.1 + SSE，基于 J04 调度器） --------------------
+# 任务卡 tasks/J.md J05「分卡接健康检查、模型列表、聊天、SSE、取消与错误响应」——
+# 专属验收「仅本地独立端口；断连回收，UTF-8 和终止事件正确」。权威设计
+# design/J-engine.md v2 §6（§6.1 形态、§6.2 契约、§6.3 线程模型/断连回收）。
+# src/qwen4exp_serve.{hpp,cpp} : 手写 HTTP/1.1 + SSE 服务器（127.0.0.1 独立端口；
+#   accept 线程 + HTTP 工作线程池 + 调度线程；J05 线程安全请求队列 = J04 就绪
+#   队列入口的 HTTP 端；prune→release 结束顺序；SSE 按完整 UTF-8 码点分帧）。
+# src/main.cpp : 纯追加 `serve` 子命令分派（显式子命令才启动服务）。
+# qwen4exp_serve_selftest : acceptance suite in tests/engine/qwen4exp_serve_test.cpp
+#   （本地 socket 起服务再连：端点/错误/UTF-8 SSE/取消/断连回收/并发交替/排队
+#   上限/幂等/优雅关停/仅 loopback 绑定；合成小模型，短生成控时长）。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_serve_test.cpp")
+  target_sources(a04 PRIVATE src/qwen4exp_serve.cpp)
+  add_executable(qwen4exp_serve_selftest
+    tests/engine/qwen4exp_serve_test.cpp
+    src/qwen4exp_serve.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_serve_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_serve_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_serve_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_serve_selftest PRIVATE
+    J05_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME qwen4exp_serve_selftest COMMAND qwen4exp_serve_selftest)
+endif()

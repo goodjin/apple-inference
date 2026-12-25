@@ -9,6 +9,7 @@
 #include "exit_codes.h"
 #include "generate_cmd.hpp"
 #include "qwen4exp_cmd.hpp"
+#include "qwen4exp_serve.hpp"
 
 #include <cstdio>
 #include <string_view>
@@ -44,6 +45,10 @@ int main(int argc, char** argv) {
     // G09：generate-qwen4exp 子命令（Qwen4 混合架构端到端生成）。
     if (argc >= 2 && std::string_view(argv[1]) == "generate-qwen4exp") {
         return a04::qwen4exp::generateMain(argc, argv);
+    }
+    // J05：serve 子命令（本地端口服务；显式子命令才启动，不影响既有 CLI）。
+    if (argc >= 2 && std::string_view(argv[1]) == "serve") {
+        return a04::serve::serveMain(argc, argv);
     }
     a04::cli::ParseResult parsed = a04::cli::parseArguments(argc, argv);
     if (parsed.exitCode != a04::kExitOk) {
