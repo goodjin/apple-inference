@@ -427,6 +427,67 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
                                       std::string_view task = "i01.txn");
 
 // ---------------------------------------------------------------------------
+// I07 截断式接受（QWEN4EXP_ACCEPT_MODE={replay,truncate}，默认 replay = 现状零变化）
+// ---------------------------------------------------------------------------
+// replay  ：I02 现状——branch(All) → T=k 批量 append → accept(All) → commit 滚动重放到
+//           p+accepted（重放 accepted 步 T=1 全层前向；接受率低时比逐步解码还慢）。
+// truncate：不重放全层。批量 append 之后：
+//   1) KV / indexer：COW 部分丢弃——清零 [p+m, p+k) 行，保留已接受的 [p, p+m) 行
+//      （zeroPositionRows 同款行语义）；
+//   2) SSM state / conv 历史 / PLE 历史：顺序状态无法原地回退——先用 I01 分支快照恢复
+//      到 p，再用批量 append 期间捕获的「SSM/PLE 层输入」把前 m 个 token 的**状态更新段**
+//      重放一遍（只更新状态：gdn_input_project → conv → 递推；不跑 ATTN / MoE / 输出头，
+//      不写 KV/indexer，不算 logits）→ 状态与「直接推进 m 步」逐位一致（含 ping-pong
+//      双缓冲与 cur 指针）；
+//   3) position = p+m、tokens_seen 截断到 p+m；分支清除（等价 accept(All)）。
+// 目标：接受 m 个 token 的总前向成本 < m × decode 步（批量 T=k 一次 + 纠正位一次 T=1，
+// 无 m 次全层重放）。
+enum class Qwen4expAcceptMode : std::uint8_t { Replay = 0, Truncate = 1 };
+
+// 开关 QWEN4EXP_ACCEPT_MODE：只认恰好 "truncate" 为 Truncate；未设/"replay"/其他 → Replay
+// （默认 replay = 现状零变化）。每次现读 env（测试可切换）。
+Qwen4expAcceptMode qwen4exp_accept_mode_from_env();
+
+// 截断式接受的「批量 append 期间捕获」（全部是 BufferPool 缓冲，GPU 拷贝，无主机往返）。
+// 由调用方（verify_draft）按批大小 k 分配并在批量 append 后交给 truncate_qwen4exp_session：
+//   layer_bufs[il]（非 0）：第 il 层（仅 SSM/PLE 层）的输入 res_hc [k, hc_dim] f32；
+//   trunk_buf（非 0）：本批 trunk 末层输出 res_hc [k, hc_dim] f32（MTP nextn 的 pending_h
+//                      回退到 p+m−1 用）；
+//   nextn_pending_buf（非 0）：批量前 nextn_pending_h 的快照 [hc_dim] f32（m=0 时回退用）。
+struct Qwen4expAcceptCapture {
+    // layer_bufs[il]（SSM/PLE 层）：该层 SSM 子块的输入——attn 侧 HC mix 产出的单流
+    //   cur [k, n_embd] f32（= runSsmBlock 的 cur；PLE 层在 PLE 注入之后）；
+    rt::BufferId* layer_bufs = nullptr;  // [layer_count]；ATTN 层槽位为 0（不捕获）
+    // ple_in_bufs[il]（仅 PLE 层）：该层输入 res_hc [k, hc_dim] f32（ple_inject 的 hidden）。
+    rt::BufferId* ple_in_bufs = nullptr;
+    rt::BufferId trunk_buf = 0;
+    rt::BufferId nextn_pending_buf = 0;
+    // [layer_count * 3]（可空）：批量前各 SSM/PLE 层的**非活跃** ping-pong 缓冲快照
+    // （[il*3+0]=SSM state、[il*3+1]=SSM conv 历史、[il*3+2]=PLE 历史；无该状态/ATTN 层为 0）。
+    // 仅 m==0（全错，截断到分支点）时用于把非活跃缓冲也恢复成「直接推进 0 步」的样子。
+    rt::BufferId* inactive_bufs = nullptr;
+    std::uint32_t tokens = 0;            // 批大小 k（须 == 批量 append 的 tokens）
+};
+
+// 截断会话到 target（p ≤ target ≤ p+k），前置：
+//   - session 有活动分支 branch(All)（分支点 p = tx.branch_pos[0]==[3]==[4]）；
+//   - 分支之后做过一次 T=k 的批量 append（session.position == p+k），capture 为该次
+//     append 的捕获（capture.tokens == k）；
+//   - target == p+k（全对，无需截断）时只做 accept(All)（不重放）。
+// 调用后：session.position == target；tokens_seen 截断到 target；无活动分支；
+//   主状态（KV/indexer 行、SSM state/conv 历史/PLE 历史含双缓冲与 cur、position、
+//   tokens_seen）与「从 p 直接推进 m=target−p 步」逐位一致；H03 rope 缓存保留
+//   [0, target/ratio) 已缓存块（行未变，仍有效），其余作废待重算。
+// 失败时 session 状态不保证（同 commit 口径）：**所有失败出口都释放分支快照**
+//   （ssm_snap / conv_snap，照 accept(All) 的释放口径）并清除 kQwen4expStateAll 位——
+//   失败后分支作废、不泄漏快照；调用方须 discard / 重开 / 重新 branch 后再用。
+HybridStatus truncate_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                       rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                       const Qwen4expWeights& weights, Qwen4expSession& session,
+                                       std::uint32_t target, const Qwen4expAcceptCapture& capture,
+                                       std::string_view task = "i07.truncate");
+
+// ---------------------------------------------------------------------------
 // 逐层 / 逐栈 / 输出头
 // ---------------------------------------------------------------------------
 
@@ -503,6 +564,8 @@ HybridStatus qwen4exp_embed_tokens(const Qwen4expPlan& plan, const Qwen4expWeigh
 //   逐层写 KV/indexer/SSM state/conv 历史；成功时 position += T、tokens_seen 追加。
 //   失败：position 与 tokens_seen 不变（状态可能已部分写入——与 G10 回滚口径，
 //   G09 只保证不推进 position 与不静默成功）。
+// I07：尾参 capture 非空时（截断式接受）顺带捕获 SSM/PLE 层输入 / trunk 末层输出 /
+// nextn pending_h 快照（见 Qwen4expAcceptCapture）；默认 nullptr = 零变化。
 HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
                                      rt::BufferPool& pool, const Qwen4expPlan& plan,
                                      const Qwen4expWeights& weights,
@@ -510,7 +573,8 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      std::uint32_t tokens, rt::BufferId logits_out,
                                      std::string_view task = "g09.hybrid",
                                      const Qwen4expLayerExport& export_spec = {},
-                                     const Qwen4expNextnHook* nextn = nullptr);
+                                     const Qwen4expNextnHook* nextn = nullptr,
+                                     const Qwen4expAcceptCapture* capture = nullptr);
 
 // greedy 生成结果（jsonl 输出所需的每步信息）。
 struct Qwen4expGenerateResult {

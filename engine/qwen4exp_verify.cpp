@@ -7,6 +7,8 @@
 #include "qwen4exp_verify.hpp"
 
 #include "qwen4exp_sampling.hpp"
+#include "qwen4exp_draft_mtp.hpp"  // I07：nextn 预测槽布局（MtpNextnPred，只读结构体，不调用 MTP 函数）
+#include "qwen4exp_kernels_moe.hpp"  // I07：截断后回退 nextn pending_h（rt::moe_copy_bytes）
 
 #include "buffer.hpp"
 #include "pipeline.hpp"
@@ -160,6 +162,169 @@ std::int32_t wrongTokenOf(std::int32_t t, std::uint32_t vocab) {
 }
 
 // ---------------------------------------------------------------------------
+// I07 截断式接受：捕获缓冲租约 + nextn 回退辅助（只在 accept_mode == Truncate 用）
+// ---------------------------------------------------------------------------
+struct CaptureLease {
+    rt::BufferPool* pool = nullptr;
+    std::vector<rt::BufferId> ids;
+    ~CaptureLease() {
+        if (pool != nullptr) {
+            for (rt::BufferId id : ids) {
+                if (id != 0) pool->release(id, "i07.capture");
+            }
+        }
+    }
+};
+
+HybridStatus allocCaptureBuf(rt::BufferPool& pool, std::uint64_t bytes, const char* name,
+                             std::string_view task, rt::BufferId* out) {
+    rt::BufferDesc desc;
+    desc.bytes = bytes;
+    desc.access = rt::Access::ReadWrite;
+    rt::Bytes outBytes = 0;
+    void* p = nullptr;
+    rt::BufferId id = 0;
+    const rt::Status rs = pool.allocate(desc, id, p, outBytes, task);
+    if (rs.code != rt::Status::Code::Ok) return runtimeError(rs, name, task);
+    *out = id;
+    return okStatus(task);
+}
+
+// 按批大小 k 分配捕获缓冲（见 Qwen4expAcceptCapture）：
+//   layerBufs[il]   ：非 ATTN 层 [k, hc_dim]（层输入）；
+//   inactiveBufs    ：非 ATTN 层 [il*3+{0,1,2}] = 非活跃 state / conv / PLE 历史快照；
+//   trunkBuf        ：[k, hc_dim]（trunk 末层输出）；
+//   pendingBuf      ：[hc_dim]（批量前 nextn_pending_h 快照；有 nextn 时）。
+HybridStatus prepareAcceptCapture(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                  const Qwen4expSession& session, std::uint32_t k,
+                                  const Qwen4expNextnHook* nextn, CaptureLease& lease,
+                                  std::vector<rt::BufferId>& layerBufs,
+                                  std::vector<rt::BufferId>& pleInBufs,
+                                  std::vector<rt::BufferId>& inactiveBufs,
+                                  Qwen4expAcceptCapture& cap, std::string_view task) {
+    const Qwen4expHparams& hp = plan.hparams();
+    const int nl = plan.layer_count();
+    const std::uint64_t rowBytes = static_cast<std::uint64_t>(hp.hc_dim) * sizeof(float);
+    const std::uint64_t layerBytes = static_cast<std::uint64_t>(k) * rowBytes;
+    const std::uint64_t ssmInBytes = static_cast<std::uint64_t>(k) * hp.n_embd * sizeof(float);
+    layerBufs.assign(static_cast<std::size_t>(nl), 0);
+    pleInBufs.assign(static_cast<std::size_t>(nl), 0);
+    inactiveBufs.assign(static_cast<std::size_t>(nl) * 3, 0);
+    const std::uint64_t stateBytes = static_cast<std::uint64_t>(hp.ssm_dt_rank) * hp.ssm_state *
+                                     hp.ssm_state * sizeof(float);
+    const std::uint64_t convBytes =
+        static_cast<std::uint64_t>(hp.ssm_d_conv - 1) * hp.ssm_conv_dim * sizeof(float);
+    const std::uint64_t pleBytes =
+        static_cast<std::uint64_t>(hp.ple_conv_kernel > 0 ? hp.ple_conv_kernel - 1 : 0) *
+        static_cast<std::uint64_t>(hp.ple_ngram_size > 0 ? hp.ple_ngram_size : 0) * hp.hc_dim *
+        sizeof(float);
+    lease.pool = &pool;
+    for (int il = 0; il < nl; ++il) {
+        const Qwen4expLayerKind kind = plan.layer_kind(il);
+        if (kind == Qwen4expLayerKind::Attn) continue;
+        rt::BufferId id = 0;
+        HybridStatus st = allocCaptureBuf(pool, ssmInBytes, "i07.capture_ssm_in", task, &id);
+        if (!st.ok()) return st;
+        lease.ids.push_back(id);
+        layerBufs[static_cast<std::size_t>(il)] = id;
+        if (kind == Qwen4expLayerKind::Ple) {
+            rt::BufferId pid = 0;
+            st = allocCaptureBuf(pool, layerBytes, "i07.capture_ple_in", task, &pid);
+            if (!st.ok()) return st;
+            lease.ids.push_back(pid);
+            pleInBufs[static_cast<std::size_t>(il)] = pid;
+        }
+        for (int which = 0; which < 3; ++which) {
+            if (which == 2 && kind != Qwen4expLayerKind::Ple) continue;
+            const std::uint64_t nb = (which == 0) ? stateBytes : (which == 1 ? convBytes : pleBytes);
+            if (nb == 0) continue;
+            rt::BufferId sid = 0;
+            st = allocCaptureBuf(pool, nb, "i07.capture_inactive", task, &sid);
+            if (!st.ok()) return st;
+            lease.ids.push_back(sid);
+            inactiveBufs[static_cast<std::size_t>(il) * 3 + static_cast<std::size_t>(which)] = sid;
+        }
+    }
+    rt::BufferId trunk = 0;
+    HybridStatus st = allocCaptureBuf(pool, layerBytes, "i07.capture_trunk", task, &trunk);
+    if (!st.ok()) return st;
+    lease.ids.push_back(trunk);
+    rt::BufferId pend = 0;
+    if (nextn != nullptr && session.nextn_pending_h != 0) {
+        st = allocCaptureBuf(pool, rowBytes, "i07.capture_pending", task, &pend);
+        if (!st.ok()) return st;
+        lease.ids.push_back(pend);
+    }
+    cap.layer_bufs = layerBufs.data();
+    cap.ple_in_bufs = pleInBufs.data();
+    cap.trunk_buf = trunk;
+    cap.nextn_pending_buf = pend;
+    cap.inactive_bufs = inactiveBufs.data();
+    cap.tokens = k;
+    return okStatus(task);
+}
+
+// 清零 [posBegin, posEnd) 行（每 slice 连续 maxCtx 行 × sliceDim 个 float）。
+void zeroFloatRows(void* base, std::uint32_t nSlices, std::uint32_t maxCtx, std::uint32_t sliceDim,
+                   std::uint32_t posBegin, std::uint32_t posEnd) {
+    if (base == nullptr || posEnd <= posBegin) return;
+    const std::uint64_t rowBytes = static_cast<std::uint64_t>(sliceDim) * sizeof(float);
+    const std::uint64_t bytes = static_cast<std::uint64_t>(posEnd - posBegin) * rowBytes;
+    auto* p = static_cast<std::uint8_t*>(base);
+    for (std::uint32_t sl = 0; sl < nSlices; ++sl) {
+        const std::uint64_t off = (static_cast<std::uint64_t>(sl) * maxCtx + posBegin) * rowBytes;
+        std::memset(p + off, 0, static_cast<std::size_t>(bytes));
+    }
+}
+
+// 截断后回退 MTP nextn 状态（advance < k）：批量 nextn 已推进到 p+k，要回到 p+advance：
+//   - pending_h = 批量前快照（advance==0）或 trunk_out[advance−1]（advance>0）；
+//   - 预测槽 valid=0（位置 p+k ≠ p+advance；下一轮 draft 不会被调用在 p+advance 上——
+//     纠正位 append 会带 hook 重算 pred 到 p+advance+1）；
+//   - nextn KV/indexer 的 [p+advance, p+k) 行清零（不变式：位置 ≥ position 的行恒 0）。
+HybridStatus rewindNextnAfterTruncate(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                      const Qwen4expPlan& plan, Qwen4expSession& session,
+                                      std::uint32_t p, std::uint32_t advance, std::uint32_t k,
+                                      const Qwen4expAcceptCapture& capture,
+                                      const Qwen4expNextnHook* nextn, std::string_view task) {
+    if (nextn == nullptr || advance >= k) return okStatus(task);
+    const Qwen4expHparams& hp = plan.hparams();
+    const std::uint64_t hcBytes = static_cast<std::uint64_t>(hp.hc_dim) * sizeof(float);
+    if (session.nextn_pending_h != 0) {
+        rt::BufferId src = 0;
+        std::uint64_t srcOff = 0;
+        if (advance > 0 && capture.trunk_buf != 0) {
+            src = capture.trunk_buf;
+            srcOff = static_cast<std::uint64_t>(advance - 1) * hcBytes;
+        } else if (capture.nextn_pending_buf != 0) {
+            src = capture.nextn_pending_buf;
+        }
+        if (src != 0) {
+            const rt::Status cs = rt::moe_copy_bytes(cache, queues, src, session.nextn_pending_h,
+                                                     srcOff, 0, hcBytes, "i07.nextn_pending");
+            if (cs.code != rt::Status::Code::Ok) {
+                return runtimeError(cs, "i07.nextn_pending", task);
+            }
+        }
+    }
+    if (session.nextn_pred_cpu != nullptr) {
+        auto* pred = static_cast<MtpNextnPred*>(session.nextn_pred_cpu);
+        pred->valid = 0;
+    }
+    const std::uint32_t target = p + advance;
+    const std::uint32_t end = p + k;
+    if (session.nextn_kv_cpu != nullptr) {
+        zeroFloatRows(session.nextn_kv_cpu, static_cast<std::uint32_t>(2 * hp.n_head_kv),
+                      session.max_ctx, static_cast<std::uint32_t>(hp.head_dim), target, end);
+    }
+    if (session.nextn_indexer_cpu != nullptr) {
+        zeroFloatRows(session.nextn_indexer_cpu, 1, session.max_ctx,
+                      static_cast<std::uint32_t>(hp.indexer_key_length), target, end);
+    }
+    return okStatus(task);
+}
+
+// ---------------------------------------------------------------------------
 // I06 采样验证（verify_draft 的 VerifyMode::Sampling 路径；口径见头注释与
 // qwen4exp_sampling.hpp 文件头）。状态推进与贪心同口径：branch(All) → T=k 批量
 // append → 逐位耦合拒绝校正 → accept(All) → commit 滚动重放到 p+accepted。
@@ -195,6 +360,7 @@ HybridStatus verifyDraftSampling(rt::PipelineCache& cache, rt::QueueSet& queues,
         return invalidArg("session", "tokens_seen 与 position 不一致", task);
     }
     const std::uint32_t p = session.position;
+    const bool truncMode = (options.accept_mode == Qwen4expAcceptMode::Truncate);
     // 单步采样（空块 / 首位非法）：从 last_logits 的 p_t 采样 1 个 token（恰 1 个随机数；
     // 分布退化 → 贪心 argmax 且不消费随机数）。不改会话，等价 G10 单步的采样版。
     auto fillSingleStep = [&](const float* logits) {
@@ -230,13 +396,16 @@ HybridStatus verifyDraftSampling(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (static_cast<std::uint64_t>(p) + nRequested > session.max_ctx) {
         return capacity("position", "position + draft.tokens.size() 超过 max_ctx", task);
     }
-    if (checkpoint.max_ctx != session.max_ctx || checkpoint.n_layer != session.n_layer ||
-        checkpoint.position != p ||
-        checkpoint.tokens_seen.size() != static_cast<std::size_t>(p)) {
-        return invalidArg("checkpoint", "checkpoint 必须是 session 在当前位置的 fork", task);
-    }
-    if (checkpoint.txn.mask != 0) {
-        return invalidArg("checkpoint", "检查点有活动分支（先 accept/discard）", task);
+    // I07 Truncate：不重放全层，不需要 checkpoint（可为空会话；不做 checkpoint 校验）。
+    if (!truncMode) {
+        if (checkpoint.max_ctx != session.max_ctx || checkpoint.n_layer != session.n_layer ||
+            checkpoint.position != p ||
+            checkpoint.tokens_seen.size() != static_cast<std::size_t>(p)) {
+            return invalidArg("checkpoint", "checkpoint 必须是 session 在当前位置的 fork", task);
+        }
+        if (checkpoint.txn.mask != 0) {
+            return invalidArg("checkpoint", "检查点有活动分支（先 accept/discard）", task);
+        }
     }
 
     // 合法 token 前缀 k（与贪心同口径：越界 id 在首个越界位截断，视作该位不匹配）。
@@ -272,12 +441,26 @@ HybridStatus verifyDraftSampling(rt::PipelineCache& cache, rt::QueueSet& queues,
         return st;
     }
 
+    // 2b) I07 截断式接受：捕获缓冲（Replay 模式不分配）。
+    CaptureLease capLease;
+    std::vector<rt::BufferId> capLayerBufs, capPleInBufs, capInactiveBufs;
+    Qwen4expAcceptCapture capture{};
+    if (truncMode) {
+        st = prepareAcceptCapture(pool, plan, session, static_cast<std::uint32_t>(k), options.nextn,
+                                  capLease, capLayerBufs, capPleInBufs, capInactiveBufs, capture,
+                                  task);
+        if (!st.ok()) {
+            (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+            return st;
+        }
+    }
+
     // 3) 因果块一次批量前向：T=k append。
     st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, draft.tokens.data(),
                                  static_cast<std::uint32_t>(k), batch.id, task,
                                  options.batch_export != nullptr ? *options.batch_export
                                                                  : Qwen4expLayerExport{},
-                                 options.nextn);
+                                 options.nextn, truncMode ? &capture : nullptr);
     if (!st.ok()) {
         (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
         return st;
@@ -328,31 +511,54 @@ HybridStatus verifyDraftSampling(rt::PipelineCache& cache, rt::QueueSet& queues,
         }
     }
 
-    // 6) accept(All)：收分支并保留推进后的状态。
-    st = accept_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
-    if (!st.ok()) return st;
-
-    // 7) commit 滚动重放到 target = p+advance（重放末步写出位置 target 的精确 logits）。
+    // 6) 收分支 + 推进状态（I07：Truncate 不重放全层；Replay 同 I06 现状）。
     const std::uint32_t target = p + advance;
-    std::uint32_t replayed = 0;
-    st = commit_qwen4exp_session(cache, queues, pool, plan, weights, session, checkpoint, target,
-                                 &replayed, advance > 0 ? next.id : 0, task, options.nextn);
-    if (!st.ok()) return st;
-    out.replayed = replayed;
+    if (truncMode) {
+        // 总是走 truncate（全对时只修正 conv/PLE 历史 ping-pong 布局）。
+        const double t0 = nowSec();
+        st = truncate_qwen4exp_session(cache, queues, pool, plan, weights, session, target,
+                                       capture, task);
+        out.truncate_wall_sec = nowSec() - t0;
+        if (!st.ok()) return st;
+        out.truncated = (advance < k);
+        out.truncate_steps = advance;
+        out.advanced = advance;
+        st = rewindNextnAfterTruncate(cache, queues, plan, session, p, advance,
+                                      static_cast<std::uint32_t>(k), capture, options.nextn, task);
+        if (!st.ok()) return st;
+    } else {
+        st = accept_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+        if (!st.ok()) return st;
+        // 7) commit 滚动重放到 target = p+advance（重放末步写出位置 target 的精确 logits）。
+        std::uint32_t replayed = 0;
+        st = commit_qwen4exp_session(cache, queues, pool, plan, weights, session, checkpoint, target,
+                                     &replayed, advance > 0 ? next.id : 0, task, options.nextn);
+        if (!st.ok()) return st;
+        out.replayed = replayed;
+        out.advanced = replayed;
+    }
     out.committed = true;
     out.committed_position = session.position;
 
     // 8) 拒绝位 / eos 位 / 全对 bonus：
+    //    Truncate：精确 logits 取验证批量行（T=k 批量行与逐步 T=1 行逐位一致，I02 §5 已证）。
+    auto exactLogitsAt = [&](std::uint32_t pos0) -> const float* {
+        if (truncMode) {
+            if (pos0 == 0) return last_logits;
+            return rows + static_cast<std::size_t>(pos0 - 1) * vocab;
+        }
+        return (pos0 == 0) ? last_logits : static_cast<const float*>(next.ptr);
+    };
     if (rejected || eosStop) {
         // bonus_token 已在位置 p+s 的验证行上采样（与精确 logits 逐位一致，I02 §5）；
-        // bonus_logits 给位置 p+s 的精确 logits（s==0 取 last_logits，否则重放末步）。
-        const float* exact = (s == 0) ? last_logits : static_cast<const float*>(next.ptr);
+        // bonus_logits 给位置 p+s 的精确 logits（s==0 取 last_logits，否则重放末步/批量行）。
+        const float* exact = exactLogitsAt(s);
         out.bonus_token = sampledToken;
         if (options.collect_bonus_logits) out.bonus_logits.assign(exact, exact + vocab);
         out.eos_at_bonus = eosStop;
     } else if (!budgetCase) {
-        // 全对：bonus 从位置 p+k 的精确 logits（commit 重放末步 next）采样（1 个 u）。
-        const float* exact = static_cast<const float*>(next.ptr);
+        // 全对：bonus 从位置 p+k 的精确 logits 采样（1 个 u）。
+        const float* exact = exactLogitsAt(static_cast<std::uint32_t>(k));
         std::int32_t y = 0;
         if (!pipe.samplePlain(exact, vocab, y)) ++out.sampling_fallbacks;
         out.bonus_token = y;
@@ -481,6 +687,7 @@ HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         return invalidArg("session", "tokens_seen 与 position 不一致", task);
     }
     const std::uint32_t p = session.position;
+    const bool truncMode = (options.accept_mode == Qwen4expAcceptMode::Truncate);
     auto fillSingleStep = [&](std::int32_t token) {
         out.accepted = 0;
         out.first_mismatch = 0;
@@ -512,13 +719,16 @@ HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
     if (static_cast<std::uint64_t>(p) + nRequested > session.max_ctx) {
         return capacity("position", "position + draft.tokens.size() 超过 max_ctx", task);
     }
-    if (checkpoint.max_ctx != session.max_ctx || checkpoint.n_layer != session.n_layer ||
-        checkpoint.position != p ||
-        checkpoint.tokens_seen.size() != static_cast<std::size_t>(p)) {
-        return invalidArg("checkpoint", "checkpoint 必须是 session 在当前位置的 fork", task);
-    }
-    if (checkpoint.txn.mask != 0) {
-        return invalidArg("checkpoint", "检查点有活动分支（先 accept/discard）", task);
+    // I07 Truncate：不重放全层，不需要 checkpoint（可为空会话；不做 checkpoint 校验）。
+    if (!truncMode) {
+        if (checkpoint.max_ctx != session.max_ctx || checkpoint.n_layer != session.n_layer ||
+            checkpoint.position != p ||
+            checkpoint.tokens_seen.size() != static_cast<std::size_t>(p)) {
+            return invalidArg("checkpoint", "checkpoint 必须是 session 在当前位置的 fork", task);
+        }
+        if (checkpoint.txn.mask != 0) {
+            return invalidArg("checkpoint", "检查点有活动分支（先 accept/discard）", task);
+        }
     }
 
     // 合法 token 前缀 k：越界 id 无法送进嵌入表，遇到即停（该位置视作不匹配）。
@@ -555,12 +765,27 @@ HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         return st;
     }
 
+    // 2b) I07 截断式接受：捕获缓冲（SSM/PLE 层输入 / trunk 输出 / nextn 快照 / 非活跃
+    //     ping-pong 快照）。Replay 模式不分配（零变化）。
+    CaptureLease capLease;
+    std::vector<rt::BufferId> capLayerBufs, capPleInBufs, capInactiveBufs;
+    Qwen4expAcceptCapture capture{};
+    if (truncMode) {
+        st = prepareAcceptCapture(pool, plan, session, static_cast<std::uint32_t>(k), options.nextn,
+                                  capLease, capLayerBufs, capPleInBufs, capInactiveBufs, capture,
+                                  task);
+        if (!st.ok()) {
+            (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+            return st;
+        }
+    }
+
     // 3) 因果块一次批量前向：T=k append。
     st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, draft.tokens.data(),
                                  static_cast<std::uint32_t>(k), batch.id, task,
                                  options.batch_export != nullptr ? *options.batch_export
                                                                  : Qwen4expLayerExport{},
-                                 options.nextn);
+                                 options.nextn, truncMode ? &capture : nullptr);
     if (!st.ok()) {
         // 失败时尽力回到分支点（append 失败不推进 position；已写行的清理以 discard 为准）。
         (void)discard_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
@@ -616,25 +841,52 @@ HybridStatus verify_draft(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
         }
     }
 
-    // 6) accept(All)：收分支并保留推进后的状态（commit 要求无活动分支）。
-    st = accept_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
-    if (!st.ok()) return st;
-
-    // 7) commit 滚动重放到 target = p+advance：恢复 checkpoint 后逐 token T=1 重放
-    //    （一致部分接受；重放末步写出位置 target 的精确 logits 到 next）。
+    // 6) 收分支 + 推进状态。
+    //    Replay  ：accept(All) → commit 滚动重放到 p+advance（重放 advance 步全层前向）。
+    //    Truncate：advance < k → truncate（KV/indexer 清零 [p+advance, p+k) 行；SSM/conv/PLE
+    //              状态恢复分支快照后只重放 advance 步的状态更新段）；advance == k（全对）→
+    //              等价 accept(All)（状态已在 p+k）。checkpoint 不使用。
     const std::uint32_t target = p + advance;
-    std::uint32_t replayed = 0;
-    st = commit_qwen4exp_session(cache, queues, pool, plan, weights, session, checkpoint, target,
-                                 &replayed, advance > 0 ? next.id : 0, task, options.nextn);
-    if (!st.ok()) return st;
-    out.replayed = replayed;
+    if (truncMode) {
+        // 总是走 truncate：advance < k 时截断（清尾行 + 状态重放 advance 步）；advance == k
+        // （全对）时只修正 conv/PLE 历史的 ping-pong 布局（SSM 递推/KV/indexer 已逐位一致）。
+        const double t0 = nowSec();
+        st = truncate_qwen4exp_session(cache, queues, pool, plan, weights, session, target,
+                                       capture, task);
+        out.truncate_wall_sec = nowSec() - t0;
+        if (!st.ok()) return st;
+        out.truncated = (advance < k);
+        out.truncate_steps = advance;
+        out.replayed = 0;
+        out.advanced = advance;
+        // MTP nextn 状态回退（advance < k 时批量 nextn 已推进到 p+k）。
+        st = rewindNextnAfterTruncate(cache, queues, plan, session, p, advance,
+                                      static_cast<std::uint32_t>(k), capture, options.nextn, task);
+        if (!st.ok()) return st;
+    } else {
+        // 6) accept(All)：收分支并保留推进后的状态（commit 要求无活动分支）。
+        st = accept_qwen4exp_session(pool, plan, session, kQwen4expStateAll, task);
+        if (!st.ok()) return st;
+
+        // 7) commit 滚动重放到 target = p+advance：恢复 checkpoint 后逐 token T=1 重放
+        //    （一致部分接受；重放末步写出位置 target 的精确 logits 到 next）。
+        std::uint32_t replayed = 0;
+        st = commit_qwen4exp_session(cache, queues, pool, plan, weights, session, checkpoint, target,
+                                     &replayed, advance > 0 ? next.id : 0, task, options.nextn);
+        if (!st.ok()) return st;
+        out.replayed = replayed;
+        out.advanced = replayed;
+    }
     out.committed = true;
     out.committed_position = session.position;
 
     // 8) 纠正 / bonus token = 位置 p+s 的精确 logits argmax（逐步 greedy 的下一步）：
-    //    s==0 取 last_logits；s>0（非预算边界）取 commit 重放末步输出。
+    //    s==0 取 last_logits；s>0 非预算边界取 commit 重放末步输出（Replay）或验证批量行
+    //    s−1（Truncate；T=k 批量行与逐步 T=1 行逐位一致，I02 §5 已证）。
     if (!budgetCase) {
-        const float* exact = (s == 0) ? last_logits : static_cast<const float*>(next.ptr);
+        const float* exact = (s == 0) ? last_logits
+                                      : (truncMode ? rows + static_cast<std::size_t>(s - 1) * vocab
+                                                   : static_cast<const float*>(next.ptr));
         out.bonus_token = argmaxRow(exact, vocab);
         if (options.collect_bonus_logits) out.bonus_logits.assign(exact, exact + vocab);
     } else {
@@ -726,6 +978,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
     }
 
     // prefill（G10 同款）：T=prompt_tokens 一次 append，last_logits = 末行。
+    const double prefillT0 = nowSec();
     BufLease prefill;
     HybridStatus st = leaseBuffer(&pool,
                                   static_cast<std::uint64_t>(prompt_tokens) * vocab * sizeof(float),
@@ -742,6 +995,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         }
         prefillExport = ExportHost{};
     }
+    out.stats.prefill_wall_sec = nowSec() - prefillT0;
     std::vector<float> last_logits(vocab);
     std::memcpy(last_logits.data(),
                 static_cast<const float*>(prefill.ptr) +
@@ -771,11 +1025,15 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         batchExport.setup(glue->export_layers, static_cast<std::uint32_t>(hp.n_embd), cap);
     }
 
+    // I07 接受路径开关（QWEN4EXP_ACCEPT_MODE；默认 replay = I02 现状零变化）。
+    const Qwen4expAcceptMode acceptMode = qwen4exp_accept_mode_from_env();
+    const bool truncMode = (acceptMode == Qwen4expAcceptMode::Truncate);
     std::uint32_t generated = 0;
     std::uint64_t roundCount = 0;
     std::string finishReason = "length";
     bool cancelled = false;
     while (generated < max_tokens) {
+        const double roundT0 = nowSec();
         if (should_cancel && should_cancel()) {
             cancelled = true;
             finishReason = "cancelled";
@@ -793,7 +1051,9 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         kReq = std::min(kReq, max_tokens - generated);
 
         DraftBlock draft;
+        double draftWall = 0.0;
         if (kReq >= 1) {
+            const double dT0 = nowSec();
             if (glue != nullptr && glue->before_draft != nullptr) {
                 if (!glue->before_draft(glue->ctx, session, last_logits.data(), vocab, &glueErr)) {
                     return glueFail("before_draft");
@@ -804,8 +1064,10 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
                                                : 0;
             const PromptState ps{session.tokens_seen, hiddenPtr, session.position};
             draft = source->draft(ps, plan, task);
+            draftWall = nowSec() - dT0;
             ++out.stats.draft_calls;
         }
+        out.stats.draft_wall_sec += draftWall;
         if (draft.tokens.size() > kReq) {
             draft.tokens.resize(kReq);
             if (draft.confidence.size() > kReq) draft.confidence.resize(kReq);
@@ -815,7 +1077,8 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         out.stats.drafted_tokens += draft.tokens.size();
 
         // 空块不需要 checkpoint 副本；非空块先 fork 当前位置检查点。
-        if (!draft.tokens.empty()) {
+        // I07 Truncate：不重放全层，不需要 checkpoint（省去每轮 fork 的全量状态拷贝）。
+        if (!draft.tokens.empty() && !truncMode) {
             if (checkpoint.max_ctx == 0) {
                 st = open_qwen4exp_session(pool, plan, session.max_ctx, checkpoint, task);
                 if (!st.ok()) return st;
@@ -836,6 +1099,7 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         vo.collect_bonus_logits = true;
         vo.nextn = (glue != nullptr) ? glue->hook : nullptr;
         vo.batch_export = wantExport ? &batchExport.spec : nullptr;
+        vo.accept_mode = acceptMode;
         VerifyResult vr;
         const double vT0 = nowSec();
         st = verify_draft(cache, queues, pool, plan, weights, session, checkpoint, draft,
@@ -845,19 +1109,42 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         out.stats.verify_ops += 1;
         out.stats.verify_wall_sec += vSec;
         out.stats.replay_steps += vr.replayed;
-        if (wantExport && vr.replayed > 0) {
-            // 验证批量 append 导出的行 0..replayed-1 = 位置 p..p+replayed-1 的中间层特征。
-            // 用 replayed（= commit 实际推进量 advance）而非 accepted：预算边界
-            // （budget_stop）轮 accepted 可大于 advance（最后一个 emitted token 不消费），
-            // 特征只喂到已提交的 position，保持 context_length == session.position。
-            const float* concat = batchExport.pack(vr.replayed);
-            if (!glue->feed_features(glue->ctx, concat, vr.replayed, p, &glueErr)) {
+        out.stats.truncated_rounds += vr.truncated ? 1 : 0;
+        out.stats.truncate_steps += vr.truncate_steps;
+        out.stats.truncate_wall_sec += vr.truncate_wall_sec;
+        if (wantExport && vr.advanced > 0) {
+            // 验证批量 append 导出的行 0..advanced-1 = 位置 p..p+advanced-1 的中间层特征。
+            // 用 advanced（= 实际推进量：Replay == replayed、Truncate == advance）而非
+            // accepted：预算边界（budget_stop）轮 accepted 可大于 advance（最后一个 emitted
+            // token 不消费），特征只喂到已提交的 position，保持 context_length == position。
+            const float* concat = batchExport.pack(vr.advanced);
+            if (!glue->feed_features(glue->ctx, concat, vr.advanced, p, &glueErr)) {
                 return glueFail("feed_features(accepted)");
             }
         }
         ++roundCount;
-        auto recordRound = [&](const Qwen4expSpecRound& r) {
+        double correctionWall = 0.0;
+        auto recordRound = [&](Qwen4expSpecRound& r) {
+            r.round_wall_sec = nowSec() - roundT0;
             if (config.collect_rounds) out.rounds.push_back(r);
+            if (glue != nullptr && glue->on_round != nullptr) {
+                const std::string srcName =
+                    !draft.source.empty() ? draft.source
+                                          : ((source != nullptr) ? source->name() : std::string());
+                Qwen4expRoundObservation ob;
+                ob.source = srcName.c_str();
+                ob.draft_len = r.draft_len;
+                ob.accepted = r.accepted;
+                ob.emitted = r.emitted;
+                ob.replayed = r.replayed;
+                ob.advanced = r.advanced;
+                ob.truncated = r.truncated;
+                ob.draft_wall_sec = r.draft_wall_sec;
+                ob.verify_wall_sec = r.verify_wall_sec;
+                ob.round_wall_sec = r.round_wall_sec;
+                ob.correction_wall_sec = correctionWall;
+                glue->on_round(glue->ctx, ob);
+            }
         };
 
         Qwen4expSpecRound rec;
@@ -871,6 +1158,11 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
         rec.position_before = p;
         rec.position_after = session.position;
         rec.verify_wall_sec = vSec;
+        rec.truncated = vr.truncated;
+        rec.advanced = vr.advanced;
+        rec.truncate_steps = vr.truncate_steps;
+        rec.truncate_wall_sec = vr.truncate_wall_sec;
+        rec.draft_wall_sec = draftWall;
 
         const std::uint32_t s = vr.accepted;
         bool stopNow = false;
@@ -928,8 +1220,10 @@ HybridStatus generate_qwen4exp_spec(rt::PipelineCache& cache, rt::QueueSet& queu
             corrExport.setup(glue->export_layers, static_cast<std::uint32_t>(hp.n_embd), 1);
             corrSpec = corrExport.spec;
         }
+        const double cT0 = nowSec();
         st = append_qwen4exp_session(cache, queues, pool, plan, weights, session, &c, 1, rowOut.id,
                                      task, corrSpec, glue != nullptr ? glue->hook : nullptr);
+        correctionWall = nowSec() - cT0;
         if (!st.ok()) return st;
         if (wantExport) {
             // 纠正 token 在位置 p+s 的特征（上下文特征补到 p+s，与 position=p+s+1 对齐）。

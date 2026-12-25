@@ -2142,6 +2142,14 @@ target_sources(a04 PRIVATE
   engine/qwen4exp_gdn.cpp
   engine/qwen4exp_qsa.cpp
   engine/qwen4exp_moe.cpp
+  # I07 CLI 投机接线：a04 generate-qwen4exp 走 int 驱动层（选源/胶水/接受路径/自适应）
+  engine/qwen4exp_int.cpp
+  engine/qwen4exp_verify.cpp
+  engine/qwen4exp_sampling.cpp
+  engine/qwen4exp_adaptive.cpp
+  engine/qwen4exp_draft_lookup.cpp
+  engine/qwen4exp_draft_mtp.cpp
+  engine/qwen4exp_draft_dflash.cpp
   runtime/qwen4exp_kernels_hc.cpp
   runtime/qwen4exp_kernels_gdn.cpp
   runtime/qwen4exp_kernels_qsa.cpp
@@ -2829,6 +2837,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_int_test.cpp")
     engine/qwen4exp_int.cpp
     engine/qwen4exp_verify.cpp
     engine/qwen4exp_sampling.cpp
+    engine/qwen4exp_adaptive.cpp
     engine/qwen4exp_draft_lookup.cpp
     engine/qwen4exp_draft_mtp.cpp
     engine/qwen4exp_draft_dflash.cpp
@@ -2868,4 +2877,66 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_int_test.cpp")
     IINT_MODEL_DIR_DEFAULT="${IINT_MODEL_DIR_DEFAULT}"
     IINT_DFLASH_DIR_DEFAULT="${IINT_DFLASH_DIR_DEFAULT}")
   add_test(NAME qwen4exp_int_selftest COMMAND qwen4exp_int_selftest)
+endif()
+
+# ---------------------------------------------------------------------------
+# I07（task/I07）：截断式接受（QWEN4EXP_ACCEPT_MODE=truncate）+ 自适应选择器
+#   + CLI 投机接线。本块只追加：qwen4exp_adaptive_selftest（合成栈截断终态门 /
+#   投机循环 truncate 硬门 / rope cache 截断 / 自适应选择器纯逻辑用例 / 真模型截断门）。
+#   tests/engine/qwen4exp_adaptive_test.cpp；engine/qwen4exp_adaptive.{hpp,cpp}。
+#   qwen4exp_adaptive_selftest [all|synth|logic|real]。
+# ---------------------------------------------------------------------------
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_i07_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_i07_home "$ENV{USERPROFILE}")
+endif()
+set(I07_MODEL_DIR_DEFAULT
+  "${_qwen4exp_i07_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory for I07 selftest; env I07_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_adaptive_test.cpp")
+  add_executable(qwen4exp_adaptive_selftest
+    tests/engine/qwen4exp_adaptive_test.cpp
+    engine/qwen4exp_adaptive.cpp
+    engine/qwen4exp_int.cpp
+    engine/qwen4exp_verify.cpp
+    engine/qwen4exp_sampling.cpp
+    engine/qwen4exp_draft_lookup.cpp
+    engine/qwen4exp_draft_mtp.cpp
+    engine/qwen4exp_draft_dflash.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    compiler/json.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_adaptive_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
+  target_link_libraries(qwen4exp_adaptive_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_adaptive_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_adaptive_selftest PRIVATE
+    I07_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    I07_MODEL_DIR_DEFAULT="${I07_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_adaptive_selftest COMMAND qwen4exp_adaptive_selftest)
 endif()

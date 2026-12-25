@@ -35,6 +35,7 @@
 #define ENGINE_QWEN4EXP_INT_HPP
 
 #include "qwen4exp.hpp"
+#include "qwen4exp_adaptive.hpp"
 #include "qwen4exp_verify.hpp"
 
 #include <cstdint>
@@ -59,15 +60,29 @@ struct Qwen4expIntOptions {
                                    // false：显式开启源（测试用，绕过源自身 env）
     // 测试/嵌入方注入（可选；仅 dflash）：非空时用 attach_weights 挂这份权重（不读目录）。
     const DFlashWeights* dflash_weights = nullptr;
+    // I07 自适应模式：true = 构造全部可加载的候选源（lookup@8、lookup@4、mtp@1、dflash@8）
+    // 并用 AdaptiveDraftSource 包装（选择器按滚动接受率 + 成本模型切换/停用/恢复）；
+    // 默认 false = 读 env QWEN4EXP_ADAPTIVE=1（或 QWEN4EXP_DRAFT_SOURCE=adaptive）。
+    bool adaptive = false;
+    // 自适应选择器配置 / 成本模型（默认 = qwen4exp_adaptive.hpp 的默认值；测试可覆盖）。
+    bool adaptive_custom = false;
+    AdaptiveConfig adaptive_cfg{};
+    AdaptiveCostModel adaptive_cost{};
 };
 
 struct Qwen4expIntStats {
-    std::string source;              // 选用的源名（"" = 无源）
+    std::string source;              // 选用的源名（"" = 无源；自适应 = "adaptive"）
     bool source_available = false;   // 调用开始时源是否可用（关态/加载失败 false）
     bool glue_active = false;        // 胶水是否挂上（MTP attach+hook / DFlash 导出+特征+anchor）
     std::uint64_t nextn_fail_count = 0;  // MTP：内联 nextn 失败次数
     std::uint64_t features_fed = 0;      // DFlash：喂入的上下文特征 token 数
     std::uint64_t features_tokens = 0;   // DFlash：特征喂入调用次数
+    // ---- I07 自适应（纯追加；非自适应模式保持默认值）----
+    bool adaptive_active = false;
+    std::uint32_t adaptive_candidates = 0;  // 候选数
+    std::uint64_t adaptive_disabled = 0;    // 被停用（退避）的候选数（结束时）
+    std::string adaptive_active_source;     // 结束时选择器选中的候选（"" = 关闭）
+    std::uint32_t adaptive_active_k = 0;
 };
 
 // 集成入口：按 env/options 选源并构造胶水，调用 generate_qwen4exp_spec（QWEN4EXP_SPEC 关态

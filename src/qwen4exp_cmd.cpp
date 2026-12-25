@@ -4,6 +4,8 @@
 #include "exit_codes.h"
 #include "qwen4exp.hpp"
 #include "qwen4exp_hc.hpp"
+#include "qwen4exp_int.hpp"
+#include "qwen4exp_verify.hpp"
 #include "qwen4exp_plan.hpp"
 #include "qwen4exp_tune.hpp"
 #include "buffer.hpp"
@@ -13,6 +15,7 @@
 #include "tokenizer.hpp"
 #include "profile.hpp"
 
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -112,6 +115,98 @@ int exitCodeForLoad(const engine::HybridStatus& st) {
 int exitCodeForRun(const engine::HybridStatus& st) {
     if (st.code == engine::HybridCode::InvalidArgument) return a04::kExitInvalidUsage;
     return a04::kExitTestFailure;
+}
+
+// ---- I07 CLI 投机接线：a04 generate-qwen4exp 消费的投机 env ----
+//   QWEN4EXP_SPEC=1                  投机总开关（I02；默认关 = G10 原路径，零变化）
+//   QWEN4EXP_DRAFT_SOURCE=lookup|mtp|dflash|adaptive（自适应）
+//   QWEN4EXP_SAMPLING=1              采样模式（I06；与 SPEC 同开生效）
+//   QWEN4EXP_ACCEPT_MODE=replay|truncate（接受路径；默认 replay = 现状）
+//   QWEN4EXP_SPEC_K=1..8             请求草稿块长（默认 4；≤ 源 max_block 才生效）
+//   QWEN4EXP_ADAPTIVE=1              自适应选择器（等价 DRAFT_SOURCE=adaptive）
+// 未设/非 "1" 时 QWEN4EXP_SPEC 关：走 generate_qwen4exp（G10 原路径），其余 env 一律不读。
+struct SpecCliEnv {
+    bool specOn = false;
+    std::uint32_t k = 4;
+    std::string acceptMode;  // "replay" / "truncate"（诊断打印用）
+};
+
+SpecCliEnv parseSpecCliEnv() {
+    SpecCliEnv e;
+    const char* v = std::getenv("QWEN4EXP_SPEC");
+    e.specOn = (v != nullptr && v[0] == '1' && v[1] == '\0');
+    if (const char* kv = std::getenv("QWEN4EXP_SPEC_K")) {
+        std::int64_t n = 0;
+        if (parseInt64(kv, &n) && n >= 1 && n <= 8) {
+            e.k = static_cast<std::uint32_t>(n);
+        } else {
+            std::fprintf(stderr, "a04 generate-qwen4exp: QWEN4EXP_SPEC_K='%s' 非法（1..8），按 4\n", kv);
+        }
+    }
+    const char* am = std::getenv("QWEN4EXP_ACCEPT_MODE");
+    if (am != nullptr && am[0] != '\0') {
+        if (std::strcmp(am, "truncate") == 0 || std::strcmp(am, "replay") == 0) {
+            e.acceptMode = am;
+        } else {
+            std::fprintf(stderr,
+                         "a04 generate-qwen4exp: QWEN4EXP_ACCEPT_MODE='%s' 只认 replay/truncate，按 replay\n",
+                         am);
+            e.acceptMode = "replay";
+        }
+    } else {
+        e.acceptMode = "replay";
+    }
+    return e;
+}
+
+// 投机模式生成（贪心 / 采样由 QWEN4EXP_SAMPLING 决定，源由 QWEN4EXP_DRAFT_SOURCE / 自适应决定）。
+engine::HybridStatus generateSpecCli(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                     rt::BufferPool& pool, const engine::Qwen4expPlan& plan,
+                                     const engine::Qwen4expWeights& weights,
+                                     engine::Qwen4expSession& s, const std::vector<std::int32_t>& ids,
+                                     std::uint32_t maxTokens, std::int32_t eosId, bool collectLogits,
+                                     const SpecCliEnv& se, engine::Qwen4expSpecResult& spec,
+                                     engine::Qwen4expIntStats& stats, const std::function<bool()>& cancel) {
+    engine::Qwen4expSpecConfig cfg;
+    cfg.block_len = se.k;
+    cfg.collect_step_logits = collectLogits;
+    cfg.collect_rounds = true;
+    engine::Qwen4expIntOptions opt;  // 源/路径全由 env 驱动
+    const engine::HybridStatus st = engine::generate_qwen4exp_spec_integrated(
+        cache, queues, pool, plan, weights, s, ids.data(), static_cast<std::uint32_t>(ids.size()),
+        eosId, maxTokens, cfg, opt, spec, &stats, cancel);
+    if (st.ok()) {
+        const engine::Qwen4expSpecStats& q = spec.stats;
+        const std::uint64_t accepted = q.accepted_tokens;
+        const std::uint64_t drafted = q.drafted_tokens;
+        const double accRate = drafted > 0 ? static_cast<double>(accepted) / static_cast<double>(drafted) : 0.0;
+        std::fprintf(stderr,
+                     "a04 generate-qwen4exp: spec source=%s accept_mode=%s k=%u active=%d "
+                     "adaptive=%d candidates=%u disabled=%u active_source=%s active_k=%u "
+                     "rounds=%llu draft_calls=%llu empty_blocks=%llu drafted=%llu accepted=%llu "
+                     "corrections=%llu bonus=%llu replay_steps=%llu truncated_rounds=%llu "
+                     "truncate_steps=%llu accept_rate=%.4f emitted=%zu finish=%s "
+                     "prefill_wall=%.4f draft_wall=%.4f verify_wall=%.4f truncate_wall=%.4f "
+                     "generate_wall=%.4f\n",
+                     stats.source.c_str(), se.acceptMode.c_str(), se.k,
+                     stats.adaptive_active ? static_cast<int>(stats.adaptive_active_k) : 0,
+                     stats.adaptive_active ? 1 : 0, stats.adaptive_candidates,
+                     static_cast<unsigned>(stats.adaptive_disabled),
+                     stats.adaptive_active_source.empty() ? "-" : stats.adaptive_active_source.c_str(),
+                     stats.adaptive_active_k, static_cast<unsigned long long>(q.rounds),
+                     static_cast<unsigned long long>(q.draft_calls),
+                     static_cast<unsigned long long>(q.empty_blocks),
+                     static_cast<unsigned long long>(q.drafted_tokens),
+                     static_cast<unsigned long long>(q.accepted_tokens),
+                     static_cast<unsigned long long>(q.correction_tokens),
+                     static_cast<unsigned long long>(q.bonus_tokens),
+                     static_cast<unsigned long long>(q.replay_steps),
+                     static_cast<unsigned long long>(q.truncated_rounds),
+                     static_cast<unsigned long long>(q.truncate_steps), accRate, spec.tokens.size(),
+                     spec.finish_reason.c_str(), q.prefill_wall_sec, q.draft_wall_sec,
+                     q.verify_wall_sec, q.truncate_wall_sec, q.generate_wall_sec);
+    }
+    return st;
 }
 
 }  // namespace
@@ -296,6 +391,7 @@ int generateMain(int argc, char** argv) {
     std::string tuneSizeKeyStr;
     std::string tuneLabel;
     bool tuneFingerprintOk = true;
+    const SpecCliEnv specCli = parseSpecCliEnv();
     if (tuneMode) {
         std::string terr;
         if (!engine::loadTuneTable(tunePath, tuneTable, &terr)) {
@@ -399,6 +495,23 @@ int generateMain(int argc, char** argv) {
                 return false;
             }
             engine::Qwen4expGenerateResult r;
+            if (specCli.specOn) {
+                // I07：--tune 与投机同开——tune 组合 env 由 runTunedWithFallback 写入，
+                // 生成走投机路径（贪心硬门：token 与关闭态逐 id 一致，否则 tune 对拍判失配降级）。
+                engine::Qwen4expSpecResult spec;
+                engine::Qwen4expIntStats stats;
+                ost = generateSpecCli(cache, queues, pool, plan, weights, s, ids, maxTokens,
+                                      static_cast<std::int32_t>(eosId), false, specCli, spec,
+                                      stats, []() { return g_interrupted != 0; });
+                engine::release_qwen4exp_session(pool, &s);
+                if (!ost.ok()) {
+                    *rerr = "投机生成失败: " + hybridText(ost);
+                    return false;
+                }
+                lastFinish = spec.finish_reason;
+                *toks = std::move(spec.tokens);
+                return true;
+            }
             ost = engine::generate_qwen4exp(cache, queues, pool, plan, weights, s, ids.data(),
                                             static_cast<std::uint32_t>(ids.size()),
                                             static_cast<std::int32_t>(eosId), maxTokens, false, r,
@@ -474,12 +587,40 @@ int generateMain(int argc, char** argv) {
                 return a04::kExitTestFailure;
             }
         }
+    } else if (specCli.specOn) {
+        // I07 CLI 投机接线：QWEN4EXP_SPEC=1 → int 驱动层（选源/胶水/接受路径/自适应）。
+        RT_PROFILE_SCOPE("cmd.generate");
+        engine::Qwen4expSpecResult spec;
+        engine::Qwen4expIntStats stats;
+        st = generateSpecCli(cache, queues, pool, plan, weights, session, ids, maxTokens,
+                             static_cast<std::int32_t>(eosId), false, specCli, spec, stats,
+                             []() { return g_interrupted != 0; });
+        if (!st.ok()) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: 投机生成失败: %s\n", hybridText(st).c_str());
+            engine::release_qwen4exp_session(pool, &session);
+            engine::release_qwen4exp_weights(pool, &weights);
+            return exitCodeForRun(st);
+        }
+        result.prompt_tokens = spec.prompt_tokens;
+        result.tokens = std::move(spec.tokens);
+        result.finish_reason = spec.finish_reason;
     } else {
         RT_PROFILE_SCOPE("cmd.generate");
+        // I07：关闭态（SPEC 关）也打一行观测量汇总（generate_wall = 生成循环墙钟，不含权重
+        // 加载），供对比矩阵与 --tune 基线口径使用；行为与 G10 原路径逐位相同。
+        const auto genT0 = std::chrono::steady_clock::now();
         st = engine::generate_qwen4exp(cache, queues, pool, plan, weights, session, ids.data(),
                                        static_cast<std::uint32_t>(ids.size()),
                                        static_cast<std::int32_t>(eosId), maxTokens, false, result,
                                        []() { return g_interrupted != 0; });
+        const double genWall =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - genT0).count();
+        if (st.ok()) {
+            std::fprintf(stderr,
+                         "a04 generate-qwen4exp: gen source=off accept_mode=- k=0 emitted=%zu "
+                         "finish=%s generate_wall=%.4f\n",
+                         result.tokens.size(), result.finish_reason.c_str(), genWall);
+        }
         if (!st.ok()) {
             std::fprintf(stderr, "a04 generate-qwen4exp: 生成失败: %s\n", hybridText(st).c_str());
             engine::release_qwen4exp_session(pool, &session);

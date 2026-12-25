@@ -2998,6 +2998,178 @@ void testSynthSpecSamplingMatchesStepwise() {
 // B4) 合成栈：采样投机边界（k=1 / 空块 / 全拒 / 全对 / budget_stop / 紧 ctx / eos）
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// B3b) synth_truncate_sampling_matches_stepwise：采样 × 截断（QWEN4EXP_ACCEPT_MODE=truncate）
+//      同 seed 与逐步采样逐位一致（tokens / step_logits / 终态 / 随机数消费）；并断言
+//      部分接受轮走了截断（truncated=true、replay_steps=0、truncated_rounds>0）。
+// ---------------------------------------------------------------------------
+
+void testSynthTruncateSamplingMatchesStepwise() {
+    const std::string name = "synth_truncate_sampling_matches_stepwise";
+    bool ok = true;
+    std::string why;
+    Fx fx;
+    if (!fx.device.available()) {
+        skip(name, "设备不可用");
+        return;
+    }
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report(name, false, "合成栈 setup 失败: " + err);
+        return;
+    }
+    const std::uint32_t vocab = static_cast<std::uint32_t>(sm.plan.hparams().n_vocab);
+    const std::vector<std::int32_t> prompt = {1, 2, 3};
+    const std::uint32_t nsteps = 32;
+    const std::uint32_t k = 4;
+    const engine::DraftInjection schedule[4] = {
+        {engine::DraftInjection::Pattern::AllCorrect, 0},
+        {engine::DraftInjection::Pattern::Partial, 2},
+        {engine::DraftInjection::Pattern::AllWrong, 0},
+        {engine::DraftInjection::Pattern::Empty, 0},
+    };
+    struct Strat {
+        engine::SamplingConfig sc;
+        std::uint64_t seed;
+        const char* tag;
+    } strats[] = {
+        {{1.0f, 0, 1.0f}, 20261224, "T1.0"},
+        {{0.8f, 8, 1.0f}, 20261225, "T0.8+k8"},
+        {{0.7f, 12, 0.85f}, 20261227, "T0.7+k12+p0.85"},
+    };
+    SamplingEnvGuard envGuard;
+    const char* oldMode = std::getenv("QWEN4EXP_ACCEPT_MODE");
+    const bool hadMode = oldMode != nullptr;
+    const std::string oldModeStr = hadMode ? oldMode : "";
+    setenv("QWEN4EXP_SPEC", "1", 1);
+    setenv("QWEN4EXP_SAMPLING", "1", 1);
+    setenv("QWEN4EXP_ACCEPT_MODE", "truncate", 1);
+    std::string cases;
+    for (std::size_t si = 0; si < 3 && ok; ++si) {
+        const Strat& st = strats[si];
+        engine::Qwen4expSamplingOptions opt;
+        opt.sampling = st.sc;
+        opt.seed = st.seed;
+        opt.collect_step_logits = true;
+        engine::Qwen4expSpecConfig cfg;
+        cfg.block_len = k;
+        cfg.collect_step_logits = true;
+        cfg.collect_rounds = true;
+        cfg.collect_draft_logits = true;
+        cfg.sampling = &st.sc;
+        cfg.sampling_seed = st.seed;
+        Qwen4expSession sStep, sSpec, sSpec2, sStep2;
+        engine::Qwen4expSpecResult outStep, outSpec, outSpec2, outStep2;
+        if (!openFresh(fx, sm.plan, kMaxCtx, sStep, err) ||
+            !openFresh(fx, sm.plan, kMaxCtx, sSpec, err) ||
+            !openFresh(fx, sm.plan, kMaxCtx, sSpec2, err) ||
+            !openFresh(fx, sm.plan, kMaxCtx, sStep2, err)) {
+            ok = false;
+            why = "会话 open 失败: " + err;
+            break;
+        }
+        bool ran = runStepwiseSample(fx, sm, sStep, prompt, nsteps, -1, opt, outStep, err);
+        std::vector<std::int32_t> chain;
+        if (ran) {
+            chain = outStep.tokens;
+            for (std::size_t j = 0; j < 8; ++j) {
+                chain.push_back(static_cast<std::int32_t>((100 + j) % vocab));
+            }
+        }
+        engine::ScriptedDraftSource src1("i06", chain, k,
+                                         std::vector<engine::DraftInjection>(schedule, schedule + 4),
+                                         static_cast<std::uint32_t>(prompt.size()));
+        engine::ScriptedDraftSource src2("i06", chain, k,
+                                         std::vector<engine::DraftInjection>(schedule, schedule + 4),
+                                         static_cast<std::uint32_t>(prompt.size()));
+        ran = ran && runSpecSampling(fx, sm, sSpec, prompt, nsteps, -1, &src1, cfg, outSpec, err) &&
+              runSpecSampling(fx, sm, sSpec2, prompt, nsteps, -1, &src2, cfg, outSpec2, err) &&
+              runStepwiseSample(fx, sm, sStep2, prompt, nsteps, -1, opt, outStep2, err);
+        std::string sw;
+        if (!ran) {
+            ok = false;
+            why = err;
+        } else if (outSpec.tokens != outStep.tokens) {
+            ok = false;
+            why = std::string(st.tag) + ": 采样×截断 token 序列 != 逐步采样";
+        } else if (!stepLogitsEqual(outSpec.step_logits, outStep.step_logits, vocab, why)) {
+            ok = false;
+            why = std::string(st.tag) + ": step_logits 不逐位一致: " + why;
+        } else if (!sessionStateEqual(sSpec, sStep, sw)) {
+            ok = false;
+            why = std::string(st.tag) + ": 终态全缓冲不逐位一致: " + sw;
+        } else if (outSpec.sampling_draws != outStep.sampling_draws ||
+                   outSpec.sampling_draws != nsteps) {
+            ok = false;
+            why = std::string(st.tag) + ": 随机数消费次数不一致 spec=" +
+                  std::to_string(outSpec.sampling_draws) + " step=" +
+                  std::to_string(outStep.sampling_draws) + " 期望 " + std::to_string(nsteps);
+        } else if (outSpec.sampling_fallbacks != 0 || outStep.sampling_fallbacks != 0) {
+            ok = false;
+            why = std::string(st.tag) + ": 非退化配置不应有回退";
+        } else if (outSpec.stats.replay_steps != 0) {
+            ok = false;
+            why = std::string(st.tag) + ": truncate 模式不应有 replay 步 (replay_steps=" +
+                  std::to_string(outSpec.stats.replay_steps) + ")";
+        } else if (outSpec.stats.truncated_rounds == 0 || outSpec.stats.truncate_steps == 0) {
+            ok = false;
+            why = std::string(st.tag) + ": 未走到截断（truncated_rounds=0 或 truncate_steps=0）";
+        } else if (outSpec2.tokens != outSpec.tokens ||
+                   !stepLogitsEqual(outSpec2.step_logits, outSpec.step_logits, vocab, why)) {
+            ok = false;
+            why = std::string(st.tag) + ": 同 seed 重跑不逐位一致";
+        } else if (outStep2.tokens != outStep.tokens ||
+                   !stepLogitsEqual(outStep2.step_logits, outStep.step_logits, vocab, why)) {
+            ok = false;
+            why = std::string(st.tag) + ": 逐步采样同 seed 重跑不逐位一致";
+        } else if (outSpec.finish_reason != "length" || outStep.finish_reason != "length") {
+            ok = false;
+            why = std::string(st.tag) + ": finish_reason 应为 length";
+        } else {
+            // 轮型与截断标记：部分接受 / 全拒（m=0）轮必须 truncated=true；全对轮 truncated=false。
+            std::size_t fullAcc = 0, partAcc = 0, zeroAcc = 0, emptyR = 0, badFlag = 0;
+            for (const auto& r : outSpec.rounds) {
+                if (r.draft_len == 0) {
+                    ++emptyR;
+                    continue;
+                }
+                // 截断标记 = 实际推进量 < 草稿长度（预算边界轮 accepted==k 但只推进
+                // emit_budget−1 位，同样走截断）。
+                if (r.truncated != (r.advanced < r.draft_len)) ++badFlag;
+                if (r.accepted == 0) ++zeroAcc;
+                else if (r.accepted == r.draft_len) ++fullAcc;
+                else ++partAcc;
+            }
+            if (badFlag != 0 || fullAcc == 0 || partAcc == 0 || zeroAcc == 0 || emptyR == 0) {
+                ok = false;
+                why = std::string(st.tag) + ": 轮型/截断标记异常 badFlag=" +
+                      std::to_string(badFlag) + " full=" + std::to_string(fullAcc) +
+                      " part=" + std::to_string(partAcc) + " zero=" + std::to_string(zeroAcc) +
+                      " empty=" + std::to_string(emptyR);
+            } else {
+                char buf[360];
+                std::snprintf(buf, sizeof(buf),
+                              "%s: tokens=%u/32 逐位一致, step_logits 32 行逐位, 终态逐位, draws=%llu；rounds=%zu(全对=%zu 部分=%zu 全拒=%zu 空块=%zu) truncated_rounds=%llu truncate_steps=%llu replay=%llu",
+                              st.tag, static_cast<unsigned>(outSpec.tokens.size()),
+                              static_cast<unsigned long long>(outSpec.sampling_draws),
+                              outSpec.rounds.size(), fullAcc, partAcc, zeroAcc, emptyR,
+                              static_cast<unsigned long long>(outSpec.stats.truncated_rounds),
+                              static_cast<unsigned long long>(outSpec.stats.truncate_steps),
+                              static_cast<unsigned long long>(outSpec.stats.replay_steps));
+                cases += std::string(cases.empty() ? "" : "；") + buf;
+            }
+        }
+        engine::release_qwen4exp_session(fx.pool, &sStep);
+        engine::release_qwen4exp_session(fx.pool, &sSpec);
+        engine::release_qwen4exp_session(fx.pool, &sSpec2);
+        engine::release_qwen4exp_session(fx.pool, &sStep2);
+    }
+    if (hadMode) setenv("QWEN4EXP_ACCEPT_MODE", oldModeStr.c_str(), 1);
+    else unsetenv("QWEN4EXP_ACCEPT_MODE");
+    report(name, ok, why, cases);
+}
+
 void testSynthSpecSamplingBoundaries() {
     const std::string name = "synth_spec_sampling_boundaries";
     bool ok = true;
@@ -3535,6 +3707,7 @@ int main(int argc, char** argv) {
     testSynthVerifySamplingRoundContract();
     testSynthVerifySamplingRejectionMc();
     testSynthSpecSamplingMatchesStepwise();
+    testSynthTruncateSamplingMatchesStepwise();
     testSynthSpecSamplingBoundaries();
     std::string specPath, modelDir;
     {
