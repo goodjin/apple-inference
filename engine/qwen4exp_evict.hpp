@@ -32,7 +32,13 @@
 //                登记、非错误，调用方回退无前缀模式全量算）+ 停止分配新本地磁盘
 //                快照。水位回落（下一次 evaluate/apply_pressure）自动解除降级。
 //      阈值写死：ratio 0.70 / 0.85 / 0.95；检查点全局开销 4 / 8 个检查点当量
-//      （当量 = 实测每检查点快照字节，主模型 66,158,592 B = 63.09 MiB）。
+//      （当量 = 实测每检查点快照字节，主模型 66,158,592 B = 63.09 MiB）。阈值是
+//      经验锚点（0.70 ≈ 留 30% 给新请求/会话工作集；0.85 ≈ 逼近配额时先牺牲非当前
+//      活跃检查点；0.95 = 兜底降级；4/8 当量 ≈ 252/505 MiB ≈ 0.8×/1.6× 单会话状态
+//      地板），J06 实测后可调（改常量）。
+//      水位口径（N1）：池水位 = BufferPool liveBytes（池实占，含检查点快照缓冲与
+//      页）+ quota；检查点全局开销 = 检查点快照字节 + 检查点页引用字节。**磁盘快照
+//      文件占用不入水位**（snapshot_bytes_written 仅观测；压力第 3 级只暂停新落盘）。
 //      活跃状态不可回收（硬门）：有会话引用的检查点在 L1 绝不动；页 refs>0 绝不
 //      归还；当前会话的检查点在 L2 不动；任何级别都不改活跃会话的状态缓冲与页内容。
 //
@@ -42,9 +48,20 @@
 //        env QWEN4EXP_SNAPSHOT_DOMAINS，空 = 任何域都不允许）；② 调用方对本次
 //        检查点显式声明 public_prefix_declared=true（公开 prompt/系统提示模板）——
 //        私有请求（未声明）永不落盘。文件权限 0600、进程内创建、析构/退出清理。
-//      * 快照内容 = 检查点全状态：指纹、位置 L、tokens[0,L)、SSM/conv/PLE 活跃态
-//        快照、KV/indexer L 段页内容；校验 = 魔数 + 版本 + 长度 + 双哈希
-//        （xxhash64 + FNV-1a 64，覆盖整个 body）。
+//      * 快照内容 = 检查点全状态：身份字段（checkpoint_id、domain/model/templ/
+//        precision、position、tokens_digest）+ tokens[0,L) + SSM/conv/PLE 活跃态快照
+//        + KV/indexer L 段页内容；校验 = 魔数 + 版本 + 长度 + 双哈希（xxhash64 +
+//        FNV-1a 64，覆盖整个 body）+ 布局。
+//      * 身份绑定（找茬 B1）：文件是「某检查点」的快照，不只是「一段自洽的字节」。
+//        文件名 = snap_<domain_hash16>_cp<checkpoint_id>_L<position>_<xxh64>.q4snap；
+//        加载时 ① 文件名编码的身份（domain 哈希 / checkpoint_id / position / 内容
+//        哈希）必须与 body 记录的身份一致；② 给了 expected 身份（Qwen4expSnapshotIdentity）
+//        时逐项比对 checkpoint_id（非 0 时）/ domain / model / templ / precision /
+//        position（非 0 时）/ tokens_digest（非 0 时）。任一不符 → 与损坏同一兜底：
+//        丢弃文件（删除）+ 非 Ok + out 不打开 → 调用方从零重算。双哈希只证明「读到
+//        的字节没坏」，身份绑定才证明「读到的文件就是请求的那个检查点」。
+//        跨进程冷启动无 checkpoint_id 时 expected.checkpoint_id 置 0（不比对 id，
+//        其余身份项仍必须匹配；文件名身份仍自动校验）。
 //      * 损坏快照重算（§4.2）：load_snapshot 校验失败 → 丢弃快照文件（删除）+ 返回
 //        非 Ok；调用方按未命中处理，从零全量 prefill 重算（不报错、不影响其他请求）。
 //        语义：快照是加速缓存不是真相源，任何快照问题都以「重算得正确结果」兜底。
@@ -62,9 +79,10 @@
 //
 // 生命周期：BufferPool 与 Qwen4expPrefixIndex 必须比本对象活得久；析构时卸下观察者
 // 并清理本进程写出的快照文件。单写者（同 J02 索引口径，调用方串行化）。同一索引同时
-// 只应挂一个 evictor（后构造者覆盖观察者；析构时卸下）。上限触发的自动让位只在
-// evictor.register_checkpoint 路径生效；直接调 index.register_checkpoint 仍按 J02
-// 语义返回 CapacityExceeded（观察者只记账，不代驱）。
+// 只应挂一个 evictor：后构造者被运行期断言拒绝（N4：不挂观察者、不接管账本，
+// stats().single_evictor_violations++、check_invariants 失败、修改操作被拒），先构造者
+// 继续有效。上限触发的自动让位只在 evictor.register_checkpoint 路径生效；直接调
+// index.register_checkpoint 仍按 J02 语义返回 CapacityExceeded（观察者只记账，不代驱）。
 #ifndef ENGINE_QWEN4EXP_EVICT_HPP
 #define ENGINE_QWEN4EXP_EVICT_HPP
 
@@ -144,6 +162,17 @@ struct Qwen4expEvictStats {
     std::uint64_t snapshot_bytes_written = 0;    // 写盘总字节
     std::uint64_t snapshot_bytes_loaded = 0;     // 加载总字节
     std::uint64_t snapshot_files_cleaned = 0;    // 退出清理删除的文件数
+    std::uint64_t snapshots_identity_rejected = 0;  // 身份不符被拒（按损坏丢弃）数（B1）
+    // J06 观测（逐请求三态）：open_session_with_prefix 的累计分类计数。
+    std::uint64_t requests_total = 0;              // open_session_with_prefix 调用总数
+    std::uint64_t requests_computed_new = 0;       // 新算：未命中且非「曾被驱逐」的前缀（全量算）
+    std::uint64_t requests_resumed_checkpoint = 0; // 命中检查点续起（seeded_tokens = L）
+    std::uint64_t requests_recomputed_after_eviction = 0;  // 被驱后重算：未命中但前缀曾被 J03 驱逐
+    std::uint64_t requests_seeded_tokens_total = 0;        // 命中续起累计省下的 prefill 步数（= Σ L）
+    std::uint64_t evicted_prefix_digests_tracked = 0;      // 被驱逐前缀摘要账本当前条数（有界）
+    // N4：单 evictor / 单写者契约的运行期断言计数（应恒为 0）。
+    std::uint64_t single_evictor_violations = 0;   // 同一索引上出现第二个 evictor 的次数
+    std::uint64_t invariant_violations = 0;        // check_invariants 失败导致操作被拒的次数
     bool pressure_degraded = false;              // 第 3 级生效中（降级）
 };
 
@@ -185,18 +214,55 @@ struct Qwen4expSnapshotInfo {
     std::uint64_t hash1 = 0;     // xxhash64(body)
     std::uint64_t hash2 = 0;     // FNV-1a 64(body)
     std::uint32_t position = 0;
+    std::uint64_t checkpoint_id = 0;   // 落盘检查点 id（B1 身份字段）
+    std::uint64_t tokens_digest = 0;   // xxhash64(tokens[0,L) 字节)（B1 身份字段）
+    std::string domain;
+};
+
+// 快照身份（B1）：加载时「文件 == 请求的检查点」的绑定依据。
+//   - domain / model / templ 必须给（空 → InvalidArgument）；其余字段为 0 表示不比对
+//     （跨进程冷启动无 checkpoint_id / position 时）。
+//   - 比对项：checkpoint_id（非 0）、domain、model、templ、precision（当前常量占位，
+//     随身份比对，N6：未来量化启用时即被校验）、position（非 0）、tokens_digest（非 0，
+//     = xxhash64(prompt[0,L) 字节)，绑定前缀内容）。
+//   - 任一不符 → 按损坏处理（丢弃文件 + 非 Ok + out 不打开 → 调用方从零重算）。
+//   - 构造：从活检查点取用 snapshot_identity(checkpoint_id, &id)；按 prompt 反查用
+//     make_snapshot_identity(fp, L, prompt, prompt_tokens)。
+struct Qwen4expSnapshotIdentity {
+    std::uint64_t checkpoint_id = 0;
+    std::string domain;
+    std::string model;
+    std::string templ;
+    std::uint64_t precision = 0;
+    std::uint32_t position = 0;
+    std::uint64_t tokens_digest = 0;
 };
 
 struct Qwen4expSnapshotLoadInfo {
     bool loaded = false;
-    bool corrupt = false;    // 校验失败（魔数/版本/长度/双哈希/布局）
-    bool discarded = false;  // 损坏文件已丢弃（删除）
-    std::string reason;      // 失败原因
+    bool corrupt = false;         // 校验失败（魔数/版本/长度/双哈希/布局）或身份不符
+    bool identity_mismatch = false;  // 身份不符（B1；同样按损坏丢弃）
+    bool discarded = false;       // 损坏/身份不符文件已丢弃（删除）
+    std::string reason;           // 失败原因
     std::uint64_t file_bytes = 0;
     std::uint64_t payload_bytes = 0;
     std::uint64_t hash1 = 0;
     std::uint64_t hash2 = 0;
     std::uint32_t position = 0;
+    std::uint64_t checkpoint_id = 0;
+    std::uint64_t tokens_digest = 0;
+    std::string domain;
+};
+
+// 快照内容哈希（与快照双哈希同算法；测试/诊断/调用方自算 tokens_digest 用）。
+std::uint64_t qwen4exp_snapshot_hash_xxh64(const void* data, std::size_t len);
+std::uint64_t qwen4exp_snapshot_hash_fnv1a64(const void* data, std::size_t len);
+
+// 逐请求三态观测（J06 命中位置核对数据源）：open_session_with_prefix 的分类结果。
+enum class Qwen4expRequestOutcome : std::uint8_t {
+    ComputedNew = 0,          // 新算：未命中检查点（且不是曾被 J03 驱逐的前缀）→ 从零全量算
+    ResumedFromCheckpoint = 1,// 命中检查点续起（seeded_tokens = L，省下 L 步 prefill）
+    RecomputedAfterEviction = 2,  // 被驱后重算：未命中，但同域同 tokens 前缀的检查点曾被 J03 驱逐
 };
 
 // ---------------------------------------------------------------------------
@@ -219,13 +285,25 @@ public:
     // ---- 会话引用账本（活跃状态不可回收的判据）----
     // 续起成功 → pin（引用 +1，刷新 LRU 使用时刻）；会话结束 → unpin（引用 -1）。
     // 有会话引用（pins>0）的检查点：第 1 级与显式 evict_unreferenced 绝不动。
+    // 契约（N2）：检查点被驱逐（L1/L2/显式）后账本条目删除；此后对该 id 的 pin/unpin
+    // 均为安全 no-op（幂等）。已续起会话不受影响（页 shared_ptr 保活、状态私有拷贝），
+    // 但该检查点不再可命中——服务层不得依赖「会话 ↔ 检查点」双存。
     void pin_checkpoint(std::uint64_t checkpoint_id);
     void unpin_checkpoint(std::uint64_t checkpoint_id);
     void release_session_reference(std::uint64_t checkpoint_id) { unpin_checkpoint(checkpoint_id); }
     // 当前会话的检查点（第 2 级保护：驱逐活跃检查点时保留它；0 = 无）。
+    // 语义（N3）：单值——只保护「最近一次 set 的那个」；多会话交替时调用方每次切换
+    // 都要更新；未更新时 L2 可能驱逐真正活跃会话的检查点（数值仍安全：页保活 + 状态
+    // 私有，只是该检查点不可再命中）。id 单调递增不复用，悬空 current 不会误保护新
+    // 检查点。多会话 current 集合/代际归 J04b/J05 服务层定。
     void set_current_checkpoint(std::uint64_t checkpoint_id);
     std::uint64_t current_checkpoint() const;
     std::uint64_t pin_count(std::uint64_t checkpoint_id) const;
+    // N4：单 evictor / 单写者契约的运行期自检。检查 ① 索引所有者（若 J03 开）是本对象；
+    // ② 账本与索引检查点集合一致（无漏记/幽灵条目）；③ current 在账本内（或 0）；
+    // ④ written_files 无重复。返回 false 时 why 给出原因。所有修改操作入口都先自检：
+    // debug 构建断言失败（assert），release 构建拒绝本次操作（+invariant_violations）。
+    bool check_invariants(std::string* why = nullptr) const;
 
     // ---- 检查点 LRU 驱逐 ----
     // 显式驱逐：按 LRU（最旧在前）驱逐无会话引用（pins==0）的检查点，最多 max_count 个
@@ -251,6 +329,7 @@ public:
         Qwen4expPrefixOpenResult prefix;
         std::uint64_t pinned_checkpoint_id = 0;
         bool pinned = false;
+        Qwen4expRequestOutcome outcome = Qwen4expRequestOutcome::ComputedNew;  // 三态（J06 观测）
     };
     HybridStatus open_session_with_prefix(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                           const Qwen4expPrefixFingerprint& fp,
@@ -275,14 +354,32 @@ public:
     HybridStatus save_snapshot(std::uint64_t checkpoint_id, bool public_prefix_declared,
                                Qwen4expSnapshotInfo* info = nullptr,
                                std::string_view task = "j03.evict");
-    // 加载：校验（魔数/版本/长度/双哈希/布局）失败 → 丢弃文件（删除）+ 非 Ok
-    // （info.corrupt=true）；调用方按未命中从零全量 prefill 重算。成功 → out 为恢复
-    // 到位置 L 的新分页会话（页 + SSM/conv/PLE 两块 ping-pong 缓冲 + cur + tokens_seen）。
-    // 前置：QWEN4EXP_PAGED=1（分页会话布局；否则 InvalidArgument）。out 传入前须为
-    // 未打开状态；失败时 out 保持未打开（不泄漏）。
+    // 构造「请求的检查点」身份（B1）：按 prompt 反查 / 冷启动用 (fp, L, prompt[0,L))。
+    // tokens_digest = xxhash64(prompt[0, L) 字节)（tokens_count 必须 ≥ position）。
+    static Qwen4expSnapshotIdentity make_snapshot_identity(const Qwen4expPrefixFingerprint& fp,
+                                                           std::uint32_t position,
+                                                           const std::int32_t* tokens,
+                                                           std::uint32_t tokens_count,
+                                                           std::uint64_t checkpoint_id = 0);
+    // 从活检查点取身份（id 不存在返回 false）。
+    bool snapshot_identity(std::uint64_t checkpoint_id, Qwen4expSnapshotIdentity* out) const;
+    // 只读探针（B1，按 prompt 反查接口预留）：校验文件完整性 + 文件名身份 + expected
+    // 身份，不删文件、不分配会话。返回 true 表示可安全交给 load_snapshot(expected)；
+    // 返回 false 时 info.reason 说明（**不丢弃文件**——反查枚举候选时不得因身份不符
+    // 删掉别的检查点的快照；load_snapshot 才做丢弃兜底）。
+    bool probe_snapshot(const std::string& path, const Qwen4expSnapshotIdentity* expected,
+                        Qwen4expSnapshotLoadInfo* info = nullptr) const;
+    // 加载：完整性校验（魔数/版本/长度/双哈希/布局）或身份绑定（文件名身份 + expected
+    // 身份，B1）失败 → 丢弃文件（删除）+ 非 Ok（info.corrupt=true；身份不符时
+    // info.identity_mismatch=true）；调用方按未命中从零全量 prefill 重算。成功 → out
+    // 为恢复到位置 L 的新分页会话（页 + SSM/conv/PLE 两块 ping-pong 缓冲 + cur +
+    // tokens_seen）。expected 建议始终传入（nullptr 时仅做文件名身份校验 + 完整性）。
+    // 前置：QWEN4EXP_PAGED=1（分页会话布局；否则 InvalidArgument）；expected 给了则
+    // domain/model/templ 必须非空。out 传入前须为未打开状态；失败时 out 保持未打开。
     HybridStatus load_snapshot(const Qwen4expPlan& plan, const std::string& path,
                                std::uint32_t max_ctx, Qwen4expSession& out,
                                Qwen4expSnapshotLoadInfo* info = nullptr,
+                               const Qwen4expSnapshotIdentity* expected = nullptr,
                                std::string_view task = "j03.evict");
     // 退出清理：删除本进程写出的快照文件（析构自动调用；幂等）。
     void cleanup_snapshots();

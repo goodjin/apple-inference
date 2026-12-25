@@ -20,9 +20,11 @@
 #include "qwen4exp_evict.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -254,10 +256,99 @@ bool readWholeFile(const std::string& path, std::vector<std::uint8_t>& out) {
     return true;
 }
 
-// 快照 body 头固定字节数：4×u32 + 7×u64 + 4×u32。
-constexpr std::size_t kSnapshotBodyHeaderBytes = 16 + 56 + 16;
-constexpr std::uint32_t kSnapshotVersion = 1;
+// 快照 body 头固定字节数：4×u32 + 9×u64（含 checkpoint_id / tokens_digest）+ 4×u32。
+constexpr std::size_t kSnapshotBodyHeaderBytes = 16 + 72 + 16;
+constexpr std::uint32_t kSnapshotVersion = 2;
 const char kSnapshotMagic[8] = {'Q', '4', 'S', 'N', 'A', 'P', '0', '1'};
+
+// 被驱逐前缀摘要账本上限（J06 三态观测：有界，超出丢最旧）。
+constexpr std::size_t kEvictedPrefixDigestCap = 4096;
+
+// 快照文件名身份（B1）：snap_<domain_hash16>_cp<checkpoint_id>_L<position>_<xxh64>.q4snap。
+struct SnapshotNameIdentity {
+    bool parsed = false;
+    std::uint64_t domain_hash = 0;
+    std::uint64_t checkpoint_id = 0;
+    std::uint32_t position = 0;
+    std::uint64_t content_hash = 0;
+};
+
+int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool parseHex16(const std::string& s, std::size_t off, std::uint64_t& out) {
+    if (off + 16 > s.size()) return false;
+    std::uint64_t r = 0;
+    for (std::size_t i = 0; i < 16; ++i) {
+        const int d = hexDigit(s[off + i]);
+        if (d < 0) return false;
+        r = (r << 4) | static_cast<std::uint64_t>(d);
+    }
+    out = r;
+    return true;
+}
+
+bool parseDec(const std::string& s, std::size_t& off, std::uint64_t& out) {
+    std::size_t digits = 0;
+    std::uint64_t v = 0;
+    while (off < s.size() && s[off] >= '0' && s[off] <= '9') {
+        v = v * 10 + static_cast<std::uint64_t>(s[off] - '0');
+        ++off;
+        ++digits;
+    }
+    out = v;
+    return digits > 0;
+}
+
+SnapshotNameIdentity parseSnapshotName(const std::string& path) {
+    SnapshotNameIdentity out;
+    const std::string base = std::filesystem::path(path).filename().string();
+    const std::string suffix = ".q4snap";
+    // 最小长度：snap_(5) + 16 + _cp(3) + 1 + _L(2) + 1 + _ + 16 + .q4snap(7)
+    if (base.size() < 5 + 16 + 3 + 1 + 2 + 1 + 1 + 16 + suffix.size()) return out;
+    if (base.compare(0, 5, "snap_") != 0) return out;
+    if (base.compare(base.size() - suffix.size(), suffix.size(), suffix) != 0) return out;
+    std::size_t off = 5;
+    std::uint64_t dom = 0;
+    if (!parseHex16(base, off, dom)) return out;
+    off += 16;
+    if (base.compare(off, 3, "_cp") != 0) return out;
+    off += 3;
+    std::uint64_t id = 0;
+    if (!parseDec(base, off, id)) return out;
+    if (off + 2 > base.size() || base[off] != '_' || base[off + 1] != 'L') return out;
+    off += 2;
+    std::uint64_t pos = 0;
+    if (!parseDec(base, off, pos)) return out;
+    if (off >= base.size() || base[off] != '_') return out;
+    ++off;
+    std::uint64_t h = 0;
+    if (!parseHex16(base, off, h)) return out;
+    if (off + 16 + suffix.size() != base.size()) return out;
+    out.parsed = true;
+    out.domain_hash = dom;
+    out.checkpoint_id = id;
+    out.position = static_cast<std::uint32_t>(pos);
+    out.content_hash = h;
+    return out;
+}
+
+std::uint64_t snapshotTokensDigest(const std::int32_t* tokens, std::uint32_t count) {
+    if (tokens == nullptr || count == 0) return 0;
+    return xxhash64(reinterpret_cast<const std::uint8_t*>(tokens),
+                    static_cast<std::size_t>(count) * sizeof(std::int32_t));
+}
+
+// N4：单 evictor 所有者注册表（index → evictor）。函数局部静态避免初始化顺序问题；
+// 单写者口径下无需锁。
+std::map<const void*, const void*>& evictorOwnerRegistry() {
+    static std::map<const void*, const void*> reg;
+    return reg;
+}
 
 }  // namespace
 
@@ -290,6 +381,12 @@ struct Qwen4expEvictor::Impl {
     Qwen4expEvictStats counters;
     std::vector<std::string> written_files;
     std::string created_dir;
+    // N4：单 evictor 契约 + 不变量自检。
+    bool owner_ok = false;
+    std::string last_violation;
+    // J06 三态观测：被驱逐前缀摘要账本 (domain, xxhash64(tokens[0,L))) → L（有界）。
+    std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> evicted_prefixes;
+    std::deque<std::pair<std::string, std::uint64_t>> evicted_order;
 
     // ---- hooks ----
     static void hookRegister(void* ctx, std::uint64_t id, const Qwen4expPrefixFingerprint& fp,
@@ -352,6 +449,83 @@ struct Qwen4expEvictor::Impl {
         }
     }
 
+    // ---- N4：单 evictor / 单写者运行期自检 ----
+    bool checkInvariants(std::string* why) const {
+        auto fail = [&](const std::string& m) {
+            if (why != nullptr) *why = m;
+            return false;
+        };
+        if (!evict_on) return true;  // J03 关：不挂观察者、不记账，无可断言
+        const auto& reg = evictorOwnerRegistry();
+        auto oit = reg.find(index);
+        if (!owner_ok || oit == reg.end() || oit->second != this) {
+            return fail("单 evictor 契约被违反：索引所有者不是本对象（同一索引同时只应挂一个 evictor）");
+        }
+        if (ledger.size() != static_cast<std::size_t>(index->checkpoint_count())) {
+            return fail("账本与索引检查点集合不一致（ledger=" + std::to_string(ledger.size()) +
+                        " index=" + std::to_string(index->checkpoint_count()) + "）");
+        }
+        for (const auto& kv : ledger) {
+            Qwen4expCheckpointView v;
+            if (!index->checkpoint_view(kv.first, &v)) {
+                return fail("账本条目在索引中不存在 id=" + std::to_string(kv.first));
+            }
+        }
+        if (current_checkpoint != 0 && ledger.find(current_checkpoint) == ledger.end()) {
+            return fail("current_checkpoint 不在账本内 id=" + std::to_string(current_checkpoint));
+        }
+        for (std::size_t i = 0; i < written_files.size(); ++i) {
+            for (std::size_t j = i + 1; j < written_files.size(); ++j) {
+                if (written_files[i] == written_files[j]) return fail("written_files 有重复路径");
+            }
+        }
+        return true;
+    }
+
+    // 修改操作入口的统一守卫：不变量失败 → 计数 + 记原因 + debug 断言 + 拒绝本次操作。
+    bool guardInvariants(const char* op) {
+        std::string why;
+        if (checkInvariants(&why)) return true;
+        ++counters.invariant_violations;
+        last_violation = std::string(op) + ": " + why;
+#ifndef NDEBUG
+        std::fprintf(stderr, "[qwen4exp_evict] invariant violation at %s: %s\n", op, why.c_str());
+        assert(false && "J03 evictor invariant violated");
+#else
+        (void)op;
+#endif
+        return false;
+    }
+
+    // ---- J06 三态观测：被驱逐前缀摘要账本 ----
+    void recordEvictedPrefix(const std::string& domain, std::uint64_t digest,
+                             std::uint32_t position) {
+        if (domain.empty() || digest == 0 || position == 0) return;
+        const std::pair<std::string, std::uint64_t> key{domain, digest};
+        if (evicted_prefixes.find(key) != evicted_prefixes.end()) return;
+        evicted_prefixes[key] = position;
+        evicted_order.push_back(key);
+        while (evicted_prefixes.size() > kEvictedPrefixDigestCap && !evicted_order.empty()) {
+            const auto oldest = evicted_order.front();
+            evicted_order.pop_front();
+            evicted_prefixes.erase(oldest);
+        }
+        counters.evicted_prefix_digests_tracked = evicted_prefixes.size();
+    }
+
+    // 该请求的前缀是否曾被 J03 驱逐（同域 + 同 tokens[0,L) 摘要；L ≤ prompt_tokens）。
+    bool prefixWasEvicted(const std::string& domain, const std::int32_t* prompt,
+                          std::uint32_t promptTokens) const {
+        if (prompt == nullptr || promptTokens == 0) return false;
+        for (const auto& kv : evicted_prefixes) {
+            if (kv.first.first != domain) continue;
+            const std::uint32_t L = kv.second;
+            if (L == 0 || L > promptTokens) continue;
+            if (snapshotTokensDigest(prompt, L) == kv.first.second) return true;
+        }
+        return false;
+    }
+
     // ---- 水位/统计 ----
     std::uint64_t checkpointOverheadBytes() const {
         Qwen4expPrefixStats ps;
@@ -383,13 +557,21 @@ struct Qwen4expEvictor::Impl {
         Qwen4expCheckpointView v;
         std::uint64_t snap = 0;
         std::uint64_t onlyPages = 0;
+        std::uint64_t tokensDigest = 0;
+        std::string domain;
+        std::uint32_t evictedPosition = 0;
         if (index->checkpoint_view(id, &v)) {
             snap = v.snap_bytes;
             onlyPages = v.page_bytes_only_checkpoint;
+            domain = v.fp.domain;
+            evictedPosition = v.position;
+            if (v.tokens != nullptr) tokensDigest = snapshotTokensDigest(v.tokens->data(), v.position);
         }
         bool removed = false;
         HybridStatus st = index->remove_checkpoint(id, &removed);
         if (!st.ok() || !removed) return false;
+        // J06 观测：记住被驱逐前缀的摘要与位置（之后未命中同域同前缀 → 判「被驱后重算」）。
+        recordEvictedPrefix(domain, tokensDigest, evictedPosition);
         sum.checkpoints_evicted += 1;
         sum.snapshot_bytes_freed += snap;
         sum.page_bytes_freed += onlyPages;
@@ -565,6 +747,12 @@ struct Qwen4expEvictor::Impl {
         if (!evict_on) return index->register_checkpoint(plan, session, fp, out_id, task);
         if (out_id == nullptr) return index->register_checkpoint(plan, session, fp, out_id, task);
         *out_id = 0;
+        if (!guardInvariants("register_checkpoint")) {
+            return capacity("evictor",
+                            "evictor 不变量被破坏（单写者/单 evictor 契约）：拒收本次 register"
+                            "（本次不登记、非错误；调用方回退无前缀模式全量算）",
+                            task);
+        }
         if (pressure_on) {
             // 配额已配：按真实池水位重新评估（回落即解除降级）；配额未配（注入水位模式）：
             // 沿用最近一次 apply_pressure/evaluate_pressure 留下的降级标记。
@@ -677,6 +865,9 @@ struct Qwen4expEvictor::Impl {
             return invalidArg("checkpoint", "检查点快照布局非法", task);
         }
         const std::uint32_t nPages = (v.position + P - 1) / P;
+        const std::uint64_t tokensDigest = snapshotTokensDigest(v.tokens->data(), v.position);
+        const std::uint64_t domainHash =
+            fnv1a64(reinterpret_cast<const std::uint8_t*>(v.fp.domain.data()), v.fp.domain.size());
         std::vector<int> attn;
         for (std::size_t li2 = 0; li2 < v.kv_pages->size(); ++li2) {
             if (!(*v.kv_pages)[li2].empty() || !(*v.idx_pages)[li2].empty()) attn.push_back(static_cast<int>(li2));
@@ -723,6 +914,8 @@ struct Qwen4expEvictor::Impl {
         putU64(body, v.conv_bytes);
         putU64(body, v.hist_bytes);
         putU64(body, v.fp.precision);
+        putU64(body, v.id);            // B1 身份：checkpoint_id
+        putU64(body, tokensDigest);    // B1 身份：tokens[0,L) 摘要
         putU32(body, static_cast<std::uint32_t>(v.fp.domain.size()));
         putU32(body, static_cast<std::uint32_t>(v.fp.model.size()));
         putU32(body, static_cast<std::uint32_t>(v.fp.templ.size()));
@@ -777,8 +970,11 @@ struct Qwen4expEvictor::Impl {
             if (created_dir.empty()) created_dir = dir;
         }
         ::chmod(dir.c_str(), 0700);
-        char name[96];
-        std::snprintf(name, sizeof(name), "snap_L%u_%016llx.q4snap", static_cast<unsigned>(v.position),
+        // 文件名身份（B1）：domain 哈希 + checkpoint_id + position + 内容哈希。
+        char name[128];
+        std::snprintf(name, sizeof(name), "snap_%016llx_cp%llu_L%u_%016llx.q4snap",
+                      static_cast<unsigned long long>(domainHash),
+                      static_cast<unsigned long long>(v.id), static_cast<unsigned>(v.position),
                       static_cast<unsigned long long>(h1));
         const std::string path = (std::filesystem::path(dir) / name).string();
         const std::string tmpPath = path + ".tmp";
@@ -814,88 +1010,217 @@ struct Qwen4expEvictor::Impl {
         li.hash1 = h1;
         li.hash2 = h2;
         li.position = v.position;
+        li.checkpoint_id = v.id;
+        li.tokens_digest = tokensDigest;
+        li.domain = v.fp.domain;
         if (info != nullptr) *info = li;
         return okStatus(task);
     }
 
+    // 快照文件解析结果（parseSnapshot 输出；load / probe 共用）。
+    struct SnapshotHeader {
+        std::uint32_t headerBytes = 0;
+        std::uint64_t payloadLen = 0;
+        std::uint64_t h1 = 0;
+        std::uint64_t h2 = 0;
+        std::size_t bodyOff = 0;
+        std::size_t bodyLen = 0;
+        std::uint32_t position = 0;
+        std::uint32_t maxCtx = 0;
+        std::uint32_t pageTokens = 0;
+        std::uint32_t nLayer = 0;
+        std::uint64_t kvPageBytes = 0;
+        std::uint64_t idxPageBytes = 0;
+        std::uint64_t blobBytes = 0;
+        std::uint64_t ssmBytes = 0;
+        std::uint64_t convBytes = 0;
+        std::uint64_t histBytes = 0;
+        std::uint64_t precision = 0;
+        std::uint64_t checkpointId = 0;
+        std::uint64_t tokensDigest = 0;
+        std::uint32_t domainLen = 0;
+        std::uint32_t modelLen = 0;
+        std::uint32_t templLen = 0;
+        std::uint32_t nAttn = 0;
+        std::string domain;
+        std::string model;
+        std::string templ;
+    };
+
+    // 只读解析 + 完整性校验 + 身份绑定（B1）。返回 false 时 why 说明原因；identityMismatch
+    // 标出「文件自洽但身份不符」（与损坏同一兜底，但单独计数）。不删文件、不分配会话。
+    bool parseSnapshot(const std::vector<std::uint8_t>& file, const std::string& path,
+                       const Qwen4expSnapshotIdentity* expected, SnapshotHeader& h,
+                       std::string& why, bool& identityMismatch) const {
+        identityMismatch = false;
+        auto fail = [&](const std::string& m) {
+            why = m;
+            return false;
+        };
+        auto failIdentity = [&](const std::string& m) {
+            why = m;
+            identityMismatch = true;
+            return false;
+        };
+        if (file.size() < 24 + 16) return fail("文件过短");
+        if (std::memcmp(file.data(), kSnapshotMagic, 8) != 0) return fail("魔数不符");
+        const std::uint32_t version = read32le(file.data() + 8);
+        if (version != kSnapshotVersion) return fail("版本不支持");
+        h.headerBytes = read32le(file.data() + 12);
+        h.payloadLen = read64le(file.data() + 16);
+        h.bodyOff = 24;
+        h.bodyLen = file.size() - 24 - 16;
+        if (static_cast<std::size_t>(h.headerBytes) > h.bodyLen) return fail("header_bytes 越界");
+        if (h.bodyLen - h.headerBytes != h.payloadLen) return fail("payload 长度不符");
+        h.h1 = read64le(file.data() + 24 + h.bodyLen);
+        h.h2 = read64le(file.data() + 24 + h.bodyLen + 8);
+        const std::uint8_t* b = file.data() + h.bodyOff;
+        if (xxhash64(b, h.bodyLen) != h.h1 || fnv1a64(b, h.bodyLen) != h.h2) {
+            return fail("双哈希校验失败");
+        }
+        if (h.bodyLen < kSnapshotBodyHeaderBytes) return fail("body 过短");
+        std::size_t off = 0;
+        h.position = read32le(b + off); off += 4;
+        h.maxCtx = read32le(b + off); off += 4;
+        h.pageTokens = read32le(b + off); off += 4;
+        h.nLayer = read32le(b + off); off += 4;
+        h.kvPageBytes = read64le(b + off); off += 8;
+        h.idxPageBytes = read64le(b + off); off += 8;
+        h.blobBytes = read64le(b + off); off += 8;
+        h.ssmBytes = read64le(b + off); off += 8;
+        h.convBytes = read64le(b + off); off += 8;
+        h.histBytes = read64le(b + off); off += 8;
+        h.precision = read64le(b + off); off += 8;
+        h.checkpointId = read64le(b + off); off += 8;
+        h.tokensDigest = read64le(b + off); off += 8;
+        h.domainLen = read32le(b + off); off += 4;
+        h.modelLen = read32le(b + off); off += 4;
+        h.templLen = read32le(b + off); off += 4;
+        h.nAttn = read32le(b + off); off += 4;
+        if (off != kSnapshotBodyHeaderBytes) return fail("头字段长度不符");
+        if (h.position == 0 || (h.position % kQwen4expPrefixBlockTokens) != 0) {
+            return fail("position 非法");
+        }
+        if (h.pageTokens == 0 || h.blobBytes != h.ssmBytes + h.convBytes + h.histBytes) {
+            return fail("布局字段非法");
+        }
+        const std::uint64_t strTotal =
+            static_cast<std::uint64_t>(h.domainLen) + h.modelLen + h.templLen;
+        if (strTotal > h.bodyLen || off + strTotal > h.bodyLen) return fail("字符串长度越界");
+        if (h.headerBytes != kSnapshotBodyHeaderBytes + strTotal) {
+            return fail("header_bytes 与字段不一致");
+        }
+        const std::uint32_t nPages = (h.position + h.pageTokens - 1) / h.pageTokens;
+        const std::uint64_t expectPayload =
+            static_cast<std::uint64_t>(h.position) * 4 +
+            static_cast<std::uint64_t>(h.nLayer) * 3 + h.blobBytes +
+            static_cast<std::uint64_t>(h.nAttn) * nPages * (h.kvPageBytes + h.idxPageBytes);
+        if (expectPayload != h.payloadLen) return fail("payload 长度与字段不一致");
+        if (h.headerBytes + expectPayload != h.bodyLen) return fail("body 长度不符");
+        h.domain.assign(reinterpret_cast<const char*>(b + off), h.domainLen);
+        off += h.domainLen;
+        h.model.assign(reinterpret_cast<const char*>(b + off), h.modelLen);
+        off += h.modelLen;
+        h.templ.assign(reinterpret_cast<const char*>(b + off), h.templLen);
+        off += h.templLen;
+        const std::uint8_t* tokensPtr = b + h.headerBytes;
+        // tokens_digest 自洽：body 内 tokens[0,L) 的摘要必须等于头字段。
+        if (snapshotTokensDigest(reinterpret_cast<const std::int32_t*>(tokensPtr), h.position) !=
+            h.tokensDigest) {
+            return fail("tokens_digest 与 tokens 不一致");
+        }
+        // ① 文件名身份（B1）：标准命名文件编码的 (domain 哈希 / checkpoint_id / position /
+        //    内容哈希) 必须与 body 身份一致（防同名覆盖 / 碰撞覆盖后拿错检查点的快照）。
+        const SnapshotNameIdentity nm = parseSnapshotName(path);
+        if (nm.parsed) {
+            const std::uint64_t domainHash = fnv1a64(
+                reinterpret_cast<const std::uint8_t*>(h.domain.data()), h.domain.size());
+            if (nm.domain_hash != domainHash || nm.checkpoint_id != h.checkpointId ||
+                nm.position != h.position || nm.content_hash != h.h1) {
+                return failIdentity("文件名身份与文件内容不符（domain_hash/cp/L/hash 不一致）");
+            }
+        }
+        // ② expected 身份（B1）：逐项比对「文件 == 请求的检查点」。
+        if (expected != nullptr) {
+            if (expected->checkpoint_id != 0 && h.checkpointId != expected->checkpoint_id) {
+                return failIdentity("checkpoint_id 不符");
+            }
+            if (h.domain != expected->domain) return failIdentity("domain 不符");
+            if (h.model != expected->model) return failIdentity("model 不符");
+            if (h.templ != expected->templ) return failIdentity("templ 不符");
+            if (h.precision != expected->precision) return failIdentity("precision 不符");
+            if (expected->position != 0 && h.position != expected->position) {
+                return failIdentity("position 不符");
+            }
+            if (expected->tokens_digest != 0 && h.tokensDigest != expected->tokens_digest) {
+                return failIdentity("tokens_digest 不符（前缀内容不同）");
+            }
+        }
+        return true;
+    }
+
     HybridStatus loadSnapshot(const Qwen4expPlan& plan, const std::string& path,
                               std::uint32_t max_ctx, Qwen4expSession& out,
-                              Qwen4expSnapshotLoadInfo* info, std::string_view task) {
+                              Qwen4expSnapshotLoadInfo* info,
+                              const Qwen4expSnapshotIdentity* expected, std::string_view task) {
         Qwen4expSnapshotLoadInfo li;
         if (info != nullptr) *info = li;
         auto finish = [&](HybridStatus st, const Qwen4expSnapshotLoadInfo& x) {
             if (info != nullptr) *info = x;
             return st;
         };
+        if (expected != nullptr &&
+            (expected->domain.empty() || expected->model.empty() || expected->templ.empty())) {
+            return finish(invalidArg("expected", "expected 身份必须给 domain/model/templ", task), li);
+        }
         std::vector<std::uint8_t> file;
         if (path.empty() || !readWholeFile(path, file)) {
             li.reason = "快照文件不存在或读失败";
             return finish(ioError("snapshot", "快照文件读取失败: " + path, task), li);
         }
         li.file_bytes = file.size();
-        auto corrupt = [&](const std::string& why) -> HybridStatus {
+        auto corrupt = [&](const std::string& why, bool identityMismatch) -> HybridStatus {
             li.corrupt = true;
+            li.identity_mismatch = identityMismatch;
             li.reason = why;
             std::error_code ec;
             li.discarded = std::filesystem::remove(path, ec) && !ec;
             ++counters.snapshots_corrupt;
-            return finish(ioError("snapshot", "快照损坏（" + why + "）：已丢弃，调用方从零重算", task), li);
+            if (identityMismatch) ++counters.snapshots_identity_rejected;
+            return finish(ioError("snapshot",
+                                  std::string(identityMismatch ? "快照身份不符（" : "快照损坏（") + why +
+                                      "）：已丢弃，调用方从零重算",
+                                  task),
+                          li);
         };
-        if (file.size() < 24 + 16) return corrupt("文件过短");
-        if (std::memcmp(file.data(), kSnapshotMagic, 8) != 0) return corrupt("魔数不符");
-        const std::uint32_t version = read32le(file.data() + 8);
-        if (version != kSnapshotVersion) return corrupt("版本不支持");
-        const std::uint32_t headerBytes = read32le(file.data() + 12);
-        const std::uint64_t payloadLenField = read64le(file.data() + 16);
-        const std::size_t bodyOff = 24;
-        const std::size_t bodyLen = file.size() - 24 - 16;
-        if (static_cast<std::size_t>(headerBytes) > bodyLen) return corrupt("header_bytes 越界");
-        if (bodyLen - headerBytes != payloadLenField) return corrupt("payload 长度不符");
-        const std::uint64_t h1 = read64le(file.data() + 24 + bodyLen);
-        const std::uint64_t h2 = read64le(file.data() + 24 + bodyLen + 8);
-        li.hash1 = h1;
-        li.hash2 = h2;
-        li.payload_bytes = payloadLenField;
-        const std::uint8_t* b = file.data() + bodyOff;
-        if (xxhash64(b, bodyLen) != h1 || fnv1a64(b, bodyLen) != h2) return corrupt("双哈希校验失败");
-        if (bodyLen < kSnapshotBodyHeaderBytes) return corrupt("body 过短");
-        std::size_t off = 0;
-        const std::uint32_t position = read32le(b + off); off += 4;
-        const std::uint32_t storedMaxCtx = read32le(b + off); off += 4;
-        const std::uint32_t pageTokens = read32le(b + off); off += 4;
-        const std::uint32_t nLayer = read32le(b + off); off += 4;
-        const std::uint64_t kvPageBytes = read64le(b + off); off += 8;
-        const std::uint64_t idxPageBytes = read64le(b + off); off += 8;
-        const std::uint64_t blobBytes = read64le(b + off); off += 8;
-        const std::uint64_t ssmBytes = read64le(b + off); off += 8;
-        const std::uint64_t convBytes = read64le(b + off); off += 8;
-        const std::uint64_t histBytes = read64le(b + off); off += 8;
-        const std::uint64_t precision = read64le(b + off); off += 8;
-        (void)precision;
-        const std::uint32_t domainLen = read32le(b + off); off += 4;
-        const std::uint32_t modelLen = read32le(b + off); off += 4;
-        const std::uint32_t templLen = read32le(b + off); off += 4;
-        const std::uint32_t nAttn = read32le(b + off); off += 4;
-        if (off != kSnapshotBodyHeaderBytes) return corrupt("头字段长度不符");
-        if (position == 0 || (position % kQwen4expPrefixBlockTokens) != 0 || position > max_ctx) {
-            return corrupt("position 非法");
+        SnapshotHeader h;
+        std::string why;
+        bool identityMismatch = false;
+        if (!parseSnapshot(file, path, expected, h, why, identityMismatch)) {
+            return corrupt(why, identityMismatch);
         }
-        if (storedMaxCtx != max_ctx) return corrupt("max_ctx 不匹配");
-        if (pageTokens == 0 || blobBytes != ssmBytes + convBytes + histBytes) return corrupt("布局字段非法");
-        const std::uint64_t strTotal = static_cast<std::uint64_t>(domainLen) + modelLen + templLen;
-        if (strTotal > bodyLen || off + strTotal > bodyLen) return corrupt("字符串长度越界");
-        const std::uint64_t expectHeader = kSnapshotBodyHeaderBytes + strTotal;
-        if (expectHeader != headerBytes) return corrupt("header_bytes 与字段不一致");
+        li.hash1 = h.h1;
+        li.hash2 = h.h2;
+        li.payload_bytes = h.payloadLen;
+        li.position = h.position;
+        li.checkpoint_id = h.checkpointId;
+        li.tokens_digest = h.tokensDigest;
+        li.domain = h.domain;
+        if (h.maxCtx != max_ctx) return corrupt("max_ctx 不匹配", false);
+        if (h.position > max_ctx) return corrupt("position 非法", false);
+        if (h.nLayer == 0 || static_cast<int>(h.nLayer) != plan.layer_count() ||
+            static_cast<int>(h.nAttn) != plan.count_kind(Qwen4expLayerKind::Attn)) {
+            return corrupt("plan 层数/层型不匹配", false);
+        }
+        const std::uint32_t position = h.position;
+        const std::uint32_t pageTokens = h.pageTokens;
+        const std::uint32_t nLayer = h.nLayer;
+        const std::uint64_t kvPageBytes = h.kvPageBytes;
+        const std::uint64_t idxPageBytes = h.idxPageBytes;
+        const std::uint64_t blobBytes = h.blobBytes;
         const std::uint32_t nPages = (position + pageTokens - 1) / pageTokens;
-        const std::uint64_t expectPayload =
-            static_cast<std::uint64_t>(position) * 4 + static_cast<std::uint64_t>(nLayer) * 3 +
-            blobBytes + static_cast<std::uint64_t>(nAttn) * nPages * (kvPageBytes + idxPageBytes);
-        if (expectPayload != payloadLenField) return corrupt("payload 长度与字段不一致");
-        if (headerBytes + expectPayload != bodyLen) return corrupt("body 长度不符");
-        if (nLayer == 0 || static_cast<int>(nLayer) != plan.layer_count() ||
-            static_cast<int>(nAttn) != plan.count_kind(Qwen4expLayerKind::Attn)) {
-            return corrupt("plan 层数/层型不匹配");
-        }
+        const std::uint8_t* b = file.data() + h.bodyOff;
+        const std::size_t bodyLen = h.bodyLen;
 
         // ---- 打开新分页会话并核对布局 ----
         HybridStatus st = open_qwen4exp_session(*pool, plan, max_ctx, out, task);
@@ -907,9 +1232,9 @@ struct Qwen4expEvictor::Impl {
         if (out.page_tokens != pageTokens || out.kv_page_bytes != kvPageBytes ||
             out.idx_page_bytes != idxPageBytes || out.n_layer != static_cast<int>(nLayer)) {
             release_qwen4exp_session(*pool, &out);
-            return corrupt("快照布局与当前会话不匹配（page_tokens/页字节/层数）");
+            return corrupt("快照布局与当前会话不匹配（page_tokens/页字节/层数）", false);
         }
-        const std::uint8_t* payload = b + headerBytes;
+        const std::uint8_t* payload = b + h.headerBytes;
         const std::uint8_t* tokensPtr = payload;
         const std::uint8_t* curPtr = tokensPtr + static_cast<std::size_t>(position) * 4;
         const std::uint8_t* blobPtr = curPtr + static_cast<std::size_t>(nLayer) * 3;
@@ -939,7 +1264,7 @@ struct Qwen4expEvictor::Impl {
         }
         if (pagePtr != b + bodyLen) {
             release_qwen4exp_session(*pool, &out);
-            return corrupt("页区长度与预期不符");
+            return corrupt("页区长度与预期不符", false);
         }
 
         // 2) SSM/conv/PLE：快照写回两块 ping-pong 缓冲（不变式同 J02 续起/I01 discard）。
@@ -981,7 +1306,7 @@ struct Qwen4expEvictor::Impl {
             }
             if (boff != blobBytes) {
                 release_qwen4exp_session(*pool, &out);
-                return corrupt("快照 blob 字节与布局不符");
+                return corrupt("快照 blob 字节与布局不符", false);
             }
         }
         // 3) cur 向量 + position/tokens_seen。
@@ -998,7 +1323,60 @@ struct Qwen4expEvictor::Impl {
         li.position = position;
         return finish(okStatus(task), li);
     }
+
+    // 只读探针（B1，prompt 反查接口预留）：完整性 + 文件名身份 + expected 身份；不删文件、
+    // 不分配会话。返回 true 表示可安全交给 load_snapshot(expected)。
+    bool probeSnapshot(const std::string& path, const Qwen4expSnapshotIdentity* expected,
+                       Qwen4expSnapshotLoadInfo* info) const {
+        Qwen4expSnapshotLoadInfo li;
+        if (info != nullptr) *info = li;
+        auto finish = [&](bool okv) {
+            if (info != nullptr) *info = li;
+            return okv;
+        };
+        if (expected != nullptr &&
+            (expected->domain.empty() || expected->model.empty() || expected->templ.empty())) {
+            li.reason = "expected 身份必须给 domain/model/templ";
+            return finish(false);
+        }
+        std::vector<std::uint8_t> file;
+        if (path.empty() || !readWholeFile(path, file)) {
+            li.reason = "快照文件不存在或读失败";
+            return finish(false);
+        }
+        li.file_bytes = file.size();
+        SnapshotHeader h;
+        std::string why;
+        bool identityMismatch = false;
+        if (!parseSnapshot(file, path, expected, h, why, identityMismatch)) {
+            li.corrupt = true;
+            li.identity_mismatch = identityMismatch;
+            li.reason = why;
+            return finish(false);
+        }
+        li.loaded = true;  // 语义：完整性与身份均通过（探针不加载会话）
+        li.position = h.position;
+        li.checkpoint_id = h.checkpointId;
+        li.tokens_digest = h.tokensDigest;
+        li.domain = h.domain;
+        li.hash1 = h.h1;
+        li.hash2 = h.h2;
+        li.payload_bytes = h.payloadLen;
+        return finish(true);
+    }
 };
+
+// ---------------------------------------------------------------------------
+// 快照哈希辅助（测试/诊断）
+// ---------------------------------------------------------------------------
+
+std::uint64_t qwen4exp_snapshot_hash_xxh64(const void* data, std::size_t len) {
+    return xxhash64(static_cast<const std::uint8_t*>(data), len);
+}
+
+std::uint64_t qwen4exp_snapshot_hash_fnv1a64(const void* data, std::size_t len) {
+    return fnv1a64(static_cast<const std::uint8_t*>(data), len);
+}
 
 // ---------------------------------------------------------------------------
 // Qwen4expEvictor 公共接口
@@ -1020,15 +1398,27 @@ Qwen4expEvictor::Qwen4expEvictor(rt::BufferPool& pool, Qwen4expPrefixIndex& inde
         }
     }
     if (im.evict_on) {
-        Qwen4expPrefixHooks h;
-        h.ctx = &im;
-        h.on_register = &Impl::hookRegister;
-        h.on_remove = &Impl::hookRemove;
-        h.on_clear = &Impl::hookClear;
-        h.on_resume = &Impl::hookResume;
-        index.set_hooks(h);
-        im.hooks_attached = true;
-        im.adoptExisting();
+        // N4：单 evictor 运行期断言——同一索引已有 evictor 所有者时，本对象保持惰性
+        // （不挂观察者、不接管账本），记违规计数，修改操作被 guardInvariants 拒绝。
+        auto& reg = evictorOwnerRegistry();
+        auto oit = reg.find(&index);
+        if (oit != reg.end() && oit->second != &im) {
+            im.owner_ok = false;
+            ++im.counters.single_evictor_violations;
+            im.last_violation = "单 evictor 契约被违反：索引已有 evictor 所有者，本对象保持惰性";
+        } else {
+            reg[&index] = &im;
+            im.owner_ok = true;
+            Qwen4expPrefixHooks h;
+            h.ctx = &im;
+            h.on_register = &Impl::hookRegister;
+            h.on_remove = &Impl::hookRemove;
+            h.on_clear = &Impl::hookClear;
+            h.on_resume = &Impl::hookResume;
+            index.set_hooks(h);
+            im.hooks_attached = true;
+            im.adoptExisting();
+        }
     }
 }
 
@@ -1037,6 +1427,12 @@ Qwen4expEvictor::~Qwen4expEvictor() {
     if (impl_->hooks_attached) {
         impl_->index->set_hooks(Qwen4expPrefixHooks{});
         impl_->hooks_attached = false;
+    }
+    if (impl_->owner_ok) {
+        auto& reg = evictorOwnerRegistry();
+        auto it = reg.find(impl_->index);
+        if (it != reg.end() && it->second == impl_.get()) reg.erase(it);
+        impl_->owner_ok = false;
     }
     cleanup_snapshots();
 }
@@ -1051,6 +1447,7 @@ bool Qwen4expEvictor::snapshot_enabled() const { return impl_->snapshot_on; }
 void Qwen4expEvictor::pin_checkpoint(std::uint64_t checkpoint_id) {
     Impl& im = *impl_;
     if (!im.evict_on || checkpoint_id == 0) return;
+    if (!im.guardInvariants("pin_checkpoint")) return;
     auto it = im.ledger.find(checkpoint_id);
     if (it == im.ledger.end()) {
         Qwen4expCheckpointView v;
@@ -1065,6 +1462,7 @@ void Qwen4expEvictor::pin_checkpoint(std::uint64_t checkpoint_id) {
 
 void Qwen4expEvictor::unpin_checkpoint(std::uint64_t checkpoint_id) {
     Impl& im = *impl_;
+    if (im.evict_on && !im.guardInvariants("unpin_checkpoint")) return;
     auto it = im.ledger.find(checkpoint_id);
     if (it == im.ledger.end()) return;
     if (it->second.pins > 0) --it->second.pins;
@@ -1072,7 +1470,9 @@ void Qwen4expEvictor::unpin_checkpoint(std::uint64_t checkpoint_id) {
 }
 
 void Qwen4expEvictor::set_current_checkpoint(std::uint64_t checkpoint_id) {
-    impl_->current_checkpoint = checkpoint_id;
+    Impl& im = *impl_;
+    if (im.evict_on && !im.guardInvariants("set_current_checkpoint")) return;
+    im.current_checkpoint = checkpoint_id;
 }
 
 std::uint64_t Qwen4expEvictor::current_checkpoint() const { return impl_->current_checkpoint; }
@@ -1087,6 +1487,7 @@ Qwen4expEvictSummary Qwen4expEvictor::evict_unreferenced(std::uint32_t max_count
     Impl& im = *impl_;
     Qwen4expEvictSummary sum;
     if (!im.evict_on) return sum;
+    if (!im.guardInvariants("evict_unreferenced")) return sum;
     // 候选快照（seq, id）升序；逐个驱逐（驱逐会经 hook 改账本，故每步重新校验存在性）。
     std::vector<std::pair<std::uint64_t, std::uint64_t>> cand;
     for (const auto& kv : im.ledger) {
@@ -1117,6 +1518,7 @@ Qwen4expEvictSummary Qwen4expEvictor::evict_unreferenced(std::uint32_t max_count
 bool Qwen4expEvictor::evict_checkpoint(std::uint64_t checkpoint_id, Qwen4expEvictSummary* summary) {
     Impl& im = *impl_;
     if (!im.evict_on || checkpoint_id == 0) return false;
+    if (!im.guardInvariants("evict_checkpoint")) return false;
     auto it = im.ledger.find(checkpoint_id);
     const bool active = (it != im.ledger.end() && it->second.pins > 0);
     Qwen4expEvictSummary sum;
@@ -1147,10 +1549,25 @@ HybridStatus Qwen4expEvictor::open_session_with_prefix(
     HybridStatus st = qwen4exp_prefix_open_session(pool, plan, *im.index, fp, prompt_ids,
                                                    prompt_tokens, max_ctx, out, &pr, task);
     local.prefix = pr;
-    if (st.ok() && im.evict_on && pr.lookup.hit && pr.lookup.checkpoint_id != 0) {
-        pin_checkpoint(pr.lookup.checkpoint_id);
-        local.pinned = true;
-        local.pinned_checkpoint_id = pr.lookup.checkpoint_id;
+    if (st.ok()) {
+        // J06 观测（逐请求三态）：命中检查点续起 / 被驱后重算 / 新算。
+        ++im.counters.requests_total;
+        if (pr.lookup.hit && pr.lookup.checkpoint_id != 0) {
+            local.outcome = Qwen4expRequestOutcome::ResumedFromCheckpoint;
+            ++im.counters.requests_resumed_checkpoint;
+            im.counters.requests_seeded_tokens_total += pr.seeded_tokens;
+            if (im.evict_on) {
+                pin_checkpoint(pr.lookup.checkpoint_id);
+                local.pinned = true;
+                local.pinned_checkpoint_id = pr.lookup.checkpoint_id;
+            }
+        } else if (im.prefixWasEvicted(fp.domain, prompt_ids, prompt_tokens)) {
+            local.outcome = Qwen4expRequestOutcome::RecomputedAfterEviction;
+            ++im.counters.requests_recomputed_after_eviction;
+        } else {
+            local.outcome = Qwen4expRequestOutcome::ComputedNew;
+            ++im.counters.requests_computed_new;
+        }
     }
     if (result != nullptr) *result = local;
     return st;
@@ -1163,27 +1580,92 @@ Qwen4expPressureResult Qwen4expEvictor::evaluate_pressure() {
         r.evaluated = false;
         return r;
     }
+    if (!im.guardInvariants("evaluate_pressure")) {
+        Qwen4expPressureResult r;
+        r.evaluated = false;
+        return r;
+    }
     return im.applyPressure(im.pool->stats().liveBytes, im.config.quota_bytes, true);
 }
 
 Qwen4expPressureResult Qwen4expEvictor::apply_pressure(std::uint64_t live_bytes,
                                                        std::uint64_t quota_bytes) {
-    return impl_->applyPressure(live_bytes, quota_bytes, false);
+    Impl& im = *impl_;
+    if (im.pressure_on && !im.guardInvariants("apply_pressure")) {
+        Qwen4expPressureResult r;
+        r.evaluated = false;
+        return r;
+    }
+    return im.applyPressure(live_bytes, quota_bytes, false);
 }
 
 bool Qwen4expEvictor::pressure_degraded() const { return impl_->degraded; }
 
-Qwen4expPrefixShrinkStats Qwen4expEvictor::shrink_orphans() { return impl_->shrinkOrphans(); }
+Qwen4expPrefixShrinkStats Qwen4expEvictor::shrink_orphans() {
+    Impl& im = *impl_;
+    if (im.evict_on && !im.guardInvariants("shrink_orphans")) return Qwen4expPrefixShrinkStats{};
+    return im.shrinkOrphans();
+}
+
+bool Qwen4expEvictor::check_invariants(std::string* why) const {
+    std::string local;
+    const bool okv = impl_->checkInvariants(&local);
+    if (why != nullptr) *why = okv ? std::string() : local;
+    return okv;
+}
 
 HybridStatus Qwen4expEvictor::save_snapshot(std::uint64_t checkpoint_id, bool public_prefix_declared,
                                             Qwen4expSnapshotInfo* info, std::string_view task) {
-    return impl_->saveSnapshot(checkpoint_id, public_prefix_declared, info, task);
+    Impl& im = *impl_;
+    if (im.evict_on && !im.guardInvariants("save_snapshot")) {
+        return invalidArg("evictor", "evictor 不变量被破坏（单写者/单 evictor 契约）：拒绝落盘", task);
+    }
+    return im.saveSnapshot(checkpoint_id, public_prefix_declared, info, task);
 }
 
 HybridStatus Qwen4expEvictor::load_snapshot(const Qwen4expPlan& plan, const std::string& path,
                                             std::uint32_t max_ctx, Qwen4expSession& out,
-                                            Qwen4expSnapshotLoadInfo* info, std::string_view task) {
-    return impl_->loadSnapshot(plan, path, max_ctx, out, info, task);
+                                            Qwen4expSnapshotLoadInfo* info,
+                                            const Qwen4expSnapshotIdentity* expected,
+                                            std::string_view task) {
+    return impl_->loadSnapshot(plan, path, max_ctx, out, info, expected, task);
+}
+
+Qwen4expSnapshotIdentity Qwen4expEvictor::make_snapshot_identity(
+    const Qwen4expPrefixFingerprint& fp, std::uint32_t position, const std::int32_t* tokens,
+    std::uint32_t tokens_count, std::uint64_t checkpoint_id) {
+    Qwen4expSnapshotIdentity id;
+    id.checkpoint_id = checkpoint_id;
+    id.domain = fp.domain;
+    id.model = fp.model;
+    id.templ = fp.templ;
+    id.precision = fp.precision;
+    id.position = position;
+    id.tokens_digest = snapshotTokensDigest(tokens, tokens_count);
+    return id;
+}
+
+bool Qwen4expEvictor::snapshot_identity(std::uint64_t checkpoint_id,
+                                        Qwen4expSnapshotIdentity* out) const {
+    if (out == nullptr) return false;
+    Qwen4expCheckpointView v;
+    if (!impl_->index->checkpoint_view(checkpoint_id, &v)) return false;
+    Qwen4expSnapshotIdentity id;
+    id.checkpoint_id = v.id;
+    id.domain = v.fp.domain;
+    id.model = v.fp.model;
+    id.templ = v.fp.templ;
+    id.precision = v.fp.precision;
+    id.position = v.position;
+    if (v.tokens != nullptr) id.tokens_digest = snapshotTokensDigest(v.tokens->data(), v.position);
+    *out = id;
+    return true;
+}
+
+bool Qwen4expEvictor::probe_snapshot(const std::string& path,
+                                     const Qwen4expSnapshotIdentity* expected,
+                                     Qwen4expSnapshotLoadInfo* info) const {
+    return impl_->probeSnapshot(path, expected, info);
 }
 
 void Qwen4expEvictor::cleanup_snapshots() {

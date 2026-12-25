@@ -1877,6 +1877,658 @@ void testSnapshotRoundtrip(Fx& fx, const Qwen4expPlan& plan) {
 }
 
 // ---------------------------------------------------------------------------
+// A8. 快照身份绑定（找茬 B1）：正常身份匹配通过；同名覆盖 / 身份不符 → 按损坏丢弃重算
+// ---------------------------------------------------------------------------
+
+void writeU64le(std::vector<std::uint8_t>& v, std::size_t off, std::uint64_t val) {
+    for (int i = 0; i < 8; ++i) v[off + i] = static_cast<std::uint8_t>((val >> (8 * i)) & 0xFFu);
+}
+
+std::uint64_t readU64le(const std::vector<std::uint8_t>& v, std::size_t off) {
+    std::uint64_t r = 0;
+    for (int i = 0; i < 8; ++i) r |= static_cast<std::uint64_t>(v[off + i]) << (8 * i);
+    return r;
+}
+
+// 把文件 body 的 checkpoint_id 改成 newId 并重算双哈希（模拟「同名/碰撞覆盖」后文件自洽
+// 但属于另一个检查点——双哈希全过，只有身份绑定能拦）。
+std::vector<std::uint8_t> craftOtherIdSnapshot(const std::vector<std::uint8_t>& good,
+                                               std::uint64_t oldId, std::uint64_t newId) {
+    std::vector<std::uint8_t> v = good;
+    const std::size_t bodyOff = 24;
+    const std::size_t bodyLen = v.size() - 24 - 16;
+    const std::size_t idOff = bodyOff + 72;  // body 头：checkpoint_id 在偏移 72
+    if (readU64le(v, idOff) != oldId) return {};
+    writeU64le(v, idOff, newId);
+    const std::uint64_t h1 = engine::qwen4exp_snapshot_hash_xxh64(v.data() + bodyOff, bodyLen);
+    const std::uint64_t h2 = engine::qwen4exp_snapshot_hash_fnv1a64(v.data() + bodyOff, bodyLen);
+    writeU64le(v, bodyOff + bodyLen, h1);
+    writeU64le(v, bodyOff + bodyLen + 8, h2);
+    return v;
+}
+
+std::string hex16(std::uint64_t v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(b);
+}
+
+void testSnapshotIdentity(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "evict_offline_snapshot_identity";
+    EnvGuard p1("QWEN4EXP_PREFIX", "1");
+    EnvGuard p2("QWEN4EXP_PAGED", "1");
+    EnvGuard p3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e1("QWEN4EXP_J03_EVICT", "1");
+    EnvGuard e2("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e3("QWEN4EXP_SNAPSHOT", "1");
+    EnvGuard e4("QWEN4EXP_SNAPSHOT_DOMAINS", "tenant-A");
+    EnvGuard e5("QWEN4EXP_SNAPSHOT_DIR", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::string snapDir = cleanDir(resolveRunDir() + "/tmp/identity-snap");
+    const auto fpA = makeFp("tenant-A", "qwen4-35b-a3b-Q4_K_M", "chatml-default");
+    const std::vector<std::int32_t> T = makeTokens(96, 0x7100);
+    const std::vector<std::int32_t> prefix(T.begin(), T.begin() + 64);
+    engine::Qwen4expPrefixIndex idx(fx.pool);
+    engine::Qwen4expEvictor ev(fx.pool, idx);
+    engine::Qwen4expEvictConfig cfg;
+    cfg.snapshot_dir = snapDir;
+    ev.set_config(cfg);
+    std::uint64_t cid = 0;
+    std::vector<PageSnap> goldPages;
+    ActiveCapture goldActive;
+    {
+        Qwen4expSession A;
+        std::string err;
+        if (!openAndSeed(fx, plan, T, 64, 0x71, A, err)) {
+            ok = false;
+            why = err;
+        } else {
+            snapshotPages(A, goldPages);
+            if (!captureActive(plan, A, goldActive, why)) ok = false;
+            if (ok) {
+                const engine::HybridStatus st = ev.register_checkpoint(plan, A, fpA, &cid);
+                if (!st.ok() || cid == 0) {
+                    ok = false;
+                    why = "register: " + st.message;
+                }
+            }
+            engine::release_qwen4exp_session(fx.pool, &A);
+        }
+    }
+    engine::Qwen4expSnapshotInfo si;
+    if (ok) {
+        const engine::HybridStatus st = ev.save_snapshot(cid, true, &si);
+        if (!st.ok() || si.outcome != engine::Qwen4expSnapshotOutcome::Written ||
+            !isRegularFile(si.path) || si.checkpoint_id != cid || si.domain != "tenant-A" ||
+            si.tokens_digest == 0) {
+            ok = false;
+            why = "save_snapshot 应 Written 且 info 带身份字段（checkpoint_id/domain/tokens_digest）";
+        } else {
+            const std::string base = std::filesystem::path(si.path).filename().string();
+            const std::string wantCp = "_cp" + ll(cid) + "_L64_";
+            if (base.find("snap_") != 0 || base.find(wantCp) == std::string::npos) {
+                ok = false;
+                why = "快照文件名应含 domain 哈希 + checkpoint_id + position：" + base;
+            } else {
+                info = "文件名 " + base;
+            }
+        }
+    }
+    engine::Qwen4expSnapshotIdentity ident;
+    if (ok) {
+        if (!ev.snapshot_identity(cid, &ident) || ident.checkpoint_id != cid ||
+            ident.domain != "tenant-A" || ident.model != fpA.model || ident.templ != fpA.templ ||
+            ident.precision != fpA.precision || ident.position != 64 ||
+            ident.tokens_digest != si.tokens_digest) {
+            ok = false;
+            why = "snapshot_identity 与落盘身份不符";
+        }
+    }
+    // ② 正常身份匹配通过：expected（活检查点身份）+ 文件名身份 → 加载成功且状态逐位。
+    if (ok) {
+        engine::Qwen4expSnapshotLoadInfo pi;
+        if (!ev.probe_snapshot(si.path, &ident, &pi) || !pi.loaded || pi.checkpoint_id != cid ||
+            pi.tokens_digest != si.tokens_digest) {
+            ok = false;
+            why = "probe_snapshot 正常身份应通过";
+        }
+        Qwen4expSession B;
+        engine::Qwen4expSnapshotLoadInfo li;
+        const engine::HybridStatus st = ev.load_snapshot(plan, si.path, 512, B, &li, &ident);
+        std::string err;
+        if (!st.ok() || !li.loaded || li.corrupt || li.identity_mismatch ||
+            li.checkpoint_id != cid || B.position != 64 || B.tokens_seen != prefix) {
+            ok = false;
+            why = "正常身份匹配应加载成功（loaded/position/tokens_seen/checkpoint_id）：" + li.reason;
+        } else if (!pagesEqualSnap(B, goldPages, err)) {
+            ok = false;
+            why = "正常身份加载后页不一致：" + err;
+        } else if (!activeEqualsCapture(plan, B, goldActive, true, err)) {
+            ok = false;
+            why = "正常身份加载后递归状态不一致：" + err;
+        }
+        engine::release_qwen4exp_session(fx.pool, &B);
+    }
+    // 读回好快照字节（后续构造同名覆盖 / 身份不符变体）。
+    std::vector<std::uint8_t> good;
+    if (ok && (!readFileBytes(si.path, good) || good.size() < 24 + 104 + 16)) {
+        ok = false;
+        why = "读回好快照失败或过短";
+    }
+    // ① 同名覆盖：文件自洽（双哈希/长度/布局全过）但属于另一个 checkpoint_id（cid+1）。
+    if (ok) {
+        const std::vector<std::uint8_t> crafted = craftOtherIdSnapshot(good, cid, cid + 1);
+        if (crafted.empty()) {
+            ok = false;
+            why = "构造同名覆盖文件失败";
+        } else {
+            const std::uint64_t h1New = readU64le(crafted, crafted.size() - 16);
+            const std::string domHex = hex16(fnv64("tenant-A", 8));
+            // 变体 1：文件名声称 cp<cid>（与请求一致），body 是 cp<cid+1>（其余身份相同）。
+            const std::string p1 =
+                snapDir + "/snap_" + domHex + "_cp" + ll(cid) + "_L64_" + hex16(h1New) + ".q4snap";
+            // 变体 2：同名覆盖原好快照路径（文件名内容哈希是旧的、body 是新的）。
+            const std::string p2 = si.path;
+            // 变体 3：任意文件名（文件名身份校验不适用），靠 expected 身份拦。
+            const std::string p3 = snapDir + "/arbitrary_other_id.q4snap";
+            struct Case {
+                const std::string* path;
+                const engine::Qwen4expSnapshotIdentity* expected;
+                const char* what;
+            };
+            const Case cases[] = {{&p1, &ident, "文件名 cp<cid> vs body cp<cid+1>"},
+                                  {&p2, &ident, "同名覆盖（原路径内容被替换）"},
+                                  {&p3, &ident, "任意文件名 + expected checkpoint_id 不符"}};
+            std::uint64_t expectRejected = 0;
+            for (const Case& c : cases) {
+                if (!ok) break;
+                ++expectRejected;
+                if (!writeFileBytes(*c.path, crafted)) {
+                    ok = false;
+                    why = std::string("写覆盖变体失败: ") + c.what;
+                    break;
+                }
+                Qwen4expSession C;
+                engine::Qwen4expSnapshotLoadInfo li;
+                const engine::HybridStatus st =
+                    ev.load_snapshot(plan, *c.path, 512, C, &li, c.expected);
+                engine::Qwen4expEvictStats es;
+                ev.stats(&es);
+                if (st.ok() || !li.corrupt || !li.identity_mismatch || !li.discarded || li.loaded) {
+                    ok = false;
+                    why = std::string("身份不符应按损坏丢弃: ") + c.what + "（" + li.reason + "）";
+                } else if (pathExists(*c.path)) {
+                    ok = false;
+                    why = std::string("身份不符文件应被删除: ") + c.what;
+                } else if (C.position != 0 || C.max_ctx != 0 || !C.kv_pages.empty()) {
+                    ok = false;
+                    why = std::string("身份不符后 out 应保持未打开: ") + c.what;
+                } else if (es.snapshots_identity_rejected != expectRejected) {
+                    ok = false;
+                    why = std::string("snapshots_identity_rejected 计数不符: ") + c.what;
+                } else {
+                    // 与 6 种损坏变体同一兜底：调用方从零 open 重算。
+                    engine::HybridStatus ost = engine::open_qwen4exp_session(fx.pool, plan, 512, C);
+                    engine::Qwen4expPageStats pgs;
+                    if (!ost.ok() || C.position != 0 || !C.tokens_seen.empty() ||
+                        !engine::qwen4exp_session_page_stats(C, &pgs).ok() ||
+                        pgs.shared_pages != 0 || pgs.kv_pages != 10 || pgs.idx_pages != 10) {
+                        ok = false;
+                        why = std::string("身份不符后从零重算会话状态不符: ") + c.what;
+                    }
+                    engine::release_qwen4exp_session(fx.pool, &C);
+                }
+            }
+        }
+    }
+    // expected 逐项不符（tokens_digest / domain / model / templ / precision / position / id）：
+    // 真快照复制成任意文件名后，用错误 expected 加载 → 全部身份拒绝（不依赖文件名）。
+    if (ok) {
+        struct Mut {
+            const char* what;
+            void (*apply)(engine::Qwen4expSnapshotIdentity&);
+        };
+        const Mut muts[] = {
+            {"tokens_digest", [](engine::Qwen4expSnapshotIdentity& x) { x.tokens_digest ^= 1ull; }},
+            {"domain", [](engine::Qwen4expSnapshotIdentity& x) { x.domain = "tenant-B"; }},
+            {"model", [](engine::Qwen4expSnapshotIdentity& x) { x.model = "other-model"; }},
+            {"templ", [](engine::Qwen4expSnapshotIdentity& x) { x.templ = "other-templ"; }},
+            {"precision", [](engine::Qwen4expSnapshotIdentity& x) { x.precision ^= 1ull; }},
+            {"position", [](engine::Qwen4expSnapshotIdentity& x) { x.position = 128; }},
+            {"checkpoint_id", [](engine::Qwen4expSnapshotIdentity& x) { x.checkpoint_id += 7; }},
+        };
+        std::uint64_t rejected = 0;
+        for (const Mut& m : muts) {
+            if (!ok) break;
+            const std::string copy = snapDir + "/copy_" + m.what + ".q4snap";
+            if (!writeFileBytes(copy, good)) {
+                ok = false;
+                why = std::string("写复制件失败: ") + m.what;
+                break;
+            }
+            engine::Qwen4expSnapshotIdentity bad = ident;
+            m.apply(bad);
+            // 只读探针：身份不符 → false，但不删文件（prompt 反查枚举候选的安全前提）。
+            engine::Qwen4expSnapshotLoadInfo pi;
+            if (ev.probe_snapshot(copy, &bad, &pi) || !pi.identity_mismatch || !pathExists(copy)) {
+                ok = false;
+                why = std::string("probe 应以身份不符拒绝且不删文件: ") + m.what;
+                break;
+            }
+            Qwen4expSession C;
+            engine::Qwen4expSnapshotLoadInfo li;
+            const engine::HybridStatus st = ev.load_snapshot(plan, copy, 512, C, &li, &bad);
+            if (st.ok() || !li.corrupt || !li.identity_mismatch || !li.discarded ||
+                pathExists(copy)) {
+                ok = false;
+                why = std::string("expected 身份不符应按损坏丢弃: ") + m.what + "（" + li.reason + "）";
+            } else {
+                ++rejected;
+            }
+            engine::release_qwen4exp_session(fx.pool, &C);
+        }
+        if (ok) {
+            info += "；同名覆盖 3 变体 + expected 逐项不符 " + std::to_string(rejected) +
+                    "/7 均身份拒绝（丢弃+从零重算）";
+        }
+    }
+    // 好快照字节未受身份变体影响：恢复原文件后仍可按正常身份加载。
+    // （变体 2 模拟「同名覆盖」把原路径内容替换掉并被拒绝删除；这里写回原字节验证
+    //   正常身份路径仍可用，且不依赖任何变体残留。）
+    if (ok) {
+        if (!writeFileBytes(si.path, good)) {
+            ok = false;
+            why = "写回好快照失败";
+        } else {
+            Qwen4expSession B;
+            engine::Qwen4expSnapshotLoadInfo li;
+            const engine::HybridStatus st = ev.load_snapshot(plan, si.path, 512, B, &li, &ident);
+            if (!st.ok() || !li.loaded || B.position != 64) {
+                ok = false;
+                why = "写回好快照后应仍可按正常身份加载";
+            }
+            engine::release_qwen4exp_session(fx.pool, &B);
+        }
+    }
+    if (ok) {
+        engine::Qwen4expEvictStats es;
+        ev.stats(&es);
+        info = "正常身份匹配通过（" + info + "）；snapshots_identity_rejected=" +
+               ll(es.snapshots_identity_rejected);
+    }
+    ev.cleanup_snapshots();
+    idx.clear();
+    if (ok && (pathExists(snapDir) || fx.pool.stats().liveBytes != baseLive)) {
+        ok = false;
+        why = "清理后快照目录/池未回基线";
+    }
+    report(name, ok, why, info);
+}
+
+// ---------------------------------------------------------------------------
+// A9. refs=2 + L2 驱逐（找茬 N7）：共享检查点被两个会话引用 → L1 跳过；L2 驱非当前 →
+//     页仍被两会话保活、逐位不变；pin/unpin 对已驱 id 安全 no-op。
+// ---------------------------------------------------------------------------
+
+void testRefs2L2(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "evict_offline_refs2_l2";
+    EnvGuard p1("QWEN4EXP_PREFIX", "1");
+    EnvGuard p2("QWEN4EXP_PAGED", "1");
+    EnvGuard p3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e1("QWEN4EXP_J03_EVICT", "1");
+    EnvGuard e2("QWEN4EXP_J03_PRESSURE", "1");
+    EnvGuard e3("QWEN4EXP_SNAPSHOT", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::uint64_t quota = 1ull << 30;
+    engine::Qwen4expPrefixIndex idx(fx.pool);
+    engine::Qwen4expEvictor ev(fx.pool, idx);
+    const auto fpA = makeFp("tenant-A", "qwen4-35b-a3b-Q4_K_M", "chatml-default");
+    const std::vector<std::int32_t> T1 = makeTokens(64, 0x8100);
+    const std::vector<std::int32_t> T2 = makeTokens(64, 0x8200);
+    std::uint64_t c1 = 0, c2 = 0;
+    if (ok && !registerThroughEvictor(ev, fx, plan, fpA, T1, 64, 0x11, &c1, why)) ok = false;
+    if (ok && !registerThroughEvictor(ev, fx, plan, fpA, T2, 64, 0x22, &c2, why)) ok = false;
+    CheckpointGold g1, g2;
+    if (ok && (!captureCheckpoint(idx, c1, g1, why) || !captureCheckpoint(idx, c2, g2, why))) {
+        ok = false;
+    }
+    // 两个会话从 C1 续起（C1 pins=2，页 refs=3：C1+S1a+S1b）；一个会话从 C2 续起（C2 pins=1）。
+    Qwen4expSession S1a, S1b, S2;
+    if (ok) {
+        engine::Qwen4expEvictor::OpenResult r;
+        engine::HybridStatus st =
+            ev.open_session_with_prefix(fx.pool, plan, fpA, T1.data(), 64, 512, S1a, &r);
+        if (!st.ok() || !r.pinned || r.pinned_checkpoint_id != c1 || S1a.position != 64) {
+            ok = false;
+            why = "S1a 应从 C1 续起并被 pin";
+        }
+        if (ok) {
+            st = ev.open_session_with_prefix(fx.pool, plan, fpA, T1.data(), 64, 512, S1b, &r);
+            if (!st.ok() || !r.pinned || r.pinned_checkpoint_id != c1 || S1b.position != 64) {
+                ok = false;
+                why = "S1b 应从 C1 续起并被 pin";
+            }
+        }
+        if (ok) {
+            st = ev.open_session_with_prefix(fx.pool, plan, fpA, T2.data(), 64, 512, S2, &r);
+            if (!st.ok() || !r.pinned || r.pinned_checkpoint_id != c2 || S2.position != 64) {
+                ok = false;
+                why = "S2 应从 C2 续起并被 pin";
+            }
+        }
+        if (ok) {
+            ev.set_current_checkpoint(c2);
+            if (ev.pin_count(c1) != 2 || ev.pin_count(c2) != 1) {
+                ok = false;
+                why = "pin 账本应 C1=2、C2=1";
+            }
+        }
+    }
+    std::vector<PageSnap> pages1a, pages1b, pages2;
+    ActiveCapture cap1a, cap1b, cap2;
+    int il0 = -1;
+    for (int il = 0; il < plan.layer_count(); ++il) {
+        if (plan.layer_kind(il) == Qwen4expLayerKind::Attn) {
+            il0 = il;
+            break;
+        }
+    }
+    if (ok) {
+        snapshotPages(S1a, pages1a);
+        snapshotPages(S1b, pages1b);
+        snapshotPages(S2, pages2);
+        if (!captureActive(plan, S1a, cap1a, why) || !captureActive(plan, S1b, cap1b, why) ||
+            !captureActive(plan, S2, cap2, why)) {
+            ok = false;
+        }
+    }
+    auto allIntact = [&](const char* phase) -> bool {
+        std::string e;
+        if (!pagesEqualSnap(S1a, pages1a, e) || !pagesEqualSnap(S1b, pages1b, e) ||
+            !pagesEqualSnap(S2, pages2, e)) {
+            why = std::string(phase) + "：活跃会话页被改动：" + e;
+            return false;
+        }
+        if (!activeEqualsCapture(plan, S1a, cap1a, false, e) ||
+            !activeEqualsCapture(plan, S1b, cap1b, false, e) ||
+            !activeEqualsCapture(plan, S2, cap2, false, e)) {
+            why = std::string(phase) + "：活跃会话状态被改动：" + e;
+            return false;
+        }
+        if (!checkpointMatches(idx, c2, g2, e)) {
+            why = std::string(phase) + "：当前会话检查点 C2 被改动：" + e;
+            return false;
+        }
+        return true;
+    };
+    // 初始：C1 页 refs=3（C1 + S1a + S1b 共享同一页对象）。
+    if (ok) {
+        if (il0 < 0 || S1a.kv_pages[static_cast<std::size_t>(il0)].size() < 2) {
+            ok = false;
+            why = "S1a 页表异常";
+        } else {
+            const auto& pa = S1a.kv_pages[static_cast<std::size_t>(il0)][0];
+            const auto& pb = S1b.kv_pages[static_cast<std::size_t>(il0)][0];
+            if (pa.get() != pb.get() || pa.use_count() != 3) {
+                ok = false;
+                why = "初始 C1 页应被 C1+S1a+S1b 共享（refs=3，同一页对象）";
+            }
+        }
+    }
+    // L1（0.72×quota）：C1（pins=2）与 C2（pins=1，current）都是被引用 → 一个都不驱。
+    if (ok) {
+        const engine::Qwen4expPressureResult pr = ev.apply_pressure(773094113ull, quota);
+        if (!pr.evaluated || pr.level_before != 1 || pr.level != 1 || pr.level1_evicted != 0 ||
+            pr.level2_evicted != 0) {
+            ok = false;
+            why = "L1 应跳过被引用检查点（refs=2 的 C1 与 current C2）：level1_evicted 应为 0";
+        } else if (!cpExists(idx, c1) || !cpExists(idx, c2) ||
+                   !checkpointMatches(idx, c1, g1, why) || !checkpointMatches(idx, c2, g2, why) ||
+                   !allIntact("L1 后")) {
+            ok = false;
+        } else if (ev.pin_count(c1) != 2 || ev.pin_count(c2) != 1) {
+            ok = false;
+            why = "L1 后 pin 账本应不变（C1=2、C2=1）";
+        }
+    }
+    // L2（0.92×quota）：无引用可驱 → L2 驱非当前活跃 C1（pins=2）→ 页仍由 S1a/S1b 保活。
+    if (ok) {
+        const std::uint64_t liveBefore = fx.pool.stats().liveBytes;
+        const engine::Qwen4expPressureResult pr = ev.apply_pressure(987842406ull, quota);
+        const std::uint64_t liveAfter = fx.pool.stats().liveBytes;
+        if (!pr.evaluated || pr.level_before != 2 || pr.level != 2 || pr.level1_evicted != 0 ||
+            pr.level2_evicted != 1 || pr.register_rejected || pr.snapshot_paused) {
+            ok = false;
+            why = "L2 应驱逐非当前活跃 C1（level1=0、level2=1、无 L3）";
+        } else if (cpExists(idx, c1) || !cpExists(idx, c2)) {
+            ok = false;
+            why = "L2 后应只剩当前会话的 C2";
+        } else if (!allIntact("L2 后")) {
+            ok = false;
+        } else {
+            const auto& pa = S1a.kv_pages[static_cast<std::size_t>(il0)][0];
+            const auto& pb = S1b.kv_pages[static_cast<std::size_t>(il0)][0];
+            if (!pa || !pb || pa.get() != pb.get() || pa.use_count() != 2) {
+                ok = false;
+                why = "C1 被 L2 驱逐后页应仍被 S1a/S1b 共享保活（同一页对象、refs=2，未归还池）";
+            } else if (liveAfter != liveBefore - kMainSnapshotBytes) {
+                ok = false;
+                why = "L2 后池应只释放 C1 快照（页未归还）：" + ll(liveBefore) + " → " +
+                      ll(liveAfter);
+            } else if (idx.lookup(fpA, T1.data(), 64).hit || !idx.lookup(fpA, T2.data(), 64).hit) {
+                ok = false;
+                why = "L2 后 C1 前缀不应再命中、C2 应仍命中";
+            } else if (ev.pin_count(c1) != 0) {
+                ok = false;
+                why = "C1 被驱后 pin 账本条目应删除（pin_count=0）";
+            }
+        }
+    }
+    // 被驱检查点：pin/unpin 均为安全 no-op；不变量保持。
+    if (ok) {
+        ev.unpin_checkpoint(c1);
+        ev.pin_checkpoint(c1);
+        std::string w;
+        if (ev.pin_count(c1) != 0 || !ev.check_invariants(&w)) {
+            ok = false;
+            why = "已驱 C1 的 pin/unpin 应安全 no-op 且不变量保持：" + w;
+        }
+    }
+    if (ok) {
+        engine::Qwen4expEvictStats es;
+        ev.stats(&es);
+        info = "refs=2：L1 跳过（C1 pins=2 保留）、L2 驱非当前 C1（evicted_active=" +
+               ll(es.evicted_active) + "）→ S1a/S1b 共享页 refs=2 保活、页/状态/当前 C2 逐位不变";
+    }
+    ev.unpin_checkpoint(c1);
+    ev.unpin_checkpoint(c2);
+    ev.set_current_checkpoint(0);
+    engine::release_qwen4exp_session(fx.pool, &S1a);
+    engine::release_qwen4exp_session(fx.pool, &S1b);
+    engine::release_qwen4exp_session(fx.pool, &S2);
+    ev.evict_unreferenced();
+    idx.clear();
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "清理后池未回基线";
+    }
+    report(name, ok, why, info);
+}
+
+// ---------------------------------------------------------------------------
+// A10. 单 evictor 运行期断言（N4）+ 逐请求三态观测（J06 接口）
+// ---------------------------------------------------------------------------
+
+void testInvariantsObservation(Fx& fx, const Qwen4expPlan& plan) {
+    const std::string name = "evict_offline_invariants_observation";
+    EnvGuard p1("QWEN4EXP_PREFIX", "1");
+    EnvGuard p2("QWEN4EXP_PAGED", "1");
+    EnvGuard p3("QWEN4EXP_PAGE_TOKENS", nullptr);
+    EnvGuard e1("QWEN4EXP_J03_EVICT", "1");
+    EnvGuard e2("QWEN4EXP_J03_PRESSURE", nullptr);
+    EnvGuard e3("QWEN4EXP_SNAPSHOT", nullptr);
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    engine::Qwen4expPrefixIndex idx(fx.pool);
+    engine::Qwen4expEvictor ev1(fx.pool, idx);
+    std::string w;
+    if (!ev1.check_invariants(&w)) {
+        ok = false;
+        why = "新 evictor 不变量应成立：" + w;
+    }
+    const auto fpA = makeFp("tenant-A", "qwen4-35b-a3b-Q4_K_M", "chatml-default");
+    const auto fpB = makeFp("tenant-B", "qwen4-35b-a3b-Q4_K_M", "chatml-default");
+    const std::vector<std::int32_t> T1 = makeTokens(64, 0x9100);
+    const std::vector<std::int32_t> T2 = makeTokens(64, 0x9200);
+    const std::vector<std::int32_t> T3 = makeTokens(64, 0x9300);
+    const std::vector<std::int32_t> T4 = makeTokens(64, 0x9400);
+    std::uint64_t c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+    if (ok && !registerThroughEvictor(ev1, fx, plan, fpA, T1, 64, 0x11, &c1, why)) ok = false;
+    if (ok && !registerThroughEvictor(ev1, fx, plan, fpB, T2, 64, 0x22, &c2, why)) ok = false;
+    if (ok && !ev1.check_invariants(&w)) {
+        ok = false;
+        why = "登记后不变量应成立：" + w;
+    }
+    auto openOne = [&](const engine::Qwen4expPrefixFingerprint& fp,
+                       const std::vector<std::int32_t>& T,
+                       engine::Qwen4expEvictor::OpenResult& r) -> bool {
+        Qwen4expSession s;
+        const engine::HybridStatus st =
+            ev1.open_session_with_prefix(fx.pool, plan, fp, T.data(), 64, 512, s, &r);
+        if (st.ok()) {
+            if (r.pinned) ev1.unpin_checkpoint(r.pinned_checkpoint_id);
+            engine::release_qwen4exp_session(fx.pool, &s);
+        }
+        return st.ok();
+    };
+    engine::Qwen4expEvictor::OpenResult r1, r2, r3, r4;
+    // 1) 命中检查点续起
+    if (ok && (!openOne(fpA, T1, r1) ||
+               r1.outcome != engine::Qwen4expRequestOutcome::ResumedFromCheckpoint || !r1.pinned ||
+               r1.pinned_checkpoint_id != c1 || r1.prefix.seeded_tokens != 64)) {
+        ok = false;
+        why = "三态①：命中检查点应判 ResumedFromCheckpoint 并 pin";
+    }
+    // 驱逐 C1（仅 C1；C2 在 domain B）
+    if (ok) {
+        engine::Qwen4expEvictSummary sum;
+        if (!ev1.evict_checkpoint(c1, &sum) || sum.checkpoints_evicted != 1) {
+            ok = false;
+            why = "驱逐 C1 失败";
+        }
+    }
+    // 2) 被驱后重算：同域同前缀未命中但前缀曾被驱逐
+    if (ok && (!openOne(fpA, T1, r2) ||
+               r2.outcome != engine::Qwen4expRequestOutcome::RecomputedAfterEviction || r2.pinned ||
+               r2.prefix.lookup.hit)) {
+        ok = false;
+        why = "三态②：被驱前缀未命中应判 RecomputedAfterEviction";
+    }
+    // 3) 新算：从未见过的前缀
+    if (ok && (!openOne(fpA, T3, r3) ||
+               r3.outcome != engine::Qwen4expRequestOutcome::ComputedNew || r3.pinned)) {
+        ok = false;
+        why = "三态③：新前缀应判 ComputedNew";
+    }
+    // 4) 异域同前缀：被驱摘要按域隔离 → 仍是新算
+    if (ok && (!openOne(fpB, T1, r4) ||
+               r4.outcome != engine::Qwen4expRequestOutcome::ComputedNew)) {
+        ok = false;
+        why = "被驱前缀摘要应按域隔离（tenant-B 同前缀仍判 ComputedNew）";
+    }
+    if (ok) {
+        engine::Qwen4expEvictStats es;
+        ev1.stats(&es);
+        if (es.requests_total != 4 || es.requests_resumed_checkpoint != 1 ||
+            es.requests_recomputed_after_eviction != 1 || es.requests_computed_new != 2 ||
+            es.requests_seeded_tokens_total != 64 || es.evicted_prefix_digests_tracked != 1) {
+            ok = false;
+            why = "三态计数不符: total=" + ll(es.requests_total) + " hit=" +
+                  ll(es.requests_resumed_checkpoint) + " evicted=" +
+                  ll(es.requests_recomputed_after_eviction) + " new=" +
+                  ll(es.requests_computed_new) + " seeded=" +
+                  ll(es.requests_seeded_tokens_total) + " tracked=" +
+                  ll(es.evicted_prefix_digests_tracked);
+        } else {
+            info = "三态：total=4 hit=1 evicted_miss=1 new=2 seeded=64（被驱摘要账本 1 条，按域隔离）";
+        }
+    }
+    // ---- N4：单 evictor 契约运行期断言 ----
+    if (ok) {
+        {
+            engine::Qwen4expEvictor ev2(fx.pool, idx);
+            engine::Qwen4expEvictStats es2;
+            ev2.stats(&es2);
+            std::string w2;
+            if (!ev2.enabled()) {
+                ok = false;
+                why = "第二 evictor 仍读到 J03_EVICT=1";
+            } else if (es2.single_evictor_violations != 1) {
+                ok = false;
+                why = "同索引第二 evictor 应记 single_evictor_violations=1";
+            } else if (ev2.check_invariants(&w2) || w2.find("单 evictor") == std::string::npos) {
+                ok = false;
+                why = "第二 evictor check_invariants 应失败并给出单 evictor 原因";
+            } else {
+                const auto s0 = ev2.evict_unreferenced();
+                ev2.pin_checkpoint(c2);
+                ev2.set_current_checkpoint(c2);
+                ev2.unpin_checkpoint(c2);
+                engine::Qwen4expEvictStats es2b;
+                ev2.stats(&es2b);
+                if (s0.checkpoints_evicted != 0 || es2b.invariant_violations < 4 ||
+                    ev2.pin_count(c2) != 0 || ev1.current_checkpoint() != 0) {
+                    ok = false;
+                    why = "第二 evictor 的修改操作应被不变量守卫拒绝（不变量计数/无副作用）";
+                }
+            }
+            // 先构造者（ev1）不受影响
+            if (ok) {
+                if (!ev1.check_invariants(&w) || !cpExists(idx, c2)) {
+                    ok = false;
+                    why = "第二 evictor 存在期间 ev1 不变量/状态应不受影响：" + w;
+                } else if (!registerThroughEvictor(ev1, fx, plan, fpA, T3, 64, 0x33, &c3, why)) {
+                    ok = false;
+                }
+            }
+        }
+        // 第二 evictor 析构后：ev1 仍持有所有权，可继续登记。
+        if (ok) {
+            if (!ev1.check_invariants(&w) ||
+                !registerThroughEvictor(ev1, fx, plan, fpA, T4, 64, 0x44, &c4, why)) {
+                ok = false;
+                why = "第二 evictor 析构后 ev1 应仍正常（不变量/登记）：" + w;
+            }
+        }
+        if (ok) {
+            engine::Qwen4expEvictStats es;
+            ev1.stats(&es);
+            if (es.single_evictor_violations != 0 || es.invariant_violations != 0) {
+                ok = false;
+                why = "ev1 自身不应有违规计数";
+            } else {
+                info += "；单 evictor 断言：第二 evictor 违规计数=1、修改操作被拒、ev1 不受影响";
+            }
+        }
+    }
+    ev1.evict_unreferenced();
+    idx.clear();
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "清理后池未回基线";
+    }
+    report(name, ok, why, info);
+}
+
+// ---------------------------------------------------------------------------
 // B. 真实主模型：好快照加载续起 == 从头算逐位；损坏快照重算 == 从头算逐位
 // ---------------------------------------------------------------------------
 
@@ -2169,10 +2821,22 @@ void testRealSnapshot(RealCtx& rc) {
         const std::uint64_t t2 = static_cast<std::uint64_t>(nowMs());
 
         // 3) 好快照加载 → B 续起：位置/tokens_seen/页/活跃态 == A 的 L 点金标。
+        //    B1：带 expected 身份（活检查点 → snapshot_identity）加载；身份不符按损坏丢弃。
         engine::Qwen4expSnapshotLoadInfo li;
+        engine::Qwen4expSnapshotIdentity ident;
         if (ok) {
-            const engine::HybridStatus st = ev.load_snapshot(rc.plan, si.path, maxCtx, B, &li);
-            if (!st.ok() || !li.loaded || li.corrupt) {
+            if (!ev.snapshot_identity(cid, &ident) || ident.checkpoint_id != cid ||
+                ident.domain != fp.domain || ident.position != L ||
+                ident.tokens_digest != si.tokens_digest) {
+                ok = false;
+                why = "snapshot_identity 与落盘信息不符";
+            }
+        }
+        if (ok) {
+            const engine::HybridStatus st =
+                ev.load_snapshot(rc.plan, si.path, maxCtx, B, &li, &ident);
+            if (!st.ok() || !li.loaded || li.corrupt || li.checkpoint_id != cid ||
+                li.tokens_digest != si.tokens_digest) {
                 ok = false;
                 why = "好快照加载失败: " + li.reason;
             } else if (B.position != L || B.tokens_seen != prefix) {
@@ -2276,7 +2940,7 @@ void testRealSnapshot(RealCtx& rc) {
                 } else {
                     engine::Qwen4expSnapshotLoadInfo cli;
                     const engine::HybridStatus st =
-                        ev.load_snapshot(rc.plan, badPath, maxCtx, C, &cli);
+                        ev.load_snapshot(rc.plan, badPath, maxCtx, C, &cli, &ident);
                     if (st.ok() || !cli.corrupt || !cli.discarded || cli.loaded ||
                         pathExists(badPath) || C.position != 0 || C.max_ctx != 0) {
                         ok = false;
@@ -2357,7 +3021,10 @@ int main(int argc, char** argv) {
                                    "evict_offline_pressure_overhead",
                                    "evict_offline_orphan_shrink",
                                    "evict_offline_snapshot_privacy",
-                                   "evict_offline_snapshot_roundtrip"};
+                                   "evict_offline_snapshot_roundtrip",
+                                   "evict_offline_snapshot_identity",
+                                   "evict_offline_refs2_l2",
+                                   "evict_offline_invariants_observation"};
     const char* kRealNames[] = {"real_snapshot_resume_and_corrupt_recompute"};
     const std::string specPath = resolveSpecPath();
     std::error_code ec;
@@ -2391,6 +3058,9 @@ int main(int argc, char** argv) {
             testOrphanShrink(fx, plan);
             testSnapshotPrivacy(fx, plan);
             testSnapshotRoundtrip(fx, plan);
+            testSnapshotIdentity(fx, plan);
+            testRefs2L2(fx, plan);
+            testInvariantsObservation(fx, plan);
         }
     }
     if (std::getenv("J03_SKIP_REAL") != nullptr) {
