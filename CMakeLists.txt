@@ -2452,3 +2452,72 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_evict_test.cpp")
     J03_MODEL_DIR_DEFAULT="${J03_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_evict_selftest COMMAND qwen4exp_evict_selftest)
 endif()
+
+# --- J04a/J04b.scheduler : 可重入块步骤 + 调度骨架 + 策略（C++ 测试卡） ----------
+# 任务卡 tasks/J.md J04「实现同模型分批、分块预填与轮转调度，分三卡」——J04a：
+# 可重入块步骤拆分与调度骨架；J04b：策略细化（env QWEN4EXP_SCHED_POLICY =
+# rr|weighted|aging、weight 生效、老化防饿死、同模型分批、TTFT/块日志观测）；
+# 预填分块留 J04c。权威设计 design/J-engine.md v2 §5.1–§5.4（单调度线程 + 单一
+# QueueSet + 块粒度交替）。
+# engine/qwen4exp.{hpp,cpp} : Qwen4expBlockKind / Qwen4expBlockExecutor（会话级
+#   Scratch 跨块保持、块间不释放）/ qwen4exp_run_block（块 = 一次 append）；
+#   generate_qwen4exp 的 QWEN4EXP_SCHEDULER=1 路径（默认 0 = 现单会话直通路径
+#   零变化）。
+# engine/qwen4exp_scheduler.{hpp,cpp} : 调度器（就绪队列 + 单线程调度循环 +
+#   块粒度轮转 + 策略 rr/weighted/aging + 同模型分批 + 取消标记 + 块日志/TTFT 观测）。
+# qwen4exp_scheduler_selftest : acceptance suite in
+#   tests/engine/qwen4exp_scheduler_test.cpp（env 契约 / 块步骤 API / 两会话交替
+#   逐位 / 取消隔离 / 三会话公平性 / 开关两态一致 / 策略：加权配额、老化防饿死、
+#   三策略逐位、同模型分批与 TTFT / 真模型；模型/spec 缺失即 SKIP）。
+# 既有链接 engine/qwen4exp.cpp 的 target 追加 engine/qwen4exp_scheduler.cpp
+# （generate 的开关开态引用调度器；关态不执行该路径）。
+foreach(_j04_target a04 qwen4exp_selftest qwen4exp_replay_selftest qwen4exp_txn_selftest
+                   qwen4exp_pages_selftest qwen4exp_prefix_selftest qwen4exp_evict_selftest)
+  if(TARGET ${_j04_target})
+    target_sources(${_j04_target} PRIVATE engine/qwen4exp_scheduler.cpp)
+  endif()
+endforeach()
+
+if(DEFINED ENV{HOME} AND NOT DEFINED ENV{USERPROFILE})
+  set(_qwen4exp_j04_home "$ENV{HOME}")
+else()
+  set(_qwen4exp_j04_home "$ENV{USERPROFILE}")
+endif()
+set(J04_MODEL_DIR_DEFAULT
+  "${_qwen4exp_j04_home}/local-ai/models/qwen4-35b-a3b-gguf"
+  CACHE PATH "Default Qwen4-35B-A3B main-model directory (shards + spec); env J04_MODEL_DIR overrides")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_scheduler_test.cpp")
+  add_executable(qwen4exp_scheduler_selftest
+    tests/engine/qwen4exp_scheduler_test.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_scheduler_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_scheduler_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_scheduler_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(qwen4exp_scheduler_selftest PRIVATE
+    J04_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    J04_MODEL_DIR_DEFAULT="${J04_MODEL_DIR_DEFAULT}")
+  add_test(NAME qwen4exp_scheduler_selftest COMMAND qwen4exp_scheduler_selftest)
+endif()

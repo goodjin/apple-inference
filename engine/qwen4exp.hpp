@@ -594,6 +594,10 @@ struct Qwen4expGenerateResult {
 // 贪心生成：由 prompt_ids 起步（调用方先 open session），逐 token argmax，
 // 遇 eos_id 停止；max_tokens 上限；collect_logits=true 时保留每步 logits
 // （用于 16 步 logits 对拍）。返回生成结果。should_cancel 可为空。
+// 开关 QWEN4EXP_SCHEDULER（默认 0，J04a）：0=现单会话直通路径（本函数上面的循环，
+// 一行未变）；1=提交一个 job 给 engine/qwen4exp_scheduler 的调度器并驱动到完成
+// （块步骤走 qwen4exp_run_block；结果与直通路径逐位一致）。非法 env 值 →
+// InvalidArgument。
 HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
                                rt::BufferPool& pool, const Qwen4expPlan& plan,
                                const Qwen4expWeights& weights, Qwen4expSession& session,
@@ -602,6 +606,78 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
                                bool collect_logits, Qwen4expGenerateResult& out,
                                const std::function<bool()>& should_cancel = {},
                                std::string_view task = "g09.hybrid");
+
+// ---------------------------------------------------------------------------
+// J04a：可重入块步骤（块 = 一次 append 调用；调度器的块执行入口）
+// ---------------------------------------------------------------------------
+// 设计 J-engine v2 §5.1-3/4：一个「块」= 一次 append 调用——预填块、decode 步或
+// 投机验证块。块步骤内部照旧 submitAndWait 同步；块之间返回调度循环（可切换
+// 会话）。数值语义与 append_qwen4exp_session 逐位一致（同一 appendCore 核心）：
+// 只改调用粒度（从「一口气跑完」到「逐块跑、块间可切换会话」），不改数值语义。
+//
+// 会话级 Scratch（跨块保持、块间不释放）：Qwen4expBlockExecutor 持有一组从 pool
+// 借出的块级临时缓冲（resA/resB [block_tokens, hc_dim] f32 + logits
+// [block_tokens, vocab] f32），块步骤复用、不逐块借还，直到 executor_release 才
+// 归还池。层内临时缓冲（run_qwen4exp_layer 的 Scratch）仍按层借还——其生命周期在
+// 单层调用内、不跨块（临时缓冲生命周期审计见 J04a 报告）。
+//
+// 开关 QWEN4EXP_SCHEDULER（默认 0=现单会话直通路径零变化）：
+//   0/false/off/未设：generate_qwen4exp 走原循环，append 走原局部 Scratch；
+//   1/true/on      ：generate_qwen4exp 走 qwen4exp_scheduler 的调度器（单 job）；
+//   其他值         ：generate_qwen4exp / qwen4exp_scheduler_enabled 返回 InvalidArgument。
+// 本头只读 env（qwen4exp_scheduler_enabled），运行中切换只影响之后的调用。
+enum class Qwen4expBlockKind : std::uint8_t {
+    PrefillChunk = 0,  // 预填块：一次 append T 个 token（J04a 调度器把整段 prompt
+                       // 作为一个预填块，T=prompt_tokens；T=32/64 分块留 J04c）
+    DecodeStep = 1,    // decode 步：一次 append 1 个 token（T 必须 == 1）
+    SpecVerify = 2,    // 投机验证块：一次 append k 个草稿 token（T=k；I02 verify_draft
+                       // 的批量前向当一个块。本卡只预留块类型与同一 append 路径，
+                       // 与 I02 ScriptedDraftSource 的联调留 I02 合入后的卡）
+};
+const char* to_string(Qwen4expBlockKind kind);
+
+// 会话级块执行器（不透明句柄；定义在 qwen4exp.cpp）。
+struct Qwen4expBlockExecutor;
+
+struct Qwen4expBlockExecutorStats {
+    std::uint32_t block_tokens = 0;  // 当前容量（token 数；≥1）
+    std::uint64_t res_bytes = 0;     // resA（= resB）缓冲字节数 = block_tokens×hc_dim×4
+    std::uint64_t logits_bytes = 0;  // 块 logits 缓冲字节数 = block_tokens×vocab×4
+    std::uint64_t pool_allocs = 0;   // 从池实际分配次数（create/扩容；块执行期间不分配）
+    std::uint64_t blocks_run = 0;    // 已执行块数
+    std::uint32_t last_tokens = 0;   // 最近一块的 token 数（= 该块 logits 行数）
+};
+
+// 创建/释放块执行器：create 按 block_tokens 一次性从 pool 借 resA/resB/logits；
+// release 归还全部缓冲并置空句柄（*exec 可为 nullptr，no-op）。block_tokens==0 /
+// out==nullptr → InvalidArgument；分配失败 → RuntimeError（池错误原样保留）。
+HybridStatus qwen4exp_block_executor_create(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                            std::uint32_t block_tokens,
+                                            Qwen4expBlockExecutor** out,
+                                            std::string_view task = "j04.scheduler");
+void qwen4exp_block_executor_release(rt::BufferPool& pool, Qwen4expBlockExecutor** exec);
+HybridStatus qwen4exp_block_executor_stats(const Qwen4expBlockExecutor& exec,
+                                           Qwen4expBlockExecutorStats* out,
+                                           std::string_view task = "j04.scheduler");
+rt::BufferId qwen4exp_block_executor_logits_id(const Qwen4expBlockExecutor& exec);
+// 执行器块 logits 缓冲的 CPU 指针：[block_tokens, vocab] f32；最近一块的有效行是
+// 前 last_tokens 行（行 last_tokens-1 = 预测下一位置的 logits）。
+const float* qwen4exp_block_executor_logits_host(const Qwen4expBlockExecutor& exec);
+
+// 执行一个块：一次 append（T=tokens 个 token）→ logits 写进执行器的块 logits 缓冲
+// （[tokens, vocab]，行 tokens-1 = 预测下一位置的 logits）。
+//   - tokens ∈ [1, max_ctx]；DecodeStep 必须 tokens == 1；kind 非法 → InvalidArgument。
+//   - tokens > 执行器容量 → 自动扩容（归还旧缓冲、按 tokens 重新分配；池分配失败则
+//     保留旧缓冲并返回错误）。
+//   - 会话状态 / position / tokens_seen / txn 高水位记账与 append_qwen4exp_session
+//     完全一致（同一 appendCore）；失败语义同 append（position 与 tokens_seen 不推进）。
+//   - kind 记入执行器 stats 与调度器块日志；三种块走同一 append 路径（数值逐位一致）。
+HybridStatus qwen4exp_run_block(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                const Qwen4expWeights& weights, Qwen4expBlockExecutor& exec,
+                                Qwen4expSession& session, Qwen4expBlockKind kind,
+                                const std::int32_t* token_ids, std::uint32_t tokens,
+                                std::string_view task = "j04.scheduler");
 
 }  // namespace engine
 
