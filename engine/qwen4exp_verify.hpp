@@ -90,6 +90,13 @@ struct VerifyOptions {
     // I-int 联调胶水（可选；默认 nullptr = 现行为零变化；验证判定逻辑不读它们）：
     const Qwen4expNextnHook* nextn = nullptr;           // 传给批量 append 与 commit 重放（I04 MTP）
     const Qwen4expLayerExport* batch_export = nullptr;  // 传给批量 append（I05 DFlash 特征导出）
+    // I07 接受路径（QWEN4EXP_ACCEPT_MODE；默认 Replay = I02 现状零变化）：
+    //   Replay  ：accept(All) → commit 滚动重放到 p+advance（重放 advance 步全层前向）。
+    //   Truncate：不重放全层——批量 append 带 Qwen4expAcceptCapture 捕获 SSM/PLE 层输入，
+    //             按首个不匹配截断（KV/indexer 清零尾部行 + 顺序状态重放 advance 步状态段）；
+    //             checkpoint 不需要（可为空会话），correction/bonus logits 取批量行
+    //             （与逐步行逐位一致，I02 §5 已证）。generate 循环按 env 设置本字段。
+    Qwen4expAcceptMode accept_mode = Qwen4expAcceptMode::Replay;
 };
 
 struct VerifyResult {
@@ -118,7 +125,14 @@ struct VerifyResult {
                                        // （replayed = emit_budget-1；最后 emitted token 不消费）
     bool committed = false;            // 是否做了 branch→append→accept→commit（空块/非法首位=false）
     std::uint32_t committed_position = 0;  // 调用后 session.position
-    std::uint32_t replayed = 0;        // commit 滚动重放步数
+    std::uint32_t replayed = 0;        // commit 滚动重放步数（Replay 模式；Truncate 恒 0）
+    // ---- I07 截断式接受（纯追加；Replay 模式保持默认值）----
+    std::uint32_t advanced = 0;        // 本次实际推进的位置数 = committed_position − p
+                                       //   （Replay == replayed；Truncate == advance）
+    bool truncated = false;            // Truncate 且 advance < k（真的做了截断：清零尾行 +
+                                       //   状态重放 advance 步）；全对（advance == k）为 false
+    std::uint32_t truncate_steps = 0;  // Truncate：状态重放步数（== advance；0 = 未重放）
+    double truncate_wall_sec = 0.0;    // Truncate：截断（清行 + 快照恢复 + 状态重放）墙钟
     double verify_wall_sec = 0.0;      // 验证耗时计数（观测量，不做计时结论）
     std::vector<std::vector<float>> draft_logits;  // collect_draft_logits 时：k 行
 };
@@ -237,6 +251,21 @@ private:
 // 中间层导出 + 上下文特征喂入 + 每轮 anchor）。驱动（engine/qwen4exp_int.cpp 的
 // generate_qwen4exp_spec_integrated）构造并填充本结构，循环在固定位置回调；全部回调
 // 为空 = 与 I02 原循环逐位相同（QWEN4EXP_SPEC 关态更不触碰）。
+// I07 自适应：每轮结束后的观测（观测量；循环在 verify + 产出 + 纠正 append 之后回调）。
+struct Qwen4expRoundObservation {
+    const char* source = nullptr;   // 本轮草稿源名（DraftBlock.source；空块 = 源名或 ""）
+    std::uint32_t draft_len = 0;
+    std::uint32_t accepted = 0;
+    std::uint32_t emitted = 0;      // 本轮 emitted 的已确认 token 数（含纠正/bonus）
+    std::uint32_t replayed = 0;
+    std::uint32_t advanced = 0;
+    bool truncated = false;
+    double draft_wall_sec = 0.0;    // source->draft() 墙钟
+    double verify_wall_sec = 0.0;   // verify_draft 墙钟（含批量 append + commit/截断）
+    double round_wall_sec = 0.0;    // 本轮总墙钟（draft + verify + 产出 + 纠正 append）
+    double correction_wall_sec = 0.0;  // 纠正/bonus 单步 append 墙钟
+};
+
 struct Qwen4expSpecGlue {
     void* ctx = nullptr;
     // MTP：attach 会话（prefill 前对主会话、checkpoint open 后对 checkpoint；fork/commit
@@ -257,6 +286,8 @@ struct Qwen4expSpecGlue {
     // DFlash：每次 draft() 之前回调（设置 anchor = 主模型对当前位置的 argmax）。
     bool (*before_draft)(void* ctx, const Qwen4expSession& session, const float* last_logits,
                          std::uint32_t vocab, std::string* err) = nullptr;
+    // I07 自适应：每轮结束后回调（可选；nullptr = 不观测）。只读观测，不改循环行为。
+    void (*on_round)(void* ctx, const Qwen4expRoundObservation& obs) = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -306,6 +337,13 @@ struct Qwen4expSpecRound {
     std::uint32_t position_before = 0;
     std::uint32_t position_after = 0;
     double verify_wall_sec = 0.0;        // 本轮流验证墙钟（观测量）
+    // ---- I07 纯追加 ----
+    bool truncated = false;              // 本轮走了截断式接受（advance < draft_len）
+    std::uint32_t advanced = 0;          // 本轮推进位置数（replay: == replayed；truncate: == advance）
+    std::uint32_t truncate_steps = 0;    // 截断重放的状态步数（== advanced）
+    double truncate_wall_sec = 0.0;      // 截断（清行 + 快照恢复 + 状态重放）墙钟
+    double draft_wall_sec = 0.0;         // source->draft() 墙钟
+    double round_wall_sec = 0.0;         // 本轮总墙钟（draft + verify + 产出 + 纠正 append）
 };
 
 struct Qwen4expSpecStats {
@@ -320,6 +358,12 @@ struct Qwen4expSpecStats {
     std::uint64_t verify_ops = 0;        // verify_draft 调用次数
     double verify_wall_sec = 0.0;        // 验证累计墙钟（观测量，不做计时结论）
     double generate_wall_sec = 0.0;      // 整次生成墙钟（观测量）
+    // ---- I07 纯追加 ----
+    std::uint64_t truncated_rounds = 0;  // 走截断式接受的轮数（advance < draft_len）
+    std::uint64_t truncate_steps = 0;    // 截断状态重放步数之和（== 截断轮的 advanced 之和）
+    double truncate_wall_sec = 0.0;      // 截断累计墙钟
+    double draft_wall_sec = 0.0;         // source->draft() 累计墙钟
+    double prefill_wall_sec = 0.0;       // prefill append 墙钟（decode 循环 = generate_wall_sec − 本项）
 };
 
 struct Qwen4expSpecResult {

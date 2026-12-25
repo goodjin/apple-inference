@@ -549,6 +549,9 @@ HybridStatus generate_qwen4exp_spec_sampling(rt::PipelineCache& cache, rt::Queue
     cap = std::min(cap, kQwen4expSpecMaxBlock);
     cap = std::min(cap, kQwen4expVerifyMaxBlock);
 
+    // I07 接受路径开关（QWEN4EXP_ACCEPT_MODE；默认 replay = I06 现状零变化）。
+    const Qwen4expAcceptMode acceptMode = qwen4exp_accept_mode_from_env();
+    const bool truncMode = (acceptMode == Qwen4expAcceptMode::Truncate);
     std::uint32_t generated = 0;
     std::uint64_t roundCount = 0;
     std::string finishReason = "length";
@@ -585,7 +588,8 @@ HybridStatus generate_qwen4exp_spec_sampling(rt::PipelineCache& cache, rt::Queue
         out.stats.drafted_tokens += draft.tokens.size();
 
         // 空块不需要检查点副本；非空块先 fork 当前位置检查点。
-        if (!draft.tokens.empty()) {
+        // I07 Truncate：不重放全层，不需要 checkpoint（省去每轮 fork 的全量状态拷贝）。
+        if (!draft.tokens.empty() && !truncMode) {
             if (checkpoint.max_ctx == 0) {
                 st = open_qwen4exp_session(pool, plan, session.max_ctx, checkpoint, task);
                 if (!st.ok()) return st;
@@ -600,6 +604,7 @@ HybridStatus generate_qwen4exp_spec_sampling(rt::PipelineCache& cache, rt::Queue
             config.collect_draft_logits || (config.collect_step_logits && draft.tokens.size() > 1);
         vo.collect_bonus_logits = true;
         vo.pipeline = &pipe;
+        vo.accept_mode = acceptMode;
         VerifyResult vr;
         const double vT0 = nowSec();
         st = verify_draft(cache, queues, pool, plan, weights, session, checkpoint, draft,
@@ -609,6 +614,9 @@ HybridStatus generate_qwen4exp_spec_sampling(rt::PipelineCache& cache, rt::Queue
         out.stats.verify_ops += 1;
         out.stats.verify_wall_sec += vSec;
         out.stats.replay_steps += vr.replayed;
+        out.stats.truncated_rounds += vr.truncated ? 1 : 0;
+        out.stats.truncate_steps += vr.truncate_steps;
+        out.stats.truncate_wall_sec += vr.truncate_wall_sec;
         ++roundCount;
         auto recordRound = [&](const Qwen4expSpecRound& r) {
             if (config.collect_rounds) out.rounds.push_back(r);
@@ -622,6 +630,10 @@ HybridStatus generate_qwen4exp_spec_sampling(rt::PipelineCache& cache, rt::Queue
         rec.correction_is_eos = vr.eos_at_bonus;
         rec.budget_stop = vr.budget_stop;
         rec.replayed = vr.replayed;
+        rec.advanced = vr.advanced;
+        rec.truncated = vr.truncated;
+        rec.truncate_steps = vr.truncate_steps;
+        rec.truncate_wall_sec = vr.truncate_wall_sec;
         rec.position_before = p;
         rec.position_after = session.position;
         rec.verify_wall_sec = vSec;

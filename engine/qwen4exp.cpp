@@ -2110,6 +2110,146 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
 //                   （[T, hc_dim]，由上一层 ffn 侧 hc_combine_norm 写出）；
 //   outNextXn / nextAttnNorm — 非 0 时 ffn 侧 combine 用 hc_combine_norm 合并
 //                   「下一层 attn 侧 rmsnorm」（gamma = nextAttnNorm），xn 写到 outNextXn。
+// ---------------------------------------------------------------------------
+// I07 截断式接受：PLE 层状态更新段（PLE 哈希查表 + ple_inject），显式给定 ping-pong
+// 方向（histIn/histOut），输出写 out（[tokens, hc_dim]，调用方分配）。不改 cur 指针。
+// runPleBlock（runLayerImpl 的 PLE 段）与 replayPleState（截断重放）共用同一份代码。
+// ---------------------------------------------------------------------------
+static HybridStatus pleStateUpdate(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                   rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                   const Qwen4expWeights& weights, Qwen4expSession& session,
+                                   int il, rt::BufferId hcIn, const std::int32_t* token_ids,
+                                   std::uint32_t tokens, std::uint32_t pos_start,
+                                   rt::BufferId histIn, rt::BufferId histOut, rt::BufferId out,
+                                   std::string_view task) {
+    const Qwen4expHparams& hp = plan.hparams();
+    const Geom g = geomFromHparams(hp);
+    const Qwen4expLayerWeights& lw = weights.layers[static_cast<std::size_t>(il)];
+    if (token_ids == nullptr) {
+        return invalidArg("token_ids", "PLE 层需要 token_ids", task);
+    }
+    if (g.ple_heads <= 0 || g.ple_head_dim <= 0 || g.ple_dim <= 0) {
+        return invalidArg("ple", "PLE 几何非法", task);
+    }
+    if (g.ple_kernel <= 1 || g.ple_ngram <= 0) {
+        return invalidArg("ple_conv", "PLE 卷积几何非法", task);
+    }
+    PleHashConfig cfg;
+    cfg.layer_multipliers.assign(hp.ple_layer_multipliers.begin(),
+                                 hp.ple_layer_multipliers.end());
+    cfg.head_vocab_sizes.assign(hp.ple_head_vocab_sizes.begin(), hp.ple_head_vocab_sizes.end());
+    cfg.head_offsets.assign(hp.ple_head_offsets.begin(), hp.ple_head_offsets.end());
+    cfg.n_gram = static_cast<std::uint32_t>(g.ple_ngram);
+    cfg.heads_per_ngram = static_cast<std::uint32_t>(g.ple_heads_per_ngram);
+    if (static_cast<int>(cfg.layer_multipliers.size()) < g.ple_ngram ||
+        static_cast<int>(cfg.head_vocab_sizes.size()) != g.ple_heads ||
+        static_cast<int>(cfg.head_offsets.size()) != g.ple_heads) {
+        return invalidArg("ple_hash_config", "PLE 哈希配置与几何不符", task);
+    }
+    Scratch sc(pool);
+    rt::BufferId pleEmbBuf = 0;
+    void* pleEmbP = nullptr;
+    {
+        RT_PROFILE_SCOPE("layer.ple_lookup_cpu");
+        std::vector<float> pleEmbHost(static_cast<std::size_t>(tokens) * g.ple_dim);
+        auto tokenAt = [&](std::uint32_t pos) -> std::int32_t {
+            if (pos < pos_start) return session.tokens_seen[pos];
+            return token_ids[pos - pos_start];
+        };
+        std::vector<std::int64_t> ctx(static_cast<std::size_t>(g.ple_ngram));
+        std::vector<std::int64_t> rows(static_cast<std::size_t>(g.ple_heads));
+        std::vector<std::int64_t> prev;
+        for (std::uint32_t t = 0; t < tokens; ++t) {
+            const std::uint32_t pos = pos_start + t;
+            const std::uint32_t n_prev_max = static_cast<std::uint32_t>(g.ple_ngram - 1);
+            prev.clear();
+            for (std::uint32_t k = 1; k <= n_prev_max && k <= pos; ++k) {
+                prev.push_back(tokenAt(pos - k));  // nearest-first
+            }
+            Qwen4expStatus qs = ple_context(token_ids[t], prev.empty() ? nullptr : prev.data(),
+                                            prev.size(), static_cast<std::uint32_t>(g.ple_ngram),
+                                            g.ple_eos, ctx.data(), task);
+            if (!qs.ok()) return fromHc(qs, task);
+            qs = ple_hash_rows(ctx.data(), cfg, rows.data(), task);
+            if (!qs.ok()) return fromHc(qs, task);
+            qs = ple_check_rows(rows.data(), rows.size(), hp.ple_rows, task);
+            if (!qs.ok()) return fromHc(qs, task);
+            for (int h = 0; h < g.ple_heads; ++h) {
+                const std::uint64_t row = static_cast<std::uint64_t>(rows[static_cast<std::size_t>(h)]);
+                const std::uint8_t* bytes =
+                    weights.ple_table.at(row * weights.ple_table_row_bytes,
+                                         weights.ple_table_row_bytes);
+                if (bytes == nullptr) {
+                    return invalidArg("ple_table", "PLE 表取行越界（row=" + std::to_string(row) + "）",
+                                      task);
+                }
+                float* dst = &pleEmbHost[(static_cast<std::size_t>(t) * g.ple_heads + h) *
+                                         g.ple_head_dim];
+                if (weights.ple_table_dtype == WeightDtype::IQ4_NL) {
+                    decode_iq4_nl_row(bytes, static_cast<std::uint32_t>(g.ple_head_dim), dst);
+                } else {
+                    std::memcpy(dst, bytes,
+                                static_cast<std::size_t>(g.ple_head_dim) * sizeof(float));
+                }
+            }
+        }
+        HybridStatus st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.ple_dim),
+                                   "ple.emb", task, &pleEmbBuf, &pleEmbP);
+        if (!st.ok()) return st;
+        copyToBuf(pleEmbP, pleEmbHost.data(), pleEmbHost.size() * sizeof(float));
+    }
+    const std::uint32_t histLen = static_cast<std::uint32_t>((g.ple_kernel - 1) * g.ple_ngram);
+    PleInjectParams pp;
+    pp.n_embd = static_cast<std::uint32_t>(g.n_embd);
+    pp.hc = static_cast<std::uint32_t>(g.hc);
+    pp.ple_dim = static_cast<std::uint32_t>(g.ple_dim);
+    pp.kernel_size = static_cast<std::uint32_t>(g.ple_kernel);
+    pp.dilation = static_cast<std::uint32_t>(g.ple_ngram);
+    pp.tokens = tokens;
+    pp.hist_len = histLen;
+    pp.eps = static_cast<float>(g.eps);
+    PleInjectWeights pw;
+    pw.key = lw.ple_key;
+    pw.value = lw.ple_value;
+    pw.norm_key = lw.ple_norm_key;
+    pw.norm_query = lw.ple_norm_query;
+    pw.norm_conv = lw.ple_norm_conv;
+    pw.conv1d = lw.ple_conv1d;
+    pw.key_dtype = lw.ple_key_dtype;
+    pw.value_dtype = lw.ple_value_dtype;
+    pw.conv_bf16 = lw.ple_conv_bf16;
+    Qwen4expStatus ps;
+    {
+        RT_PROFILE_SCOPE("layer.ple_inject");
+        ps = ple_inject(cache, queues, pool, pp, pw, hcIn, pleEmbBuf, histIn, histOut, out,
+                        nullptr, task);
+    }
+    if (!ps.ok()) {
+        sc.finishError(statusInFlight(fromHc(ps, task)));
+        return fromHc(ps, task);
+    }
+    return okStatus(task);
+}
+
+// PLE 层（runLayerImpl 的 PLE 段）：按当前 cur 选 histIn/histOut → pleStateUpdate → 翻转 cur。
+static HybridStatus runPleBlock(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                const Qwen4expWeights& weights, Qwen4expSession& session, int il,
+                                rt::BufferId hcIn, const std::int32_t* token_ids,
+                                std::uint32_t tokens, std::uint32_t pos_start, rt::BufferId out,
+                                std::string_view task) {
+    const std::size_t li = static_cast<std::size_t>(il);
+    const bool cur = session.ple_hist_cur[li] != 0;
+    const rt::BufferId histIn = cur ? session.ple_hist_b[li] : session.ple_hist_a[li];
+    const rt::BufferId histOut = cur ? session.ple_hist_a[li] : session.ple_hist_b[li];
+    const HybridStatus st = pleStateUpdate(cache, queues, pool, plan, weights, session, il, hcIn,
+                                           token_ids, tokens, pos_start, histIn, histOut, out,
+                                           task);
+    if (!st.ok()) return st;
+    session.ple_hist_cur[li] = cur ? 0 : 1;
+    return okStatus(task);
+}
+
 static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
                                  rt::BufferPool& pool, const Qwen4expPlan& plan,
                                  const Qwen4expWeights& weights, int il,
@@ -2119,7 +2259,8 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
                                  rt::BufferId prenormAttnXn, rt::BufferId outNextXn,
                                  rt::BufferId nextAttnNorm, const void* prenormAttnHost,
                                  void* outNextXnHost, std::string_view task,
-                                 const Qwen4expLayerExport& export_spec) {
+                                 const Qwen4expLayerExport& export_spec,
+                                 const Qwen4expAcceptCapture* capture = nullptr) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (il < 0 || il >= plan.layer_count()) {
@@ -2181,124 +2322,29 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
 
     rt::BufferId hcIn = res_hc;
 
+    // I07 截断式接受：捕获 PLE 层输入 res_hc [tokens, hc_dim]（ple_inject 的 hidden；GPU 拷贝）。
+    if (capture != nullptr && capture->ple_in_bufs != nullptr && kind == Qwen4expLayerKind::Ple &&
+        capture->ple_in_bufs[il] != 0) {
+        const rt::Status cs = rt::moe_copy_bytes(
+            cache, queues, res_hc, capture->ple_in_bufs[il], 0, 0,
+            static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float), task);
+        if (cs.code != rt::Status::Code::Ok) {
+            return runtimeError(cs, "i07.capture_ple_in", task);
+        }
+    }
     // 1) PLE 层：PLE 哈希查表 → ple_inject（attn 之前）
     if (kind == Qwen4expLayerKind::Ple) {
-        if (token_ids == nullptr) {
-            return invalidArg("token_ids", "PLE 层需要 token_ids", task);
-        }
-        if (g.ple_heads <= 0 || g.ple_head_dim <= 0 || g.ple_dim <= 0) {
-            return invalidArg("ple", "PLE 几何非法", task);
-        }
-        PleHashConfig cfg;
-        cfg.layer_multipliers.assign(hp.ple_layer_multipliers.begin(),
-                                     hp.ple_layer_multipliers.end());
-        cfg.head_vocab_sizes.assign(hp.ple_head_vocab_sizes.begin(),
-                                    hp.ple_head_vocab_sizes.end());
-        cfg.head_offsets.assign(hp.ple_head_offsets.begin(), hp.ple_head_offsets.end());
-        cfg.n_gram = static_cast<std::uint32_t>(g.ple_ngram);
-        cfg.heads_per_ngram = static_cast<std::uint32_t>(g.ple_heads_per_ngram);
-        if (static_cast<int>(cfg.layer_multipliers.size()) < g.ple_ngram ||
-            static_cast<int>(cfg.head_vocab_sizes.size()) != g.ple_heads ||
-            static_cast<int>(cfg.head_offsets.size()) != g.ple_heads) {
-            return invalidArg("ple_hash_config", "PLE 哈希配置与几何不符", task);
-        }
-        rt::BufferId pleEmbBuf = 0;
-        void* pleEmbP = nullptr;
-        HybridStatus st;
-        {
-        RT_PROFILE_SCOPE("layer.ple_lookup_cpu");
-        std::vector<float> pleEmbHost(static_cast<std::size_t>(tokens) * g.ple_dim);
-        auto tokenAt = [&](std::uint32_t pos) -> std::int32_t {
-            if (pos < pos_start) return session.tokens_seen[pos];
-            return token_ids[pos - pos_start];
-        };
-        std::vector<std::int64_t> ctx(static_cast<std::size_t>(g.ple_ngram));
-        std::vector<std::int64_t> rows(static_cast<std::size_t>(g.ple_heads));
-        std::vector<std::int64_t> prev;
-        for (std::uint32_t t = 0; t < tokens; ++t) {
-            const std::uint32_t pos = pos_start + t;
-            const std::uint32_t n_prev_max = static_cast<std::uint32_t>(g.ple_ngram - 1);
-            prev.clear();
-            for (std::uint32_t k = 1; k <= n_prev_max && k <= pos; ++k) {
-                prev.push_back(tokenAt(pos - k));  // nearest-first
-            }
-            Qwen4expStatus qs = ple_context(token_ids[t], prev.empty() ? nullptr : prev.data(),
-                                            prev.size(), static_cast<std::uint32_t>(g.ple_ngram),
-                                            g.ple_eos, ctx.data(), task);
-            if (!qs.ok()) return fromHc(qs, task);
-            qs = ple_hash_rows(ctx.data(), cfg, rows.data(), task);
-            if (!qs.ok()) return fromHc(qs, task);
-            qs = ple_check_rows(rows.data(), rows.size(), hp.ple_rows, task);
-            if (!qs.ok()) return fromHc(qs, task);
-            for (int h = 0; h < g.ple_heads; ++h) {
-                const std::uint64_t row = static_cast<std::uint64_t>(rows[static_cast<std::size_t>(h)]);
-                const std::uint8_t* bytes =
-                    weights.ple_table.at(row * weights.ple_table_row_bytes,
-                                         weights.ple_table_row_bytes);
-                if (bytes == nullptr) {
-                    return invalidArg("ple_table", "PLE 表取行越界（row=" + std::to_string(row) + "）",
-                                      task);
-                }
-                float* dst = &pleEmbHost[(static_cast<std::size_t>(t) * g.ple_heads + h) *
-                                         g.ple_head_dim];
-                if (weights.ple_table_dtype == WeightDtype::IQ4_NL) {
-                    decode_iq4_nl_row(bytes, static_cast<std::uint32_t>(g.ple_head_dim), dst);
-                } else {
-                    std::memcpy(dst, bytes,
-                                static_cast<std::size_t>(g.ple_head_dim) * sizeof(float));
-                }
-            }
-        }
-        st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.ple_dim),
-                      "ple.emb", task, &pleEmbBuf, &pleEmbP);
-        if (!st.ok()) return st;
-        copyToBuf(pleEmbP, pleEmbHost.data(), pleEmbHost.size() * sizeof(float));
-        }
-
-        rt::BufferId histIn = 0, histOut = 0;
-        if (g.ple_kernel <= 1 || g.ple_ngram <= 0) {
-            return invalidArg("ple_conv", "PLE 卷积几何非法", task);
-        }
-        const std::uint32_t histLen =
-            static_cast<std::uint32_t>((g.ple_kernel - 1) * g.ple_ngram);
-        const std::size_t li = static_cast<std::size_t>(il);
-        const bool cur = session.ple_hist_cur[li] != 0;
-        histIn = cur ? session.ple_hist_b[li] : session.ple_hist_a[li];
-        histOut = cur ? session.ple_hist_a[li] : session.ple_hist_b[li];
+        HybridStatus st = okStatus(task);
         rt::BufferId pleOut = 0;
         st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(tokens) * g.hc_dim), "ple.out", task,
                       &pleOut, nullptr);
         if (!st.ok()) return st;
-        PleInjectParams pp;
-        pp.n_embd = static_cast<std::uint32_t>(g.n_embd);
-        pp.hc = static_cast<std::uint32_t>(g.hc);
-        pp.ple_dim = static_cast<std::uint32_t>(g.ple_dim);
-        pp.kernel_size = static_cast<std::uint32_t>(g.ple_kernel);
-        pp.dilation = static_cast<std::uint32_t>(g.ple_ngram);
-        pp.tokens = tokens;
-        pp.hist_len = histLen;
-        pp.eps = static_cast<float>(g.eps);
-        PleInjectWeights pw;
-        pw.key = lw.ple_key;
-        pw.value = lw.ple_value;
-        pw.norm_key = lw.ple_norm_key;
-        pw.norm_query = lw.ple_norm_query;
-        pw.norm_conv = lw.ple_norm_conv;
-        pw.conv1d = lw.ple_conv1d;
-        pw.key_dtype = lw.ple_key_dtype;
-        pw.value_dtype = lw.ple_value_dtype;
-        pw.conv_bf16 = lw.ple_conv_bf16;
-        Qwen4expStatus ps;
-        {
-            RT_PROFILE_SCOPE("layer.ple_inject");
-            ps = ple_inject(cache, queues, pool, pp, pw, hcIn, pleEmbBuf, histIn, histOut, pleOut,
-                            nullptr, task);
+        st = runPleBlock(cache, queues, pool, plan, weights, session, il, hcIn, token_ids, tokens,
+                         pos_start, pleOut, task);
+        if (!st.ok()) {
+            sc.finishError(statusInFlight(st));
+            return st;
         }
-        if (!ps.ok()) {
-            sc.finishError(statusInFlight(fromHc(ps, task)));
-            return fromHc(ps, task);
-        }
-        session.ple_hist_cur[li] = cur ? 0 : 1;
         hcIn = pleOut;
     }
 
@@ -2357,6 +2403,16 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (prenormAttnXn != 0) {
         h03_observer_report(il, H03ObsKind::MixAttnXn, static_cast<const float*>(prenormAttnHost),
                             hcDimTotal);
+    }
+    // I07 截断式接受：捕获 SSM 子块的输入 cur [tokens, n_embd]（attn 侧 HC mix 输出；GPU 拷贝）。
+    if (capture != nullptr && capture->layer_bufs != nullptr &&
+        capture->layer_bufs[il] != 0 && kind != Qwen4expLayerKind::Attn) {
+        const rt::Status cs = rt::moe_copy_bytes(
+            cache, queues, cur, capture->layer_bufs[il], 0, 0,
+            static_cast<std::uint64_t>(tokens) * g.n_embd * sizeof(float), task);
+        if (cs.code != rt::Status::Code::Ok) {
+            return runtimeError(cs, "i07.capture_ssm_in", task);
+        }
     }
 
     // I05 中间层 hidden 导出（旁路读取，零副作用）：命中导出层时把本层 attention 的
@@ -2540,7 +2596,8 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
                                   rt::BufferId res_hc_in, rt::BufferId res_hc_out,
                                   const std::int32_t* token_ids, std::uint32_t tokens,
                                   std::uint32_t pos_start, std::string_view task,
-                                  const Qwen4expLayerExport& export_spec) {
+                                  const Qwen4expLayerExport& export_spec,
+                                  const Qwen4expAcceptCapture* capture = nullptr) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (hp.block_count <= 0) return invalidArg("block_count", "层数非法", task);
@@ -2555,7 +2612,7 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
     if (hp.block_count == 1) {
         return runLayerImpl(cache, queues, pool, plan, weights, 0, session, res_hc_in,
                             res_hc_out, token_ids, tokens, pos_start, 0, 0, 0, nullptr, nullptr,
-                            task, export_spec);
+                            task, export_spec, capture);
     }
     const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
     Scratch sc(pool);
@@ -2596,7 +2653,7 @@ static HybridStatus runLayerChain(rt::PipelineCache& cache, rt::QueueSet& queues
             (prenorm == 0) ? nullptr : ((prenorm == xnA) ? xnAP : xnBP);
         st = runLayerImpl(cache, queues, pool, plan, weights, il, session, in, dst, token_ids,
                           tokens, pos_start, prenorm, outXn, nextNorm, prenormHost, outXnHost,
-                          task, export_spec);
+                          task, export_spec, capture);
         if (!st.ok()) {
             sc.finishError(statusInFlight(st));
             return st;
@@ -2740,13 +2797,75 @@ HybridStatus run_qwen4exp_final(rt::PipelineCache& cache, rt::QueueSet& queues,
 
 // append 内部实现：argmaxHost 非空时（H03 ⑤）输出头走融合 argmax（只支持 tokens == 1），
 // 不写 logits_out（但参数非 0 的校验保持不变）。
+// 会话状态缓冲的逐层 CPU 视图（按 open_qwen4exp_session 的分配顺序解析
+// clear_ranges；布局与 plan 不符时返回 false）。
+// I-int 集成（I01 × I04）：MtpDraftSource::attach_session 在 open 之后向 clear_ranges
+// **尾随追加** nextn 槽（nextn_kv / nextn_indexer / nextn_pending_h / nextn_pred）。
+// 逐层状态视图只消费前「层数对应」的范围，尾随附加范围不参与逐状态 branch/accept/
+// discard 的快照与清零（它们由 fork/commit 的整块 clear_ranges 拷贝恢复；discard 后
+// nextn 预测槽 position 失配 → 草稿源空块退回单步、nextn KV 超出 position 的行在
+// 被读到之前先被覆盖写入，主路径数值不受影响）。
+struct LayerStateView {
+    void* kv = nullptr;
+    std::uint64_t kvBytes = 0;
+    void* idx = nullptr;
+    std::uint64_t idxBytes = 0;
+    void* convA = nullptr;
+    void* convB = nullptr;
+    std::uint64_t convBytes = 0;
+    void* stateA = nullptr;
+    void* stateB = nullptr;
+    std::uint64_t stateBytes = 0;
+    void* histA = nullptr;
+    void* histB = nullptr;
+    std::uint64_t histBytes = 0;
+};
+
+bool collectLayerStateViews(const Qwen4expSession& s, const Qwen4expPlan& plan,
+                            std::vector<LayerStateView>& out) {
+    if (s.max_ctx == 0 || s.n_layer != plan.layer_count()) return false;
+    out.assign(static_cast<std::size_t>(plan.layer_count()), LayerStateView{});
+    std::size_t r = 0;
+    auto next = [&](void** p, std::uint64_t* b) -> bool {
+        if (r >= s.clear_ranges.size()) return false;
+        if (s.clear_ranges[r].ptr == nullptr || s.clear_ranges[r].bytes == 0) return false;
+        *p = s.clear_ranges[r].ptr;
+        *b = s.clear_ranges[r].bytes;
+        ++r;
+        return true;
+    };
+    for (int il = 0; il < plan.layer_count(); ++il) {
+        LayerStateView& v = out[static_cast<std::size_t>(il)];
+        std::uint64_t bytes = 0;
+        if (plan.layer_kind(il) == Qwen4expLayerKind::Attn) {
+            if (!next(&v.kv, &v.kvBytes)) return false;
+            if (!next(&v.idx, &v.idxBytes)) return false;
+        } else {
+            if (!next(&v.convA, &v.convBytes)) return false;
+            if (!next(&v.convB, &bytes)) return false;
+            if (bytes != v.convBytes) return false;
+            if (!next(&v.stateA, &v.stateBytes)) return false;
+            if (!next(&v.stateB, &bytes)) return false;
+            if (bytes != v.stateBytes) return false;
+            if (plan.layer_kind(il) == Qwen4expLayerKind::Ple) {
+                if (!next(&v.histA, &v.histBytes)) return false;
+                if (!next(&v.histB, &bytes)) return false;
+                if (bytes != v.histBytes) return false;
+            }
+        }
+    }
+    // 允许尾随附加范围（见上：I04 attach 的 nextn 槽）；逐层范围本身必须恰好消费完。
+    return r <= s.clear_ranges.size();
+}
+
 static HybridStatus appendImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
                                rt::BufferPool& pool, const Qwen4expPlan& plan,
                                const Qwen4expWeights& weights, Qwen4expSession& session,
                                const std::int32_t* token_ids, std::uint32_t tokens,
                                rt::BufferId logits_out, std::int32_t* argmaxHost,
                                std::string_view task, const Qwen4expLayerExport& export_spec,
-                               const Qwen4expNextnHook* nextn) {
+                               const Qwen4expNextnHook* nextn,
+                               const Qwen4expAcceptCapture* capture = nullptr) {
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (token_ids == nullptr) return invalidArg("token_ids", "token_ids 不能为空", task);
@@ -2759,6 +2878,55 @@ static HybridStatus appendImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     }
     if (session.tokens_seen.size() != posStart) {
         return invalidArg("session", "tokens_seen 与 position 不一致", task);
+    }
+    if (capture != nullptr) {
+        if (capture->tokens != tokens) {
+            return invalidArg("capture", "capture.tokens 与本次 append 的 tokens 不一致", task);
+        }
+        // I07：批量前把各 SSM/PLE 层的**非活跃** ping-pong 缓冲拷进 capture->inactive_bufs
+        // （仅 m==0 截断到分支点时用于精确复原「直接推进 0 步」的状态；见 truncate）。
+        if (capture->inactive_bufs != nullptr) {
+            // 用会话实际分配的状态缓冲尺寸（clear_ranges 的字节数，含池对齐填充——与 fork/
+            // 快照/比较的口径一致，保证「直接推进 0 步」的终态逐字节一致）。
+            std::vector<LayerStateView> capViews;
+            if (!collectLayerStateViews(session, plan, capViews)) {
+                return invalidArg("session", "会话状态缓冲布局与 plan 不匹配", task);
+            }
+            for (int il = 0; il < hp.block_count; ++il) {
+                const LayerStateView& cv = capViews[static_cast<std::size_t>(il)];
+                const std::uint64_t stateBytes = cv.stateBytes;
+                const std::uint64_t convBytes = cv.convBytes;
+                const std::uint64_t pleBytes = cv.histBytes;
+                const Qwen4expLayerKind kind = plan.layer_kind(il);
+                if (kind == Qwen4expLayerKind::Attn) continue;
+                const std::size_t li = static_cast<std::size_t>(il);
+                auto copyOut = [&](rt::BufferId src, rt::BufferId* dstSlot,
+                                   std::uint64_t nbytes) -> HybridStatus {
+                    if (dstSlot == nullptr || *dstSlot == 0) return okStatus(task);
+                    const rt::Status cs =
+                        rt::moe_copy_bytes(cache, queues, src, *dstSlot, 0, 0, nbytes, task);
+                    if (cs.code != rt::Status::Code::Ok) {
+                        return runtimeError(cs, "i07.capture_inactive", task);
+                    }
+                    return okStatus(task);
+                };
+                // 非活跃缓冲 = cur 指向的另一块。
+                const rt::BufferId stOther =
+                    session.ssm_state_cur[li] != 0 ? session.ssm_state_a[li] : session.ssm_state_b[li];
+                const rt::BufferId cvOther =
+                    session.ssm_conv_cur[li] != 0 ? session.ssm_conv_a[li] : session.ssm_conv_b[li];
+                HybridStatus cs = copyOut(stOther, &capture->inactive_bufs[li * 3 + 0], stateBytes);
+                if (!cs.ok()) return cs;
+                cs = copyOut(cvOther, &capture->inactive_bufs[li * 3 + 1], convBytes);
+                if (!cs.ok()) return cs;
+                if (kind == Qwen4expLayerKind::Ple) {
+                    const rt::BufferId phOther =
+                        session.ple_hist_cur[li] != 0 ? session.ple_hist_a[li] : session.ple_hist_b[li];
+                    cs = copyOut(phOther, &capture->inactive_bufs[li * 3 + 2], pleBytes);
+                    if (!cs.ok()) return cs;
+                }
+            }
+        }
     }
     Scratch sc(pool);
     const std::uint64_t bytes = static_cast<std::uint64_t>(tokens) * g.hc_dim * sizeof(float);
@@ -2778,11 +2946,29 @@ static HybridStatus appendImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     }
 
     st = runLayerChain(cache, queues, pool, plan, weights, session, resA, resB, token_ids,
-                       tokens, posStart, task, export_spec);
+                       tokens, posStart, task, export_spec, capture);
     if (!st.ok()) return st;
+    // I07：捕获本批 trunk 末层输出 res_hc [tokens, hc_dim]（MTP nextn 的 pending_h 回退用）。
+    if (capture != nullptr && capture->trunk_buf != 0) {
+        const rt::Status cs = rt::moe_copy_bytes(cache, queues, resB, capture->trunk_buf, 0, 0,
+                                                 bytes, task);
+        if (cs.code != rt::Status::Code::Ok) {
+            return runtimeError(cs, "i07.capture_trunk", task);
+        }
+    }
     st = runFinalStage(cache, queues, pool, plan, weights, resB, logits_out, argmaxHost, tokens,
                        task);
     if (!st.ok()) return st;
+    // I07：批量前 nextn_pending_h 快照（nextn 步会覆盖它；截断 m==0 时回退用）。
+    if (capture != nullptr && capture->nextn_pending_buf != 0 && session.nextn_pending_h != 0) {
+        const rt::Status cs = rt::moe_copy_bytes(cache, queues, session.nextn_pending_h,
+                                                 capture->nextn_pending_buf, 0, 0,
+                                                 static_cast<std::uint64_t>(g.hc_dim) * sizeof(float),
+                                                 task);
+        if (cs.code != rt::Status::Code::Ok) {
+            return runtimeError(cs, "i07.capture_pending", task);
+        }
+    }
     // I04 内联 nextn：trunk 前向跑完后顺带跑 blk.40 + nextn 头（可选钩子；失败不影响主路径，
     // 预测槽保持无效 → 草稿源返回空块）。res_hc = 本批末层输出（resB）。
     if (nextn != nullptr && nextn->run != nullptr) {
@@ -2809,9 +2995,10 @@ HybridStatus append_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
                                      const std::int32_t* token_ids, std::uint32_t tokens,
                                      rt::BufferId logits_out, std::string_view task,
                                      const Qwen4expLayerExport& export_spec,
-                                     const Qwen4expNextnHook* nextn) {
+                                     const Qwen4expNextnHook* nextn,
+                                     const Qwen4expAcceptCapture* capture) {
     return appendImpl(cache, queues, pool, plan, weights, session, token_ids, tokens, logits_out,
-                      nullptr, task, export_spec, nextn);
+                      nullptr, task, export_spec, nextn, capture);
 }
 
 bool qwen4exp_spec_enabled() {
@@ -3079,66 +3266,6 @@ HybridStatus commit_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& que
 
 namespace {
 
-// 会话状态缓冲的逐层 CPU 视图（按 open_qwen4exp_session 的分配顺序解析
-// clear_ranges；布局与 plan 不符时返回 false）。
-// I-int 集成（I01 × I04）：MtpDraftSource::attach_session 在 open 之后向 clear_ranges
-// **尾随追加** nextn 槽（nextn_kv / nextn_indexer / nextn_pending_h / nextn_pred）。
-// 逐层状态视图只消费前「层数对应」的范围，尾随附加范围不参与逐状态 branch/accept/
-// discard 的快照与清零（它们由 fork/commit 的整块 clear_ranges 拷贝恢复；discard 后
-// nextn 预测槽 position 失配 → 草稿源空块退回单步、nextn KV 超出 position 的行在
-// 被读到之前先被覆盖写入，主路径数值不受影响）。
-struct LayerStateView {
-    void* kv = nullptr;
-    std::uint64_t kvBytes = 0;
-    void* idx = nullptr;
-    std::uint64_t idxBytes = 0;
-    void* convA = nullptr;
-    void* convB = nullptr;
-    std::uint64_t convBytes = 0;
-    void* stateA = nullptr;
-    void* stateB = nullptr;
-    std::uint64_t stateBytes = 0;
-    void* histA = nullptr;
-    void* histB = nullptr;
-    std::uint64_t histBytes = 0;
-};
-
-bool collectLayerStateViews(const Qwen4expSession& s, const Qwen4expPlan& plan,
-                            std::vector<LayerStateView>& out) {
-    if (s.max_ctx == 0 || s.n_layer != plan.layer_count()) return false;
-    out.assign(static_cast<std::size_t>(plan.layer_count()), LayerStateView{});
-    std::size_t r = 0;
-    auto next = [&](void** p, std::uint64_t* b) -> bool {
-        if (r >= s.clear_ranges.size()) return false;
-        if (s.clear_ranges[r].ptr == nullptr || s.clear_ranges[r].bytes == 0) return false;
-        *p = s.clear_ranges[r].ptr;
-        *b = s.clear_ranges[r].bytes;
-        ++r;
-        return true;
-    };
-    for (int il = 0; il < plan.layer_count(); ++il) {
-        LayerStateView& v = out[static_cast<std::size_t>(il)];
-        std::uint64_t bytes = 0;
-        if (plan.layer_kind(il) == Qwen4expLayerKind::Attn) {
-            if (!next(&v.kv, &v.kvBytes)) return false;
-            if (!next(&v.idx, &v.idxBytes)) return false;
-        } else {
-            if (!next(&v.convA, &v.convBytes)) return false;
-            if (!next(&v.convB, &bytes)) return false;
-            if (bytes != v.convBytes) return false;
-            if (!next(&v.stateA, &v.stateBytes)) return false;
-            if (!next(&v.stateB, &bytes)) return false;
-            if (bytes != v.stateBytes) return false;
-            if (plan.layer_kind(il) == Qwen4expLayerKind::Ple) {
-                if (!next(&v.histA, &v.histBytes)) return false;
-                if (!next(&v.histB, &bytes)) return false;
-                if (bytes != v.histBytes) return false;
-            }
-        }
-    }
-    // 允许尾随附加范围（见上：I04 attach 的 nextn 槽）；逐层范围本身必须恰好消费完。
-    return r <= s.clear_ranges.size();
-}
 
 // 清零位置 [posBegin, posEnd) 的行：每行 sliceDim 个 float，每个 slice 连续
 // maxCtx 行（KV：slice = part * n_kv_head + head；indexer：单 slice）。
@@ -3440,6 +3567,437 @@ HybridStatus discard_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& 
     // H03 rope cache：discard 后作废 → 下一次 append 从块 0 重算（见 invalidateRopeCache）。
     invalidateRopeCache(session);
     tx.mask &= ~mask;
+    return okStatus(task);
+}
+
+
+// ---------------------------------------------------------------------------
+// I07 截断式接受：状态重放 + truncate_qwen4exp_session
+// ---------------------------------------------------------------------------
+namespace {
+
+// SSM 层「只更新状态」重放：从当前（已恢复为分支点 p 的）conv 历史与 SSM state 出发，用
+// 捕获的层输入 cur [m, hc_dim] 把前 m 个 token 的 conv 历史 + 递推状态推进到 p+m。
+// 不跑 norm_gated / ssm_out 投影（不写残差流、不算 logits）——只做状态更新段：
+// gdn_input_project → gdn_conv_step → gdn_prepare_qkv → gdn_recurrent_step × m。
+// 结果与「直接推进 m 步」逐位一致：递推每步把新状态写进另一块 ping-pong 缓冲（旧状态保留），
+// 所以 m 步后两块缓冲 = (S_m, S_{m−1}) 且 cur 指向 S_m——与 m 次 T=1 推进相同；conv 历史
+// 同理用 tokens=m 与 tokens=m−1 两次 gdn_conv_step 分别写活跃/非活跃缓冲（历史内容只取决于
+// 最近 (kernel−1) 个输入，两次调用的输出分别等于推进 m 步与 m−1 步后的历史）。
+// doConv / doRecurrent：m<k 截断时两者都要；m==k（全对，批量 append 的 SSM 递推状态已
+// 与直接推进 k 步逐位一致）只需 doConv=true/doRecurrent=false 修正 conv 历史的 ping-pong
+// 布局（批量 conv 只翻转一次 cur，k 次 T=1 翻转 k 次）。
+static HybridStatus replaySsmState(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                   rt::BufferPool& pool, const Geom& g,
+                                   const Qwen4expLayerWeights& lw, Qwen4expSession& session,
+                                   int il, rt::BufferId cur, std::uint32_t m, bool doConv,
+                                   bool doRecurrent, std::string_view task) {
+    if (m == 0) return okStatus(task);
+    const std::size_t li = static_cast<std::size_t>(il);
+    Scratch sc(pool);
+    GdnDims dims;
+    dims.n_embd = static_cast<std::uint32_t>(g.n_embd);
+    dims.n_k_heads = static_cast<std::uint32_t>(g.ssm_k_heads);
+    dims.n_v_heads = static_cast<std::uint32_t>(g.ssm_v_heads);
+    dims.head_dim = static_cast<std::uint32_t>(g.ssm_head_dim);
+    dims.tokens = m;
+    GdnInputProjectOutputs proj;
+    GdnStatus gs = gdn_input_project(cache, queues, pool, cur, lw.attn_qkv_gate, lw.qkv_dtype,
+                                     lw.ssm_beta_alpha, lw.beta_alpha_dtype, lw.ssm_dt.data(),
+                                     lw.ssm_a.data(), dims, proj, task);
+    if (!gs.ok()) return fromGdn(gs, task);
+    sc.adopt(proj.qkv);
+    sc.adopt(proj.z);
+    sc.adopt(proj.beta);
+    sc.adopt(proj.gate);
+
+    // 1) conv 历史（状态更新；conv_out 只为给 prepare_qkv 用）。
+    const std::uint32_t convDim0 = static_cast<std::uint32_t>(g.conv_dim);
+    const std::uint32_t kernel0 = static_cast<std::uint32_t>(g.ssm_conv_kernel);
+    const std::uint64_t convStateBytes0 =
+        static_cast<std::uint64_t>(kernel0 - 1) * convDim0 * sizeof(float);
+    rt::BufferId convOut = 0;
+    void* convOutPtr = nullptr;
+    HybridStatus st = okStatus(task);
+    if (doConv) {
+    const bool convCur = session.ssm_conv_cur[li] != 0;  // 已恢复为分支点 p 的 cur
+    const rt::BufferId convSnap = convCur ? session.ssm_conv_b[li] : session.ssm_conv_a[li];
+    const std::uint32_t convDim = convDim0;
+    const std::uint32_t kernel = kernel0;
+    const std::uint64_t convStateBytes = convStateBytes0;
+    st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(m) * convDim),
+                               "i07.conv_out", task, &convOut, &convOutPtr);
+    if (!st.ok()) return st;
+    rt::BufferId convScratch = 0;
+    st = sc.alloc(convStateBytes, "i07.conv_state", task, &convScratch, nullptr);
+    if (!st.ok()) return st;
+    // convBase = 分支点快照的只读副本：m 为偶数时活跃缓冲就是快照缓冲本身，第一次写回会
+    // 覆盖快照，第二次（m−1 步）必须从副本读。
+    rt::BufferId convBase = 0;
+    st = sc.alloc(convStateBytes, "i07.conv_base", task, &convBase, nullptr);
+    if (!st.ok()) return st;
+    {
+        const rt::Status cs =
+            rt::moe_copy_bytes(cache, queues, convSnap, convBase, 0, 0, convStateBytes, task);
+        if (cs.code != rt::Status::Code::Ok) return runtimeError(cs, "i07.conv_base", task);
+    }
+    auto convStepTo = [&](std::uint32_t tokens, rt::BufferId dst, const char* what) -> HybridStatus {
+        gs = gdn_conv_step(cache, queues, proj.qkv, convBase, lw.ssm_conv1d, convOut, convScratch,
+                           convDim, kernel, tokens, task);
+        if (!gs.ok()) return fromGdn(gs, task);
+        const rt::Status cs =
+            rt::moe_copy_bytes(cache, queues, convScratch, dst, 0, 0, convStateBytes, task);
+        if (cs.code != rt::Status::Code::Ok) return runtimeError(cs, what, task);
+        return okStatus(task);
+    };
+    const bool actCur = convCur ^ ((m & 1u) != 0);
+    st = convStepTo(m, actCur ? session.ssm_conv_b[li] : session.ssm_conv_a[li], "i07.conv_act");
+    if (!st.ok()) return st;
+    if (m >= 2) {
+        const bool inactCur = convCur ^ (((m - 1u) & 1u) != 0);
+        st = convStepTo(m - 1, inactCur ? session.ssm_conv_b[li] : session.ssm_conv_a[li],
+                        "i07.conv_inact");
+        if (!st.ok()) return st;
+    }
+    session.ssm_conv_cur[li] = actCur ? 1 : 0;
+    }
+    if (!doRecurrent) return okStatus(task);
+
+    // 2) q/k/v 准备（CPU：L2 归一 + q/k 周期重复到 v 头）。
+    const std::uint64_t vHd = static_cast<std::uint64_t>(g.ssm_v_heads) * g.ssm_head_dim;
+    std::vector<float> qAll(static_cast<std::size_t>(m * vHd));
+    std::vector<float> kAll(static_cast<std::size_t>(m * vHd));
+    std::vector<float> vAll(static_cast<std::size_t>(m * vHd));
+    gs = gdn_prepare_qkv(static_cast<const float*>(convOutPtr), dims, g.eps, qAll.data(),
+                         kAll.data(), vAll.data(), task);
+    if (!gs.ok()) return fromGdn(gs, task);
+
+    // 3) 逐 token AR 递推（state 双缓冲；两块均已恢复为分支点状态，cur = 分支点 cur）。
+    rt::BufferId qb = 0, kb = 0, vb = 0, gateB = 0, betaB = 0, outB = 0;
+    void *qp = nullptr, *kp = nullptr, *vp = nullptr, *gp = nullptr, *bp = nullptr, *op = nullptr;
+    st = sc.alloc(floatsBytes(vHd), "i07.q", task, &qb, &qp);
+    if (!st.ok()) return st;
+    st = sc.alloc(floatsBytes(vHd), "i07.k", task, &kb, &kp);
+    if (!st.ok()) return st;
+    st = sc.alloc(floatsBytes(vHd), "i07.v", task, &vb, &vp);
+    if (!st.ok()) return st;
+    st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(g.ssm_v_heads)), "i07.gate", task, &gateB,
+                  &gp);
+    if (!st.ok()) return st;
+    st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(g.ssm_v_heads)), "i07.beta", task, &betaB,
+                  &bp);
+    if (!st.ok()) return st;
+    st = sc.alloc(floatsBytes(vHd), "i07.out", task, &outB, &op);
+    if (!st.ok()) return st;
+    bool stateCur = session.ssm_state_cur[li] != 0;
+    rt::BufferId stateIn = stateCur ? session.ssm_state_b[li] : session.ssm_state_a[li];
+    rt::BufferId stateNext = stateCur ? session.ssm_state_a[li] : session.ssm_state_b[li];
+    for (std::uint32_t t = 0; t < m; ++t) {
+        std::memcpy(qp, qAll.data() + static_cast<std::size_t>(t * vHd), vHd * sizeof(float));
+        std::memcpy(kp, kAll.data() + static_cast<std::size_t>(t * vHd), vHd * sizeof(float));
+        std::memcpy(vp, vAll.data() + static_cast<std::size_t>(t * vHd), vHd * sizeof(float));
+        std::memcpy(gp, proj.gate_host + static_cast<std::size_t>(t) * g.ssm_v_heads,
+                    static_cast<std::size_t>(g.ssm_v_heads) * sizeof(float));
+        std::memcpy(bp, proj.beta_host + static_cast<std::size_t>(t) * g.ssm_v_heads,
+                    static_cast<std::size_t>(g.ssm_v_heads) * sizeof(float));
+        GdnDims one = dims;
+        one.tokens = 1;
+        gs = gdn_recurrent_step(cache, queues, qb, kb, vb, gateB, betaB, stateIn, outB, stateNext,
+                                one, task);
+        if (!gs.ok()) {
+            sc.finishError(statusInFlight(fromGdn(gs, task)));
+            return fromGdn(gs, task);
+        }
+        std::swap(stateIn, stateNext);
+    }
+    session.ssm_state_cur[li] = (stateIn == session.ssm_state_b[li]) ? 1 : 0;
+    return okStatus(task);
+}
+
+// PLE 层「只更新状态」重放：从分支点快照（已写回两块 ping-pong 缓冲）出发，用捕获的层输入
+// cur [m, hc_dim] 与已确认 token（session.tokens_seen[p..p+m)）重放 PLE 历史更新 m 步。
+// 活跃历史 = 推进 m 步后的历史（写 buffer(c0^(m&1))），非活跃 = 推进 m−1 步后的历史（m≥2 时
+// 再算一次 m−1 步写入 buffer(c0^((m−1)&1))；m==1 时非活跃就是快照 = 推进 0 步，无需再算）。
+static HybridStatus replayPleState(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                   rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                   const Qwen4expWeights& weights, Qwen4expSession& session,
+                                   int il, rt::BufferId cur, std::uint32_t m,
+                                   std::uint32_t pos_start, std::string_view task) {
+    if (m == 0) return okStatus(task);
+    const Qwen4expHparams& hp = plan.hparams();
+    const Geom g = geomFromHparams(hp);
+    const std::size_t li = static_cast<std::size_t>(il);
+    const bool c0 = session.ple_hist_cur[li] != 0;  // 已恢复为分支点 p 的 cur
+    const rt::BufferId snapBuf = c0 ? session.ple_hist_b[li] : session.ple_hist_a[li];
+    const std::uint32_t histLen = static_cast<std::uint32_t>((g.ple_kernel - 1) * g.ple_ngram);
+    const std::uint64_t histBytes =
+        static_cast<std::uint64_t>(histLen) * g.hc_dim * sizeof(float);
+    Scratch sc(pool);
+    rt::BufferId histScratch = 0;
+    HybridStatus st = sc.alloc(histBytes, "i07.ple_hist", task, &histScratch, nullptr);
+    if (!st.ok()) return st;
+    rt::BufferId out = 0;
+    st = sc.alloc(floatsBytes(static_cast<std::uint64_t>(m) * g.hc_dim), "i07.ple_out", task, &out,
+                  nullptr);
+    if (!st.ok()) return st;
+    // histBase = 分支点快照的只读副本（m 偶数时活跃缓冲就是快照缓冲，第一次写回会覆盖它）。
+    rt::BufferId histBase = 0;
+    st = sc.alloc(histBytes, "i07.ple_hist_base", task, &histBase, nullptr);
+    if (!st.ok()) return st;
+    {
+        const rt::Status cs =
+            rt::moe_copy_bytes(cache, queues, snapBuf, histBase, 0, 0, histBytes, task);
+        if (cs.code != rt::Status::Code::Ok) return runtimeError(cs, "i07.ple_hist_base", task);
+    }
+    const std::int32_t* tok = session.tokens_seen.data() + pos_start;
+    auto copyHist = [&](rt::BufferId dst) -> HybridStatus {
+        const rt::Status cs =
+            rt::moe_copy_bytes(cache, queues, histScratch, dst, 0, 0, histBytes, task);
+        if (cs.code != rt::Status::Code::Ok) return runtimeError(cs, "i07.ple_hist", task);
+        return okStatus(task);
+    };
+    const bool actCur = c0 ^ ((m & 1u) != 0);
+    st = pleStateUpdate(cache, queues, pool, plan, weights, session, il, cur, tok, m, pos_start,
+                        histBase, histScratch, out, task);
+    if (!st.ok()) return st;
+    st = copyHist(actCur ? session.ple_hist_b[li] : session.ple_hist_a[li]);
+    if (!st.ok()) return st;
+    if (m >= 2) {
+        const bool inactCur = c0 ^ (((m - 1u) & 1u) != 0);
+        st = pleStateUpdate(cache, queues, pool, plan, weights, session, il, cur, tok, m - 1,
+                            pos_start, histBase, histScratch, out, task);
+        if (!st.ok()) return st;
+        st = copyHist(inactCur ? session.ple_hist_b[li] : session.ple_hist_a[li]);
+        if (!st.ok()) return st;
+    }
+    session.ple_hist_cur[li] = actCur ? 1 : 0;
+    return okStatus(task);
+}
+
+}  // namespace
+
+Qwen4expAcceptMode qwen4exp_accept_mode_from_env() {
+    const char* v = std::getenv("QWEN4EXP_ACCEPT_MODE");
+    if (v != nullptr && std::strcmp(v, "truncate") == 0) return Qwen4expAcceptMode::Truncate;
+    return Qwen4expAcceptMode::Replay;
+}
+
+HybridStatus truncate_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& queues,
+                                       rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                       const Qwen4expWeights& weights, Qwen4expSession& session,
+                                       std::uint32_t target, const Qwen4expAcceptCapture& capture,
+                                       std::string_view task) {
+    const Qwen4expHparams& hp = plan.hparams();
+    const Geom g = geomFromHparams(hp);
+    if (session.max_ctx == 0 || session.n_layer != plan.layer_count()) {
+        return invalidArg("session", "会话未 open 或与 plan 不匹配", task);
+    }
+    auto& tx = session.txn;
+    if (tx.mask != kQwen4expStateAll) {
+        return invalidArg("txn", "截断式接受要求 branch(All) 的活动分支", task);
+    }
+    const std::uint32_t p = tx.branch_pos[4];
+    if (tx.branch_pos[0] != p || tx.branch_pos[3] != p) {
+        return invalidArg("txn", "分支点不一致（需 branch(All)）", task);
+    }
+    if (session.position < p) return invalidArg("position", "position 早于分支点", task);
+    if (target < p || target > session.position) {
+        return invalidArg("target", "target 必须在 [分支点, position] 内", task);
+    }
+    const std::uint32_t k = session.position - p;
+    if (capture.tokens != k) {
+        return invalidArg("capture", "capture.tokens 与批量大小不一致", task);
+    }
+    if (session.tokens_seen.size() != session.position) {
+        return invalidArg("session", "tokens_seen 与 position 不一致", task);
+    }
+    std::vector<LayerStateView> views;
+    if (!collectLayerStateViews(session, plan, views)) {
+        return invalidArg("session", "会话状态缓冲布局与 plan 不匹配", task);
+    }
+    const std::size_t nl = views.size();
+    const std::uint32_t m = target - p;
+    const std::uint32_t end = session.position;  // p + k
+    // 分支快照恢复（SSM state / conv 历史 / PLE 历史；两块 ping-pong 均写回快照并恢复 cur
+    // ——复用 I01 discard 的恢复口径）。restoreSsm=false 时只恢复 conv/PLE（m==k 全对：
+    // 批量 append 的 SSM 递推状态已与直接推进 k 步逐位一致，不恢复也不重放）。
+    auto restoreConvPle = [&]() {
+        std::uint64_t off = 0;
+        for (std::size_t li = 0; li < nl; ++li) {
+            const auto& v = views[li];
+            if (v.convBytes == 0) continue;
+            const bool cur = tx.conv_snap_ssm_cur[li] != 0;
+            void* dstLive = cur ? v.convB : v.convA;
+            void* dstOther = cur ? v.convA : v.convB;
+            if (tx.conv_snap_ptr != nullptr) {
+                const auto* src = static_cast<const std::uint8_t*>(tx.conv_snap_ptr) + off;
+                std::memcpy(dstLive, src, static_cast<std::size_t>(v.convBytes));
+                std::memcpy(dstOther, src, static_cast<std::size_t>(v.convBytes));
+            }
+            off += v.convBytes;
+        }
+        for (std::size_t li = 0; li < nl; ++li) {
+            const auto& v = views[li];
+            if (v.histBytes == 0) continue;
+            const bool cur = tx.conv_snap_ple_cur[li] != 0;
+            void* dstLive = cur ? v.histB : v.histA;
+            void* dstOther = cur ? v.histA : v.histB;
+            if (tx.conv_snap_ptr != nullptr) {
+                const auto* src = static_cast<const std::uint8_t*>(tx.conv_snap_ptr) + off;
+                std::memcpy(dstLive, src, static_cast<std::size_t>(v.histBytes));
+                std::memcpy(dstOther, src, static_cast<std::size_t>(v.histBytes));
+            }
+            off += v.histBytes;
+        }
+        session.ssm_conv_cur = tx.conv_snap_ssm_cur;
+        session.ple_hist_cur = tx.conv_snap_ple_cur;
+    };
+    auto replaySequential = [&](std::uint32_t steps, bool doSsmRecurrent) -> HybridStatus {
+        if (capture.layer_bufs == nullptr) {
+            return invalidArg("capture", "缺少层输入捕获（layer_bufs）", task);
+        }
+        for (int il = 0; il < plan.layer_count(); ++il) {
+            const Qwen4expLayerKind kind = plan.layer_kind(il);
+            if (kind == Qwen4expLayerKind::Attn) continue;
+            if (capture.layer_bufs[il] == 0) {
+                return invalidArg("capture", "缺少层输入捕获（层 " + std::to_string(il) + "）",
+                                  task);
+            }
+            const Qwen4expLayerWeights& lw = weights.layers[static_cast<std::size_t>(il)];
+            // PLE 层同样有 SSM 子块（recurrent 层）：先按捕获的 cur 重放 SSM 子块状态段，再
+            // 按捕获的层输入重放 PLE 历史（两者互相独立：SSM 子块读 cur，PLE 历史读 hcIn）。
+            {
+                const HybridStatus st = replaySsmState(cache, queues, pool, g, lw, session, il,
+                                                       capture.layer_bufs[il], steps, true,
+                                                       doSsmRecurrent, task);
+                if (!st.ok()) return st;
+            }
+            if (kind == Qwen4expLayerKind::Ple) {
+                if (capture.ple_in_bufs == nullptr || capture.ple_in_bufs[il] == 0) {
+                    return invalidArg("capture", "缺少 PLE 层输入捕获（层 " + std::to_string(il) + "）",
+                                      task);
+                }
+                const HybridStatus st = replayPleState(cache, queues, pool, plan, weights,
+                                                       session, il, capture.ple_in_bufs[il], steps,
+                                                       p, task);
+                if (!st.ok()) return st;
+            }
+        }
+        return okStatus(task);
+    };
+    if (m == k) {
+        // 全对：SSM 递推状态 / KV / indexer 已与「直接推进 k 步」逐位一致（批量 T=k 的
+        // 逐 token AR 循环翻转 k 次）；只有 conv 历史 / PLE 历史的 ping-pong 布局是「一次
+        // 调用翻转一次」——恢复快照后按 k 步重放 conv/PLE 状态段，使其与 k 次 T=1 逐位一致。
+        // 例外 k==1：批量只有 1 个 token → conv/PLE 只翻转一次 = 直接推进 1 步的布局
+        // （活跃 = 推进 1 步后、非活跃 = 快照 = 推进 0 步后），无需修正（省 ~0.3 s/轮）。
+        if (k > 1) {
+            restoreConvPle();
+            const HybridStatus rs = replaySequential(k, false);
+            if (!rs.ok()) return rs;
+        }
+    } else {
+        // 1) KV / indexer：COW 部分丢弃——清零 [target, end) 行，保留已接受的 [p, target) 行。
+        for (std::size_t li = 0; li < nl; ++li) {
+            if (views[li].kvBytes != 0) {
+                zeroPositionRows(views[li].kv, static_cast<std::uint32_t>(2 * g.n_kv_head),
+                                 session.max_ctx, static_cast<std::uint32_t>(g.head_dim), target,
+                                 end);
+            }
+            if (views[li].idxBytes != 0) {
+                zeroPositionRows(views[li].idx, 1, session.max_ctx,
+                                 static_cast<std::uint32_t>(g.idx_dim), target, end);
+            }
+        }
+        // 2) 顺序状态恢复分支点快照（SSM state / conv 历史 / PLE 历史；两块 ping-pong 均写回
+        //    快照并恢复 cur——复用 I01 discard 的恢复口径）。
+        {
+            std::uint64_t off = 0;
+            for (std::size_t li = 0; li < nl; ++li) {
+                const auto& v = views[li];
+                if (v.stateBytes == 0) continue;
+                const bool cur = tx.ssm_snap_cur[li] != 0;
+                void* dstLive = cur ? v.stateB : v.stateA;
+                void* dstOther = cur ? v.stateA : v.stateB;
+                if (tx.ssm_snap_ptr != nullptr) {
+                    const auto* src = static_cast<const std::uint8_t*>(tx.ssm_snap_ptr) + off;
+                    std::memcpy(dstLive, src, static_cast<std::size_t>(v.stateBytes));
+                    std::memcpy(dstOther, src, static_cast<std::size_t>(v.stateBytes));
+                }
+                off += v.stateBytes;
+            }
+            session.ssm_state_cur = tx.ssm_snap_cur;
+        }
+        restoreConvPle();
+        if (m == 0) {
+            // 全错（截断到分支点）：把非活跃 ping-pong 缓冲恢复成批量前的样子（= 直接推进 0 步
+            // 的状态），使终态与「直接推进 0 步」逐位一致（含非活跃缓冲）。
+            if (capture.inactive_bufs == nullptr) {
+                return invalidArg("capture", "m==0 截断需要 capture.inactive_bufs（非活跃缓冲快照）",
+                                  task);
+            }
+            for (std::size_t li = 0; li < nl; ++li) {
+                const auto& v = views[li];
+                const rt::BufferId stOther = session.ssm_state_cur[li] != 0 ? session.ssm_state_a[li]
+                                                                            : session.ssm_state_b[li];
+                const rt::BufferId cvOther = session.ssm_conv_cur[li] != 0 ? session.ssm_conv_a[li]
+                                                                           : session.ssm_conv_b[li];
+                if (v.stateBytes != 0) {
+                    const rt::BufferId snap = capture.inactive_bufs[li * 3 + 0];
+                    if (snap == 0) return invalidArg("capture", "缺少非活跃 state 快照", task);
+                    const rt::Status cs = rt::moe_copy_bytes(cache, queues, snap, stOther, 0, 0,
+                                                             v.stateBytes, task);
+                    if (cs.code != rt::Status::Code::Ok) {
+                        return runtimeError(cs, "i07.restore_inactive_state", task);
+                    }
+                }
+                if (v.convBytes != 0) {
+                    const rt::BufferId snap = capture.inactive_bufs[li * 3 + 1];
+                    if (snap == 0) return invalidArg("capture", "缺少非活跃 conv 快照", task);
+                    const rt::Status cs = rt::moe_copy_bytes(cache, queues, snap, cvOther, 0, 0,
+                                                             v.convBytes, task);
+                    if (cs.code != rt::Status::Code::Ok) {
+                        return runtimeError(cs, "i07.restore_inactive_conv", task);
+                    }
+                }
+                if (v.histBytes != 0) {
+                    const rt::BufferId snap = capture.inactive_bufs[li * 3 + 2];
+                    if (snap == 0) return invalidArg("capture", "缺少非活跃 PLE 历史快照", task);
+                    const rt::BufferId phOther = session.ple_hist_cur[li] != 0
+                                                     ? session.ple_hist_a[li]
+                                                     : session.ple_hist_b[li];
+                    const rt::Status cs = rt::moe_copy_bytes(cache, queues, snap, phOther, 0, 0,
+                                                             v.histBytes, task);
+                    if (cs.code != rt::Status::Code::Ok) {
+                        return runtimeError(cs, "i07.restore_inactive_ple", task);
+                    }
+                }
+            }
+        } else {
+            // 重放 m 个 token 的状态更新段（只跑 SSM/PLE 层的状态更新，不跑 ATTN/MoE/输出头）。
+            const HybridStatus rs = replaySequential(m, true);
+            if (!rs.ok()) return rs;
+        }
+    }
+    // 3) 释放分支快照（等价 accept(All)）；Sample：position / tokens_seen 截断到 target。
+    releaseSnap(pool, &tx.ssm_snap, &tx.ssm_snap_ptr, &tx.ssm_snap_bytes);
+    tx.ssm_snap_cur.clear();
+    releaseSnap(pool, &tx.conv_snap, &tx.conv_snap_ptr, &tx.conv_snap_bytes);
+    tx.conv_snap_ssm_cur.clear();
+    tx.conv_snap_ple_cur.clear();
+    session.position = target;
+    session.tokens_seen.resize(target);
+    // H03 rope 缓存：行未变的块 [0, target/ratio) 仍有效（批量写入与截断保留），其余作废待重算。
+    for (int il = 0; il < plan.layer_count(); ++il) {
+        if (plan.layer_kind(il) != Qwen4expLayerKind::Attn) continue;
+        const std::size_t li = static_cast<std::size_t>(il);
+        if (li >= session.h03_pooled_rope_blocks.size()) continue;
+        const int ratio = (li < g.compress_ratios.size()) ? g.compress_ratios[li] : 0;
+        if (ratio <= 0) continue;
+        const std::uint32_t valid = target / static_cast<std::uint32_t>(ratio);
+        if (session.h03_pooled_rope_blocks[li] > valid) session.h03_pooled_rope_blocks[li] = valid;
+    }
+    tx.mask &= ~kQwen4expStateAll;
     return okStatus(task);
 }
 
