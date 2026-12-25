@@ -2491,6 +2491,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_scheduler_test.cpp"
     tests/engine/qwen4exp_scheduler_test.cpp
     engine/qwen4exp.cpp
     engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_prefix.cpp
     engine/qwen4exp_plan.cpp
     engine/qwen4exp_hc.cpp
     engine/qwen4exp_ple.cpp

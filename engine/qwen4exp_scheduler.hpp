@@ -166,8 +166,12 @@ class Qwen4expScheduler {
     Qwen4expScheduler& operator=(const Qwen4expScheduler&) = delete;
 
     // 提交一个会话请求（入就绪队列尾）。session 由调用方持有、须在 job 结束前存活
-    // （调度器不拥有会话；prune 后仍需调用方 clear/release）；须已 open 且
-    // position==0（与 generate_qwen4exp 同口径）。
+    // （调度器不拥有会话；prune 后仍需调用方 clear/release）；须已 open。
+    // position（J-int 联调修订）：0 = 新会话（与 generate_qwen4exp 同口径）；>0 只用于
+    // J02 前缀检查点续起会话——prompt_ids/prompt_tokens 是从当前 position 起追加的
+    // 「剩余 token」，容量检查 position + prompt_tokens ≤ max_ctx，终态 position =
+    // 提交时 position + prompt_tokens + 已输出数（tokens_seen 同口径）；result 的
+    // prompt_tokens/prompt_ids 只记本次提交追加的部分（不含续起前的 L 个 token）。
     // 线程：submit 只允许在调度线程调用（ready 就绪队列无锁；J05 须知：HTTP 线程
     // 要入队需经 J05 自己的线程安全请求队列/加锁，或推动 J04 给调度器加锁）。
     // 预填块：QWEN4EXP_PREFILL_CHUNK=0（默认）→ 整段 prompt 一块（一次 append，

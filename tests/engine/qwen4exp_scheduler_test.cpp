@@ -103,6 +103,7 @@
 //
 // 退出码：0 全过、2 用法错误、4 有失败、5 无用例（src/exit_codes.h）。
 #include "qwen4exp.hpp"
+#include "qwen4exp_prefix.hpp"
 #include "qwen4exp_scheduler.hpp"
 
 #include "attention.hpp"
@@ -5573,6 +5574,185 @@ void testChunkCancelRequestPrefix(Fx& fx) {
 }
 
 // ---------------------------------------------------------------------------
+// B11. J-int 联调：J02 前缀检查点续起会话 × J04 调度器（分页 × 前缀 × 调度 × 分块）
+// ---------------------------------------------------------------------------
+// 续起会话 position=L>0 可提交调度器：prompt_ids 是从 L 起追加的「剩余 token」，
+// chunk=16 分块预填；tokens / step_logits / 终态 position+tokens_seen / 块日志与
+// 「新会话整段 prompt 同 chunk」逐位一致（J-int 集成修复的回归用例）。
+void testResumedSessionScheduling(Fx& fx) {
+    const std::string name = "sched_resumed_session_prefix";
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err, 512)) {
+        report(name, false, err);
+        return;
+    }
+    bool ok = true;
+    std::string why;
+    std::string info;
+    const std::uint64_t baseLive = fx.pool.stats().liveBytes;
+    const std::int32_t eos = 999999;
+    const std::uint32_t maxTok = 4;
+    const std::uint32_t L = 64;
+    const std::vector<std::int32_t> full = makePrompt(96, 21);
+    const std::uint32_t remaining = static_cast<std::uint32_t>(full.size()) - L;
+    const std::uint32_t vocab = static_cast<std::uint32_t>(sm.plan.hparams().n_vocab);
+
+    // 参照：新会话整段 96 token，paged + chunk=16（6 个预填块）。
+    ChunkRun ref;
+    if (!runSchedChunk(fx, sm, full, "16", true, eos, maxTok, true, ref, why)) {
+        report(name, false, "参照: " + why);
+        engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+        return;
+    }
+    EnvGuard gp("QWEN4EXP_PAGED", "1");
+    EnvGuard gx("QWEN4EXP_PREFIX", "1");
+    EnvGuard gc("QWEN4EXP_PREFILL_CHUNK", "16");
+    engine::Qwen4expPrefixIndex idx(fx.pool);
+    engine::Qwen4expPrefixFingerprint fp;
+    fp.domain = "sched-synth";
+    fp.model = "synth";
+    fp.templ = "t";
+    std::uint64_t cid = 0;
+    {
+        Qwen4expSession A;
+        if (ok && !openSess(fx, sm.plan, sm.max_ctx, A, why)) ok = false;
+        TBufs tb(fx.pool);
+        Buf logA;
+        if (ok && !tb.allocFloats(static_cast<std::uint64_t>(L) * vocab, logA, err)) {
+            ok = false;
+            why = err;
+        }
+        if (ok) {
+            engine::HybridStatus st = engine::append_qwen4exp_session(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, A, full.data(), L, logA.id);
+            if (!st.ok()) {
+                ok = false;
+                why = "A append: " + st.message;
+            }
+        }
+        if (ok && (A.position != L || !A.paged)) {
+            ok = false;
+            why = "A 应 paged 且 position=64";
+        }
+        if (ok) {
+            engine::HybridStatus st = idx.register_checkpoint(sm.plan, A, fp, &cid);
+            if (!st.ok() || cid == 0) {
+                ok = false;
+                why = "register_checkpoint: " + st.message;
+            }
+        }
+        engine::release_qwen4exp_session(fx.pool, &A);
+    }
+    Qwen4expSession B;
+    std::uint32_t seeded = 0;
+    if (ok) {
+        engine::Qwen4expPrefixOpenResult ores;
+        engine::HybridStatus st = engine::qwen4exp_prefix_open_session(
+            fx.pool, sm.plan, idx, fp, full.data(), static_cast<std::uint32_t>(full.size()),
+            sm.max_ctx, B, &ores);
+        if (!st.ok()) {
+            ok = false;
+            why = "prefix_open: " + st.message;
+        } else {
+            seeded = ores.seeded_tokens;
+            if (ores.lookup.outcome != engine::Qwen4expPrefixOutcome::Hit || !ores.lookup.hit ||
+                seeded != L || ores.lookup.matched_tokens != L || B.position != L) {
+                ok = false;
+                why = "prefix_open 未命中 L=64（seeded=" + std::to_string(seeded) +
+                      " pos=" + std::to_string(B.position) + "）";
+            }
+        }
+    }
+    engine::Qwen4expScheduler sched(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights);
+    engine::Qwen4expSchedJobId id = 0;
+    engine::Qwen4expGenerateResult got;
+    std::vector<engine::Qwen4expSchedBlockLog> log;
+    std::uint64_t blocks = 0;
+    engine::Qwen4expSchedState stt = engine::Qwen4expSchedState::Queued;
+    if (ok) {
+        engine::HybridStatus st = sched.submit(B, full.data() + L, remaining, eos, maxTok, true,
+                                               &id);
+        if (!st.ok()) {
+            ok = false;
+            why = "submit(续起会话 position>0): " + st.message;
+        } else {
+            st = sched.run();
+            const engine::Qwen4expGenerateResult* r = sched.job_result(id);
+            if (r == nullptr) {
+                ok = false;
+                why = "job_result 为空";
+            } else {
+                got = *r;
+            }
+            sched.job_blocks_run(id, &blocks);
+            sched.job_state(id, &stt);
+            log = sched.block_log();
+            sched.prune(id);
+            if (!st.ok()) {
+                ok = false;
+                why = "run: " + st.message;
+            }
+        }
+    }
+    if (ok) {
+        std::string cwhy;
+        if (got.tokens != ref.result.tokens) {
+            ok = false;
+            why = "tokens 与整段参照不同";
+        } else if (got.step_logits.size() != ref.result.step_logits.size()) {
+            ok = false;
+            why = "step_logits 行数不同";
+        } else {
+            for (std::size_t k = 0; k < got.step_logits.size(); ++k) {
+                const auto& a = got.step_logits[k];
+                const auto& b = ref.result.step_logits[k];
+                if (a.size() != b.size() ||
+                    (!a.empty() &&
+                     std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0)) {
+                    ok = false;
+                    why = "step_logits 第 " + std::to_string(k) + " 行不逐位";
+                    break;
+                }
+            }
+        }
+        if (ok && (stt != engine::Qwen4expSchedState::Done)) {
+            ok = false;
+            why = "job 非 Done";
+        }
+        if (ok && (B.position != ref.position || B.tokens_seen != ref.tokens_seen)) {
+            ok = false;
+            why = "终态 position/tokens_seen 与整段参照不同（pos=" + std::to_string(B.position) +
+                  " vs " + std::to_string(ref.position) + "）";
+        }
+        if (ok && !checkPrefillChunkLog(log, expectedChunkSizes(remaining, 16), cwhy)) {
+            ok = false;
+            why = "续起会话块日志: " + cwhy;
+        }
+        if (ok && blocks != 2u + (maxTok - 1u)) {
+            ok = false;
+            why = "blocks_run=" + std::to_string(blocks) + " 应 = 2 预填块 + " +
+                  std::to_string(maxTok - 1u) + " decode 块";
+        }
+        if (ok) {
+            info = "L=64 续起（seeded=" + std::to_string(seeded) + "）+ 剩余 " +
+                   std::to_string(remaining) + " token 按 chunk=16 分块（P16,P16）+ " +
+                   std::to_string(maxTok - 1u) + " decode 块；tokens/step_logits/终态与"
+                   "新会话整段 96 token（6 预填块）逐位一致";
+        }
+    }
+    engine::release_qwen4exp_session(fx.pool, &B);
+    idx.clear();
+    if (ok && fx.pool.stats().liveBytes != baseLive) {
+        ok = false;
+        why = "池 liveBytes 未回基线（live=" + std::to_string(fx.pool.stats().liveBytes) +
+              " base=" + std::to_string(baseLive) + "）";
+    }
+    report(name, ok, why, info);
+    engine::release_qwen4exp_weights(fx.pool, &sm.weights);
+}
+
+// ---------------------------------------------------------------------------
 // C. 真实主模型（门控）
 // ---------------------------------------------------------------------------
 
@@ -5899,7 +6079,7 @@ int main() {
                   "sched_prefill_chunk_scratch", "sched_prefill_chunk_cancel",
                   "sched_policy_chunk_matrix", "sched_policy_chunk_weighted_quota",
                   "sched_policy_chunk_aging_wait", "sched_chunk_cancel_request_between",
-                  "sched_chunk_cancel_request_prefix"}) {
+                  "sched_chunk_cancel_request_prefix", "sched_resumed_session_prefix"}) {
                 skip(n, "设备不可用");
             }
         } else {
@@ -5927,6 +6107,7 @@ int main() {
             testPolicyChunkAgingWait(fx);
             testChunkCancelRequestBetween(fx);
             testChunkCancelRequestPrefix(fx);
+            testResumedSessionScheduling(fx);
         }
     }
     if (std::getenv("J04_SKIP_REAL") != nullptr) {

@@ -519,9 +519,6 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
         return invalidArg("prompt", "prompt 不能为空", task);
     }
     if (session.max_ctx == 0) return invalidArg("session", "会话未 open", task);
-    if (session.position != 0) {
-        return invalidArg("session", "调度器 job 需要新会话（position==0）", task);
-    }
     if (static_cast<std::uint64_t>(session.position) + prompt_tokens > session.max_ctx) {
         // 与 append_qwen4exp_session 同一错误（code/object/message 逐字一致）。
         return capacity("position", "position + tokens 超过 max_ctx", task);
