@@ -2,6 +2,8 @@
 
 面向 Apple Silicon（M5 Max）的本地 GGUF 推理引擎，只在本地仓库开发（无远端）。项目按 [docs/engine/phases.md](../../../docs/engine/phases.md) 的 A→L 阶段推进，每张卡的定义见 [docs/engine/tasks/](../../../docs/engine/tasks/)。
 
+第一次上手看 [从零开始](#从零开始)：工具链前置 → clone → 构建 → 导入 spec → 生成 → `a04 serve`。
+
 当前状态：
 
 - `main`：A–D 四个阶段与 E01–E07（运行时核心 + 六个逐点内核 + 五格式量化矩阵向量乘 + 五格式多位置矩阵乘 + 压力与回收自测）全部合入；2026-12-21 把 D 阶段四张补做卡（qwen3 spec、Q4_1 嵌入表、小模型用例、Q4_1 真模型门禁）与 E01–E04 一起合进来，随后合入 E05、E06；2026-12-22 合入 E07（`1d3d6b8`）、F 阶段前 4 张前置/实现卡（`merge-F-20261222`）、F 阶段第二批 3 张卡（`merge-F-20261222b`：F02.planner.01、F04.attention.01、F03-pre.Q4_1.gemv.01）与第三批 2 张卡（`merge-F-20261222c`：F03.plan.01、F05.kv.01）与第四批 5 张卡（`merge-F-20261222d`：F06.dense.single.01、F06.dense.stack.01、F06.dense.final.01、F07.greedy.01、F08.split.01）；F 阶段正式卡 F01–F08 全部合入 main；2026-12-23 合入 G 阶段首批 3 张卡（`merge-G-20261223`：G00-pre 四块标量参照、G00-tok qwen4 主模型分词器、G01 qwen4exp 层描述表 + spec 导出器 qwen4exp 段）；2026-12-23 合入 G 阶段第二批 4 张卡（`merge-G-20261223b`：G02 residual（HC mix/combine + PLE 注入）、G03 conv（GDN 输入变换 + 短卷积）、G05 index（QSA 池化/打分/top_k）、G07 MoE 路由）；2026-12-24 合入 G 阶段第三批 3 张卡（`merge-G-20261224`：G04 recurrence（GDN 递推 + 门控归一）、G06 sparse（QSA 稀疏注意力 + 因果遮罩）、G08 experts（MoE 专家 + 共享专家 + 合并））；2026-12-24 合入 G 阶段总装卡（`merge-G-20261224b`：G09 hybrid 总装（40 层混合层序 + 输出头 + `a04 generate-qwen4exp`））；2026-12-24 合入 G 阶段收尾卡（`merge-G-20261224c`：G10 replay（新会话/切块/长生成 ≥128 步/取消回滚）与 G09 移入 SSM state 指针缺陷修复）；2026-12-24 合入 H 阶段首卡（`merge-H-20261224`：H01 profile env 门控插桩，`QWEN4EXP_PROFILE=1` 开、默认零开销）；2026-12-24 合入 H 阶段批一三张卡（`merge-H-20261224d`：H02 pack（`QWEN4EXP_H02_PACK`）、H03 HC 五融合候选（`QWEN4EXP_H03_FUSE_*`）、H04 simdgroup 矩阵原语（`QWEN4EXP_H04_SIMDGROUP`），开关默认全关）；2026-12-24 合入 H 阶段批二两张卡（`merge-H-20261224e`：H05 submit（`QWEN4EXP_H05_BATCH`，E02 纯追加 `submitBatch` 合批 + MoE/rope 批处理）、H06 grouped（`QWEN4EXP_H06_GROUP`，跨位置聚合同层专家，依赖 H02/H05 布局、阈值 `QWEN4EXP_H06_MIN_TOKENS` 默认 8），开关默认全关；H 阶段 H01–H06 已全部合入 main）；2026-12-25 合入 H 阶段收官卡（`merge-H-20261225`：H07 tune（`--tune` 候选表、分尺寸推荐组合、禁用清单、留出集 N=10 正式数字、失配自动降级 G10、指纹校验），开关默认全关、仅 `--tune` 时按表写 env；H 阶段 H01–H07 全部合入 main，H 阶段实现完成，验收口径见报告）；2026-12-25 合入 I 阶段集成分支（`merge-I-20261225`：I01 transaction、I02 verifier、I03 lookupdraft、I04 mtp（内联 nextn）、I05 dflash、I06 sampling 与联调胶水/闭环测试；投机开关 `QWEN4EXP_SPEC`/`QWEN4EXP_DRAFT_SOURCE`/`QWEN4EXP_SAMPLING` 默认全关；I 阶段 I01–I06+联调已合入 main，剩 I07）；2026-12-25 合入兼容修复卡（`merge-Ifix-20261225`：`task/ifix-ropcache` @ aba3107——H03 rope cache × I01 事务布局修复（`h03_pooled_rope` 不登记 `clear_ranges`；branch/accept/discard/fork/clear 后缓存作废、首趟重算）、I04 nextn 合成会话 × rope cache 的 `runAttnBlock` size 守卫（n4 SIGSEGV 根因）、新用例 `synth_rope_cache_txn`；开关默认全关、ctest 仍 71 项）；2026-12-25 合入 I 阶段收官合并卡（`merge-I7-20261225`：`task/I07` @ 9ec82cb——截断式接受（`QWEN4EXP_ACCEPT_MODE=truncate`，默认 replay 零变化）、自适应选择器（`QWEN4EXP_ADAPTIVE=1` / `DRAFT_SOURCE=adaptive`）、`a04 generate-qwen4exp` CLI 投机接线（`QWEN4EXP_SPEC/DRAFT_SOURCE/SAMPLING/ACCEPT_MODE/SPEC_K/ADAPTIVE`，`--tune` 与投机同开）；85/85 矩阵格 token 逐 id 一致；截断相对 replay −11.1%（重放 ≥2 步的 22 对中 20 对更快）、相对 H07-tuned 基线留出集无净胜（负结论如实）；开关默认全关、ctest 71→72 项；I01–I07 全部合入 main，I 阶段实现完成）；2026-12-25 合入 J 阶段整栈合并卡（`merge-J-20261225`：`task/J06` @ cfa3e7b——J01 按需分页、J02 同域前缀匹配与混合检查点、J03 无引用回收/压力降级/可选快照、J04a/b/c 调度（可重入块步骤、策略、分块预填）、J05 本地 HTTP+SSE 服务（`a04 serve`）、J-wire（前缀/驱逐接进 serve）、J06 多 Agent 负载（59/59 请求 token 与各自独立运行逐 id 一致；A 类共享前缀 23 次命中累计省 2944 步 prefill = 81.2%）；J 系开关默认全关；与 H/I 引擎合并冲突 3 文件 14 处逐函数裁决；ctest 72→77 项；J01–J06 全部合入 main，J 阶段实现完成）；2026-12-26 合入 K 阶段三张实现卡（`merge-K-20261226`：K02 overlap 实验（`QWEN4EXP_K02_OVERLAP` 默认关，负结论：dflash 重叠配对 5/5 更慢）、K03 精度实验（`QWEN4EXP_K03_KV_F16`/`_IDX_F16`/`_SSM_F16`/`_HC_F16` 四开关默认关，KV/IDX 为有损观察点 −90 MiB、SSM/HC 不建议，默认路径一行未改）、K04 autotune 场景表（`engine/qwen4exp_scenario_table.json` 16 场景键 + 决策器 + `QWEN4EXP_FORCE_BASELINE=1` 绝对锚点，默认关零变化）；ctest 77→78 项；K01–K05 已完成（K01/K05 调研报告在 `.runs/`））；2026-12-26 合入 K 阶段收官卡 K06（`merge-K6-20261226`：K06 fallback（合成回归 `k06_fallback_selftest` 8/8 + 真模型故障矩阵 56/56（CLI 47 + serve 9）+ 不降质硬门 37/37 + 叠加态复证 + 明确错误 7/7；产品路径零改动——只加 tests 与 CMake target），ctest 78→79 项；K01–K06 全部合入，K 阶段完成）。
@@ -156,9 +158,94 @@ G09 布线注意（摘自各卡 REPORT）：
 - **开关与口径（合并卡 `merge-K-20261226` 摘录）**：K 系 env 默认全关：`QWEN4EXP_K02_OVERLAP` / `QWEN4EXP_K02_SPEC_S`、`QWEN4EXP_K03_KV_F16` / `_IDX_F16` / `_SSM_F16` / `_HC_F16`、`QWEN4EXP_AUTOTUNE` / `QWEN4EXP_FORCE_BASELINE` / `QWEN4EXP_SCENARIO_TABLE`（只认恰好 `"1"`；K03 开关与 `QWEN4EXP_PAGED=1` 互斥）。合并卡门禁（合并树 `11b9947`）：干净构建 0 error 0 warning、ctest `-E matbench` **78/78**（串行 -j1，6831.29 s，无失败无重跑）、pytest **706 passed / 35 skipped**、selftest 分项（`k04_autotune_selftest` 10/10、K02 合成自测 4 条、K03 舍入位精确校验 20069654 位 0 不一致）、组合冒烟（场景表 + `FORCE_BASELINE=1` 16 步 token 逐 id 一致；`QWEN4EXP_K03_KV_F16=1` 16 步一致）；证据 `.worktrees/integration/.runs/merge-K-20261226/evidence.txt`。三卡评审 `K234-review.md`：K03/K04 无阻断、K02 报告门禁口径整改后通过；三卡各自全量 ctest 因并行环境未跑完的部分由本合并卡在静机串行补跑（即本行数字）。
 - **开关与口径（合并卡 `merge-K6-20261226` 摘录）**：K06 不新增环境开关；产品路径、默认行为与 K 系 env 默认全关口径不变（同 `merge-K-20261226` 行）。合并卡门禁（合并树 `c67368c`，父提交 622dc6e 与 ae8897d，零冲突纯追加 2 文件 +1431 行）：干净构建 0 error 0 warning、ctest `-E matbench` **79/79**（串行 -j1，6052.03 s，无失败无重跑；含新增 `k06_fallback_selftest`（ctest #79））、pytest **706 passed / 35 skipped**、`k06_fallback_selftest` 单跑 **8/8**（`ran=8 failures=0`）、真模型冒烟（`QWEN4EXP_FORCE_BASELINE=1` + 噪声优化 env 16 步 token 与全关基线逐 id 一致）；证据 `.worktrees/integration/.runs/merge-K6-20261226/evidence.txt`。**K01–K06 全部合入 main，K 阶段完成**。
 
+## 从零开始
+
+从干净克隆走到「16 步生成 + `a04 serve` 冒烟」的最短路径。每条命令后的「预期」是 2026-12-26 在干净克隆（`env -i` 清洗环境、无 `.runs/`）实测的结果，完整记录见 `.runs/L01/REPORT.md`。
+
+### 前置
+
+- macOS arm64（Apple Silicon）；Xcode 命令行工具：`xcode-select --install`（提供 Apple clang 等）。
+- `cmake` ≥ 4.4.2、`ninja`（`brew install cmake ninja`；实测 cmake 4.4.2 / ninja 1.13.2）；构建类型 `Release`。
+- `python3`（实测 3.15.2；`gguf.spec_export` 只用标准库）。跑 pytest 另需 `pytest`（实测 9.2.0）与 `numpy`（实测 2.5.5）；ctest 里的 Python 项在 configure 时取 PATH 上的 `pytest`。
+- `curl`（serve 冒烟用）。
+
+### 1. 克隆与构建
+
+```sh
+git clone https://github.com/goodjin/apple-inference.git apple-inference
+cd apple-inference
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release   # 预期：-- A04 toolchain: id=AppleClang version=21.0.0.21000101 system=Darwin build=Release
+cmake --build build --parallel 2                           # 预期：末尾 [435/435] Linking CXX executable k06_fallback_selftest；约 2m19s，0 warning
+build/a04 --version                                        # 预期：compiler id AppleClang / compiler version 21.0.0.21000101 / target system Darwin / build type Release
+```
+
+构建与测试的完整说明见下节「构建与测试」。
+
+### 2. 模型目录
+
+模型权重不随仓库分发，放在任意目录，下文写作 `<MODEL_DIR>`（作者机路径 `/Users/good/local-ai/models/qwen4-35b-a3b-gguf`，别的机器换成自己的目录）。目录内容：`Qwen4-35B-A3B-Q4_K_M-0000{1,2,3}-of-00003.gguf` 三分片 + `mmproj-Qwen4-35B-A3B-Q8_0.gguf` + `mtp-Qwen4-35B-A3B-Q4_0.gguf` + `README.md` + `models/` 元数据（真模型用例与 16 步基线按这组文件名找权重）。目录里**没有** `spec.json`，要先导出（下一步）。
+
+### 3. 导入：导出 spec.json
+
+`generate-qwen4exp` 与 `serve` 的 `--spec` 缺省是 `<MODEL_DIR>/spec.json`，没有它直接退出 2（`spec.json 不存在: ...`）。先导出：
+
+```sh
+mkdir -p .runs/G01
+python3 -m gguf.spec_export <MODEL_DIR> --out .runs/G01/qwen4-main.spec.json
+# 预期：stdout 摘要 {"ok": true, ..., "model_label": "Qwen4-35B-A3B-Q4_K_M", "architecture": "qwen4exp", "tensor_count": 882, "shard_count": 3}，约 12 s
+#       产物 230,624 B，md5 6eb106dd78d9a1f48aed2c8a5f67e14f（也是场景表 / 候选表表头的 spec_md5）
+```
+
+导出到 `.runs/G01/qwen4-main.spec.json` 是约定位置（ctest 的真模型 spec 用例默认读它）。放在别处时：CLI 用 `--spec <该文件>`；测试用 `G01_SPEC=<该文件>`（见第 6 步）。
+
+### 4. 生成示例（16 步贪心）
+
+```sh
+build/a04 generate-qwen4exp --model <MODEL_DIR> --spec .runs/G01/qwen4-main.spec.json \
+  --prompt hello --max-tokens 16 --out .runs/gen-hello-16.jsonl
+# 预期（约 27 s，stdout 为空，stderr 两行）：
+#   g09: weights loaded: 32886810624 bytes (32.89 GB), chunk cap = min(maxBufferLength, 2GB) = 2147483648 bytes
+#   a04 generate-qwen4exp: gen source=off accept_mode=- k=0 emitted=16 finish=length generate_wall=20.9
+```
+
+`--out` 写 17 行 JSONL：16 行 `{"step":0,"token":11}` … `{"step":15,"token":264}` 加 1 行 usage；token 序列固定为 `[11,353,599,264,3377,440,821,220,18,5188,31915,11,353,557,5442,264]`（文件 md5 `6222ba9f5c925b57a738c812cd66f9f0`，逐 id 等于 G09 oracle 与 G10 ref-128 前 16 步）。全部参数见 `build/a04 generate-qwen4exp --help`（`--ids <ids.txt|->` 代替 `--prompt`、`--eos-id`、`--max-ctx`、`--tune <table.json>` 等）。
+
+### 5. 启动接口：`a04 serve`
+
+```sh
+build/a04 serve --model <MODEL_DIR> --spec .runs/G01/qwen4-main.spec.json --port 18317 &
+# 预期：stderr 依次 a04 serve: listening on http://127.0.0.1:18317 (model=Qwen4-35B-A3B-Q4_K_M max_ctx=4096) → g09: weights loaded: ... → a04 serve: ready (...)；约 6.5 s 后 /health 返回 200
+curl -s http://127.0.0.1:18317/health          # 预期：{"status":"ok","model":"Qwen4-35B-A3B-Q4_K_M",...,"max_queue":8,"max_concurrent":2,"max_ctx":4096,...}
+curl -s http://127.0.0.1:18317/v1/models       # 预期：{"object":"list","data":[{"id":"Qwen4-35B-A3B-Q4_K_M","object":"model","owned_by":"local","context_length":4096,...}]}
+curl -s -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-Q4_K_M","messages":[{"role":"user","content":"hello"}],"max_tokens":4,"stream":false}' \
+  http://127.0.0.1:18317/v1/chat/completions
+# 预期：choices[0].message.content "bot: hi there"，token_ids [6132,25,15131,1017]，finish_reason "length"，HTTP 200
+kill -TERM %1                                  # 或 kill -TERM <pid>；预期：stderr 尾行 a04 serve: shutting down (stop accepting, cancel active, drain)，rc=0，端口释放
+```
+
+请求体约定（贪心-only 本地服务）：
+
+- 顶层只接受 `model`、`messages`、`max_tokens`、`stream`、`request_id`（仅 `QWEN4EXP_PREFIX=1` 时另有可选 `domain`）；其它字段（如 `temperature`）一律 400 `unsupported_parameter`；`model` 不在列表 → 404 `model_not_found`。
+- `messages[]` 每项只接受 `role` 与 `content`，按 `role: content\n` 逐条拼成 prompt（上例 prompt 是 `user: hello\n`，所以 token 与 CLI `--prompt hello` 不同）。
+- `stream: true` → `Content-Type: text/event-stream`：每 token 一条 `event: delta`（`data: {"request_id","index","token_id","text"}`），最后 `event: done`（`token_ids`、`finish_reason`、`usage`）；`token_ids` 与非流式响应的 `token_ids` 逐 id 一致。
+- 只监听 `127.0.0.1`（`QWEN4EXP_SERVE_HOST` 也只接受 `127.0.0.1`）；端口、并发、队列等参数与 env 默认值见 `build/a04 serve --help`（`--port` 缺省 8317）。
+- 其它错误路径：未知路径 → 404 `not_found`；`POST /health` → 405 `method_not_allowed`。
+
+### 6. spec 门控（无 spec 的干净克隆上 ctest 怎么表现）
+
+`.runs/` 不入库。需要真模型 spec 的用例按「文件存在才跑」门控：
+
+- 约定路径 `.runs/G01/qwen4-main.spec.json`（第 3 步导出到那里即可）。`qwen4exp_plan_selftest`、`k04_autotune_selftest`、`k06_fallback_selftest` 默认读它；`h07_tune_selftest` 在文件存在时才比对候选表指纹（缺文件照跑）。
+- `G01_SPEC=<路径>` 覆盖 spec 路径；`G01_RUN_REAL=1` 强制要求存在（缺文件算 FAIL），`G01_RUN_REAL=0` 强制跳过。
+- 缺文件时：`qwen4exp_plan_selftest` 的 `real_spec_main_model` 1 条 SKIP（其余 28 条照跑）；`k04_autotune_selftest` 的 `k04_shipped_table` 1 条 SKIP（其余 9 条照跑）；`k06_fallback_selftest` 依赖真 spec 指纹的 6 条（T1、T3–T7）SKIP（T2、T8 照跑）。三者均打印 `SKIP` 行并退出 0，ctest 记 Passed、不 FAIL。
+- 其它真模型用例的门控（`D0x_RUN_REAL`、`G10_RUN_2051`、`G09_MODEL_DIR` / `G10_MODEL_DIR` / `G09_SPEC` / `G10_SPEC` 等 `<前缀>_MODEL_DIR` / `<前缀>_SPEC` 覆盖）见「真模型用例怎么开」。
+
 ## 构建与测试
 
 ### 构建（A04 起）
+
+前置：macOS arm64 + Xcode 命令行工具（`xcode-select --install`，提供 Apple clang）；`cmake` ≥ 4.4.2 与 `ninja`（`brew install cmake ninja`）；跑 ctest 的 Python 项需要 configure 时 PATH 上有 `pytest` 与 `numpy`（缺了这两项会在 `c01_corpus_pytest` / `c02_metrics_pytest` 报错，见「Python 测试」）。
 
 工具链（构建时实测，记录在 `.runs/a04_test_run.log`）：
 
@@ -214,15 +301,15 @@ ctest --test-dir .runs/full-build -E matbench --output-on-failure
 
 ### Python 测试
 
-本机 PATH 上没有 `python`，一律写全路径 `/Users/good/local-ai/envs/qwen3.8/bin/python`：
+用 PATH 上的 `python3`（需 `pytest`；数值用例另需 `numpy`；实测 python3 3.15.2 / pytest 9.2.0 / numpy 2.5.5）。ctest 的 `c01_corpus_pytest` / `c02_metrics_pytest` 是 configure 时从 PATH 找到的 `pytest` 可执行文件，不是这里的 `python3 -m pytest`；两者跑的是同一批用例（历史记录里的 `/Users/good/local-ai/envs/qwen3.8/bin/python` 只是作者机当时的环境，换机器不必照抄）。
 
 ```sh
 # D 阶段套件（2026-12-21 实测：612 passed, 32 skipped；32 条全是真模型用例，按门控分布：D07 16、D02 5、D04 4、D01 3、D05 4）
-/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+python3 -m pytest tests/test_gguf -q -p no:cacheprovider
 
 # 2026-12-22 合入 F 前置卡后：默认 633 passed, 35 skipped；
 # F_PRE_SPEC_RUN_REAL=1 时 636 passed, 32 skipped（多出 4 条真模型 spec 导出用例）
-/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+python3 -m pytest tests/test_gguf -q -p no:cacheprovider
 
 # 2026-12-23 合入 G 阶段首批 3 张卡后：703 passed, 35 skipped
 # 2026-12-23 合入 G 阶段第二批 4 张卡后：706 passed, 35 skipped
@@ -243,13 +330,13 @@ ctest --test-dir .runs/full-build -E matbench --output-on-failure
 #   G02 的真 GGUF 切片/真值对拍 3 条按文件存在与否门控跳过 → 703 passed, 38 skipped；
 #   ctest 的 qwen4exp_qsa_selftest 的 dump 真值锚点默认读仓库根 .runs/G05/qsa-multitok.out，
 #   可用环境变量 G05_QSA_DUMP 覆盖；dump 文件不存在时该用例 SKIP（记 17 通过 + 1 跳过））
-/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf -q -p no:cacheprovider
+python3 -m pytest tests/test_gguf -q -p no:cacheprovider
 
 # F06 小模型逐层参照套件（2026-12-22 实测：4 passed）
-/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/engine -q -p no:cacheprovider
+python3 -m pytest tests/engine -q -p no:cacheprovider
 
 # C 阶段与 D03 套件（2026-12-21 实测：220 passed, 2 skipped）
-/Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/adapters tests/test_metrics tests/test_limits tests/test_tokenizer -q
+python3 -m pytest tests/adapters tests/test_metrics tests/test_limits tests/test_tokenizer -q
 ```
 
 ## 真模型用例怎么开
@@ -265,12 +352,15 @@ ctest --test-dir .runs/full-build -E matbench --output-on-failure
 | `D05_RUN_REAL=1` | 输入嵌入 / PLE 逐行取数真模型抽查 |
 | `D07_RUN_REAL=1` | inspect 接真模型导入链 |
 | `G10_RUN_2051=1` | 开启 `qwen4exp_replay_selftest` 的 2051 QSA 路径用例（n_kv>2051，单次前向 ~40 min，默认 SKIP；模型或 `.runs/G09`、`.runs/G10` oracle 证据缺失时真模型用例也 SKIP） |
+| `G01_SPEC=<路径>` / `G01_RUN_REAL=1` | 改真模型 spec 路径（默认 `.runs/G01/qwen4-main.spec.json`）/ 强制要求它存在（缺文件算 FAIL；`=0` 强制跳过；缺文件默认 SKIP，见「从零开始」第 6 步） |
 
-模型路径写在用例里（`/Users/good/local-ai/models/qwen4-35b-a3b-gguf`），示例：
+模型路径：pytest 的真模型用例把模型目录写死为作者机路径 `/Users/good/local-ai/models/qwen4-35b-a3b-gguf`（目录里没有 `spec.json`，真模型 spec 用例要先导出到 `.runs/G01/qwen4-main.spec.json`，或设 `F_PRE_SPEC_RUN_REAL=1` 让用例自己导出到临时文件）；C++ 自测（G09/G10 及 I/J 系真模型用例）的默认模型目录是 `$HOME/local-ai/models/qwen4-35b-a3b-gguf` 或作者机路径，可用 `<前缀>_MODEL_DIR`（如 `G09_MODEL_DIR`、`G10_MODEL_DIR`、`J02_MODEL_DIR`）与 `<前缀>_SPEC` / `G09_SPEC` / `G10_SPEC` 覆盖；`a04` 的 CLI 与 serve 用 `--model <dir>` 显式指定。示例：
 
 ```sh
-D04_RUN_REAL=1 /Users/good/local-ai/envs/qwen3.8/bin/python -m pytest tests/test_gguf/test_spec_real.py -q
+D04_RUN_REAL=1 python3 -m pytest tests/test_gguf/test_spec_real.py -q
 ```
+
+调试 ctest 的 Python 项时，不要把仓库克隆在会向上继承到外部 `pytest.ini` 的目录里（例如 `/tmp` 下若有别人留下的 `pytest.ini`），否则 pytest 会把它当 rootdir 配置去解析 `addopts`。
 
 五个真模型门控全开（D01/D02/D04/D05/D07_RUN_REAL）时 `tests/test_gguf` 为 644 passed, 0 skipped（2026-12-21 实测）。
 
