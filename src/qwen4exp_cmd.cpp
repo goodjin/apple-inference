@@ -187,7 +187,10 @@ engine::HybridStatus generateSpecCli(rt::PipelineCache& cache, rt::QueueSet& que
                      "corrections=%llu bonus=%llu replay_steps=%llu truncated_rounds=%llu "
                      "truncate_steps=%llu accept_rate=%.4f emitted=%zu finish=%s "
                      "prefill_wall=%.4f draft_wall=%.4f verify_wall=%.4f truncate_wall=%.4f "
-                     "generate_wall=%.4f\n",
+                     "generate_wall=%.4f k02_jobs=%llu k02_hits=%llu k02_misses=%llu "
+                     "k02_dropped=%llu k02_used=%llu k02_pos_match=%llu k02_anchor_match=%llu "
+                     "k02_spec_wall=%.4f k02_wasted_wall=%.4f "
+                     "k02_join_wait=%.4f k02_saved=%.4f k02_overlap=%.4f k02_spawn=%.6f\n",
                      stats.source.c_str(), se.acceptMode.c_str(), se.k,
                      stats.adaptive_active ? static_cast<int>(stats.adaptive_active_k) : 0,
                      stats.adaptive_active ? 1 : 0, stats.adaptive_candidates,
@@ -204,7 +207,16 @@ engine::HybridStatus generateSpecCli(rt::PipelineCache& cache, rt::QueueSet& que
                      static_cast<unsigned long long>(q.truncated_rounds),
                      static_cast<unsigned long long>(q.truncate_steps), accRate, spec.tokens.size(),
                      spec.finish_reason.c_str(), q.prefill_wall_sec, q.draft_wall_sec,
-                     q.verify_wall_sec, q.truncate_wall_sec, q.generate_wall_sec);
+                     q.verify_wall_sec, q.truncate_wall_sec, q.generate_wall_sec,
+                     static_cast<unsigned long long>(q.k02_jobs),
+                     static_cast<unsigned long long>(q.k02_hits),
+                     static_cast<unsigned long long>(q.k02_misses),
+                     static_cast<unsigned long long>(q.k02_dropped),
+                     static_cast<unsigned long long>(q.k02_used),
+                     static_cast<unsigned long long>(q.k02_pos_match),
+                     static_cast<unsigned long long>(q.k02_anchor_match), q.k02_spec_wall_sec,
+                     q.k02_wasted_wall_sec, q.k02_join_wait_sec, q.k02_saved_wall_sec,
+                     q.k02_overlap_wall_sec, q.k02_spawn_wall_sec);
     }
     return st;
 }

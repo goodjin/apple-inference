@@ -1780,6 +1780,52 @@ void testRealModel() {
     engine::release_qwen4exp_weights(fx.pool, &weights);
 }
 
+
+// ===========================================================================
+// K02：speculative_draft（只读投机草稿 + 零占位上下文行）
+// ===========================================================================
+void testSpeculativeDraftPad() {
+    SynthModel m;
+    buildSynthModel(&m);
+    SynthTarget target;
+    engine::DFlashTargetHooks hooks = synthHooks(&target, m);
+    engine::Qwen4expPlan plan;
+    std::vector<std::int32_t> toks = {1, 2, 3};
+    engine::PromptState st{toks, 0, 3};
+    engine::DFlashDraftSource src(engine::DFlashDraftConfig{std::string(), 0, false});
+    std::string err;
+    bool ok = src.attach_weights(m.cfg, &m.weights, &err) &&
+              src.append_context_features(m.ctxFeats.data(), 3, 0, &err);
+    if (!ok) {
+        report("speculative_equals_draft_at_ctx_len", false, "准备失败: " + err);
+        return;
+    }
+    src.set_target_hooks(hooks);
+    src.set_anchor_token(11, 3);
+    const engine::DraftBlock base = src.draft(st, plan);
+    // pad_rows == 0（position_hat == context_length）：与 draft() 逐位相同。
+    const engine::DraftBlock same = src.speculative_draft(3, 11);
+    report("speculative_equals_draft_at_ctx_len",
+           !isEmptyBlock(base) && sameBlock(base, same) && src.forward().context_length() == 3,
+           "speculative_draft(ctx_len) != draft()");
+    // 零占位两行（position_hat = ctx_len + 2）：确定性、只读（上下文长度/锚点/draft() 不变）、
+    // 首 token = 传入的 anchor_hat。
+    const std::int32_t anchorHat = base.tokens.size() > 2 ? base.tokens[2] : 11;
+    const engine::DraftBlock p1 = src.speculative_draft(5, anchorHat);
+    const engine::DraftBlock p2 = src.speculative_draft(5, anchorHat);
+    const engine::DraftBlock baseAgain = src.draft(st, plan);
+    report("speculative_pad_readonly_deterministic",
+           !isEmptyBlock(p1) && sameBlock(p1, p2) && sameBlock(base, baseAgain) &&
+               p1.tokens[0] == anchorHat && src.forward().context_length() == 3,
+           "pad 投机草稿不确定/改了源状态");
+    // 拒收路径：position_hat < ctx_len、anchor 越界 → 空块。
+    const bool rejectPos = isEmptyBlock(src.speculative_draft(2, 11));
+    const bool rejectAnchor = isEmptyBlock(src.speculative_draft(5, -1)) &&
+                              isEmptyBlock(src.speculative_draft(5, m.cfg.vocab_size + 1));
+    report("speculative_reject_paths", rejectPos && rejectAnchor,
+           "position 落后/anchor 越界未拒收");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1797,6 +1843,7 @@ int main(int argc, char** argv) {
     testRealConfigAndWeights();
     testRealLayerKinds();
     testRealModel();
+    testSpeculativeDraftPad();
     std::printf("[qwen4exp_draft_dflash_selftest] summary: ran=%d failures=%d skipped=%d\n", g_ran,
                 g_failures, g_skipped);
     if (g_ran == 0) return a04::kExitNoTestsRun;

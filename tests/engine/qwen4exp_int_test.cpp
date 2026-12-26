@@ -1639,6 +1639,252 @@ void testSynthDflashClosedLoop() {
                " features_fed=" + std::to_string(stats.features_fed));
 }
 
+// K02 重叠实验（开关默认关）：重叠态 vs 串行态 token 逐 id + step_logits 逐位一致；
+// 计数账自洽（jobs = hits + misses + dropped；used <= hits；rounds = draft_calls + used）；
+// s_hat=1 与 s_hat=2 都跑（s_hat=2 更易不命中 → 覆盖 miss → 下一轮串行重算的路径）。
+void testSynthDflashK02Overlap() {
+    Fx fx;
+    if (!fx.device.available()) {
+        skip("synth_dflash_k02_overlap", "设备不可用");
+        return;
+    }
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report("synth_dflash_k02_overlap", false, err);
+        return;
+    }
+    DfSynthModel dm;
+    dfBuildSynthModel(&dm);
+    const std::uint32_t steps = 12;
+    const std::uint32_t maxCtx = 512;
+    GenOut gref;
+    if (!runG10(fx, sm.plan, sm.weights, maxCtx, kRepeatPrompt, steps, -1, gref)) {
+        report("synth_dflash_k02_overlap", false, "G10 参照失败: " + gref.why);
+        return;
+    }
+    SourceEnv env;
+    env.spec.set("1");
+    env.source.set("dflash");
+    EnvVar envOverlap{"QWEN4EXP_K02_OVERLAP"};
+    EnvVar envS{"QWEN4EXP_K02_SPEC_S"};
+    envOverlap.unset();
+    envS.unset();
+    engine::Qwen4expIntOptions opt;
+    opt.source = "dflash";
+    opt.require_env = false;
+    opt.dflash_weights = &dm.weights;
+    engine::Qwen4expSpecConfig cfg;
+    cfg.block_len = 4;
+    cfg.collect_step_logits = true;
+    GenOut base;
+    engine::Qwen4expSpecResult sb;
+    engine::Qwen4expIntStats stb;
+    if (!runInt(fx, sm.plan, sm.weights, maxCtx, kRepeatPrompt, steps, -1, opt, cfg, base, sb, stb)) {
+        report("synth_dflash_k02_overlap", false, "串行失败: " + base.why);
+        return;
+    }
+    const bool offZero = sb.stats.k02_jobs == 0 && sb.stats.k02_hits == 0 &&
+                         sb.stats.k02_misses == 0 && sb.stats.k02_used == 0 &&
+                         sb.stats.k02_spec_wall_sec == 0.0 && sb.stats.k02_wasted_wall_sec == 0.0;
+    report("synth_dflash_k02_overlap_off_zero", offZero, "重叠开关关时 k02 统计非零");
+    envOverlap.set("1");
+    bool allOk = true;
+    std::string detail;
+    for (const char* sVal : {"1", "2"}) {
+        envS.set(sVal);
+        GenOut ov;
+        engine::Qwen4expSpecResult sv;
+        engine::Qwen4expIntStats stv;
+        if (!runInt(fx, sm.plan, sm.weights, maxCtx, kRepeatPrompt, steps, -1, opt, cfg, ov, sv,
+                    stv)) {
+            report("synth_dflash_k02_overlap", false, std::string("s=") + sVal + " 重叠失败: " + ov.why);
+            return;
+        }
+        const engine::Qwen4expSpecStats& q = sv.stats;
+        const bool tokensEq = ov.tokens == base.tokens && ov.tokens == gref.tokens;
+        const bool logitsEq = logitsBitEqual(ov.step_logits, base.step_logits);
+        const bool acct = q.k02_jobs > 0 && q.k02_used <= q.k02_hits &&
+                          q.k02_used <= q.k02_jobs &&
+                          q.k02_hits + q.k02_misses + q.k02_dropped == q.k02_jobs &&
+                          (q.k02_hits - q.k02_used) <= 1 && q.k02_spec_wall_sec > 0.0;
+        const bool callsAcct = q.rounds == q.draft_calls + q.k02_used;
+        allOk = allOk && tokensEq && logitsEq && acct && callsAcct;
+        detail += std::string("s=") + sVal + "{rounds=" + std::to_string(q.rounds) +
+                  ",jobs=" + std::to_string(q.k02_jobs) + ",hits=" + std::to_string(q.k02_hits) +
+                  ",misses=" + std::to_string(q.k02_misses) +
+                  ",used=" + std::to_string(q.k02_used) +
+                  ",wasted=" + std::to_string(q.k02_wasted_wall_sec) + "} ";
+    }
+    report("synth_dflash_k02_overlap", allOk, allOk ? "" : detail, detail);
+}
+
+
+// ---------------------------------------------------------------------------
+// K02 重叠实验：命中路径确定性用例（脚本草稿源 + 胶水 spec_draft 回调）
+// ---------------------------------------------------------------------------
+// 草稿块固定形状 [g(pos), 错, g(pos+2), 错]（g = 真值 greedy 链）：每轮首个不匹配在 1
+// → advanced == 1；草稿 tokens[2] == 位置 pos+2 的真值 → 假设 H(s_hat=1) 的 anchor 恰好
+// 对 → 每轮命中，下一轮用 verify 期间投机产出的块。验证重叠态 token / step_logits 与
+// G10 逐位一致、used/hits/jobs/rounds 计数账自洽、s_hat=2（必不命中）走 miss→串行重算。
+struct K02ScriptGlue {
+    const std::vector<std::int32_t>* chain = nullptr;
+    std::uint32_t base = 0;
+    std::uint32_t vocab = 0;
+    std::uint64_t specCalls = 0;
+};
+
+engine::DraftBlock k02ScriptBlock(std::uint32_t pos, std::int32_t anchor, const K02ScriptGlue& g) {
+    engine::DraftBlock b;
+    b.tokens = {anchor};
+    for (std::uint32_t i = 1; i < 4; ++i) {
+        const std::size_t idx = static_cast<std::size_t>(pos + i - g.base);
+        std::int32_t c = (g.chain != nullptr && idx < g.chain->size()) ? (*g.chain)[idx] : 0;
+        if (i == 1u || i == 3u) c = (c + 1) % static_cast<std::int32_t>(g.vocab);  // 故意错
+        b.tokens.push_back(c);
+    }
+    b.confidence.assign(b.tokens.size(), 1.0f);
+    b.source = "k02script";
+    b.block_len = static_cast<std::uint32_t>(b.tokens.size());
+    return b;
+}
+
+class K02ScriptSource final : public engine::DraftSource {
+public:
+    K02ScriptSource(const K02ScriptGlue& g) : g_(g) {}
+    std::string name() const override { return "k02script"; }
+    std::uint32_t max_block() const override { return 4; }
+    bool available() const override { return true; }
+    engine::DraftBlock draft(const engine::PromptState& st, const engine::Qwen4expPlan&,
+                             std::string_view) override {
+        ++draftCalls;
+        const std::size_t idx = static_cast<std::size_t>(st.position - g_.base);
+        const std::int32_t g0 =
+            (g_.chain != nullptr && idx < g_.chain->size()) ? (*g_.chain)[idx] : 0;
+        return k02ScriptBlock(st.position, g0, g_);
+    }
+    std::uint64_t draftCalls = 0;
+
+private:
+    const K02ScriptGlue& g_;
+};
+
+bool k02SpecCb(void* ctx, std::uint32_t position_hat, std::int32_t anchor_hat,
+               engine::DraftBlock* out) {
+    auto* g = static_cast<K02ScriptGlue*>(ctx);
+    if (g == nullptr || out == nullptr) return false;
+    ++g->specCalls;
+    *out = k02ScriptBlock(position_hat, anchor_hat, *g);
+    return true;
+}
+
+void testSynthK02OverlapHitPath() {
+    Fx fx;
+    if (!fx.device.available()) {
+        skip("synth_k02_overlap_hit_path", "设备不可用");
+        return;
+    }
+    Synth sm;
+    std::string err;
+    if (!setupSynth(fx, cfg3(), sm, err)) {
+        report("synth_k02_overlap_hit_path", false, err);
+        return;
+    }
+    const std::uint32_t steps = 16;
+    const std::uint32_t maxCtx = 512;
+    const std::uint32_t P = static_cast<std::uint32_t>(kRepeatPrompt.size());
+    GenOut gref;
+    if (!runG10(fx, sm.plan, sm.weights, maxCtx, kRepeatPrompt, steps, -1, gref)) {
+        report("synth_k02_overlap_hit_path", false, "G10 参照失败: " + gref.why);
+        return;
+    }
+    SourceEnv env;
+    env.spec.set("1");
+    EnvVar envOverlap{"QWEN4EXP_K02_OVERLAP"};
+    EnvVar envS{"QWEN4EXP_K02_SPEC_S"};
+    envOverlap.unset();
+    envS.unset();
+    K02ScriptGlue g;
+    g.chain = &gref.tokens;
+    g.base = P;
+    g.vocab = static_cast<std::uint32_t>(sm.plan.hparams().n_vocab);
+    auto runOnce = [&](engine::Qwen4expSpecResult& spec, GenOut& out, K02ScriptSource& src,
+                       K02ScriptGlue& gg) -> bool {
+        Qwen4expSession s;
+        HybridStatus st = engine::open_qwen4exp_session(fx.pool, sm.plan, maxCtx, s);
+        if (!st.ok()) {
+            out.why = "open: " + st.message;
+            return false;
+        }
+        engine::Qwen4expSpecConfig cfg;
+        cfg.block_len = 4;
+        cfg.collect_step_logits = true;
+        engine::Qwen4expSpecGlue glue;
+        glue.ctx = &gg;
+        glue.spec_draft = &k02SpecCb;
+        cfg.glue = &glue;
+        spec = engine::Qwen4expSpecResult{};
+        st = engine::generate_qwen4exp_spec(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s,
+                                            kRepeatPrompt.data(), P, -1, steps, &src, cfg, spec);
+        engine::release_qwen4exp_session(fx.pool, &s);
+        if (!st.ok()) {
+            out.why = "spec: " + st.message;
+            return false;
+        }
+        out.tokens = spec.tokens;
+        out.step_logits = spec.step_logits;
+        out.ok = true;
+        return true;
+    };
+    // 串行（重叠关）：对照。
+    K02ScriptGlue gOff = g;
+    K02ScriptSource srcOff(gOff);
+    engine::Qwen4expSpecResult specOff;
+    GenOut outOff;
+    if (!runOnce(specOff, outOff, srcOff, gOff)) {
+        report("synth_k02_overlap_hit_path", false, "串行失败: " + outOff.why);
+        return;
+    }
+    const bool offOk = specOff.stats.k02_jobs == 0 && specOff.stats.k02_used == 0 &&
+                       gOff.specCalls == 0 && outOff.tokens == gref.tokens &&
+                       logitsBitEqual(outOff.step_logits, gref.step_logits);
+    report("synth_k02_overlap_off_noop", offOk, "重叠关时统计/回调非零或 token 偏离 G10");
+    // 重叠开：s_hat=1 → 每轮命中；s_hat=2 → 假设位置/advance 不成立 → 全部 miss。
+    envOverlap.set("1");
+    bool allOk = offOk;
+    std::string detail;
+    for (const char* sVal : {"1", "2"}) {
+        envS.set(sVal);
+        K02ScriptGlue gOn = g;
+        K02ScriptSource srcOn(gOn);
+        engine::Qwen4expSpecResult sp;
+        GenOut out;
+        if (!runOnce(sp, out, srcOn, gOn)) {
+            report("synth_k02_overlap_hit_path", false, std::string("s=") + sVal + " 失败: " + out.why);
+            return;
+        }
+        const engine::Qwen4expSpecStats& q = sp.stats;
+        const bool tokensOk = out.tokens == gref.tokens;
+        const bool logitsOk = logitsBitEqual(out.step_logits, gref.step_logits);
+        const bool acct = q.k02_jobs > 0 && q.k02_used <= q.k02_hits &&
+                          q.k02_hits + q.k02_misses + q.k02_dropped == q.k02_jobs &&
+                          (q.k02_hits - q.k02_used) <= 1 &&
+                          q.rounds == srcOn.draftCalls + q.k02_used &&
+                          gOn.specCalls == q.k02_jobs;
+        const bool expect = (std::strcmp(sVal, "1") == 0) ? (q.k02_hits > 0 && q.k02_used > 0 && q.k02_misses == 0)
+                                                          : (q.k02_misses > 0 && q.k02_hits == 0 && q.k02_used == 0);
+        allOk = allOk && tokensOk && logitsOk && acct && expect;
+        detail += std::string("s=") + sVal + "{rounds=" + std::to_string(q.rounds) +
+                  ",draft_calls=" + std::to_string(q.draft_calls) +
+                  ",jobs=" + std::to_string(q.k02_jobs) + ",hits=" + std::to_string(q.k02_hits) +
+                  ",misses=" + std::to_string(q.k02_misses) +
+                  ",used=" + std::to_string(q.k02_used) +
+                  ",dropped=" + std::to_string(q.k02_dropped) + "} ";
+    }
+    report("synth_k02_overlap_hit_path", allOk, allOk ? "" : detail, detail);
+}
+
+
 // I05 找茬 B1 处方：D[0] 语义（accepted>=1 核心断言）+ 故意错位 anchor → first_mismatch==0 反例。
 void testSynthDflashAnchorAlignment() {
     Fx fx;
@@ -2635,6 +2881,8 @@ int main(int argc, char** argv) {
         testSynthMtpClosedLoop();
         testSynthDflashClosedLoop();
         testSynthDflashAnchorAlignment();
+        testSynthDflashK02Overlap();
+        testSynthK02OverlapHitPath();
         testSynthSwitchMatrix();
         testSynthRopeCacheTxnSemantics();
     }

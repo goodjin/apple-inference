@@ -850,16 +850,20 @@ bool DFlashForward::append_context(const float* concat_features, std::uint32_t t
 
 bool DFlashForward::forward_block(std::int32_t anchor_token, std::uint32_t position,
                                   const DFlashTargetHooks& hooks, std::vector<float>* out_hidden,
-                                  std::string* err, std::uint32_t block_tokens) const {
+                                  std::string* err, std::uint32_t block_tokens,
+                                  std::uint32_t pad_rows) const {
     if (!bound_) return fail(err, "DFlashForward 未 init");
     if (hooks.embed_row == nullptr) return fail(err, "hooks.embed_row 未设");
     if (out_hidden == nullptr) return fail(err, "out_hidden 为空");
     if (anchor_token < 0 || static_cast<std::uint32_t>(anchor_token) >= cfg_.vocab_size) {
         return fail(err, "anchor token 越界");
     }
-    if (position != ctx_len_) {
+    // K02：pad_rows 行未知上下文按零占位（要求 position == ctx_len_ + pad_rows）；
+    // pad_rows == 0 时即既有检查 position == ctx_len_。
+    if (ctx_len_ > 0xFFFFFFFFu - pad_rows || position != ctx_len_ + pad_rows) {
         return fail(err, "position(" + std::to_string(position) + ") != 上下文长度(" +
-                             std::to_string(ctx_len_) + ")");
+                             std::to_string(ctx_len_) + ") + pad_rows(" +
+                             std::to_string(pad_rows) + ")");
     }
     const std::uint32_t T = block_tokens == 0 ? cfg_.block_size : block_tokens;
     if (T < 2 || T > cfg_.block_size) {
@@ -955,14 +959,16 @@ bool DFlashForward::forward_block(std::int32_t anchor_token, std::uint32_t posit
             ropeNeox(kt, nkv, hd, position + t, cfg_.rope_theta);
         }
 
-        // 注意力：keys = 上下文 KV（位置 0..ctx_len-1）+ 块内 KV（位置 position..position+T-1）；
-        // 因果（kpos <= qpos）∩ sliding window（qpos - kpos < sliding_window）。
+        // 注意力：keys = 上下文 KV（位置 0..ctx_len-1）+ 零占位行（位置 ctx_len..ctx_len+
+        // pad_rows-1，K02）+ 块内 KV（位置 position..position+T-1）；因果（kpos <= qpos）∩
+        // sliding window（qpos - kpos < sliding_window）。
         const std::uint32_t ctxLen = ctx_len_;
+        const std::uint32_t kvLen = ctx_len_ + pad_rows;  // K02：含零占位行（pad_rows==0 时 == ctxLen）
         const std::vector<float>& ck = ctx_k_[l];
         const std::vector<float>& cv = ctx_v_[l];
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
         std::vector<float> scores;
-        scores.reserve(static_cast<std::size_t>(ctxLen) + T);
+        scores.reserve(static_cast<std::size_t>(kvLen) + T);
         for (std::uint32_t t = 0; t < T; ++t) {
             const std::uint32_t qpos = position + t;
             const std::uint32_t lo = (qpos + 1u > cfg_.sliding_window)
@@ -975,8 +981,13 @@ bool DFlashForward::forward_block(std::int32_t anchor_token, std::uint32_t posit
                 float* ov = attnOut.data() + static_cast<std::size_t>(t) * qDim +
                             static_cast<std::size_t>(hh) * hd;
                 scores.clear();
-                // 上下文 key：kpos ∈ [lo, ctxLen)，恒 <= qpos（ctxLen == position <= qpos）
-                for (std::uint32_t kp = lo; kp < ctxLen; ++kp) {
+                // 上下文 key：kpos ∈ [lo, kvLen)，恒 <= qpos（kvLen <= position <= qpos）；
+                // kpos ∈ [ctxLen, kvLen) 是 K02 零占位行：key 为零 → dot 0 → score 0。
+                for (std::uint32_t kp = lo; kp < kvLen; ++kp) {
+                    if (kp >= ctxLen) {
+                        scores.push_back(0.0f);
+                        continue;
+                    }
                     const float* kvp =
                         ck.data() + (static_cast<std::size_t>(kp) * nkv + kvh) * hd;
                     float dot = 0.0f;
@@ -1001,7 +1012,8 @@ bool DFlashForward::forward_block(std::int32_t anchor_token, std::uint32_t posit
                 }
                 for (std::uint32_t j = 0; j < hd; ++j) ov[j] = 0.0f;
                 std::size_t si = 0;
-                for (std::uint32_t kp = lo; kp < ctxLen; ++kp, ++si) {
+                for (std::uint32_t kp = lo; kp < kvLen; ++kp, ++si) {
+                    if (kp >= ctxLen) continue;  // K02 零占位行：value 为零，不累加（权重仍计入分母）
                     const float wgt = scores[si] / sum;
                     const float* vv =
                         cv.data() + (static_cast<std::size_t>(kp) * nkv + kvh) * hd;
@@ -1052,7 +1064,8 @@ bool DFlashForward::forward_block(std::int32_t anchor_token, std::uint32_t posit
 
 bool DFlashForward::predict_block(std::int32_t anchor_token, std::uint32_t position,
                                   const DFlashTargetHooks& hooks, DraftBlock* out,
-                                  std::string* err, std::uint32_t max_block) const {
+                                  std::string* err, std::uint32_t max_block,
+                                  std::uint32_t pad_rows) const {
     if (!bound_) return fail(err, "DFlashForward 未 init");
     if (out == nullptr) return fail(err, "out 为空");
     if (hooks.lm_head == nullptr) return fail(err, "hooks.lm_head 未设");
@@ -1062,9 +1075,11 @@ bool DFlashForward::predict_block(std::int32_t anchor_token, std::uint32_t posit
     if (anchor_token < 0 || static_cast<std::uint32_t>(anchor_token) >= cfg_.vocab_size) {
         return fail(err, "anchor token 越界");
     }
-    if (position != ctx_len_) {
+    // K02：pad_rows 行未知上下文零占位（要求 position == ctx_len_ + pad_rows；0 = 既有语义）。
+    if (ctx_len_ > 0xFFFFFFFFu - pad_rows || position != ctx_len_ + pad_rows) {
         return fail(err, "position(" + std::to_string(position) + ") != 上下文长度(" +
-                             std::to_string(ctx_len_) + ")");
+                             std::to_string(ctx_len_) + ") + pad_rows(" +
+                             std::to_string(pad_rows) + ")");
     }
     if (limit == 1) {  // 只保留 anchor（不跑前向）
         out->tokens.assign(1, anchor_token);
@@ -1076,7 +1091,7 @@ bool DFlashForward::predict_block(std::int32_t anchor_token, std::uint32_t posit
     }
     const std::uint32_t T = limit;
     std::vector<float> hidden;
-    if (!forward_block(anchor_token, position, hooks, &hidden, err, T)) return false;
+    if (!forward_block(anchor_token, position, hooks, &hidden, err, T, pad_rows)) return false;
     const std::uint32_t H = cfg_.hidden_size;
     const std::uint32_t slots = T - 1u;
     const std::uint32_t K = cfg_.selector_top_k;
@@ -1266,6 +1281,28 @@ DraftBlock DFlashDraftSource::draft(const PromptState& st, const Qwen4expPlan& p
     std::string err;
     // 尾块截断（max_block < block_size）直接按所需位数前向/预测，不再算满再截前缀。
     if (!fwd_.predict_block(anchor_token_, st.position, hooks_, &blk, &err, max_block_)) {
+        return DraftBlock{};
+    }
+    return blk;
+}
+
+// K02（重叠实验）：只读投机草稿——不读/不改 anchor_token_/anchor_position_，不改上下文；
+// 可被后台线程并发调用（主线程此期间不写上下文：验证窗口内不调 append_context_features）。
+DraftBlock DFlashDraftSource::speculative_draft(std::uint32_t position_hat,
+                                                std::int32_t anchor_hat,
+                                                std::string_view task) const {
+    (void)task;
+    if (!available()) return DraftBlock{};
+    if (anchor_hat < 0 || static_cast<std::uint32_t>(anchor_hat) >= model_cfg_.vocab_size) {
+        return DraftBlock{};
+    }
+    const std::uint32_t ctxLen = fwd_.context_length();
+    if (position_hat < ctxLen) return DraftBlock{};
+    DraftBlock blk;
+    std::string err;
+    // 缺的上下文行 [ctxLen, position_hat) 按零向量占位（pad_rows）；只读 const 路径。
+    if (!fwd_.predict_block(anchor_hat, position_hat, hooks_, &blk, &err, max_block_,
+                            position_hat - ctxLen)) {
         return DraftBlock{};
     }
     return blk;
