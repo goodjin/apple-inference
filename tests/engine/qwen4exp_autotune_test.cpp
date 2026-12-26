@@ -21,6 +21,12 @@
 //   9) 默认零变化：AUTOTUNE/FORCE_BASELINE 未设 → 判定为关；decide 不写 env；基线配置等于
 //      main 现状默认（9 开关全 0 / MIN_TOKENS 0 / serve 2/8 / J03 关 / 草稿源 off）。
 //
+// 真模型 spec 门控（照 qwen4exp_plan_selftest 的 G01 门控）：k04_shipped_table 的联合指纹一项
+// 要拿仓库真 spec 的实测 MD5 与场景表表头比对，spec 文件（编译期默认
+// <source>/.runs/G01/qwen4-main.spec.json，不入库）缺失时该用例 SKIP（其余 9 项照跑，退出 0）；
+// G01_SPEC=<路径> 可换路径；G01_RUN_REAL=1 强制要求存在（缺文件算 FAIL），G01_RUN_REAL=0
+// 强制跳过。
+//
 // 退出码（src/exit_codes.h，不改）：0=全过、4=有失败、5=无用例。
 #include "qwen4exp_autotune.hpp"
 
@@ -28,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -40,6 +47,7 @@ namespace {
 
 int g_ran = 0;
 int g_failures = 0;
+int g_skipped = 0;
 
 void report(const std::string& name, bool passed, const std::string& detail) {
     ++g_ran;
@@ -50,6 +58,46 @@ void report(const std::string& name, bool passed, const std::string& detail) {
         std::printf("[k04_autotune_selftest] FAIL %s: %s\n", name.c_str(), detail.c_str());
     }
     std::fflush(stdout);
+}
+
+void skip(const std::string& name, const std::string& why) {
+    ++g_skipped;
+    std::printf("[k04_autotune_selftest] SKIP %s: %s\n", name.c_str(), why.c_str());
+    std::fflush(stdout);
+}
+
+#ifndef K04_SPEC_FILE
+#define K04_SPEC_FILE ""
+#endif
+
+// 真模型 spec 路径：`G01_SPEC=<路径>` 覆盖，否则用编译期默认路径。
+std::string specPath() {
+    const char* env_path = std::getenv("G01_SPEC");
+    if (env_path != nullptr && env_path[0] != '\0') return env_path;
+    return K04_SPEC_FILE;
+}
+
+// 门控：文件存在才跑依赖真 spec 实测 MD5 的用例；缺失（或 G01_RUN_REAL=0）→ SKIP 并返回 false；
+// G01_RUN_REAL=1 强制要求存在（缺失时放行到用例里按 FAIL 报）。
+bool specGate(const std::string& name) {
+    const char* env_flag = std::getenv("G01_RUN_REAL");
+    const bool forced_off = env_flag != nullptr && std::string(env_flag) == "0";
+    const bool forced_on = env_flag != nullptr && std::string(env_flag) == "1";
+    const std::string path = specPath();
+    std::error_code ec;
+    const bool exists = !path.empty() && std::filesystem::exists(path, ec);
+    if (forced_off) {
+        skip(name, "G01_RUN_REAL=0 强制跳过（" + path + "）");
+        return false;
+    }
+    if (!exists && !forced_on) {
+        skip(name, "spec 文件不存在（" + path +
+                       "）；导出：python3 -m gguf.spec_export <模型目录> --out "
+                       ".runs/G01/qwen4-main.spec.json，或设 G01_SPEC=<路径>；"
+                       "G01_RUN_REAL=1 强制要求");
+        return false;
+    }
+    return true;
 }
 
 const char* const kKnobEnvNames[] = {
@@ -183,7 +231,7 @@ std::string checkConfig(const engine::AutotuneDecision& d, const std::string& pr
 engine::AutotuneActualFingerprint goodActual(const engine::AutotuneTable& t) {
     engine::AutotuneActualFingerprint a;
     std::string err;
-    if (!engine::tuneFileMd5(K04_SPEC_FILE, &a.specMd5, &err)) a.specMd5 = t.fingerprint.specMd5;
+    if (!engine::tuneFileMd5(specPath(), &a.specMd5, &err)) a.specMd5 = t.fingerprint.specMd5;
     if (!engine::tuneFileMd5(K04_TUNE_TABLE, &a.tuneTableMd5, &err)) {
         a.tuneTableMd5 = t.fingerprint.tuneTableMd5;
     }
@@ -233,6 +281,7 @@ bool contains(const std::string& s, const std::string& sub) { return s.find(sub)
 // 1. 仓库场景表：加载 / 往返 / 16 场景齐全 / 指纹与仓库实测 MD5 一致
 // ---------------------------------------------------------------------------
 void test_shipped_table() {
+    if (!specGate("k04_shipped_table")) return;
     std::string why;
     engine::AutotuneTable t;
     std::string err;
@@ -256,7 +305,7 @@ void test_shipped_table() {
     if (why.empty()) {
         std::string specMd5, tuneMd5;
         std::string ferr;
-        if (!engine::tuneFileMd5(K04_SPEC_FILE, &specMd5, &ferr)) why = "读 spec 失败: " + ferr;
+        if (!engine::tuneFileMd5(specPath(), &specMd5, &ferr)) why = "读 spec 失败: " + ferr;
         else if (specMd5 != t.fingerprint.specMd5) why = "表 fingerprint.spec_md5 与仓库 spec 实测不符";
         if (why.empty() && !engine::tuneFileMd5(K04_TUNE_TABLE, &tuneMd5, &ferr)) {
             why = "读 tune 表失败: " + ferr;
@@ -1237,7 +1286,7 @@ int main() {
     test_apply_env();
     test_observability();
     test_default_zero_change();
-    std::printf("[k04_autotune_selftest] ran=%d failures=%d\n", g_ran, g_failures);
+    std::printf("[k04_autotune_selftest] ran=%d failures=%d skipped=%d\n", g_ran, g_failures, g_skipped);
     if (g_ran == 0) return a04::kExitNoTestsRun;
     return g_failures == 0 ? a04::kExitOk : a04::kExitTestFailure;
 }

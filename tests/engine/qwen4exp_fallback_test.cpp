@@ -41,6 +41,12 @@
 // （坏开关 / 坏表 / 指纹失配 / 水位 / 草稿源不可用）与 K04/K03/K02 等开关同时存在。
 // 真模型 16 步硬门（代表性 ≥10 条）与 serve 叠加态由 .runs/K06 的真模型脚本执行并写进 REPORT。
 //
+// 真模型 spec 门控（照 qwen4exp_plan_selftest 的 G01 门控）：叠加态的联合指纹 / tune 指纹要拿
+// 仓库真 spec 的实测 MD5 与两表表头比对，spec 文件（编译期默认
+// <source>/.runs/G01/qwen4-main.spec.json，不入库）缺失时依赖它的 6 项（T1、T3–T7）SKIP；
+// 不依赖 spec 的 T2、T8 照跑；G01_SPEC=<路径> 可换路径；G01_RUN_REAL=1 强制要求存在
+// （缺文件算 FAIL），G01_RUN_REAL=0 强制跳过。
+//
 // 退出码（src/exit_codes.h，不改）：0=全过、4=有失败、5=无用例。
 #include "qwen4exp_autotune.hpp"
 #include "qwen4exp_draft_lookup.hpp"
@@ -72,6 +78,7 @@ namespace {
 
 int g_ran = 0;
 int g_failures = 0;
+int g_skipped = 0;
 
 void report(const std::string& name, bool passed, const std::string& detail) {
     ++g_ran;
@@ -84,6 +91,46 @@ void report(const std::string& name, bool passed, const std::string& detail) {
         std::printf("[k06_fallback_selftest] FAIL %s: %s\n", name.c_str(), detail.c_str());
     }
     std::fflush(stdout);
+}
+
+void skip(const std::string& name, const std::string& why) {
+    ++g_skipped;
+    std::printf("[k06_fallback_selftest] SKIP %s: %s\n", name.c_str(), why.c_str());
+    std::fflush(stdout);
+}
+
+#ifndef K06_SPEC_FILE
+#define K06_SPEC_FILE ""
+#endif
+
+// 真模型 spec 路径：`G01_SPEC=<路径>` 覆盖，否则用编译期默认路径。
+std::string specPath() {
+    const char* env_path = std::getenv("G01_SPEC");
+    if (env_path != nullptr && env_path[0] != '\0') return env_path;
+    return K06_SPEC_FILE;
+}
+
+// 门控：文件存在才跑依赖真 spec 实测 MD5 的用例；缺失（或 G01_RUN_REAL=0）→ SKIP 并返回 false；
+// G01_RUN_REAL=1 强制要求存在（缺失时放行到用例里按 FAIL 报）。
+bool specGate(const std::string& name) {
+    const char* env_flag = std::getenv("G01_RUN_REAL");
+    const bool forced_off = env_flag != nullptr && std::string(env_flag) == "0";
+    const bool forced_on = env_flag != nullptr && std::string(env_flag) == "1";
+    const std::string path = specPath();
+    std::error_code ec;
+    const bool exists = !path.empty() && std::filesystem::exists(path, ec);
+    if (forced_off) {
+        skip(name, "G01_RUN_REAL=0 强制跳过（" + path + "）");
+        return false;
+    }
+    if (!exists && !forced_on) {
+        skip(name, "spec 文件不存在（" + path +
+                       "）；导出：python3 -m gguf.spec_export <模型目录> --out "
+                       ".runs/G01/qwen4-main.spec.json，或设 G01_SPEC=<路径>；"
+                       "G01_RUN_REAL=1 强制要求");
+        return false;
+    }
+    return true;
 }
 
 bool contains(const std::string& s, const std::string& sub) { return s.find(sub) != std::string::npos; }
@@ -334,7 +381,7 @@ CompositeResult compositeRun(const CompositeInput& in, VirtualEngine& eng) {
 
     engine::AutotuneActualFingerprint actual;
     std::string ferr;
-    if (!engine::tuneFileMd5(K06_SPEC_FILE, &actual.specMd5, &ferr)) actual.specMd5.clear();
+    if (!engine::tuneFileMd5(specPath(), &actual.specMd5, &ferr)) actual.specMd5.clear();
     if (!engine::tuneFileMd5(K06_TUNE_TABLE, &actual.tuneTableMd5, &ferr)) actual.tuneTableMd5.clear();
     if (shippedOk) actual.model = shipped.fingerprint.model;
     if (in.spec_tamper) actual.specMd5 = flipHex(actual.specMd5);
@@ -464,6 +511,7 @@ int swIndex(engine::TuneSwitch sw) { return static_cast<int>(sw); }
 // T1. 逐个关闭候选（全开叠加态下单个关 9 个 tune 开关）+ 全关基线 + 负对照
 // ---------------------------------------------------------------------------
 void testKnobOffMatrix() {
+    if (!specGate("k06_knob_off_matrix")) return;
     using namespace engine;
     std::string why;
     std::vector<std::string> rows;
@@ -653,6 +701,7 @@ void testAllOffAndDefaults() {
 // T3. 指纹失配（tune 表 → 强制全关 + 警告；autotune 联合指纹 → 基线）+ 候选表坏/缺 → 明确错误
 // ---------------------------------------------------------------------------
 void testTuneFingerprint() {
+    if (!specGate("k06_tune_fingerprint")) return;
     using namespace engine;
     std::string why;
     const std::vector<std::int32_t> base = baselineTokens();
@@ -764,6 +813,7 @@ void testTuneFingerprint() {
 // T4. AUTOTUNE=1 + 坏场景表 → 拒载 → 回默认基线；显式 env 收敛；FORCE_BASELINE 锚点
 // ---------------------------------------------------------------------------
 void testScenarioTableFaults() {
+    if (!specGate("k06_scenario_table_faults")) return;
     using namespace engine;
     std::string why;
     const std::string base = readFile(shippedTablePath());
@@ -947,6 +997,7 @@ void testScenarioTableFaults() {
 // T5. runTunedWithFallback 故障注入（H07 机制；K06 复证 + 坏候选即错 token 的模型）
 // ---------------------------------------------------------------------------
 void testTuneRuntimeFallback() {
+    if (!specGate("k06_tune_runtime_fallback")) return;
     using namespace engine;
     std::string why;
     const std::vector<std::int32_t> base = baselineTokens();
@@ -1103,6 +1154,7 @@ void testTuneRuntimeFallback() {
 // T6. 草稿源不可用（bogus / 关态）→ 空块退回单步；显式值非法落回表值；lookup 真实源
 // ---------------------------------------------------------------------------
 void testDraftSourceFaults() {
+    if (!specGate("k06_draft_source_faults")) return;
     using namespace engine;
     std::string why;
 
@@ -1212,6 +1264,7 @@ void testDraftSourceFaults() {
 // T7. 资源不足：池水位注入（0.699 / 0.70 边界）→ pressure 场景降级配置 + token == 基线；R3 收敛
 // ---------------------------------------------------------------------------
 void testResourcePressure() {
+    if (!specGate("k06_resource_pressure")) return;
     using namespace engine;
     std::string why;
 
@@ -1398,7 +1451,7 @@ int main() {
     testDraftSourceFaults();
     testResourcePressure();
     testDefaultZeroChange();
-    std::printf("[k06_fallback_selftest] ran=%d failures=%d\n", g_ran, g_failures);
+    std::printf("[k06_fallback_selftest] ran=%d failures=%d skipped=%d\n", g_ran, g_failures, g_skipped);
     if (g_ran == 0) return a04::kExitNoTestsRun;
     return g_failures == 0 ? a04::kExitOk : a04::kExitTestFailure;
 }
