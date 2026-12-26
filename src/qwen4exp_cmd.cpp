@@ -7,6 +7,7 @@
 #include "qwen4exp_int.hpp"
 #include "qwen4exp_verify.hpp"
 #include "qwen4exp_plan.hpp"
+#include "qwen4exp_precision.hpp"  // K03：精度实验开关 + logits 导出（默认关）
 #include "qwen4exp_tune.hpp"
 #include "buffer.hpp"
 #include "device.hpp"
@@ -620,13 +621,59 @@ int generateMain(int argc, char** argv) {
         RT_PROFILE_SCOPE("cmd.generate");
         // I07：关闭态（SPEC 关）也打一行观测量汇总（generate_wall = 生成循环墙钟，不含权重
         // 加载），供对比矩阵与 --tune 基线口径使用；行为与 G10 原路径逐位相同。
+        // K03（默认关）：QWEN4EXP_K03_LOGITS_OUT=<path> 时收集并写出每步 logits（对拍用）。
+        // 不设该 env 时 collect_logits=false，调用与 main 完全一致。
+        const char* k03LogitsOut = std::getenv("QWEN4EXP_K03_LOGITS_OUT");
+        const bool k03CollectLogits = (k03LogitsOut != nullptr && k03LogitsOut[0] != '\0');
+        {
+            const engine::k03::PrecisionSwitches ps = engine::k03::precision_switches();
+            if (ps.any() || k03CollectLogits) {
+                std::fprintf(stderr,
+                             "a04 generate-qwen4exp: k03 precision switches: kv_f16=%d idx_f16=%d "
+                             "ssm_f16=%d hc_f16=%d logits_out=%d\n",
+                             ps.kv_f16 ? 1 : 0, ps.idx_f16 ? 1 : 0, ps.ssm_f16 ? 1 : 0,
+                             ps.hc_f16 ? 1 : 0, k03CollectLogits ? 1 : 0);
+            }
+        }
         const auto genT0 = std::chrono::steady_clock::now();
         st = engine::generate_qwen4exp(cache, queues, pool, plan, weights, session, ids.data(),
                                        static_cast<std::uint32_t>(ids.size()),
-                                       static_cast<std::int32_t>(eosId), maxTokens, false, result,
+                                       static_cast<std::int32_t>(eosId), maxTokens,
+                                       k03CollectLogits, result,
                                        []() { return g_interrupted != 0; });
         const double genWall =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - genT0).count();
+        // K03：每步 logits 二进制落盘（小端）：magic "K03L"[4] u32 version=1 u32 steps u32 vocab
+        // u32 prompt_len i32 prompt_ids[prompt_len] f32 logits[steps*vocab]。
+        if (st.ok() && k03CollectLogits) {
+            std::ofstream lf(k03LogitsOut, std::ios::binary | std::ios::trunc);
+            bool wok = static_cast<bool>(lf);
+            auto put32 = [&](std::uint32_t v) {
+                lf.write(reinterpret_cast<const char*>(&v), 4);
+            };
+            if (wok) {
+                lf.write("K03L", 4);
+                put32(1u);
+                put32(static_cast<std::uint32_t>(result.step_logits.size()));
+                put32(static_cast<std::uint32_t>(plan.hparams().n_vocab));
+                put32(static_cast<std::uint32_t>(result.prompt_ids.size()));
+                for (std::int32_t id : result.prompt_ids) {
+                    lf.write(reinterpret_cast<const char*>(&id), 4);
+                }
+                for (const auto& row : result.step_logits) {
+                    lf.write(reinterpret_cast<const char*>(row.data()),
+                             static_cast<std::streamsize>(row.size() * sizeof(float)));
+                }
+                wok = static_cast<bool>(lf);
+            }
+            if (!wok) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: 无法写 K03 logits 文件: %s\n",
+                             k03LogitsOut);
+                engine::release_qwen4exp_session(pool, &session);
+                engine::release_qwen4exp_weights(pool, &weights);
+                return a04::kExitTestFailure;
+            }
+        }
         if (st.ok()) {
             std::fprintf(stderr,
                          "a04 generate-qwen4exp: gen source=off accept_mode=- k=0 emitted=%zu "
