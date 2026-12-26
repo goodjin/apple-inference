@@ -13,8 +13,15 @@
 // /health.prefix、响应 plan.prefix 与 Server::prefixStats() 透出。开关关 = 不建索引、
 // 不调任何前缀/驱逐 API，行为与 J05 相同。
 #include "qwen4exp_serve.hpp"
+#include "force_baseline.hpp"
 
+#ifndef K04_REPO_ROOT
+#define K04_REPO_ROOT "."
+#endif
+
+#include "qwen4exp_autotune.hpp"
 #include "qwen4exp_evict.hpp"
+#include "qwen4exp_hc.hpp"
 #include "qwen4exp_prefix.hpp"
 #include "qwen4exp_prefix_fp.hpp"
 #include "qwen4exp_scheduler.hpp"
@@ -37,6 +44,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +53,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -637,6 +646,9 @@ struct Server::Impl {
     std::atomic<int> ready_state{0};  // 0 loading / 1 ready / 2 error
     mutable std::mutex ready_mu;
     std::string ready_detail;
+    // K04 autotune：/health 的 "autotune" 字段原文（空 = 不出现；serveMain 仅在 AUTOTUNE=1 时设置）。
+    mutable std::mutex autotune_mu;
+    std::string autotune_status;
 
     int listen_fd = -1;
     std::uint16_t bound_port = 0;
@@ -1806,6 +1818,13 @@ struct Server::Impl {
                     ",\"checkpoints\":" + std::to_string(ps.checkpoints) +
                     ",\"evictions\":" + std::to_string(ps.evictions) + "}";
         }
+        // K04 autotune：仅当 serveMain 设置了决策状态时出现（默认空 → 字段不出现，与 J05 一致）。
+        std::string autotune;
+        {
+            std::lock_guard<std::mutex> lk(autotune_mu);
+            autotune = autotune_status;
+        }
+        if (!autotune.empty()) body += ",\"autotune\":" + autotune;
         body += ",\"detail\":" + jsonStr(detail) + "}";
         sendResponse(fd, 200, "application/json; charset=utf-8", body);
     }
@@ -2528,6 +2547,15 @@ std::uint32_t Server::activeRequests() const {
 
 PrefixStats Server::prefixStats() const { return impl_->prefixStatsSnapshot(); }
 
+void Server::setAutotuneStatus(const std::string& json) {
+    std::lock_guard<std::mutex> lk(impl_->autotune_mu);
+    impl_->autotune_status = json;
+}
+std::string Server::autotuneStatus() const {
+    std::lock_guard<std::mutex> lk(impl_->autotune_mu);
+    return impl_->autotune_status;
+}
+
 // ---------------------------------------------------------------------------
 // `a04 serve` 子命令
 // ---------------------------------------------------------------------------
@@ -2564,6 +2592,95 @@ void printServeUsage(const char* program) {
                  program);
 }
 
+
+// ---------------------------------------------------------------------------
+// K04 autotune：serve 侧场景决策接线（仅 QWEN4EXP_AUTOTUNE=1 时启用；默认零变化）
+//   - 启动时：联合指纹（spec md5 / model_label / tune 表 md5）→ 冷启动观测（未完成请求、
+//     pool 0 字节、load1）→ 决策 → 写 tune/J03/草稿源 env（显式 env 不覆盖）→ 表里的
+//     serve 并发/队列覆盖 cfg（显式 env/CLI 不覆盖）→ H03 开关缓存复位；
+//   - 运行期（主循环每 ~200ms）：首个请求完成 → 热；load1 越阈（带 10% 回落迟滞）；
+//     pool 水位 live/quota 越 0.70 → 高内存；场景键变化即重新决策、重写 env 层开关
+//     （tune 组合/草稿源，下一次 append 起生效）并记录日志；serve 并发与 J03 策略在
+//     Server 构造时固定（启动态），运行期决策记录中如实标注 apply_scope。
+// ---------------------------------------------------------------------------
+struct ServeAutotuneState {
+    bool enabled = false;
+    bool force_baseline = false;
+    bool last_load_high = false;
+    engine::AutotuneTable table;
+    engine::AutotuneActualFingerprint actual;
+    std::map<std::string, std::string> explicit_env;  // 启动时快照（getenv 非空 + CLI 显式参数）
+    std::string last_scenario_key;
+    std::string current_json;
+    std::deque<std::string> history;  // 最近 8 条 brief
+    std::uint64_t decisions = 0;
+    std::uint64_t quota_bytes = 0;
+    // 启动时实际固定的 serve 并发/队列与 J03 策略（运行期重决策不热改这些；决策 JSON 的
+    // selected 是目标值，同值于启动态之外可能不同——见此字段）。
+    std::uint32_t applied_max_concurrent = 0;
+    std::uint32_t applied_max_queue = 0;
+    bool applied_j03_evict = false;
+    bool applied_j03_pressure = false;
+    // 运行期重决策的 env 层应用挂起队列（只在无活动请求时写 env，避免 setenv 与在途 getenv 竞争）。
+    engine::AutotuneDecision pending;
+    bool has_pending = false;
+};
+
+std::string autotuneStatusJson(const ServeAutotuneState& st) {
+    std::string o = "{\"enabled\":true,\"force_baseline\":";
+    o += st.force_baseline ? "true" : "false";
+    o += ",\"decisions\":" + std::to_string(st.decisions);
+    o += ",\"current\":";
+    o += st.current_json.empty() ? std::string("null") : st.current_json;
+    o += ",\"history\":[";
+    for (std::size_t i = 0; i < st.history.size(); ++i) {
+        if (i != 0) o += ",";
+        o += st.history[i];
+    }
+    o += "],\"applied_at_startup\":{\"max_concurrent\":" +
+         std::to_string(st.applied_max_concurrent) + ",\"max_queue\":" +
+         std::to_string(st.applied_max_queue) + ",\"j03_evict\":" +
+         (st.applied_j03_evict ? "true" : "false") + ",\"j03_pressure\":" +
+         (st.applied_j03_pressure ? "true" : "false") + "}";
+    o += ",\"apply_scope\":{\"tune_combo\":\"live: env re-applied when no request is active (H03 cache reset); deferred while requests are active\","
+         "\"draft_env\":\"live: serve does not consume SPEC/DRAFT_SOURCE\","
+         "\"serve_concurrency\":\"startup-only: fixed when Server is constructed\","
+         "\"j03_policy\":\"startup-only: evictor reads env at construction\"}}";
+    return o;
+}
+
+double serveLoad1() {
+    double l[1] = {0.0};
+    if (::getloadavg(l, 1) == 1 && std::isfinite(l[0]) && l[0] >= 0.0) return l[0];
+    return 0.0;
+}
+
+std::uint64_t serveQuotaBytes() {
+    const char* v = std::getenv("QWEN4EXP_J03_QUOTA_BYTES");
+    if (v == nullptr || v[0] == '\0') return 0;
+    std::uint64_t q = 0;
+    for (const char* p = v; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        if (q > (UINT64_MAX - 9) / 10) return 0;
+        q = q * 10 + static_cast<std::uint64_t>(*p - '0');
+    }
+    return q;
+}
+
+std::map<std::string, std::string> autotuneExplicitEnvSnapshot() {
+    std::map<std::string, std::string> m;
+    for (int i = 0; i < engine::kAutotuneKnobCount; ++i) {
+        const char* name = engine::autotuneKnobEnv(i);
+        if (name == nullptr || name[0] == '\0') continue;
+        if (const char* v = std::getenv(name)) m[name] = v;
+    }
+    return m;
+}
+
+void autotuneResetH03Cache() {
+    for (int sw = 0; sw < 5; ++sw) engine::h03_set_switch(static_cast<engine::H03Switch>(sw), -1);
+}
+
 }  // namespace
 
 int serveMain(int argc, char** argv) {
@@ -2574,9 +2691,12 @@ int serveMain(int argc, char** argv) {
     std::string specPath;
     std::int64_t eosId = -1;
     bool portSet = false;
+    bool maxConcurrentSet = false;  // K04：CLI 显式参数（优先级高于场景表）
+    bool maxQueueSet = false;
 
     // env 覆盖默认值（CLI 选项优先于 env）。
     auto envUint = [](const char* name, std::uint64_t maxV, std::uint64_t* out) -> bool {
+        *out = 0;  // K04 修复：未设时清零，避免上一项 env 的值泄漏到本项（如 MAX_CONCURRENT→MAX_BODY）
         const char* v = std::getenv(name);
         if (v == nullptr || v[0] == '\0') return true;
         std::uint64_t x = 0;
@@ -2633,6 +2753,7 @@ int serveMain(int argc, char** argv) {
             return false;
         };
         if (!envSwitch("QWEN4EXP_PREFIX", &cfg.prefix_enabled)) return a04::kExitInvalidUsage;
+        if (rt::forceBaselineEnabled()) cfg.prefix_enabled = false;  // K04 强制基线：前缀关闭
         if (const char* dom = std::getenv("QWEN4EXP_PREFIX_DOMAIN")) {
             cfg.prefix_default_domain = dom;
             if (cfg.prefix_default_domain.size() > engine::kQwen4expPrefixFingerprintMaxBytes ||
@@ -2703,6 +2824,7 @@ int serveMain(int argc, char** argv) {
                 return a04::kExitInvalidUsage;
             }
             cfg.max_queue = static_cast<std::uint32_t>(v);
+            maxQueueSet = true;
         } else if (a == "--max-concurrent") {
             if (!need(&val, "--max-concurrent")) return a04::kExitInvalidUsage;
             std::int64_t v = 0;
@@ -2711,6 +2833,7 @@ int serveMain(int argc, char** argv) {
                 return a04::kExitInvalidUsage;
             }
             cfg.max_concurrent = static_cast<std::uint32_t>(v);
+            maxConcurrentSet = true;
         } else if (a == "--eos-id") {
             if (!need(&val, "--eos-id")) return a04::kExitInvalidUsage;
             std::int64_t v = 0;
@@ -2783,6 +2906,88 @@ int serveMain(int argc, char** argv) {
         cfg.prefix_templ = prefix_templ_fingerprint(hp, cfg.eos_id);
     }
 
+    // ---- K04 autotune：场景 → 配置（仅 QWEN4EXP_AUTOTUNE=1；默认不读表/不写 env/不改 /health）----
+    ServeAutotuneState autotune;
+    autotune.enabled = engine::autotuneEnvFlag(engine::kAutotuneEnableEnv);
+    const bool forceBaseline = rt::forceBaselineEnabled();
+    if (autotune.enabled) {
+        autotune.force_baseline = forceBaseline;
+        const std::string repoRoot = K04_REPO_ROOT;
+        if (!forceBaseline) {
+            // 表路径：env QWEN4EXP_SCENARIO_TABLE 优先，否则仓库内 engine/qwen4exp_scenario_table.json。
+            std::string tablePath = repoRoot + "/" + engine::kAutotuneTableRelPath;
+            if (const char* p = std::getenv(engine::kAutotuneTableEnv)) {
+                if (p[0] != '\0') tablePath = p;
+            }
+            std::string terr;
+            if (!engine::loadAutotuneTable(tablePath, autotune.table, &terr)) {
+                std::fprintf(stderr, "a04 serve: autotune 场景表拒载: %s\n", terr.c_str());
+                return a04::kExitInvalidUsage;
+            }
+            // 联合指纹：spec md5（与 H07 tune 表同源）+ model_label + tune 表文件 md5。
+            std::string ferr;
+            if (!engine::tuneFileMd5(specPath, &autotune.actual.specMd5, &ferr)) {
+                std::fprintf(stderr,
+                             "a04 serve: autotune 警告: 读 spec 指纹失败（%s）→ 联合指纹失配 → 强制基线\n",
+                             ferr.c_str());
+                autotune.actual.specMd5.clear();
+            }
+            std::string tuneTablePath = repoRoot + "/" + engine::kAutotuneTuneTableRelPath;
+            if (const char* p = std::getenv(engine::kAutotuneTuneTableEnv)) {
+                if (p[0] != '\0') tuneTablePath = p;
+            }
+            if (!engine::tuneFileMd5(tuneTablePath, &autotune.actual.tuneTableMd5, &ferr)) {
+                std::fprintf(stderr,
+                             "a04 serve: autotune 警告: 读 tune 表指纹失败（%s）→ 联合指纹失配 → 强制基线\n",
+                             ferr.c_str());
+                autotune.actual.tuneTableMd5.clear();
+            }
+            autotune.actual.model = hp.model_label;
+        }
+        autotune.explicit_env = autotuneExplicitEnvSnapshot();
+        if (maxConcurrentSet) {
+            autotune.explicit_env["QWEN4EXP_SERVE_MAX_CONCURRENT"] = std::to_string(cfg.max_concurrent);
+        }
+        if (maxQueueSet) {
+            autotune.explicit_env["QWEN4EXP_SERVE_MAX_QUEUE"] = std::to_string(cfg.max_queue);
+        }
+        autotune.quota_bytes = serveQuotaBytes();
+        engine::AutotuneObservation o0;
+        o0.first_request_completed = false;  // 冷启动：权重加载后首个请求尚未完成
+        o0.pool_live_bytes = 0;
+        o0.quota_bytes = autotune.quota_bytes;
+        o0.load1 = serveLoad1();
+        const engine::AutotuneDecision d0 = engine::autotuneDecide(
+            autotune.table, autotune.actual, o0, autotune.explicit_env, forceBaseline);
+        std::string aerr;
+        if (!engine::autotuneApplyEnv(d0, &aerr)) {
+            std::fprintf(stderr, "a04 serve: autotune 应用环境失败: %s\n", aerr.c_str());
+            return a04::kExitRuntimeError;
+        }
+        autotuneResetH03Cache();
+        if (d0.sourceOf("QWEN4EXP_SERVE_MAX_CONCURRENT") != engine::AutotuneSource::Explicit) {
+            cfg.max_concurrent = d0.config.max_concurrent;
+        }
+        if (d0.sourceOf("QWEN4EXP_SERVE_MAX_QUEUE") != engine::AutotuneSource::Explicit) {
+            cfg.max_queue = d0.config.max_queue;
+        }
+        autotune.applied_max_concurrent = cfg.max_concurrent;
+        autotune.applied_max_queue = cfg.max_queue;
+        autotune.applied_j03_evict = d0.config.j03_evict;
+        autotune.applied_j03_pressure = d0.config.j03_pressure;
+        autotune.last_load_high = d0.scenario.load == engine::AutotuneLoad::High;
+        autotune.decisions = 1;
+        autotune.last_scenario_key = d0.scenario_key;
+        autotune.current_json = engine::autotuneDecisionJson(d0, 1);
+        autotune.history.push_back(engine::autotuneDecisionBriefJson(d0, 1));
+        std::fprintf(stderr,
+                     "a04 serve: autotune decision seq=1 scenario=%s profile=%s combo=%s "
+                     "repairs=%zu reason=%s\n",
+                     d0.scenario_key.c_str(), d0.profile.c_str(),
+                     engine::tuneComboName(d0.config.combo).c_str(), d0.repairs.size(),
+                     d0.reason.c_str());
+    }
+
     // 分词器（与 generate-qwen4exp 同口径：QWEN4EXP_TOK_MODEL 优先，否则逐分片尝试）
     auto tokenizer = std::make_shared<tok::Tokenizer>();
     {
@@ -2836,6 +3041,7 @@ int serveMain(int argc, char** argv) {
     ::signal(SIGINT, handleServeSignal);
     ::signal(SIGTERM, handleServeSignal);
     g_serve_stop = 0;
+    if (autotune.enabled) server.setAutotuneStatus(autotuneStatusJson(autotune));
     std::fprintf(stderr, "a04 serve: listening on http://%s:%u (model=%s max_ctx=%u)\n",
                  server.boundHost().c_str(), static_cast<unsigned>(server.port()),
                  cfg.model_id.c_str(), cfg.max_ctx);
@@ -2856,8 +3062,66 @@ int serveMain(int argc, char** argv) {
     std::fprintf(stderr, "a04 serve: ready (%s, %llu bytes weights)\n", cfg.model_id.c_str(),
                  static_cast<unsigned long long>(weights.total_weight_bytes));
 
+    auto autotune_last_eval = std::chrono::steady_clock::now();
     while (!g_serve_stop && server.running()) {
         ::usleep(50 * 1000);
+        if (!autotune.enabled) continue;
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - autotune_last_eval).count() <
+            200) {
+            continue;
+        }
+        autotune_last_eval = now;
+        engine::AutotuneObservation o;
+        o.first_request_completed = server.jobsCompleted() > 0;  // 首个请求完成 → 热态
+        o.pool_live_bytes = static_cast<std::uint64_t>(pool.stats().liveBytes);
+        o.quota_bytes = autotune.quota_bytes;
+        double load1 = serveLoad1();
+        // load 档 10% 回落迟滞：已在 high 时 load1 需跌破 0.9×load_high 才回 low，避免阈值抖动。
+        const double lh = autotune.table.thresholds.load_high;
+        if (autotune.last_load_high) {
+            if (load1 > lh * 0.9) load1 = lh;
+        } else if (load1 < lh) {
+            load1 = 0.0;
+        }
+        o.load1 = load1;
+        const engine::AutotuneDecision d = engine::autotuneDecide(
+            autotune.table, autotune.actual, o, autotune.explicit_env, autotune.force_baseline);
+        autotune.last_load_high = d.scenario.load == engine::AutotuneLoad::High;
+        if (d.scenario_key != autotune.last_scenario_key) {
+            // 新场景决策：立刻记录（/health + 日志），env 层应用挂起等空闲（见下）。
+            ++autotune.decisions;
+            autotune.last_scenario_key = d.scenario_key;
+            autotune.pending = d;
+            autotune.has_pending = true;
+            autotune.current_json = engine::autotuneDecisionJson(d, autotune.decisions);
+            autotune.history.push_back(engine::autotuneDecisionBriefJson(d, autotune.decisions));
+            while (autotune.history.size() > 8) autotune.history.pop_front();
+            std::fprintf(stderr,
+                         "a04 serve: autotune decision seq=%llu scenario=%s profile=%s combo=%s "
+                         "repairs=%zu reason=%s\n",
+                         static_cast<unsigned long long>(autotune.decisions),
+                         d.scenario_key.c_str(), d.profile.c_str(),
+                         engine::tuneComboName(d.config.combo).c_str(), d.repairs.size(),
+                         d.reason.c_str());
+        }
+        // env 层开关只在无活动请求时重写：setenv 与在途请求的 getenv 不并发、且不会在请求中途
+        // 换组合（H03 开关缓存随写入复位）。有活动请求时挂起，空闲后应用。
+        if (autotune.has_pending && server.activeRequests() == 0) {
+            std::string aerr;
+            if (!engine::autotuneApplyEnv(autotune.pending, &aerr)) {
+                std::fprintf(stderr, "a04 serve: autotune 应用环境失败: %s\n", aerr.c_str());
+            } else {
+                autotuneResetH03Cache();
+                autotune.has_pending = false;
+                std::fprintf(stderr,
+                             "a04 serve: autotune applied seq=%llu scenario=%s combo=%s (idle)\n",
+                             static_cast<unsigned long long>(autotune.decisions),
+                             autotune.pending.scenario_key.c_str(),
+                             engine::tuneComboName(autotune.pending.config.combo).c_str());
+            }
+        }
+        server.setAutotuneStatus(autotuneStatusJson(autotune));
     }
     std::fprintf(stderr, "a04 serve: shutting down (stop accepting, cancel active, drain)\n");
     server.stop();

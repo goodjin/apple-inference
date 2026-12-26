@@ -1821,6 +1821,34 @@ void testBindEndpoints(Fx& fx, Synth& sm) {
     expect(r.header("content-type") != nullptr &&
                r.header("content-type")->rfind("application/json", 0) == 0,
            "/health Content-Type 应 application/json");
+    // K04 autotune：默认 /health 不出现 autotune 字段（默认零变化）；设置后原样透出、清空后消失。
+    expect(j.get("autotune") == nullptr, "默认 /health 不应有 autotune 字段（K04 默认零变化）");
+    srv.setAutotuneStatus(
+        "{\"enabled\":true,\"decisions\":1,\"current\":{\"profile\":\"cold_warmup\"}}");
+    {
+        const HttpResponse ha = httpDo(port, "GET", "/health", "");
+        TJ ja;
+        std::string jaerr;
+        expect(ha.status == 200 && tparse(ha.body, &ja, &jaerr),
+               "autotune 开启后 /health 应 200 + JSON: " + jaerr);
+        const TJ* at = ja.get("autotune");
+        expect(at != nullptr && at->t == TJ::Obj, "/health.autotune 应为对象");
+        if (at != nullptr) {
+            const TJ* cur = at->get("current");
+            expect(cur != nullptr && tjStr(cur->get("profile")) == "cold_warmup",
+                   "/health.autotune.current.profile 应透出决策");
+            expect(tjInt(at->get("decisions")) == 1, "/health.autotune.decisions 应 1");
+        }
+    }
+    srv.setAutotuneStatus("");
+    expect(srv.autotuneStatus().empty(), "setAutotuneStatus 空串应清空观测");
+    {
+        const HttpResponse hc = httpDo(port, "GET", "/health", "");
+        TJ jc;
+        std::string jcerr;
+        expect(hc.status == 200 && tparse(hc.body, &jc, &jcerr) && jc.get("autotune") == nullptr,
+               "清空后 /health 不应有 autotune 字段");
+    }
 
     // /v1/models
     r = httpDo(port, "GET", "/v1/models", "");

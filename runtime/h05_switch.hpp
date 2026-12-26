@@ -19,12 +19,15 @@
 #ifndef RT_H05_SWITCH_HPP
 #define RT_H05_SWITCH_HPP
 
+#include "force_baseline.hpp"
+
 #include <cstdlib>
 
 namespace rt {
 
 // 只认 "1"（与 QWEN4EXP_PROFILE / QWEN4EXP_H04_SIMDGROUP 的判定同形）。
 inline bool h05BatchEnabled() {
+    if (forceBaselineEnabled()) return false;  // K04 强制基线：全部优化关闭
     const char* v = std::getenv("QWEN4EXP_H05_BATCH");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }

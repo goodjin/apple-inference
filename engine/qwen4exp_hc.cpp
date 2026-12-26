@@ -13,6 +13,7 @@
 #include "gemm.hpp"
 #include "gemm_q4_k_simdgroup.hpp"
 #include "gemm_q8_0_simdgroup.hpp"
+#include "force_baseline.hpp"
 #include "h04_switch.hpp"
 #include "qwen4exp_kernels_hc.hpp"
 
@@ -120,6 +121,7 @@ H03FlagState& h03FlagState() {
 }  // namespace
 
 bool h03_enabled(H03Switch sw) {
+    if (rt::forceBaselineEnabled()) return false;  // K04 强制基线：全部优化关闭（不写缓存）
     const int i = static_cast<int>(sw);
     if (i < 0 || i >= 5) return false;
     int& v = h03FlagState().v[i];

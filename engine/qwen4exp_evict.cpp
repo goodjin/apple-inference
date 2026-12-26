@@ -18,6 +18,7 @@
 //     blob + KV/indexer L 段页原始字节。双哈希（xxhash64 + FNV-1a 64）覆盖整个 body；
 //     校验失败 → 删除文件 + 非 Ok（调用方从零重算）。默认关：不建目录、不写文件。
 #include "qwen4exp_evict.hpp"
+#include "force_baseline.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -1387,7 +1388,7 @@ Qwen4expEvictor::Qwen4expEvictor(rt::BufferPool& pool, Qwen4expPrefixIndex& inde
     Impl& im = *impl_;
     im.pool = &pool;
     im.index = &index;
-    im.evict_on = envSwitch("QWEN4EXP_J03_EVICT");
+    im.evict_on = !rt::forceBaselineEnabled() && envSwitch("QWEN4EXP_J03_EVICT");
     im.pressure_on = im.evict_on && envSwitch("QWEN4EXP_J03_PRESSURE");
     im.snapshot_on = im.evict_on && envSwitch("QWEN4EXP_SNAPSHOT");
     if (const char* q = std::getenv("QWEN4EXP_J03_QUOTA_BYTES")) {
