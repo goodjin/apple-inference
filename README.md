@@ -2,7 +2,7 @@
 
 面向 Apple Silicon（M5 Max）的本地 GGUF 推理引擎，只在本地仓库开发（无远端）。项目按 [docs/engine/phases.md](../../../docs/engine/phases.md) 的 A→L 阶段推进，每张卡的定义见 [docs/engine/tasks/](../../../docs/engine/tasks/)。
 
-第一次上手看 [从零开始](#从零开始)：工具链前置 → clone → 构建 → 导入 spec → 生成 → `a04 serve`。
+第一次上手看 [从零开始](#从零开始)：工具链前置 → clone → 构建 → 导入 spec → 生成 → `a04 serve`。完整运维手册（本地构建、启动、选计划、故障定位、停服与回退、全部 `QWEN4EXP_*` 开关总表）见 [docs/engine/operations.md](docs/engine/operations.md)。
 
 当前状态：
 
