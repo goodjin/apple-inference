@@ -3284,3 +3284,30 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_autotune_test.cpp")
     K04_TUNE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/engine/qwen4exp_tune_table.json")
   add_test(NAME k04_autotune_selftest COMMAND k04_autotune_selftest)
 endif()
+
+# --- K06 fallback : 故障矩阵合成回归（k06_fallback_selftest）--------------------------
+# 任务卡 docs/engine/tasks/K.md K06 行「逐个关闭候选并模拟不可用后端、缓存失效及资源不足；
+# 验收：自动回到已验证路径或明确错误，不降级模型质量」。
+# tests/engine/qwen4exp_fallback_test.cpp : 纯 CPU 合成层叠加态回归（真实 K04 autotune /
+#   H07 tune / 强制基线 / K03 精度默认关 / I03 lookup 模块 + 确定性虚拟引擎）：逐个关闭
+#   候选（9 开关）、全关基线、指纹失配强制全关 + 警告、坏场景表拒载回默认基线、
+#   runTunedWithFallback 故障注入、草稿源不可用空块单步、池水位注入 pressure 降级、
+#   默认零变化。真模型 16 步硬门由 .runs/K06 脚本执行（报告 .runs/K06/REPORT.md）。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_fallback_test.cpp")
+  add_executable(k06_fallback_selftest
+    tests/engine/qwen4exp_fallback_test.cpp
+    engine/qwen4exp_autotune.cpp
+    engine/qwen4exp_tune.cpp
+    engine/qwen4exp_draft_lookup.cpp)
+  target_compile_options(k06_fallback_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  target_include_directories(k06_fallback_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(k06_fallback_selftest PRIVATE
+    K06_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    K06_SPEC_FILE="${CMAKE_CURRENT_SOURCE_DIR}/.runs/G01/qwen4-main.spec.json"
+    K06_TUNE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/engine/qwen4exp_tune_table.json")
+  add_test(NAME k06_fallback_selftest COMMAND k06_fallback_selftest)
+endif()
