@@ -79,6 +79,13 @@ struct test_support_access {
     // 只读入口（锁内读）：登记段走过推迟路径的次数、当前批次记录数。
     static std::uint64_t queueDeferredHookCount(QueueSet& queueSet);
     static std::size_t queueBatchCount(QueueSet& queueSet);
+    // VD03 测试钩子：注册合成批次 / 驱合成完成 / 读隔离记账快照（默认路径不调用）。
+    static BatchId registerSyntheticBatch(QueueSet& queueSet, BatchState state,
+                                                    bool finished);
+    static bool driveCompletion(QueueSet& queueSet, BatchId id,
+                                const Completion& completion);
+    static IsolationSnapshotForTest isolationSnapshot(QueueSet& queueSet,
+                                                                BatchId id);
 };
 
 namespace test_support {

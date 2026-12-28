@@ -21,10 +21,13 @@
 
 #include "qwen4exp_autotune.hpp"
 #include "qwen4exp_evict.hpp"
+#include "qwen4exp_guard.hpp"  // VG01 统一预算守卫（serve 全入口接线；env QWEN4EXP_GUARD 默认 0 = 关）
 #include "qwen4exp_hc.hpp"
 #include "qwen4exp_prefix.hpp"
 #include "qwen4exp_prefix_fp.hpp"
 #include "qwen4exp_scheduler.hpp"
+#include "qwen4exp_overmem.hpp"  // VC04：五入口参数面 + 加载前预检
+#include "qwen4exp_vh01.hpp"     // VH01：存储带宽自测 + 读线程数/单双缓冲默认值 + 超内存证据
 
 #include "buffer.hpp"
 #include "device.hpp"
@@ -735,6 +738,19 @@ struct Server::Impl {
     std::atomic<std::uint64_t> id_seq{0};
     std::atomic<std::uint64_t> serial_seq{0};
 
+    // ---- VG01 统一预算守卫观测（serve 全入口接线；env QWEN4EXP_GUARD 默认 0 = 关）----
+    // 守卫默认关时这些计数恒 0、admit/pressure/sample 一律不调用 → serve 行为逐位不变。
+    // 调度线程写、任意线程读（原子镜像）。/debug/guard 透出，供 on 态可观察证据核对。
+    std::atomic<std::uint64_t> guard_admit_calls{0};      // 守卫 admit 调用次数
+    std::atomic<std::uint64_t> guard_admit_rejected{0};   // 守卫拒收（超限，不建 job 不入队）
+    std::atomic<std::uint64_t> guard_pressure_calls{0};   // 守卫 pressureCheck 调用次数
+    std::atomic<std::uint64_t> guard_pressure_evicted{0}; // 压力动作降到 ≤ L（去无引用副本）
+    std::atomic<std::uint64_t> guard_pressure_shrunk{0};  // 压力动作降到 ≤ L（缩批）
+    std::atomic<std::uint64_t> guard_pressure_paused{0};  // 暂停接收
+    std::atomic<std::uint64_t> guard_pressure_terminated{0}; // 终止会话并报错
+    std::atomic<std::uint64_t> guard_sample_calls{0};     // 失效采样核对次数
+    std::atomic<std::uint64_t> guard_sample_drift{0};     // 失效采样发现漂移次数
+
     engine::Qwen4expScheduler sched;
 
     // ---- J-wire：J02 前缀索引 + J03 evictor（仅调度线程访问；prefix_enabled=false 时全空）----
@@ -1247,6 +1263,21 @@ struct Server::Impl {
                                     std::string());
                     continue;
                 }
+                // VG01 守卫准入核（serve 全入口接线·建 job 前）。env QWEN4EXP_GUARD
+                // 默认 0 = 关：guardOn() 返 false 时本段不执行，startReq 行为逐位不变
+                // （off 默认路径）。开态下在 startReq 建 job 前核「本请求并发总预留 ≤
+                // 限额 L」；超限先走压力动作（真驱/缩批由 serve 既有 prefix_evictor 做），
+                // 仍不足即拒收（finishNoSession 报 guard_over_budget，不建 job、不入队）。
+                if (guardOn()) {
+                    std::uint64_t seeded = 0;
+                    if (!req->prefix_domain.empty()) seeded = req->prefix_seeded_tokens;
+                    std::string gcode, gmsg;
+                    if (!guardAdmitPrecheck(req, static_cast<std::uint32_t>(req->prompt_ids.size()),
+                                            static_cast<std::uint32_t>(seeded), &gcode, &gmsg)) {
+                        finishNoSession(req, ReqState::Failed, "error", false, gcode, gmsg);
+                        continue;
+                    }
+                }
                 startReq(req);
             }
             while (!active.empty()) {
@@ -1299,6 +1330,167 @@ struct Server::Impl {
             pf_register_rejected.fetch_add(1, std::memory_order_relaxed);
         }
         syncPrefixStats();
+    }
+
+    // VG01 守卫入参（env QWEN4EXP_GUARD_M_AVAIL / _H / _B_CAP，十进制字节 int64）。
+    // 与 engine::qwen4exp_scheduler::guardEnvLL 同口径（未设/空/解析失败 → def）。仅
+    // 开态守卫读，off 路径不读。
+    static long long guardBudgetLL(const char* name, long long def) {
+        if (const char* env = std::getenv(name)) {
+            if (env[0] == '\0') return def;
+            try {
+                std::size_t idx = 0;
+                long long v = std::stoll(env, &idx);
+                if (idx == std::char_traits<char>::length(env)) return v;
+            } catch (...) {
+                return def;
+            }
+        }
+        return def;
+    }
+
+    // VG01 守卫观测快照（任意线程读；原子镜像）。供 /debug/guard 与 on 态可观察证据核对。
+    struct GuardStats {
+        bool enabled = false;
+        std::uint64_t admit_calls = 0;
+        std::uint64_t admit_rejected = 0;
+        std::uint64_t pressure_calls = 0;
+        std::uint64_t pressure_evicted = 0;
+        std::uint64_t pressure_shrunk = 0;
+        std::uint64_t pressure_paused = 0;
+        std::uint64_t pressure_terminated = 0;
+        std::uint64_t sample_calls = 0;
+        std::uint64_t sample_drift = 0;
+    };
+    GuardStats guardStatsSnapshot() const {
+        GuardStats s;
+        s.enabled = guardOn();
+        s.admit_calls = guard_admit_calls.load(std::memory_order_relaxed);
+        s.admit_rejected = guard_admit_rejected.load(std::memory_order_relaxed);
+        s.pressure_calls = guard_pressure_calls.load(std::memory_order_relaxed);
+        s.pressure_evicted = guard_pressure_evicted.load(std::memory_order_relaxed);
+        s.pressure_shrunk = guard_pressure_shrunk.load(std::memory_order_relaxed);
+        s.pressure_paused = guard_pressure_paused.load(std::memory_order_relaxed);
+        s.pressure_terminated = guard_pressure_terminated.load(std::memory_order_relaxed);
+        s.sample_calls = guard_sample_calls.load(std::memory_order_relaxed);
+        s.sample_drift = guard_sample_drift.load(std::memory_order_relaxed);
+        return s;
+    }
+
+    // VG01 守卫开（env QWEN4EXP_GUARD 默认 0 = 关）。每次调度循环读一次（与 scheduler
+    // submit 同口径：未设/空/"0"/"false"/"off" → 关；"1"/"true"/"on" → 开；其它非法值
+    // 视为关——非法值由 scheduler submit 的 admit 路径以 invalidArg 拒收，此处 off
+    // 即零行为变化）。off 时所有守卫路径不执行 → serve 逐位不变。
+    bool guardOn() const {
+        bool on = false;
+        engine::guardEnabledFromEnv(&on);
+        return on;
+    }
+
+    // VG01 守卫准入核（serve 全入口接线·调度循环准入侧）。在 startReq 建 job 前调用：
+    // 把本请求的「并发总预留」保守上界（执行器块 logits 缓冲 + 会话私有状态占比，只读
+    // 引用 plan/会话字节口径，不另记一份账，与 scheduler submit 同口径）交守卫核「总预留
+    // ≤ 限额 L」。超限先按 pressureCheck 走压力动作（evict_fn/shrink_fn 指向 serve 真实
+    // prefix_evictor->apply_pressure 驱逐 / 缩批，不另造机制）；仍不足即拒收（不建 job、
+    // 不入队，不杀进程、不强收在途）。返回 ok=可继续 startReq；!ok=已 finishNoSession，
+    // 调用方不得再 startReq。守卫是「编排 + 断言」，真驱/缩批由 serve 既有 prefix_evictor
+    // 做。仅守卫开（guardOn()）时调用本方法。
+    bool guardAdmitPrecheck(const ReqPtr& req, std::uint32_t prompt_tokens,
+                            std::uint32_t seeded, std::string* err_code,
+                            std::string* err_msg) {
+        (void)req;  // 预留：后续按请求细化分项（当前用 prompt_tokens/seeded 保守上界）
+        const std::uint32_t effectiveTokens =
+            prompt_tokens > seeded ? prompt_tokens - seeded : prompt_tokens;
+        // 执行器块容量（与 scheduler submit 同口径：无预填分块 → 整段一块 = effectiveTokens）。
+        const std::uint64_t vocab = static_cast<std::uint64_t>(plan.hparams().n_vocab);
+        const std::uint64_t tPeak = static_cast<std::uint64_t>(effectiveTokens) * vocab * 4u;
+        // 会话私有状态占比（position/max_ctx × 权重字节；新会话 position=seeded）。
+        std::uint64_t sState = 0;
+        {
+            const std::uint64_t weightBytes = static_cast<std::uint64_t>(weights.total_weight_bytes);
+            const std::uint64_t pos = static_cast<std::uint64_t>(seeded);
+            const std::uint64_t maxCtx = static_cast<std::uint64_t>(config.max_ctx);
+            if (maxCtx > 0) {
+                sState = pos >= maxCtx ? weightBytes : (weightBytes * pos) / maxCtx;
+            }
+        }
+        // 限额 L = min(M_avail − H, B_cap)（VB02 口径；env 给，缺省保守默认）。
+        const long long mAvail = guardBudgetLL("QWEN4EXP_GUARD_M_AVAIL", /*def=*/(1ll << 40));
+        const long long hBytes = guardBudgetLL("QWEN4EXP_GUARD_H", /*def=*/0);
+        const long long bCap = guardBudgetLL("QWEN4EXP_GUARD_B_CAP", /*def=*/(1ll << 40));
+        const bool memAvail = mAvail > 0;
+        engine::MemoryGuard guard(mAvail, hBytes, bCap, memAvail);
+        engine::GuardBreakdown bd{};
+        bd.t_peak = tPeak;
+        bd.s_state = sState;
+        guard_admit_calls.fetch_add(1, std::memory_order_relaxed);
+        engine::GuardDecision d = guard.admit(bd);
+        if (d.ok()) {
+            // 准入通过：在限内。仍做一次失效采样核对（读真实池在途槽位），供 on 态
+            // 可观察证据（守卫被构造、admit 被调、sample 被调）。采样只读引用本 guard
+            // 的追踪器（admit 已登记快照）+ 真实 BufferPool 在途，不另记一份字节账。
+            guardSampleObserve(guard.tracker());
+            return true;
+        }
+        // 超限：压力动作（真驱/缩批由 serve 既有 prefix_evictor 做，回调指向 apply_pressure）。
+        guard_pressure_calls.fetch_add(1, std::memory_order_relaxed);
+        engine::GuardDecision p = guard.pressureCheck(
+            bd, /*evictable_bytes=*/0, /*shrinkable_bytes=*/0,
+            [this]() -> std::uint64_t {
+                // 去无引用副本：调 serve 真实 evictor 的 apply_pressure（驱逐无引用
+                // 检查点）。无 evictor（前缀未启用）→ 0（守卫只记账，不另造驱逐）。
+                if (prefix_evictor == nullptr) return 0;
+                const rt::BufferStats bs = pool.stats();
+                const engine::Qwen4expPressureResult r =
+                    prefix_evictor->apply_pressure(bs.liveBytes, bs.idleBytes);
+                return static_cast<std::uint64_t>(r.level1_evicted + r.level2_evicted);
+            },
+            nullptr);
+        if (p.has_pressure) {
+            if (p.code == engine::GuardCode::PressureEvicted)
+                guard_pressure_evicted.fetch_add(1, std::memory_order_relaxed);
+            else if (p.code == engine::GuardCode::PressureShrunk)
+                guard_pressure_shrunk.fetch_add(1, std::memory_order_relaxed);
+            else if (p.code == engine::GuardCode::PressurePaused)
+                guard_pressure_paused.fetch_add(1, std::memory_order_relaxed);
+            else if (p.terminated())
+                guard_pressure_terminated.fetch_add(1, std::memory_order_relaxed);
+        }
+        // 压力动作后仍不足 / 限额算不出 / 终止 → 拒收（不建 job、不入队）。
+        guard_admit_rejected.fetch_add(1, std::memory_order_relaxed);
+        if (err_code != nullptr) *err_code = "guard_over_budget";
+        if (err_msg != nullptr) {
+            *err_msg = "VG01 预算守卫拒收（超支不继续）: " + d.detail + " | pressure: " + p.detail;
+        }
+        return false;
+    }
+
+    // VG01 失效采样核对（serve 全入口接线·调度循环）。tracker 为本次 guard 的追踪器
+    // （admit 已登记快照）。只读引用真实 BufferPool 在途槽位口径构造 GuardSlotStats，
+    // 交守卫聚合核对（count + inflight）。漂移即计数（不杀进程、不中止请求——守卫是
+    // 「编排 + 断言」，失效只上报）。仅守卫开时调用。
+    void guardSampleObserve(engine::GuardBreakdownTracker& tracker) {
+        guard_sample_calls.fetch_add(1, std::memory_order_relaxed);
+        const rt::BufferStats bs = pool.stats();
+        engine::GuardSlotStats stats;
+        stats.slot_count = bs.liveCount + bs.idleCount;
+        stats.live_slots = bs.liveCount;
+        stats.live_bytes = bs.liveBytes;
+        stats.idle_slots = bs.idleCount;
+        stats.idle_bytes = bs.idleBytes;
+        stats.inflight_slots = bs.inFlightCount;
+        stats.inflight_bytes = bs.inFlightBytes;
+        stats.alloc_count = bs.allocCount;
+        stats.free_count = bs.freeCount;
+        stats.reuse_hits = bs.reuseHits;
+        stats.evict_count = 0;  // 池侧无 evict_count 口径（evictor 侧另算）；只读引用，不另记
+        stats.pin_slots = bs.liveCount;  // 占用（pin>0）或在途 ≈ liveCount（VA 口径）
+        stats.pinned_bytes = bs.liveBytes;
+        engine::FailureSampler sampler(&tracker);
+        bool ok = false;
+        std::string detail;
+        guardSampleCheck(sampler, stats, &ok, &detail);
+        if (!ok) guard_sample_drift.fetch_add(1, std::memory_order_relaxed);
     }
 
     void startReq(const ReqPtr& req) {
@@ -2588,7 +2780,11 @@ void printServeUsage(const char* program) {
                  "       QWEN4EXP_SERVE_HOST (only 127.0.0.1)\n"
                  "       QWEN4EXP_PREFIX=1 (default 0; needs QWEN4EXP_PAGED=1) enables J02 prefix\n"
                  "       resume; QWEN4EXP_PREFIX_DOMAIN = default isolation domain (empty = only\n"
-                 "       requests carrying a \"domain\" field use prefix)\n",
+                 "       requests carrying a \"domain\" field use prefix)\n"
+                 "  overmem (optional; default = full-memory, zero path change):\n"
+                 "       --overmem-mode <name> --overmem-budget <bytes>\n"
+                 "       [--overmem-source gguf_shard|pack]  (explicit required;\n"
+                 "        pack refused; omitted source needs authorized shard)\n",
                  program);
 }
 
@@ -2693,6 +2889,9 @@ int serveMain(int argc, char** argv) {
     bool portSet = false;
     bool maxConcurrentSet = false;  // K04：CLI 显式参数（优先级高于场景表）
     bool maxQueueSet = false;
+    // VC04 五入口参数面（原始值；present = 是否带了任一 --overmem-* 参数）。
+    bool ovPresent = false;
+    std::string ovMode, ovBudget, ovSource;
 
     // env 覆盖默认值（CLI 选项优先于 env）。
     auto envUint = [](const char* name, std::uint64_t maxV, std::uint64_t* out) -> bool {
@@ -2842,6 +3041,22 @@ int serveMain(int argc, char** argv) {
                 return a04::kExitInvalidUsage;
             }
             eosId = v;
+        } else if (a.rfind("--overmem-", 0) == 0) {
+            // VC04 五入口统一参数面：显式模式 / 预算 / 来源（architecture.md:51；
+            // 解析语义对齐 ws-va02/vc04/vc04_source_selection，拒绝码一致）。只收集
+            // 原始值，统一在下方解析（默认全内存 = 完全没带超内存参数）。
+            std::string* dst = nullptr;
+            const char* name = "";
+            if (a == "--overmem-mode") { dst = &ovMode; name = "--overmem-mode"; }
+            else if (a == "--overmem-budget") { dst = &ovBudget; name = "--overmem-budget"; }
+            else if (a == "--overmem-source") { dst = &ovSource; name = "--overmem-source"; }
+            if (dst == nullptr) {
+                std::fprintf(stderr, "a04 serve: 未知选项 '%.*s'\n",
+                             static_cast<int>(a.size()), a.data());
+                return a04::kExitInvalidUsage;
+            }
+            if (!need(dst, name)) return a04::kExitInvalidUsage;
+            ovPresent = true;
         } else if (a == "--help" || a == "-h") {
             printServeUsage(argv[0]);
             return a04::kExitOk;
@@ -3019,6 +3234,45 @@ int serveMain(int argc, char** argv) {
         return tokenizer->decodeToken(id, *bytes, error);
     };
 
+    // ---- VC04：五入口参数面解析 + 加载前预检（architecture.md §2.1/§3.3）----
+    // 服务实例固定权重模式，预检必须在 load_qwen4exp_weights 之前完成（不能等
+    // 首个 HTTP 请求才跳过整组加载）。默认全内存路径（未带 --overmem-*）解析
+    // 直接通过、行为逐位不变。
+    const engine::OverMemRequest* ovReq = nullptr;
+    engine::OverMemRequest ovReqStorage;
+    engine::OverMemReservationLedger ovReserve;
+    std::vector<std::pair<std::string, std::string>> ovKv;
+    if (ovPresent) {
+        if (!ovMode.empty()) ovKv.emplace_back("overmem-mode", ovMode);
+        if (!ovBudget.empty()) ovKv.emplace_back("overmem-budget", ovBudget);
+        if (!ovSource.empty()) ovKv.emplace_back("overmem-source", ovSource);
+        const engine::OverMemParseResult ovp = engine::overmem_parse_request(ovKv);
+        if (!ovp.success) {
+            std::fprintf(stderr, "a04 serve: 超内存参数拒绝 [%s] %s\n", ovp.code.c_str(),
+                         ovp.message.c_str());
+            return a04::kExitInvalidUsage;
+        }
+        if (ovp.is_overmem) {
+            // 来源授权接缝：has_valid_source = 计划确有路由专家（索引构建的
+            // 接缝；VC01 卡落地逐块核对）。显式来源合法但无授权 → 预检拒绝。
+            const bool hasValidSource = hp.n_expert > 0;
+            const engine::OverMemPrecheckInput pci{&ovp.request, hp.n_expert,
+                                                   hasValidSource};
+            const engine::OverMemPrecheckResult pcr = engine::overmem_precheck_load(pci);
+            if (!pcr.ok) {
+                std::fprintf(stderr, "a04 serve: 超内存预检拒绝 [%s] %s\n", pcr.code.c_str(),
+                             pcr.message.c_str());
+                return a04::kExitInvalidUsage;
+            }
+            ovReqStorage = ovp.request;
+            ovReq = &ovReqStorage;
+            std::fprintf(stderr,
+                         "a04 serve: overmem mode=%s budget=%s source=%s\n",
+                         ovReqStorage.mode.c_str(), ovReqStorage.budget.c_str(),
+                         ovReqStorage.has_source ? ovReqStorage.source.c_str() : "(default)");
+        }
+    }
+
     // 设备 / 运行时
     rt::Device device;
     if (!device.available()) {
@@ -3046,8 +3300,11 @@ int serveMain(int argc, char** argv) {
                  server.boundHost().c_str(), static_cast<unsigned>(server.port()),
                  cfg.model_id.c_str(), cfg.max_ctx);
 
+    // VC04：overmem 未请求时传 (nullptr, nullptr) 回到原 5 参重载路径（off
+    // 逐位不变走到实际调用点）。
     engine::HybridStatus st =
-        engine::load_qwen4exp_weights(pool, plan, modelDir, weights, "j05.serve");
+        engine::load_qwen4exp_weights(pool, plan, modelDir, weights, "j05.serve", ovReq,
+                                      ovReq != nullptr ? &ovReserve : nullptr);
     if (!st.ok()) {
         const std::string detail = std::string("[") + engine::to_string(st.code) + "] " +
                                    st.message;
@@ -3061,6 +3318,17 @@ int serveMain(int argc, char** argv) {
     server.setReady(true, "weights loaded");
     std::fprintf(stderr, "a04 serve: ready (%s, %llu bytes weights)\n", cfg.model_id.c_str(),
                  static_cast<unsigned long long>(weights.total_weight_bytes));
+
+    // VH01 件3：装载成功后落超内存证据（型号/权重净字节/物理内存/是否超出）。阈值真机
+    // 由用户启动再定（architecture.md:371 / local.md:58），本处阈值未定 → exceeds=n/a、
+    // 结构留位；overmem 未开启（默认全内存路径）也照落证据，只是阈值未定。物理内存取
+    // 本机 sysctl hw.memsize 实测口径（137GB）。
+    {
+        const engine::VH01OvermemEvidence ev = engine::vh01MakeOvermemEvidence(
+            plan.hparams().model_label, weights.total_weight_bytes,
+            engine::vh01PhysicalMemoryBytes(), /*threshold_bytes=*/0);
+        std::fprintf(stderr, "a04 serve: %s\n", engine::vh01FormatOvermemEvidence(ev).c_str());
+    }
 
     auto autotune_last_eval = std::chrono::steady_clock::now();
     while (!g_serve_stop && server.running()) {

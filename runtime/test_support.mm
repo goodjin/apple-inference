@@ -228,4 +228,19 @@ std::size_t test_support_access::queueBatchCount(QueueSet& queueSet) {
     return queueSet.batchCountForTest();
 }
 
+BatchId test_support_access::registerSyntheticBatch(QueueSet& queueSet, BatchState state,
+                                                             bool finished) {
+    return queueSet.registerSyntheticBatchForTest(state, finished);
+}
+
+bool test_support_access::driveCompletion(QueueSet& queueSet, BatchId id,
+                                          const Completion& completion) {
+    return queueSet.driveCompletionForTest(id, completion);
+}
+
+IsolationSnapshotForTest test_support_access::isolationSnapshot(QueueSet& queueSet,
+                                                                        BatchId id) {
+    return queueSet.isolationSnapshotForTest(id);
+}
+
 }  // namespace rt

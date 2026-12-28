@@ -42,6 +42,7 @@
 #include "h05_switch.hpp"
 #include "qwen4exp_precision.hpp"  // K03：分层精度实验开关（默认全关）
 #include "qwen4exp_kernels_qsa.hpp"
+#include "qwen4exp_overmem.hpp"  // VC04：超内存预检 / allocAndRead 拆分
 #include "qwen4exp_scheduler.hpp"  // J04a：generate 的 QWEN4EXP_SCHEDULER=1 路径
 #include "profile.hpp"
 #include "queue.hpp"
@@ -57,7 +58,9 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <cctype>
 #include <vector>
+#include <memory>  // B2d(c)：std::unique_ptr<rt::VESlotPool> 出参
 
 namespace engine {
 namespace {
@@ -460,6 +463,9 @@ struct ShardFile {
     std::ifstream in;
     std::uint64_t data_base = 0;
     std::uint64_t file_size = 0;
+    // 段地址换算所需（VE01 固定槽位池 bindSegment 用；默认路径不读这两字段，off 逐位不变）。
+    std::uint64_t header_end = 0;
+    std::uint64_t alignment = 0;
 
     bool readAt(std::uint64_t offset, void* dst, std::uint64_t len) {
         if (!in) return false;
@@ -544,6 +550,8 @@ HybridStatus openShard(const std::string& path, ShardFile& out, std::string_view
     out.in = std::move(in);
     out.data_base = base;
     out.file_size = fileSize;
+    out.header_end = headerEnd;
+    out.alignment = alignment;
     return okStatus(task);
 }
 
@@ -557,7 +565,15 @@ struct LoadCtx {
 };
 
 HybridStatus allocAndRead(LoadCtx& lc, const Qwen4expTensor& t, rt::BufferId* outId,
-                          void** outPtr, std::string_view task) {
+                          void** outPtr, std::string_view task,
+                          OverMemReservationLedger* reserve = nullptr) {
+    // VC04（architecture.md §2.1「预留与权重填充分开」）：默认路径（reserve==nullptr）
+    // 与拆分前逐位一致（先分配后读取）；超内存路径先登记预留、再分配读取，任一步
+    // 失败回滚预留登记，不留下半预留态。B2d（VE01 固定槽位池）接入后本登记接缝
+    // 改为槽位预留；本步不改 BufferPool 语义。
+    if (reserve != nullptr) {
+        overmem_reserve_add(reserve, t.nbytes);
+    }
     ShardFile& sf = lc.shards.at(t.shard_index);
     rt::BufferDesc desc;
     desc.bytes = t.nbytes;
@@ -579,19 +595,24 @@ HybridStatus allocAndRead(LoadCtx& lc, const Qwen4expTensor& t, rt::BufferId* ou
 }
 
 HybridStatus uploadSimple(LoadCtx& lc, const Qwen4expTensor* t, rt::BufferId* outId,
-                          std::string_view task, void** outPtr = nullptr) {
+                          std::string_view task, void** outPtr = nullptr,
+                          OverMemReservationLedger* reserve = nullptr) {
     if (t == nullptr) {
         return specError("tensor", "缺张量（plan 未提供）", task);
     }
-    return allocAndRead(lc, *t, outId, outPtr, task);
+    return allocAndRead(lc, *t, outId, outPtr, task, reserve);
 }
 
 // 读入主机 float 数组（F32 张量）。
 HybridStatus readHostFloats(LoadCtx& lc, const Qwen4expTensor* t, std::vector<float>* out,
-                            std::string_view task) {
+                            std::string_view task,
+                            OverMemReservationLedger* reserve = nullptr) {
     if (t == nullptr) return specError("tensor", "缺张量（plan 未提供）", task);
     if (t->nbytes % 4u != 0) return specError(t->name, "F32 张量字节数非 4 的倍数", task);
     out->resize(static_cast<std::size_t>(t->nbytes / 4u));
+    if (reserve != nullptr) {
+        overmem_reserve_add(reserve, t->nbytes);
+    }
     ShardFile& sf = lc.shards.at(t->shard_index);
     if (!sf.readAt(sf.data_base + t->offset, out->data(), t->nbytes)) {
         return ioError(t->name, "读取张量失败", task);
@@ -603,7 +624,8 @@ HybridStatus readHostFloats(LoadCtx& lc, const Qwen4expTensor* t, std::vector<fl
 HybridStatus uploadSplitDownInject(LoadCtx& lc, const Qwen4expTensor* t, std::uint32_t hc_lr,
                                    std::uint32_t hc, WeightDtype* dtypeOut,
                                    rt::BufferId* downOut, rt::BufferId* injectOut,
-                                   rt::BufferId* fusedOut, std::string_view task) {
+                                   rt::BufferId* fusedOut, std::string_view task,
+                                   OverMemReservationLedger* reserve = nullptr) {
     if (t == nullptr) return specError("hc_down_inject", "缺张量（plan 未提供）", task);
     WeightDtype dt;
     if (!weight_dtype_from_name(t->dtype, &dt)) {
@@ -616,12 +638,18 @@ HybridStatus uploadSplitDownInject(LoadCtx& lc, const Qwen4expTensor* t, std::ui
     }
     const std::uint64_t rowBytes = t->nbytes / rows;
     std::vector<std::uint8_t> tmp(static_cast<std::size_t>(t->nbytes));
+    // 预留登记由 allocCopy 按实际分配的子块字节数完成（H03 融合 = 整块一张缓冲；
+    // 否则 = hc_lr 行 down + hc 行 inject，两者之和恰为 t->nbytes）。这里不再重复
+    // 登记 t->nbytes，避免双计导致 reserved != total_weight_bytes。
     ShardFile& sf = lc.shards.at(t->shard_index);
     if (!sf.readAt(sf.data_base + t->offset, tmp.data(), t->nbytes)) {
         return ioError(t->name, "读取张量失败", task);
     }
     auto allocCopy = [&](std::uint64_t bytes, const std::uint8_t* src, const std::string& name,
                          rt::BufferId* outId) -> HybridStatus {
+        if (reserve != nullptr) {
+            overmem_reserve_add(reserve, bytes);
+        }
         rt::BufferDesc desc;
         desc.bytes = bytes;
         desc.access = rt::Access::ReadWrite;
@@ -803,10 +831,32 @@ const std::uint8_t* ChunkedWeight::at(std::uint64_t off, std::uint64_t len) cons
 HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                    const std::string& model_dir, Qwen4expWeights& out,
                                    std::string_view task) {
+    return load_qwen4exp_weights(pool, plan, model_dir, out, task, nullptr, nullptr, nullptr);
+    // slot_pools_out 默认 nullptr：off/默认调用方不构造池，逐位不变。
+}
+
+// slot_pools_out（可空）：overmem 开启时（reserve!=nullptr）按层用 n_expert_used(top_k)
+// 作 N 构造 VESlotPool（注入段地址 trampoline，单一来源在引擎），就地填入调用方持有的
+// 数组（大小 = block_count），供会话侧后续 MoE 分派消费；off 路径（reserve==nullptr）
+// 绝不构造池、不碰该出参，逐位不变。详见 B2d VE01 固定槽位池会话侧生产接线。
+HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                   const std::string& model_dir, Qwen4expWeights& out,
+                                   std::string_view task, const OverMemRequest* overmem,
+                                   OverMemReservationLedger* reserve,
+                                   std::vector<std::unique_ptr<rt::VESlotPool>>* slot_pools_out) {
+    // VC04（architecture.md §2.1「服务在 load_qwen4exp_weights 前完成模式准入，
+    // 不能等首个 HTTP 请求才跳过整组加载」）：overmem 非空 = 调用方（execute 侧）
+    // 已解析并通过加载前预检（overmem_precheck_load），此处按「预留→填充」两步
+    // 走；为空 = 默认全内存路径，allocAndRead 内预留登记关闭（reserve 亦为空），
+    // 与拆分前逐位一致。预留登记只记账（B2d 之后改槽位），失败时与正式缓冲一起
+    // 由 fail 回滚，失败加载次数为零。
     const Qwen4expHparams& hp = plan.hparams();
     const Geom g = geomFromHparams(hp);
     if (hp.shards.empty()) return specError("shards", "spec 无分片表", task);
     if (hp.block_count <= 0) return specError("block_count", "层数非法", task);
+    if (overmem != nullptr && reserve == nullptr) {
+        return specError("overmem", "超内存加载缺预留记账（reserve）", task);
+    }
 
     LoadCtx lc;
     lc.pool = &pool;
@@ -825,9 +875,53 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
     w.layers.resize(static_cast<std::size_t>(hp.block_count));
     std::uint64_t totalBytes = 0;
     auto fail = [&](const HybridStatus& st) {
+        if (reserve != nullptr) overmem_reserve_rollback(reserve);
         release_qwen4exp_weights(pool, &w);
         return st;
     };
+    // 预留提交：全部张量登记完成后一次性提交 pending（全有或全无；任一步失败
+    // 走 fail 回滚，已分配正式缓冲释放、pending 清空）。
+    auto commitReserve = [&]() {
+        if (reserve == nullptr) return;
+        overmem_reserve_commit(reserve, reserve->pending_count());
+    };
+
+    // ---- VE01 固定槽位池会话侧生产接线（B2d(c)）----
+    // 仅 overmem 开启（reserve!=nullptr）且调用方给出 slot_pools_out 时：按层用
+    // n_expert_used(top_k) 作 N 构造 VESlotPool，注入段地址 trampoline（单一来源在引擎
+    // overmem_compute_segment_address，经 overmem_segment_address_trampoline），池就地
+    // 填入 slot_pools_out[layer] 供会话侧 MoE 分派消费。专家张量缓冲仍由 allocAndRead
+    // 正式分配填充（off 路径逐位不变）；池只提供 (层,专家)→槽位身份、借还与段地址换算的
+    // 记账面。段数/每段字节由槽位表自记（§2.1 Buffer 条）；本棒最小接线，MoE 按槽位
+    // buffer_id 分集体量属后续卡（VF02/VE03）。off 路径（reserve==nullptr）绝不构造池。
+    if (reserve != nullptr && slot_pools_out != nullptr) {
+        slot_pools_out->clear();
+        slot_pools_out->resize(static_cast<std::size_t>(hp.block_count));
+        const int top_k = hp.n_expert_used > 0 ? hp.n_expert_used : 1;
+        for (int il = 0; il < hp.block_count; ++il) {
+            // 等分：N = top_k，每槽 3 段（gate/up/down），每段字节按专家张量在分片内的
+            // 几何上取（用首专家张量作模板，段地址换算逐段独立）；页对齐取 32（与
+            // openShard 默认对齐一致）。
+            const auto& desc = plan.layer(il);
+            const Qwen4expTensor* gate = desc.find("ffn_gate_exps");
+            const int segment_count = 3;
+            const std::uint64_t seg_bytes = (gate != nullptr && gate->nbytes > 0)
+                                                ? (gate->nbytes / static_cast<std::uint64_t>(segment_count))
+                                                : 0;
+            // 池禁拷贝/移动：先在 unique_ptr 上默认构造，再由 build() 就地填槽位。
+            auto pool_opt = std::unique_ptr<rt::VESlotPool>(new rt::VESlotPool(
+                rt::VESlotPool::test_access::make()));
+            if (!rt::VESlotPool::build(il + 1, top_k, segment_count, seg_bytes,
+                                       hp.n_expert > 0 ? hp.n_expert : 1, pool_opt.get(),
+                                       &overmem_segment_address_trampoline)) {
+                return fail(specError("overmem", "VE01 槽位池建池失败", task));
+            }
+            // VE02：按架构 §7.2 用层内 LRU 选驱逐受害者（默认 LowSlotIndex 保 VE01 逐位
+            // 不变，此处显式设 LRU）。只改选择策略，不改可驱逐判据与 off 路径。
+            pool_opt->setEvictionPolicy(rt::EvictionPolicy::LRU);
+            (*slot_pools_out)[static_cast<std::size_t>(il)] = std::move(pool_opt);
+        }
+    }
 
     // ---- 全局张量 ----
     {
@@ -840,7 +934,7 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
                                   task));
         }
         void* ptr = nullptr;
-        HybridStatus st = allocAndRead(lc, *t, &w.token_embd, &ptr, task);
+        HybridStatus st = allocAndRead(lc, *t, &w.token_embd, &ptr, task, reserve);
         if (!st.ok()) return fail(st);
         w.token_embd_host = static_cast<const std::uint8_t*>(ptr);
         w.token_embd_dtype = dt;
@@ -857,7 +951,7 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
                                   task));
         }
         void* outPtr = nullptr;
-        HybridStatus st = uploadSimple(lc, t, &w.output, task, &outPtr);
+        HybridStatus st = uploadSimple(lc, t, &w.output, task, &outPtr, reserve);
         if (!st.ok()) return fail(st);
         w.output_host = static_cast<const std::uint8_t*>(outPtr);
         w.output_row_bytes = static_cast<std::uint32_t>(t->nbytes / hp.n_vocab);
@@ -866,7 +960,7 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
     }
     {
         const Qwen4expTensor* t = plan.find_global("output_hc_norm.weight");
-        HybridStatus st = uploadSimple(lc, t, &w.output_hc_norm, task);
+        HybridStatus st = uploadSimple(lc, t, &w.output_hc_norm, task, nullptr, reserve);
         if (!st.ok()) return fail(st);
         totalBytes += t ? t->nbytes : 0;
     }
@@ -876,7 +970,7 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         if (t == nullptr || !weight_dtype_from_name(t->dtype, &dt)) {
             return fail(specError("output_hc_down.weight", "缺或 dtype 不支持", task));
         }
-        HybridStatus st = uploadSimple(lc, t, &w.output_hc_down, task);
+        HybridStatus st = uploadSimple(lc, t, &w.output_hc_down, task, nullptr, reserve);
         if (!st.ok()) return fail(st);
         w.output_hc_down_dtype = dt;
         totalBytes += t->nbytes;
@@ -887,7 +981,7 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         if (t == nullptr || !weight_dtype_from_name(t->dtype, &dt)) {
             return fail(specError("output_hc_up.weight", "缺或 dtype 不支持", task));
         }
-        HybridStatus st = uploadSimple(lc, t, &w.output_hc_up, task);
+        HybridStatus st = uploadSimple(lc, t, &w.output_hc_up, task, nullptr, reserve);
         if (!st.ok()) return fail(st);
         w.output_hc_up_dtype = dt;
         totalBytes += t->nbytes;
@@ -926,6 +1020,9 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
                 }
                 return fail(runtimeError(st, t->name, task));
             }
+            if (reserve != nullptr) {
+                overmem_reserve_add(reserve, thisChunk);
+            }
             if (!sf.readAt(sf.data_base + t->offset + done, ptr, thisChunk)) {
                 pool.release(id, "g09.hybrid");
                 return fail(ioError(t->name, "读取 PLE 表分块失败", task));
@@ -956,9 +1053,9 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
                       bool expectMacro = true) -> HybridStatus {
             const Qwen4expTensor* t = slot(name);
             if (t == nullptr) return specError(name, "层 " + std::to_string(il) + " 缺张量", task);
-            HybridStatus s = uploadSimple(lc, t, dst, task);
+            HybridStatus s = uploadSimple(lc, t, dst, task, nullptr, reserve);
             if (!s.ok()) return s;
-            if (expectMacro) totalBytes += nbytes != 0 ? nbytes : t->nbytes;
+            if (expectMacro) { totalBytes += nbytes != 0 ? nbytes : t->nbytes; }
             return okStatus(task);
         };
 
@@ -967,10 +1064,10 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         if (!st.ok()) return fail(st);
         st = uploadSplitDownInject(lc, slot("hc_attn_down_inject"), g.hc_lr, g.hc,
                                    &lw.hc_attn_down_dtype, &lw.hc_attn_down, &lw.hc_attn_inject,
-                                   &lw.hc_attn_down_inject_fused, task);
+                                   &lw.hc_attn_down_inject_fused, task, reserve);
         if (!st.ok()) return fail(st);
         lw.hc_attn_inject_dtype = lw.hc_attn_down_dtype;
-        totalBytes += slot("hc_attn_down_inject") ? slot("hc_attn_down_inject")->nbytes : 0;
+        { auto* tt=slot("hc_attn_down_inject"); auto add=tt?tt->nbytes:0; totalBytes+=add; }
         st = up("hc_attn_up", &lw.hc_attn_up, 0);
         if (!st.ok()) return fail(st);
         {
@@ -983,10 +1080,10 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         if (!st.ok()) return fail(st);
         st = uploadSplitDownInject(lc, slot("hc_ffn_down_inject"), g.hc_lr, g.hc,
                                    &lw.hc_ffn_down_dtype, &lw.hc_ffn_down, &lw.hc_ffn_inject,
-                                   &lw.hc_ffn_down_inject_fused, task);
+                                   &lw.hc_ffn_down_inject_fused, task, reserve);
         if (!st.ok()) return fail(st);
         lw.hc_ffn_inject_dtype = lw.hc_ffn_down_dtype;
-        totalBytes += slot("hc_ffn_down_inject") ? slot("hc_ffn_down_inject")->nbytes : 0;
+        { auto* tt=slot("hc_ffn_down_inject"); auto add=tt?tt->nbytes:0; totalBytes+=add; }
         st = up("hc_ffn_up", &lw.hc_ffn_up, 0);
         if (!st.ok()) return fail(st);
         {
@@ -1013,6 +1110,46 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         if (!st.ok()) return fail(st);
         st = up("ffn_down_exps", &lw.ffn_down_exps, 0);
         if (!st.ok()) return fail(st);
+        // ---- VE01 固定槽位池会话侧消费（B2d(c) 生产接线）----
+        // 仅当本层槽位池已构造（overmem 开启且调用方给出 slot_pools_out）时：对该层每个
+        // 专家（0..n_expert-1）经池 assign 借槽（重复专家只读一次），并用 bindSegment 把
+        // 每专家 3 段（gate/up/down）经段地址 trampoline 换算成分片内段地址——这是
+        // overmem_compute_segment_address 经 trampoline 的**生产消费**（不再仅测试引用）。
+        // 缓冲体仍由上面的 up 正式分配（off 逐位不变）；池提供 (层,专家)→槽位身份与段地址
+        // 记账面，供会话侧 MoE 分派。段长用槽位表自记的 per_segment_bytes（与 gate_exps
+        // 模板同口径）；shard 取该专家张量所在分片。
+        if (slot_pools_out != nullptr && reserve != nullptr &&
+            (*slot_pools_out)[static_cast<std::size_t>(il)] != nullptr) {
+            rt::VESlotPool& pool = *(*slot_pools_out)[static_cast<std::size_t>(il)];
+            // 专家段所在分片来源（gate_exps 张量必非空，前面已校验 Q4_K）。
+            const Qwen4expTensor* gt = slot("ffn_gate_exps");
+            const std::size_t shard_idx = gt ? static_cast<std::size_t>(gt->shard_index) : 0;
+            const rt::VEShardSource shard_src{
+                .shard_id = gt ? static_cast<int>(gt->shard_index) : 0,
+                .header_end = gt ? lc.shards.at(shard_idx).header_end : 0,
+                .alignment = gt ? lc.shards.at(shard_idx).alignment : 0,
+                .file_size = gt ? lc.shards.at(shard_idx).file_size : 0,
+            };
+            for (int e = 0; e < hp.n_expert; ++e) {
+                const auto ar = pool.assign(il, e, /*batch_id=*/1);
+                if (ar.result.code != rt::VESlotResult::Code::Ok || ar.slot == nullptr) {
+                    return fail(specError("overmem", "VE01 槽位池 assign 失败", task));
+                }
+                std::vector<rt::VEShardSource> shards(
+                    static_cast<std::size_t>(ar.slot->segment_count), shard_src);
+                std::vector<rt::VESegmentAddress> segs;
+                const rt::VESlotResult br =
+                    pool.bindSegment(il, ar.slot->slot_index, shards, &segs);
+                if (br.code != rt::VESlotResult::Code::Ok) {
+                    return fail(specError("overmem", "VE01 槽位池 bindSegment 失败", task));
+                }
+                // 借还对称：本棒只验池被构造且借还与段地址换算发生，读完即还（不泄漏占用）。
+                const auto rr = pool.releaseOccupancy(il, ar.slot->slot_index, /*batch_id=*/1);
+                if (rr.code != rt::VESlotResult::Code::Ok) {
+                    return fail(specError("overmem", "VE01 槽位池 release 失败", task));
+                }
+            }
+        }
         {
             const Qwen4expTensor* t = slot("ffn_gate_shexp");
             if (t == nullptr || t->dtype != "Q8_0") {
@@ -1038,10 +1175,12 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
             }
             st = up("ssm_conv1d", &lw.ssm_conv1d, 0);
             if (!st.ok()) return fail(st);
-            st = readHostFloats(lc, slot("ssm_dt_bias"), &lw.ssm_dt, task);
+            st = readHostFloats(lc, slot("ssm_dt_bias"), &lw.ssm_dt, task, reserve);
             if (!st.ok()) return fail(st);
-            st = readHostFloats(lc, slot("ssm_a"), &lw.ssm_a, task);
+            { const Qwen4expTensor* t = slot("ssm_dt_bias"); totalBytes += t ? t->nbytes : 0; }
+            st = readHostFloats(lc, slot("ssm_a"), &lw.ssm_a, task, reserve);
             if (!st.ok()) return fail(st);
+            { const Qwen4expTensor* t = slot("ssm_a"); totalBytes += t ? t->nbytes : 0; }
             st = up("ssm_beta_alpha", &lw.ssm_beta_alpha, 0);
             if (!st.ok()) return fail(st);
             {
@@ -1050,8 +1189,9 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
                     return fail(specError("ssm_beta_alpha", "dtype 不在 GDN 支持集", task));
                 }
             }
-            st = readHostFloats(lc, slot("ssm_norm"), &lw.ssm_norm_host, task);
+            st = readHostFloats(lc, slot("ssm_norm"), &lw.ssm_norm_host, task, reserve);
             if (!st.ok()) return fail(st);
+            { const Qwen4expTensor* t = slot("ssm_norm"); totalBytes += t ? t->nbytes : 0; }
             st = up("ssm_out", &lw.ssm_out, 0);
             if (!st.ok()) return fail(st);
             {
@@ -1098,7 +1238,7 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
                 if (!weight_dtype_from_name(t->dtype, dtOut)) {
                     return specError(name, "dtype 不支持（" + t->dtype + "）", task);
                 }
-                HybridStatus s = uploadSimple(lc, t, dst, task);
+                HybridStatus s = uploadSimple(lc, t, dst, task, nullptr, reserve);
                 if (!s.ok()) return s;
                 totalBytes += t->nbytes;
                 return okStatus(task);
@@ -1127,6 +1267,20 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
     }
 
     w.total_weight_bytes = totalBytes;
+    // 预留提交：所有张量登记完成且填充成功（§2.1「全有或全无分配，再填充」）。
+    // 断言（B2d 硬前置①，lead 22:55 裁定）：overmem 路径下已登记预留字节必须与
+    // total_weight_bytes 逐位相等（reserved == total_weight_bytes）；任何不一致即
+    // 说明有路径漏登记或多登记，属记账错误，确定性拒绝（不静默放行）。off 路径
+    // （reserve==nullptr）本断言不触发，逐位不变。
+    if (reserve != nullptr && reserve->reserved != totalBytes) {
+        return fail(specError(
+            "overmem",
+            "预留记账与总权重字节数不一致: reserved=" +
+                std::to_string(reserve->reserved) +
+                " total_weight_bytes=" + std::to_string(totalBytes),
+            task));
+    }
+    commitReserve();
     // 进度类输出走 stderr（stdout 只留给 JSONL 结果，便于管道消费）。
     // 打印的是分块上限（min(maxBufferLength, 2GB)），设备实测 maxBufferLength 见
     // selftest 的 INFO 行，两者分开两行以免误读。
@@ -4911,6 +5065,280 @@ HybridStatus truncate_qwen4exp_session(rt::PipelineCache& cache, rt::QueueSet& q
     }
     tx.mask &= ~kQwen4expStateAll;
     return okStatus(task);
+}
+
+
+// ---------------------------------------------------------------------------
+// VC04：超内存预检 / 来源选择 / 预留记账（engine/qwen4exp_overmem.hpp 实现）
+//
+// 参考：ws-va02/vc04/vc04_source_selection（Python 候选，逐位对照；不作运行时
+// 依赖）。码表对齐 SourceSelectionCode / vc04 README「口径」。
+// ---------------------------------------------------------------------------
+
+const char* to_string(OverMemAddrCode code) {
+    switch (code) {
+        case engine::OverMemAddrCode::HeaderEndNegative:
+            return "header_end_negative";
+        case engine::OverMemAddrCode::AlignmentNotPositive:
+            return "alignment_not_positive";
+        case engine::OverMemAddrCode::AlignmentTooLarge:
+            return "alignment_too_large";
+        case engine::OverMemAddrCode::DataBaseOverFileSize:
+            return "data_base_over_filesize";
+        case engine::OverMemAddrCode::RelativeOffsetNegative:
+            return "relative_offset_negative";
+        case engine::OverMemAddrCode::AddressOverflow:
+            return "address_overflow";
+        case engine::OverMemAddrCode::SegmentEndOverFileSize:
+            return "segment_end_over_filesize";
+    }
+    return "unknown";
+}
+
+bool overmem_compute_segment_address(const engine::OverMemShardSource& shard, std::uint64_t relative_offset,
+                                     std::uint64_t nbytes, engine::OverMemSegmentAddress* out,
+                                     engine::OverMemAddrCode* addr_code) {
+    // 对齐 compute_data_base（source.py:275-294）：未声明或 0 → 默认 32；
+    // >1MiB 拒绝；base = ceil(header_end / alignment) * alignment。
+    std::uint64_t alignment = shard.alignment;
+    if (alignment == 0) alignment = kOverMemDefaultAlignment;
+    if (alignment > kOverMemMaxAlignment) {
+        if (addr_code) *addr_code = engine::OverMemAddrCode::AlignmentTooLarge;
+        return false;
+    }
+    // 与 C++ openShard 同口径（先算 base 再比 file_size，不额外加 header_end 守卫）。
+    const std::uint64_t base =
+        ((shard.header_end + alignment - 1) / alignment) * alignment;
+    if (base > shard.file_size) {
+        if (addr_code) *addr_code = engine::OverMemAddrCode::DataBaseOverFileSize;
+        return false;
+    }
+    // 相对偏移 / 段长为无符号；负值经无符号回绕由后续越界/溢出比较兜住
+    // （对齐 Python 的拒绝语义，不静默环绕）。
+    if (relative_offset > shard.file_size - base) {
+        if (addr_code) *addr_code = engine::OverMemAddrCode::AddressOverflow;
+        return false;
+    }
+    const std::uint64_t absolute_start = base + relative_offset;
+    if (nbytes > shard.file_size - absolute_start) {
+        if (addr_code) *addr_code = engine::OverMemAddrCode::SegmentEndOverFileSize;
+        return false;
+    }
+    if (out != nullptr) {
+        out->shard_id = shard.shard_id;
+        out->data_base = base;
+        out->offset = relative_offset;
+        out->absolute_start = absolute_start;
+        out->absolute_end = absolute_start + nbytes;
+        out->nbytes = nbytes;
+    }
+    return true;
+}
+
+// rt::VESlotPool 段地址换算的注入实现（硬前置②）：把引擎 overmem_compute_segment_
+// address（与 openShard 同口径的段地址算法）适配成 rt::VESegmentAddressFn，注入固定
+// 槽位池，使槽位池段地址换算单一来源在本函数、不另造地址算法。addr_code 用 int 透传
+// OverMemAddrCode（同枚举值，rt 侧不依赖引擎头）。
+bool overmem_segment_address_trampoline(const rt::VEShardSource& shard, std::uint64_t relative_offset,
+                                        std::uint64_t nbytes, rt::VESegmentAddress* out,
+                                        int* addr_code) {
+    OverMemShardSource s;
+    s.shard_id = shard.shard_id;
+    s.header_end = shard.header_end;
+    s.alignment = shard.alignment;
+    s.file_size = shard.file_size;
+    OverMemSegmentAddress r;
+    OverMemAddrCode code{};  // 零初始化 = 无错误码（成功）；失败时由 overmem_compute_segment_address 填
+    const bool ok = overmem_compute_segment_address(s, relative_offset, nbytes, &r, &code);
+    if (out != nullptr) {
+        out->shard_id = r.shard_id;
+        out->data_base = r.data_base;
+        out->offset = r.offset;
+        out->absolute_start = r.absolute_start;
+        out->absolute_end = r.absolute_end;
+        out->nbytes = r.nbytes;
+    }
+    if (addr_code != nullptr) *addr_code = static_cast<int>(code);
+    return ok;
+}
+
+engine::OverMemParseResult overmem_parse_request(
+    const std::vector<std::pair<std::string, std::string>>& kv) {
+    // 五入口统一解析（VC04：五入口拒绝样例）。默认全内存 = 完全没带超内存参数；
+    // 带了其一而缺另一 = 拒绝；显式非法一律拒绝、不回落默认来源
+    // （vc04 README「口径（来源选择）」）。
+    engine::OverMemParseResult r;
+    auto find = [&](const char* key, std::string* val, bool* present) -> bool {
+        for (const auto& e : kv) {
+            if (e.first == key) {
+                *val = e.second;
+                *present = true;
+                return true;
+            }
+        }
+        return false;
+    };
+    std::string modeRaw, budgetRaw, sourceRaw;
+    bool modePresent = false, budgetPresent = false, sourcePresent = false;
+    find("overmem-mode", &modeRaw, &modePresent);
+    find("overmem-budget", &budgetRaw, &budgetPresent);
+    find("overmem-source", &sourceRaw, &sourcePresent);
+
+    if (!modePresent && !budgetPresent && !sourcePresent) {
+        r.is_overmem = false;  // 默认全内存请求
+        r.success = true;
+        return r;
+    }
+    r.is_overmem = true;
+    if (!modePresent || modeRaw.empty() || !budgetPresent || budgetRaw.empty()) {
+        r.code = "overmem_params_missing";  // 超内存请求必填显式模式和预算
+        r.message = "超内存请求必须带显式模式和预算（architecture.md:51）";
+        return r;
+    }
+    // 预算 = 十进制字节（不用 strtoll：与 v1 其它入口同口径手解析，拒绝空/非法）。
+    if (budgetRaw.empty()) {
+        r.code = "overmem_budget_invalid";
+        r.message = "预算为空";
+        return r;
+    }
+    // 预填 request（即使后续校验拒绝也带上 mode/budget，供入口摘要人可读）。
+    r.request.mode = modeRaw;
+    r.request.budget = budgetRaw;
+    r.request.has_source = sourcePresent;
+    r.request.source = sourceRaw;
+    for (const char c : budgetRaw) {
+        if (c < '0' || c > '9') {
+            r.code = "overmem_budget_invalid";
+            r.message = "预算须为十进制字节";
+            return r;
+        }
+    }
+    if (budgetRaw.size() > 1 && budgetRaw[0] == '0') {
+        r.code = "overmem_budget_invalid";
+        r.message = "预算前导零非法";
+        return r;
+    }
+
+    if (!sourcePresent) {
+        // 省略位置：仅当存在经审定来源时才用它（预检阶段以 has_valid_source
+        // 接缝判定；解析层只记 present）。
+        r.success = true;
+        r.request.has_authorized = false;  // 由预检结合上游判定
+        return r;
+    }
+    r.request.has_authorized = false;
+    // 显式来源：空 → EXPLICIT_SOURCE_KIND_MISSING；非 gguf_shard → pack 拒绝 /
+    // EXPLICIT_SOURCE_KIND_UNKNOWN；gguf_shard 授权接缝由预检核。
+    std::string kind = sourceRaw;
+    // trim + 小写（对齐 _kind_from_str 的 strip().lower()）。
+    std::size_t b = 0, e = kind.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(kind[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(kind[e - 1]))) --e;
+    kind = kind.substr(b, e - b);
+    for (auto& c : kind) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (kind.empty()) {
+        r.code = "explicit_source_kind_missing";
+        r.message = "显式来源 kind 为空：拒绝（不回退默认来源）";
+        return r;
+    }
+    if (kind == "pack") {
+        r.code = "source_pack_refused";
+        r.message = "pack 来源在 v1 无产品（VA01.01/02 双源已核）；需审定地址规则，"
+                    "属扩范围，须用户另行批准（VA03.01 0b83b3c2）。唯一来源=GGUF 源分片。";
+        return r;
+    }
+    if (kind != "gguf_shard") {
+        r.code = "explicit_source_kind_unknown";
+        r.message = "显式来源 kind 不在词表：拒绝（不回退默认来源）";
+        return r;
+    }
+    // kind = gguf_shard：授权接缝（authorized_sources 非空 + 上游判定）由预检核；
+    // 解析层只负责「显式合法类别」。
+    r.success = true;
+    return r;
+}
+
+engine::OverMemPrecheckResult overmem_precheck_load(const engine::OverMemPrecheckInput& in) {
+    // §3.3 准入的子集，顺序照 §3.3；预算路径容纳（第 2 步，VC03 预算）与缓冲
+    // 全部分配成功（第 4 步，加载预留）不在本预检。
+    engine::OverMemPrecheckResult r;
+    if (in.request == nullptr) {
+        r.code = "overmem_request_missing";
+        r.message = "预检缺 execute 侧已解析的请求";
+        return r;
+    }
+    // 1. 有路由专家（索引构建的接缝；「索引构建并逐块核对通过」由 VC01 卡落地）。
+    if (in.moe_expert_count <= 0) {
+        r.code = "no_experts";
+        r.message = "计划无路由专家：超内存加载无意义（vc04 验收：注入无专家必拒）";
+        return r;
+    }
+    // 2. 模式非空（参数面已拒空；此处再核 execute 侧传入）。
+    if (in.request->mode.empty()) {
+        r.code = "overmem_mode_missing";
+        r.message = "超内存请求缺显式模式（architecture.md:51）";
+        return r;
+    }
+    // 3. 来源（对齐 select_source 口径）。
+    if (!in.request->has_source) {
+        if (!in.has_valid_source) {
+            r.code = "source_none";
+            r.message = "未显式指定来源且无经审定的可读来源：拒绝（不默认）";
+            return r;
+        }
+        r.ok = true;
+        return r;
+    }
+    std::string kind = in.request->source;
+    std::size_t b = 0, e = kind.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(kind[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(kind[e - 1]))) --e;
+    kind = kind.substr(b, e - b);
+    for (auto& c : kind) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (kind.empty()) {
+        r.code = "explicit_source_kind_missing";
+        r.message = "显式来源 kind 为空：拒绝（不回退默认来源）";
+        return r;
+    }
+    if (kind == "pack") {
+        r.code = "source_pack_refused";
+        r.message = "pack 来源在 v1 无产品：拒绝（待用户扩范围）";
+        return r;
+    }
+    if (kind != "gguf_shard") {
+        r.code = "explicit_source_kind_unknown";
+        r.message = "显式来源 kind 不在词表：拒绝（不回退默认来源）";
+        return r;
+    }
+    // 显式 gguf_shard：授权接缝（authorized_sources 非空 + 上游判定）通过才采用。
+    if (!in.has_valid_source) {
+        r.code = "source_not_authorized";
+        r.message = "显式 GGUF 源分片来源授权接缝未通过：拒绝（不回退默认来源）";
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+
+void overmem_reserve_add(engine::OverMemReservationLedger* ledger, std::uint64_t bytes) {
+    if (ledger == nullptr) return;
+    ledger->pending_bytes.push_back(bytes);
+    ledger->reserved += bytes;
+}
+
+bool overmem_reserve_commit(engine::OverMemReservationLedger* ledger, std::size_t count) {
+    if (ledger == nullptr) return true;
+    if (count > ledger->pending_bytes.size()) return false;
+    for (std::size_t i = 0; i < count; ++i) ledger->committed += ledger->pending_bytes[i];
+    ledger->pending_bytes.erase(ledger->pending_bytes.begin(),
+                                ledger->pending_bytes.begin() + static_cast<std::ptrdiff_t>(count));
+    return true;
+}
+
+void overmem_reserve_rollback(engine::OverMemReservationLedger* ledger) {
+    if (ledger == nullptr) return;
+    ledger->pending_bytes.clear();
+    ledger->reserved = 0;
 }
 
 }  // namespace engine

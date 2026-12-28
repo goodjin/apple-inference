@@ -5,6 +5,7 @@
 #include "qwen4exp.hpp"
 #include "qwen4exp_hc.hpp"
 #include "qwen4exp_int.hpp"
+#include "qwen4exp_overmem.hpp"  // VC04：五入口参数面 + 加载前预检
 #include "qwen4exp_verify.hpp"
 #include "qwen4exp_plan.hpp"
 #include "qwen4exp_precision.hpp"  // K03：精度实验开关 + logits 导出（默认关）
@@ -65,7 +66,11 @@ void printUsage(const char* program) {
                  "usage: %s generate-qwen4exp --model <dir> [--spec <spec.json>]\n"
                  "        (--prompt <text> | --ids <ids.txt|->) --max-tokens <N>\n"
                  "        [--eos-id <id>] [--max-ctx <N>] [--out <jsonl>]\n"
-                 "        [--tune <table.json>] [--tune-ref <jsonl>] [--tune-report <json>]\n",
+                 "        [--tune <table.json>] [--tune-ref <jsonl>] [--tune-report <json>]\n"
+                 "  overmem (optional; default = full-memory, zero path change):\n"
+                 "        --overmem-mode <name> --overmem-budget <bytes>\n"
+                 "        [--overmem-source gguf_shard|pack]  (explicit required;\n"
+                 "         pack refused; omitted source needs authorized shard)\n",
                  program);
 }
 
@@ -248,6 +253,9 @@ int generateMain(int argc, char** argv) {
     std::string tunePath, tuneRefPath, tuneReportPath;
     bool havePrompt = false;
     bool haveIds = false;
+    // VC04 五入口参数面（原始值；present = 是否带了任一 --overmem-* 参数）。
+    bool ovPresent = false;
+    std::string ovMode, ovBudget, ovSource;
     std::uint32_t maxTokens = 16;
     std::uint32_t maxCtx = 4096;
     std::int64_t eosId = -1;
@@ -308,6 +316,22 @@ int generateMain(int argc, char** argv) {
         } else if (a == "--help" || a == "-h") {
             printUsage(argv[0]);
             return a04::kExitOk;
+        } else if (a.rfind("--overmem-", 0) == 0) {
+            // VC04 五入口统一参数面：显式模式 / 预算 / 来源（architecture.md:51；
+            // 解析语义对齐 ws-va02/vc04/vc04_source_selection，拒绝码一致）。只收集
+            // 原始值，统一在下方解析（默认全内存 = 完全没带超内存参数）。
+            std::string* dst = nullptr;
+            const char* name = "";
+            if (a == "--overmem-mode") { dst = &ovMode; name = "--overmem-mode"; }
+            else if (a == "--overmem-budget") { dst = &ovBudget; name = "--overmem-budget"; }
+            else if (a == "--overmem-source") { dst = &ovSource; name = "--overmem-source"; }
+            if (dst == nullptr) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: 未知选项 '%.*s'\n",
+                             static_cast<int>(a.size()), a.data());
+                return a04::kExitInvalidUsage;
+            }
+            if (!needValue(dst, name)) return a04::kExitInvalidUsage;
+            ovPresent = true;
         } else {
             std::fprintf(stderr, "a04 generate-qwen4exp: 未知选项 '%.*s'\n",
                          static_cast<int>(a.size()), a.data());
@@ -349,6 +373,44 @@ int generateMain(int argc, char** argv) {
         return a04::kExitRuntimeError;
     }
     const engine::Qwen4expHparams& hp = plan.hparams();
+
+    // ---- VC04：五入口参数面解析 + 加载前预检（architecture.md §2.1/§3.3）----
+    // 预检必须在碰设备/加载之前完成（服务在 load_qwen4exp_weights 前完成模式
+    // 准入）。默认全内存路径（未带 --overmem-*）解析直接通过、行为逐位不变。
+    const engine::OverMemRequest* ovReq = nullptr;
+    engine::OverMemRequest ovReqStorage;
+    engine::OverMemReservationLedger ovReserve;
+    std::vector<std::pair<std::string, std::string>> ovKv;
+    if (ovPresent) {
+        if (!ovMode.empty()) ovKv.emplace_back("overmem-mode", ovMode);
+        if (!ovBudget.empty()) ovKv.emplace_back("overmem-budget", ovBudget);
+        if (!ovSource.empty()) ovKv.emplace_back("overmem-source", ovSource);
+        const engine::OverMemParseResult ovp = engine::overmem_parse_request(ovKv);
+        if (!ovp.success) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: 超内存参数拒绝 [%s] %s\n",
+                         ovp.code.c_str(), ovp.message.c_str());
+            return a04::kExitInvalidUsage;
+        }
+        if (ovp.is_overmem) {
+            // 来源授权接缝：has_valid_source = 计划确有路由专家（索引构建的
+            // 接缝；VC01 卡落地逐块核对）。显式来源合法但无授权 → 预检拒绝。
+            const bool hasValidSource = hp.n_expert > 0;
+            const engine::OverMemPrecheckInput pci{&ovp.request, hp.n_expert,
+                                                   hasValidSource};
+            const engine::OverMemPrecheckResult pcr = engine::overmem_precheck_load(pci);
+            if (!pcr.ok) {
+                std::fprintf(stderr, "a04 generate-qwen4exp: 超内存预检拒绝 [%s] %s\n",
+                             pcr.code.c_str(), pcr.message.c_str());
+                return a04::kExitInvalidUsage;
+            }
+            ovReqStorage = ovp.request;
+            ovReq = &ovReqStorage;
+            std::fprintf(stderr,
+                         "a04 generate-qwen4exp: overmem mode=%s budget=%s source=%s\n",
+                         ovReqStorage.mode.c_str(), ovReqStorage.budget.c_str(),
+                         ovReqStorage.has_source ? ovReqStorage.source.c_str() : "(default)");
+        }
+    }
 
     // 2) token ids（文本 prompt 走 G00-tok encode）
     std::vector<std::int32_t> ids;
@@ -469,7 +531,12 @@ int generateMain(int argc, char** argv) {
     engine::HybridStatus st;
     {
         RT_PROFILE_SCOPE("cmd.weights_load");
-        st = engine::load_qwen4exp_weights(pool, plan, modelDir, weights);
+        // VC04：ovReq 非空 = 已通过加载前预检，按「预留→填充」加载；为空 =
+        // 默认全内存路径，逐位不变。overmem 未请求时传 (nullptr, nullptr) 回到
+        // 原 5 参重载路径（off 逐位不变走到实际调用点）。
+        st = engine::load_qwen4exp_weights(pool, plan, modelDir, weights, "g09.hybrid",
+                                           ovReq,
+                                           ovReq != nullptr ? &ovReserve : nullptr);
     }
     if (!st.ok()) {
         std::fprintf(stderr, "a04 generate-qwen4exp: 权重加载失败: %s\n", hybridText(st).c_str());

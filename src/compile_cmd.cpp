@@ -8,6 +8,12 @@
 #include "json.hpp"
 #include "plan.hpp"
 #include "planner.hpp"
+#include "qwen4exp_overmem_cli.hpp"
+// VC02（B2b）：混合编译分支校验器——只对 architecture=="qwen4exp" 的 spec 生效，
+// 校验 spec.plan_annotation 段（annotation_version 已知才放行）+ 人可读摘要。
+// 独立于通用 compile 的 qwen3 路径：不 import、不 monkey-patch compiler/ 任何
+// 文件；plan_id 复用 compiler::plan::plan_key（同一冻结公式）。
+#include "qwen4exp_mix_branch.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -470,6 +476,48 @@ compiler::fingerprint::SpecFingerprint make_spec_fingerprint(const compiler::ir:
     return f;
 }
 
+namespace {
+
+// VC02（B2b）：qwen4exp 专属旁路——只读 spec.json 文本，识别混合架构并校验
+// plan_annotation 段（annotation_version 已知才放行）+ 摘要；**不产通用 Plan
+// 文件、不改 compiler/ 通用路径**。spec 非 qwen4exp（含 qwen3 等其它架构）时
+// 返回 ok=false 且 code=mode_not_qwen4exp，调用方据此走原有通用 compile 路径，
+// 一行未改。
+//
+// 只做 plan_annotation **段存在性/结构/类型/annotation_version 取值**校验；段
+// 内各键取值与 spec/分片/VC01 附表的一致性核对由运行时消费检查负责（见
+// qwen4exp_mix_branch.hpp 文件头与 VC02 卡口径）。
+MixCompileSummary mix_compile_branch(const std::string& specText,
+                                     const std::string& modelSha,
+                                     const std::string& deviceKey,
+                                     long long limitBytes, bool hasLimit) {
+    Value root;
+    const compiler::json::ParseStatus parsed = compiler::json::parse(specText, &root);
+    if (!parsed.ok) {
+        // spec 文本本身不合法不是本分支的职责（通用 compile 的 parse_spec 已
+        // 在别处给出更细的字段级错误）；这里只表明无法走混合分支。
+        MixCompileSummary out;
+        out.ok = false;
+        out.code = mix_code::SpecMissing;
+        out.message = std::string("spec.json 解析失败: ") + parsed.message;
+        return out;
+    }
+    const MixSummary s = a04::compile::mix_compile_branch_summary(root, modelSha, deviceKey,
+                                                    limitBytes, hasLimit);
+    MixCompileSummary out;
+    out.ok = s.ok;
+    out.code = s.code;
+    out.mode = s.mode;
+    out.annotation_version = s.annotation_version;
+    out.plan_id_prefix = s.plan_id_prefix;
+    out.n_solved = s.n_solved;
+    out.message = s.ok ? "qwen4exp 混合编译分支校验通过（不产通用 Plan 文件）"
+                       : std::string("混合编译分支校验失败: ") + s.code;
+    return out;
+}
+
+}  // namespace
+
 bool build_phase(const compiler::ir::Spec& spec, compiler::ir::Phase phase,
                  compiler::ir::Ir* ir, compiler::planner::Plan* layout, std::string* err) {
     const compiler::ir::Status st = compiler::ir::build_ir(spec, phase, ir);
@@ -494,6 +542,12 @@ bool build_phase(const compiler::ir::Spec& spec, compiler::ir::Phase phase,
 
 CompileOutcome compile(const std::string& specPath, const std::string& modelPath,
                        const std::string& planDir) {
+    return compile(specPath, modelPath, planDir, "full_memory");
+}
+
+// VC04：带 mode 的 compile（五入口预检过后的模式名；默认 full_memory）。
+CompileOutcome compile(const std::string& specPath, const std::string& modelPath,
+                       const std::string& planDir, const std::string& mode) {
     std::error_code ec;
 
     // 1) spec.json：路径 / 读取 / 解析（用法错误 2；读错误 4）。
@@ -586,6 +640,15 @@ CompileOutcome compile(const std::string& specPath, const std::string& modelPath
     }
     compiler::plan::cleanup_stale_temps(planDir);
 
+    // VC02（B2b）：qwen4exp 混合编译旁路——只读 spec 文本（不重解析、不产 Plan
+    // 文件），校验 spec.plan_annotation 段并把摘要附到 stdout JSON。仅在
+    // architecture=="qwen4exp" 时生效（mix_compile_branch 内部按模式识别，异名
+    // 架构返回 mode_not_qwen4exp 分支结果、不介入）；通用 qwen3 compile 路径
+    // 与既有 stdout 字段一行未改（只在末尾追加可选字段）。
+    const MixCompileSummary mix =
+        mix_compile_branch(specText, modelSha, deviceKey, 0, false);
+    const bool is_qwen4exp = (spec.architecture == "qwen4exp");
+
     // 8) 两份 Plan：文档 → 序列化 → 键 → 原子发布。
     const bool hasEos = spec.tokenizer.eos_id >= 0;
     struct PhaseJob {
@@ -631,6 +694,8 @@ CompileOutcome compile(const std::string& specPath, const std::string& modelPath
 
     CompileOutcome out;
     out.exitCode = a04::kExitOk;
+    // VC04：摘要带 mode（五入口预检结论；默认 full_memory）。
+    out.summary.mode = mode;
     out.summary.prefillPlan = jobs[0].planPath;
     out.summary.decodePlan = jobs[1].planPath;
     out.summary.planKeyPrefix = jobs[0].planKey.substr(0, 16);
@@ -639,11 +704,29 @@ CompileOutcome compile(const std::string& specPath, const std::string& modelPath
 
     Value summary = Value::object();
     summary.set("ok", Value::boolean(true));
+    // VC04：摘要带 mode（人可读）；成功时 reason_code 为空。
+    summary.set("mode", Value::string(out.summary.mode));
+    summary.set("reason_code", Value::string(out.summary.reasonCode));
     summary.set("prefill_plan", Value::string(out.summary.prefillPlan));
     summary.set("decode_plan", Value::string(out.summary.decodePlan));
     summary.set("plan_key_prefix", Value::string(out.summary.planKeyPrefix));
     summary.set("op_count", Value::integer(out.summary.opCount));
     summary.set("buffer_count", Value::integer(out.summary.bufferCount));
+    if (is_qwen4exp) {
+        // VC02：qwen4exp 专属旁路摘要（通用 qwen3 路径不出现这些字段）。
+        Value mix_value = Value::object();
+        mix_value.set("ok", Value::boolean(mix.ok));
+        mix_value.set("code", Value::string(mix.code));
+        mix_value.set("mode", Value::string(mix.mode));
+        mix_value.set("annotation_version",
+                      Value::integer(mix.annotation_version));
+        mix_value.set("plan_id_prefix", Value::string(mix.plan_id_prefix));
+        if (mix.n_solved >= 0) {
+            mix_value.set("n_solved", Value::integer(mix.n_solved));
+        }
+        mix_value.set("message", Value::string(mix.message));
+        summary.set("mix_compile_branch", std::move(mix_value));
+    }
     out.summary.summaryJson = compiler::json::serialize(summary, false);
     return out;
 }
@@ -654,6 +737,11 @@ void print_usage(const char* program) {
     std::fprintf(stderr,
                  "usage: %s compile --spec <spec.json> --model <model.gguf> --plan-dir <dir>\n",
                  program);
+    std::fprintf(stderr,
+                 "  overmem (optional; default = full-memory, zero path change):\n"
+                 "        --overmem-mode <name> --overmem-budget <bytes>\n"
+                 "        [--overmem-source gguf_shard|pack]  (explicit required;\n"
+                 "         pack refused; omitted source needs authorized shard)\n");
 }
 
 }  // namespace
@@ -665,6 +753,12 @@ int compileMain(int argc, char** argv) {
     bool haveSpec = false;
     bool haveModel = false;
     bool haveDir = false;
+    // VC04 五入口统一参数面（compile 是五入口之五）：显式模式 / 预算 / 来源。
+    // compile 不加载权重、不跑推理，只产摘要；预检在编译前完成（模式/租户/
+    // 预算准入），显式非法一律拒绝、不回落默认来源。
+    bool ovPresent = false;   // 是否带了任一 --overmem-* 参数
+    bool ovModeSet = false, ovBudgetSet = false, ovSourceSet = false;
+    std::string ovMode, ovBudget, ovSource;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         auto take = [&](std::string* dst, bool* flag) -> bool {
@@ -692,6 +786,25 @@ int compileMain(int argc, char** argv) {
             ok = take(&modelPath, &haveModel);
         } else if (arg == "--plan-dir") {
             ok = take(&planDir, &haveDir);
+        } else if (arg.rfind("--overmem-", 0) == 0) {
+            bool* flag = nullptr;
+            std::string* dst = nullptr;
+            const char* name = "";
+            if (arg == "--overmem-mode") { dst = &ovMode; flag = &ovModeSet; name = "--overmem-mode"; }
+            else if (arg == "--overmem-budget") { dst = &ovBudget; flag = &ovBudgetSet; name = "--overmem-budget"; }
+            else if (arg == "--overmem-source") { dst = &ovSource; flag = &ovSourceSet; name = "--overmem-source"; }
+            if (dst == nullptr) {
+                std::fprintf(stderr, "a04 compile: 未知选项 '%.*s'\n",
+                             static_cast<int>(arg.size()), arg.data());
+                print_usage(argv[0]);
+                return a04::kExitInvalidUsage;
+            }
+            if (!take(dst, flag)) {
+                print_usage(argv[0]);
+                return a04::kExitInvalidUsage;
+            }
+            ovPresent = true;
+            ok = true;
         } else {
             std::fprintf(stderr, "a04 compile: 未知选项 '%.*s'\n",
                          static_cast<int>(arg.size()), arg.data());
@@ -708,7 +821,41 @@ int compileMain(int argc, char** argv) {
         print_usage(argv[0]);
         return a04::kExitInvalidUsage;
     }
-    const CompileOutcome out = compile(specPath, modelPath, planDir);
+
+    // VC04：compile 入口启动预检（五入口最后一项）。compile 不加载权重，无
+    // 计划路由专家数；预检只做参数面 + 来源口径。用 n_expert=1 跳过「无专家」
+    // 拒绝（compile 不分配专家缓冲），只校验参数面 + 来源词表。默认全内存
+    // 路径直接通过。
+    if (ovPresent) {
+        const auto ov = a04::qwen4exp::overmemRunPrecheck(ovPresent, ovMode, ovBudget, ovSource,
+                                                     /*n_expert=*/1);
+        if (!ov.success) {
+            // 拒绝：人可读 JSON 带 mode + 原因码（lead O2）。mode 取请求里的
+            // 显式模式（可能为空=未给模式）；默认全内存时 mode=full_memory。
+            const std::string modeOut =
+                !ov.request.mode.empty() ? ov.request.mode : std::string("full_memory");
+            Value err = Value::object();
+            err.set("ok", Value::boolean(false));
+            err.set("mode", Value::string(modeOut));
+            err.set("reason_code", Value::string(ov.code));
+            err.set("reason", Value::string(ov.message));
+            std::fprintf(stderr, "a04 compile: %s\n",
+                         compiler::json::serialize(err, false).c_str());
+            return a04::kExitInvalidUsage;
+        }
+        // 成功且超内存：把 mode 带进摘要（compile() 填）。
+        if (ov.is_overmem) {
+            std::fprintf(stderr,
+                         "a04 compile: overmem mode=%s budget=%s source=%s\n",
+                         ov.request.mode.c_str(), ov.request.budget.c_str(),
+                         ov.request.has_source ? ov.request.source.c_str() : "(default)");
+        }
+    }
+
+    // VC04：成功时把预检的模式名带进 compile()→摘要（默认 full_memory）。
+    const std::string modeOut =
+        (ovPresent && !ovMode.empty()) ? ovMode : std::string("full_memory");
+    const CompileOutcome out = compile(specPath, modelPath, planDir, modeOut);
     if (out.exitCode != a04::kExitOk) {
         std::fprintf(stderr, "a04 compile: %s\n", out.error.c_str());
         return out.exitCode;

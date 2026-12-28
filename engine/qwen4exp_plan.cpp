@@ -27,6 +27,8 @@
 #include <sstream>
 #include <utility>
 
+#include <CommonCrypto/CommonDigest.h>
+
 namespace engine {
 namespace {
 
@@ -814,6 +816,614 @@ struct ExpectedSlot {
     std::vector<std::uint64_t> dims;
 };
 
+// SHA-256（十六进制，小写）——VC01 的 model_fingerprint 按 VB04.spec 契约 =
+// SHA-256(spec.json 字节)，与 compiler/fingerprint.cpp 同一算法口径。
+// C2 spec 绑定：附注 model_fingerprint 必须等于 SHA-256(spec 原始字节)。
+std::string sha256_hex(const std::string& data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), digest);
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(2 * CC_SHA256_DIGEST_LENGTH);
+    for (unsigned char byte : digest) {
+        out.push_back(kHex[byte >> 4]);
+        out.push_back(kHex[byte & 0x0F]);
+    }
+    return out;
+}
+
+// 从 spec.json 文本中剔除顶层 "expert_index" 键，得到「独立 spec.json 正文」字节。
+// 用于 C2：model_fingerprint = SHA-256(spec.json 字节)，附表不属 spec.json 正文
+// （契约上附表另存一文件）。剔除失败（找不到键/括号不配平）时原样返回 spec_text。
+std::string strip_expert_index_key(const std::string& spec_text) {
+    const std::string key = "\"expert_index\"";
+    const std::size_t k = spec_text.find(key);
+    if (k == std::string::npos) return spec_text;
+    // 找该键值的起始（跳过空白与冒号）。
+    std::size_t i = k + key.size();
+    auto skip_ws = [&]() {
+        while (i < spec_text.size() &&
+               (spec_text[i] == ' ' || spec_text[i] == '\t' ||
+                spec_text[i] == '\n' || spec_text[i] == '\r' || spec_text[i] == ':'))
+            ++i;
+    };
+    skip_ws();
+    if (i >= spec_text.size()) return spec_text;
+    // 定位值对象/数组的 [open, close)。
+    char open = spec_text[i];
+    char close = (open == '{') ? '}' : (open == '[') ? ']' : '\0';
+    if (close == '\0') return spec_text;  // 标量值：不处理（expert_index 应为对象）
+    int depth = 0;
+    std::size_t j = i;
+    bool in_str = false, esc = false;
+    for (; j < spec_text.size(); ++j) {
+        char c = spec_text[j];
+        if (in_str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == open) ++depth;
+        else if (c == close) {
+            --depth;
+            if (depth == 0) { ++j; break; }
+        }
+    }
+    // 剔除 [k, j)，并吸收紧随其后的一个逗号（若存在）。
+    std::size_t end = j;
+    std::size_t m = end;
+    while (m < spec_text.size() &&
+           (spec_text[m] == ' ' || spec_text[m] == '\t' ||
+            spec_text[m] == '\n' || spec_text[m] == '\r'))
+        ++m;
+    if (m < spec_text.size() && spec_text[m] == ',') end = m + 1;
+    std::string out = spec_text.substr(0, k) + spec_text.substr(end);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// VC01：spec 的 expert_index 段 → Qwen4expExpertIndexAnnotation
+//        （EIA v1 导入期校验 C1–C11，validator.py 对齐）
+// ---------------------------------------------------------------------------
+//
+// 契约：VB04.spec（报告 0899f8fc 第五节）+ 已 ACCEPTED 的 Python 参考候选
+// ws-va02/vc01（expert_index.py / validator.py，EIA v1）。段存在即按 §5
+// C1–C11 逐项校验，任一不过确定性拒绝、不降级：
+//   C1 版本与标签（expert_index_version==1、layout、checksum_algorithm）；
+//   C2 spec 绑定（architecture/spec_version、model_fingerprint==SHA-256(spec 字节)）；
+//   C3 分片（附表 shards 与 spec.shards 及实测分片头部事实一致、alignment 上限、
+//       data_base 重算与范围）；
+//   C4 几何（几何维值现算自 spec.kv/qwen4exp；另读附表 geometry 对象校验字段
+//       闭集、moe_layers==[0..block_count-1]、row_count==moe_layers×n_expert×3）；
+//   C8 静态上限（n_embd/n_ff_exp ≤ 2^20）；
+//   C5/C6/C7/C9/C10/C11 行完整性（张量名/轴序/双等式/上限/段界/align_rem/
+//       段间不重叠/跨张量不重叠/行唯一性与顺序）。
+//
+// 不在本附注导入期做（与 Python compile_recheck 口径一致）：
+//   - C12 校验值（每段 SHA-256）：读分片字节，属运行时消费检查（§6.4）；本附注
+//     只核 checksum 字段为 64 位小写 hex。
+//   - C13 自检（序列化再解析往返）：C++ 暂无 serialize_appendix 等价物。
+//
+// 段缺失 → 视为「未采集附注」（非错误，旧 spec 无此段照常加载）；段存在但
+// 任一校验不过 → 明确拒收（st 置为对应 EIA_* 码）。
+//
+// 入参：
+//   root      —— spec.json 顶层对象（取 kv/qwen4exp 现算几何、spec.shards、
+//                spec.tensors 做 C3/C5/C10 交叉核对）。
+//   spec_text —— spec.json 原始字节（C2：model_fingerprint==SHA-256(spec_text)）。
+//   shards    —— 已读入的分片（read_shards 结果，携带 header_end/alignment/
+//                data_base 头部事实，C3 用）。
+//   tensors   —— 已读入的 spec 张量表（C5 轴序 / C10 跨张量重叠用）。
+// 返回 false 时 st 已置为对应错误；返回 true 且 out.expert_index_version 为
+// K_EXPERT_INDEX_VERSION 表示附注采集并通过 C1–C11。
+bool parse_expert_index_annotation(const JsonValue& root,
+                                   const std::string& spec_text,
+                                   const std::vector<Qwen4expShard>& shards,
+                                   const std::vector<Qwen4expTensor>& tensors,
+                                   Qwen4expExpertIndexAnnotation& out,
+                                   Qwen4expPlanStatus& st) {
+    const JsonValue* seg = root.find("expert_index");
+    if (seg == nullptr) {
+        // 段缺失：非错误，只是本次未采集附注（旧 spec 无此段）。
+        return true;
+    }
+    const std::string where = "expert_index";
+    if (!seg->is_object()) {
+        st = fail(Qwen4expPlanCode::ParseError, where,
+                  "字段 expert_index 应为对象");
+        return false;
+    }
+    // 顶层字段闭集（validator.py _TOP_KEYS 8 键）。
+    static const char* kTopKeys[] = {
+        "expert_index_version", "layout", "model_fingerprint",
+        "checksum_algorithm", "geometry", "page_size", "shards", "segments",
+    };
+    for (const auto& kv : seg->obj) {
+        bool known = false;
+        for (const char* k : kTopKeys) {
+            if (kv.first == k) { known = true; break; }
+        }
+        if (!known) {
+            st = fail(Qwen4expPlanCode::ExpertIndexUnknown, where,
+                      "expert_index 含未知字段 " + kv.first);
+            return false;
+        }
+    }
+
+    // --- C1 版本与标签 ---
+    const JsonValue* ver = seg->find("expert_index_version");
+    if (ver == nullptr || !ver->is_number() || !ver->is_int ||
+        ver->i != K_EXPERT_INDEX_VERSION) {
+        st = fail(Qwen4expPlanCode::ExpertIndexUnknown, where,
+                  "expert_index.expert_index_version 未知（必须为 1）");
+        return false;
+    }
+    out.expert_index_version = static_cast<int>(ver->i);
+    const JsonValue* layout = seg->find("layout");
+    if (layout == nullptr || !layout->is_string() ||
+        layout->str != "gguf_shards_route_expert_last_v1") {
+        st = fail(Qwen4expPlanCode::ExpertIndexUnknown,
+                  where + ".layout",
+                  "expert_index.layout 未知（必须为 gguf_shards_route_expert_last_v1）");
+        return false;
+    }
+    out.layout = layout->str;
+    const JsonValue* calgo = seg->find("checksum_algorithm");
+    if (calgo == nullptr || !calgo->is_string() || calgo->str != "sha256") {
+        st = fail(Qwen4expPlanCode::ExpertIndexUnknown,
+                  where + ".checksum_algorithm",
+                  "expert_index.checksum_algorithm 未知（必须为 sha256）");
+        return false;
+    }
+    out.checksum_algorithm = calgo->str;
+
+    // --- C2 spec 绑定 ---
+    const JsonValue* arch = root.find("architecture");
+    const JsonValue* sver = root.find("spec_version");
+    if (arch == nullptr || !arch->is_string() || arch->str != "qwen4exp" ||
+        sver == nullptr || !sver->is_number() || !sver->is_int || sver->i != 1) {
+        st = fail(Qwen4expPlanCode::ExpertIndexMismatch, where,
+                  "spec.architecture/spec_version 不符（须 qwen4exp / 1）");
+        return false;
+    }
+    const JsonValue* fp = seg->find("model_fingerprint");
+    if (fp == nullptr || !fp->is_string()) {
+        st = fail(Qwen4expPlanCode::ExpertIndexMismatch,
+                  where + ".model_fingerprint",
+                  "expert_index.model_fingerprint 缺失或不是字符串");
+        return false;
+    }
+    // model_fingerprint = SHA-256(spec.json 字节)。契约上 spec.json 与专家索引
+    // 附表是**两个文件**：附表（expert_index 段/文件）不属 spec.json 正文，故指纹
+    // 对「去掉 expert_index 键后的 spec 文本」计算（与 Python 参考 spec_bytes 口径
+    // 一致——附表另存，不内嵌进 spec.json 字节）。本附注采集把段内嵌进 spec 仅为
+    // 一次性传参，哈希时须剔除该键，等价于对独立 spec.json 字节取指纹。
+    out.model_fingerprint = sha256_hex(strip_expert_index_key(spec_text));
+    if (fp->str != out.model_fingerprint) {
+        st = fail(Qwen4expPlanCode::ExpertIndexMismatch,
+                  where + ".model_fingerprint",
+                  "model_fingerprint 与 SHA-256(spec.json) 不符");
+        return false;
+    }
+
+    // --- C4 几何（维值现算自 spec.kv 与 spec.qwen4exp；附表 geometry 对象的
+    //       moe_layers/row_count 在 C8 后单独校验；先于 C3 便于索引分片）---
+    const JsonValue* kv = root.find("kv");
+    const JsonValue* qwen = root.find("qwen4exp");
+    if (kv == nullptr || !kv->is_object() || qwen == nullptr || !qwen->is_object()) {
+        st = fail(Qwen4expPlanCode::ExpertIndexGeometry, where + ".geometry",
+                  "spec.kv 或 spec.qwen4exp 缺失或不是对象（几何现算失败）");
+        return false;
+    }
+    auto geom_int = [&](const JsonValue& obj, const char* key, long long& dst)
+        -> bool {
+        const JsonValue* v = obj.find(key);
+        if (v == nullptr || !v->is_number() || !v->is_int) return false;
+        dst = v->i;
+        return true;
+    };
+    long long bc = 0, n_embd = 0, n_expert = 0, n_expert_used = 0, n_ff_exp = 0;
+    if (!geom_int(*kv, "block_count", bc) || bc <= 0 ||
+        !geom_int(*kv, "embedding_length", n_embd) || n_embd <= 0 ||
+        !geom_int(*qwen, "expert_count", n_expert) || n_expert <= 0 ||
+        !geom_int(*qwen, "expert_used_count", n_expert_used) ||
+        n_expert_used <= 0 ||
+        !geom_int(*qwen, "expert_feed_forward_length", n_ff_exp) ||
+        n_ff_exp <= 0) {
+        st = fail(Qwen4expPlanCode::ExpertIndexGeometry, where + ".geometry",
+                  "几何字段缺失/非正整数（block_count/n_embd/n_expert/"
+                  "n_expert_used/n_ff_exp）");
+        return false;
+    }
+    // --- C8 静态上限（对几何）---
+    constexpr long long kDimMax = 1LL << 20;  // 2^20
+    if (n_embd > kDimMax || n_ff_exp > kDimMax) {
+        st = fail(Qwen4expPlanCode::ExpertIndexLimit, where + ".geometry",
+                  "n_embd/n_ff_exp 超静态上限（2^20）");
+        return false;
+    }
+
+    // --- C4 附表 geometry 对象校验（validator.py:178-193）---
+    // 几何维值现算自 spec.kv/qwen4exp（上面），另读附表 geometry 对象核 moe_layers
+    // 与 row_count：moe_layers==[0..block_count-1]、row_count==moe_layers×n_expert×3。
+    // 字段闭集（_GEOMETRY_KEYS 7 键）逐一核对，任一不过即拒（EIA_BAD_GEOMETRY）。
+    {
+        static const char* kGeomKeys[] = {
+            "block_count", "moe_layers", "n_expert", "n_expert_used", "n_embd",
+            "n_ff_exp", "row_count",
+        };
+        const JsonValue* geom = seg->find("geometry");
+        if (geom == nullptr || !geom->is_object()) {
+            st = fail(Qwen4expPlanCode::ExpertIndexGeometry,
+                      where + ".geometry",
+                      "expert_index.geometry 缺失或不是对象");
+            return false;
+        }
+        for (const auto& kv2 : geom->obj) {
+            bool known = false;
+            for (const char* k : kGeomKeys) {
+                if (kv2.first == k) { known = true; break; }
+            }
+            if (!known) {
+                st = fail(Qwen4expPlanCode::ExpertIndexGeometry,
+                          where + ".geometry",
+                          "geometry 含未知字段 " + kv2.first);
+                return false;
+            }
+        }
+        // moe_layers == [0..bc-1]（连续、从 0 起、长度 bc）。
+        const JsonValue* moe = geom->find("moe_layers");
+        if (moe == nullptr || !moe->is_array() ||
+            moe->arr.size() != static_cast<std::size_t>(bc)) {
+            st = fail(Qwen4expPlanCode::ExpertIndexGeometry,
+                      where + ".geometry.moe_layers",
+                      "geometry.moe_layers 长度 != block_count");
+            return false;
+        }
+        for (long long i = 0; i < bc; ++i) {
+            const JsonValue& v = moe->arr[static_cast<std::size_t>(i)];
+            if (!v.is_number() || !v.is_int || v.i != i) {
+                st = fail(Qwen4expPlanCode::ExpertIndexGeometry,
+                          where + ".geometry.moe_layers",
+                          "geometry.moe_layers != [0..block_count-1]");
+                return false;
+            }
+        }
+        // row_count == moe_layers × n_expert × 3（== bc × n_expert × 3）。
+        const JsonValue* rc = geom->find("row_count");
+        const long long want_rc = bc * n_expert * 3;
+        if (rc == nullptr || !rc->is_number() || !rc->is_int ||
+            rc->i != want_rc) {
+            st = fail(Qwen4expPlanCode::ExpertIndexGeometry,
+                      where + ".geometry.row_count",
+                      "geometry.row_count 与 moe_layers×n_expert×3 不符");
+            return false;
+        }
+    }
+
+    // --- C3 分片 ---
+    const JsonValue* app_shards = seg->find("shards");
+    if (app_shards == nullptr || !app_shards->is_array()) {
+        st = fail(Qwen4expPlanCode::ExpertIndexShard, where + ".shards",
+                  "expert_index.shards 缺失或不是数组");
+        return false;
+    }
+    static const char* kShardKeys[] = {
+        "name", "bytes", "sha256", "header_end", "alignment", "data_base",
+    };
+    auto shard_keys_ok = [&](const JsonValue& item, std::string& what) -> bool {
+        if (!item.is_object()) {
+            st = fail(Qwen4expPlanCode::ExpertIndexShard, what,
+                      "shards 元素应为对象");
+            return false;
+        }
+        for (const auto& kv2 : item.obj) {
+            bool known = false;
+            for (const char* k : kShardKeys) {
+                if (kv2.first == k) { known = true; break; }
+            }
+            if (!known) {
+                st = fail(Qwen4expPlanCode::ExpertIndexShard, what,
+                          "shards 含未知字段 " + kv2.first);
+                return false;
+            }
+        }
+        return true;
+    };
+    if (app_shards->arr.size() != shards.size()) {
+        st = fail(Qwen4expPlanCode::ExpertIndexShard, where + ".shards",
+                  "shards 长度与分片数不一致");
+        return false;
+    }
+    auto ceil_div = [](long long a, long long b) -> long long {
+        // 向上取整除法（b>0），与 Python -(-a // b) 同义；C++ 向零截断，故用
+        // (a + b - 1) / b 表达（a,b 均非负时等价）。
+        return b > 0 ? (a + b - 1) / b : 0;
+    };
+    for (std::size_t i = 0; i < app_shards->arr.size(); ++i) {
+        const JsonValue& item = app_shards->arr[i];
+        std::string what = where + ".shards[" + std::to_string(i) + "]";
+        if (!shard_keys_ok(item, what)) return false;
+        const JsonValue* nm = item.find("name");
+        const JsonValue* by = item.find("bytes");
+        const JsonValue* sh = item.find("sha256");
+        const Qwen4expShard& real = shards[i];
+        if (nm == nullptr || !nm->is_string() || nm->str != real.name ||
+            by == nullptr || !by->is_number() || !by->is_int ||
+            by->i != static_cast<long long>(real.bytes) ||
+            sh == nullptr || !sh->is_string() || sh->str != real.sha256) {
+            st = fail(Qwen4expPlanCode::ExpertIndexShard, what,
+                      "shards[" + std::to_string(i) + "] 与实测分片不符");
+            return false;
+        }
+        // 头部事实（header_end/alignment/data_base）与分片表一致。
+        const JsonValue* he = item.find("header_end");
+        const JsonValue* al = item.find("alignment");
+        const JsonValue* db = item.find("data_base");
+        if (he == nullptr || !he->is_number() || !he->is_int ||
+            he->i != static_cast<long long>(real.header_end) ||
+            al == nullptr || !al->is_number() || !al->is_int ||
+            al->i != static_cast<long long>(real.alignment) ||
+            db == nullptr || !db->is_number() || !db->is_int ||
+            db->i != static_cast<long long>(real.data_base)) {
+            st = fail(Qwen4expPlanCode::ExpertIndexShard, what,
+                      "shards[" + std::to_string(i) + "] 头部事实与分片表不符");
+            return false;
+        }
+        if (real.alignment > kDimMax) {
+            st = fail(Qwen4expPlanCode::ExpertIndexAlignment, what,
+                      "shards[" + std::to_string(i) + "] alignment > 2^20");
+            return false;
+        }
+        // data_base 重算核对：ceil(header_end/alignment)×alignment。
+        long long want_db =
+            ceil_div(static_cast<long long>(real.header_end),
+                     static_cast<long long>(real.alignment)) *
+            static_cast<long long>(real.alignment);
+        if (want_db != static_cast<long long>(real.data_base)) {
+            st = fail(Qwen4expPlanCode::ExpertIndexShard, what,
+                      "shards[" + std::to_string(i) + "] data_base 重算不符");
+            return false;
+        }
+        if (real.data_base > real.bytes) {
+            st = fail(Qwen4expPlanCode::ExpertIndexRange, what,
+                      "shards[" + std::to_string(i) + "] data_base 超文件大小");
+            return false;
+        }
+    }
+    out.shard_count = app_shards->arr.size();
+
+    // --- C11 段数（row_count == block_count×n_expert×3）---
+    const JsonValue* segments = seg->find("segments");
+    if (segments == nullptr || !segments->is_array()) {
+        st = fail(Qwen4expPlanCode::ExpertIndexRow, where + ".segments",
+                  "expert_index.segments 缺失或不是数组");
+        return false;
+    }
+    const long long row_count = bc * n_expert * 3;
+    if (static_cast<long long>(segments->arr.size()) != row_count) {
+        st = fail(Qwen4expPlanCode::ExpertIndexRow, where + ".segments",
+                  "segments 行数 " + std::to_string(segments->arr.size()) +
+                      " != row_count " + std::to_string(row_count));
+        return false;
+    }
+    out.segment_count = segments->arr.size();
+
+    // page_size（C11 align_rem 用）。
+    const JsonValue* page = seg->find("page_size");
+    if (page == nullptr || !page->is_number() || !page->is_int || page->i <= 0) {
+        st = fail(Qwen4expPlanCode::ExpertIndexChecksum, where + ".page_size",
+                  "expert_index.page_size 缺失或不是正整数");
+        return false;
+    }
+    const long long page_size = page->i;
+    out.page_size = static_cast<std::uint64_t>(page_size);
+
+    // --- C5/C6/C7/C9/C10/C11 逐段 ---
+    static const char* kSegNames[3] = {"gate", "up", "down"};
+    static const char* kSegKeys[] = {
+        "layer", "expert", "seg", "tensor", "shard", "shard_index", "offset",
+        "length", "rows", "n", "row_stride", "dtype", "type_id", "align_rem",
+        "checksum",
+    };
+    // 行序期望：layer↑ → seg↑ → expert↑。idx → (layer, expert, seg)。
+    auto expected_key = [&](long long idx, long long& layer, long long& expert,
+                            long long& sg) {
+        const long long per_layer = n_expert * 3;
+        layer = idx / per_layer;
+        const long long rem = idx % per_layer;
+        sg = rem / n_expert;
+        expert = rem % n_expert;
+    };
+    // 段间区间（同分片）与路由张量名集合（跨张量重叠用）。
+    std::vector<std::vector<std::pair<long long, long long>>> seg_intervals(
+        shards.size());
+    std::vector<std::vector<std::string>> route_names(shards.size());
+    // shard 名 → 索引（跨张量重叠检查用）。
+    auto shard_index_of = [&](const std::string& nm) -> long long {
+        for (std::size_t k = 0; k < shards.size(); ++k) {
+            if (shards[k].name == nm) return static_cast<long long>(k);
+        }
+        return -1;
+    };
+    auto ends_with = [](const std::string& s, const std::string& suf) {
+        return s.size() >= suf.size() &&
+               s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    constexpr long long kNMax = 8192;
+    constexpr long long kRowsMax = 1048576;
+    constexpr long long kSegBytesMax = 1LL << 30;
+    for (std::size_t i = 0; i < segments->arr.size(); ++i) {
+        const JsonValue& row = segments->arr[i];
+        std::string what = where + ".segments[" + std::to_string(i) + "]";
+        if (!row.is_object()) {
+            st = fail(Qwen4expPlanCode::ExpertIndexRow, what,
+                      "segments 元素应为对象");
+            return false;
+        }
+        for (const auto& kv2 : row.obj) {
+            bool known = false;
+            for (const char* k : kSegKeys) {
+                if (kv2.first == k) { known = true; break; }
+            }
+            if (!known) {
+                st = fail(Qwen4expPlanCode::ExpertIndexRow, what,
+                          "segments 含未知字段 " + kv2.first);
+                return false;
+            }
+        }
+        auto r_int = [&](const char* key, long long& dst) -> bool {
+            const JsonValue* v = row.find(key);
+            if (v == nullptr || !v->is_number() || !v->is_int) return false;
+            dst = v->i;
+            return true;
+        };
+        long long layer = 0, expert = 0, sg = 0, offset = 0, length = 0,
+                  rows = 0, n = 0, row_stride = 0, type_id = 0, align_rem = 0;
+        if (!r_int("layer", layer) || layer < 0 || layer >= bc ||
+            !r_int("expert", expert) || expert < 0 || expert >= n_expert ||
+            !r_int("seg", sg) || sg < 0 || sg > 2) {
+            st = fail(Qwen4expPlanCode::ExpertIndexTensor, what,
+                      "segments[" + std::to_string(i) + "] layer/expert/seg 非法");
+            return false;
+        }
+        const std::string seg_name = kSegNames[sg];
+        const JsonValue* tn = row.find("tensor");
+        const std::string want_tensor =
+            "blk." + std::to_string(layer) + ".ffn_" + seg_name + "_exps.weight";
+        if (tn == nullptr || !tn->is_string() || tn->str != want_tensor) {
+            st = fail(Qwen4expPlanCode::ExpertIndexTensor, what,
+                      "segments[" + std::to_string(i) + "].tensor=" +
+                          (tn ? tn->str : std::string("<null>")) + " 应为 " +
+                          want_tensor);
+            return false;
+        }
+        const JsonValue* shn = row.find("shard");
+        long long shard_index = 0;
+        if (!r_int("shard_index", shard_index) || shard_index < 0 ||
+            shard_index >= static_cast<long long>(shards.size())) {
+            st = fail(Qwen4expPlanCode::ExpertIndexTensor, what,
+                      "segments[" + std::to_string(i) + "].shard_index 越界");
+            return false;
+        }
+        if (shn == nullptr || !shn->is_string() ||
+            shn->str != shards[static_cast<std::size_t>(shard_index)].name) {
+            st = fail(Qwen4expPlanCode::ExpertIndexTensor, what,
+                      "segments[" + std::to_string(i) + "].shard 与 shard_index 不符");
+            return false;
+        }
+        const JsonValue* dt = row.find("dtype");
+        if (!r_int("type_id", type_id) || type_id != 12 ||
+            dt == nullptr || !dt->is_string() || dt->str != "Q4_K") {
+            st = fail(Qwen4expPlanCode::ExpertIndexTensor, what,
+                      "segments[" + std::to_string(i) + "] 非 Q4_K");
+            return false;
+        }
+        // C7 轴序 + 双等式。
+        const long long in_dim = (seg_name != "down") ? n_embd : n_ff_exp;
+        const long long out_dim = (seg_name != "down") ? n_ff_exp : n_embd;
+        if (!r_int("n", n) || !r_int("rows", rows) || n != in_dim ||
+            rows != out_dim) {
+            st = fail(Qwen4expPlanCode::ExpertIndexTensor, what,
+                      "segments[" + std::to_string(i) + "] rows/n 与几何期望不符");
+            return false;
+        }
+        const long long want_stride = ceil_div(n, 256) * 144;
+        if (!r_int("row_stride", row_stride) || row_stride != want_stride) {
+            st = fail(Qwen4expPlanCode::ExpertIndexChecksum, what,
+                      "segments[" + std::to_string(i) + "] row_stride 与 ceil(n/256)×144 不符");
+            return false;
+        }
+        if (!r_int("length", length) || !r_int("offset", offset) ||
+            length != rows * row_stride || length <= 0 || offset < 0) {
+            st = fail(Qwen4expPlanCode::ExpertIndexChecksum, what,
+                      "segments[" + std::to_string(i) + "] length != rows×row_stride 或非法");
+            return false;
+        }
+        // C8 静态上限。
+        if (n > kNMax || rows > kRowsMax || length > kSegBytesMax) {
+            st = fail(Qwen4expPlanCode::ExpertIndexLimit, what,
+                      "segments[" + std::to_string(i) + "] 超静态上限");
+            return false;
+        }
+        // C9 段界。
+        const Qwen4expShard& sh = shards[static_cast<std::size_t>(shard_index)];
+        if (offset + length > static_cast<long long>(sh.bytes)) {
+            st = fail(Qwen4expPlanCode::ExpertIndexRange, what,
+                      "segments[" + std::to_string(i) + "] 段界超分片大小");
+            return false;
+        }
+        // align_rem 信息性。
+        if (!r_int("align_rem", align_rem) || align_rem != offset % page_size) {
+            st = fail(Qwen4expPlanCode::ExpertIndexChecksum, what,
+                      "segments[" + std::to_string(i) + "].align_rem != offset % page_size");
+            return false;
+        }
+        // C12 校验值字段（只核格式；读字节在运行时做）。
+        const JsonValue* cks = row.find("checksum");
+        if (cks == nullptr || !cks->is_string() || cks->str.size() != 64) {
+            st = fail(Qwen4expPlanCode::ExpertIndexChecksum, what,
+                      "segments[" + std::to_string(i) + "].checksum 非 64 位 hex");
+            return false;
+        }
+        // C11 行唯一性 + 顺序。
+        long long el = 0, ee = 0, es = 0;
+        expected_key(static_cast<long long>(i), el, ee, es);
+        if (layer != el || expert != ee || sg != es) {
+            st = fail(Qwen4expPlanCode::ExpertIndexRow, what,
+                      "segments[" + std::to_string(i) + "] 行序与期望不符");
+            return false;
+        }
+        // C10 段间不重叠（同分片）。
+        seg_intervals[static_cast<std::size_t>(shard_index)].push_back(
+            {offset, offset + length});
+        route_names[static_cast<std::size_t>(shard_index)].push_back(want_tensor);
+    }
+
+    // C10 段间不重叠（按分片排序后相邻相交则拒）。
+    for (std::size_t si = 0; si < shards.size(); ++si) {
+        auto& iv = seg_intervals[si];
+        std::sort(iv.begin(), iv.end());
+        for (std::size_t k = 1; k < iv.size(); ++k) {
+            if (iv[k].first < iv[k - 1].second) {
+                st = fail(Qwen4expPlanCode::ExpertIndexOverlap,
+                          where + ".segments",
+                          "分片 " + std::to_string(si) + " 段区间重叠");
+                return false;
+            }
+        }
+    }
+
+    // C10 跨张量不重叠：路由段区间 vs spec.tensors 中其它张量的区间。
+    // 其它张量区间 = [data_base+offset, data_base+offset+nbytes)（按分片）。
+    for (const Qwen4expTensor& t : tensors) {
+        bool route = false;
+        if (t.name.rfind("blk.", 0) == 0 &&
+            (ends_with(t.name, "_gate_exps.weight") ||
+             ends_with(t.name, "_up_exps.weight") ||
+             ends_with(t.name, "_down_exps.weight"))) {
+            route = true;
+        }
+        if (route) continue;
+        long long si = shard_index_of(t.shard);
+        if (si < 0) continue;
+        long long os = static_cast<long long>(shards[static_cast<std::size_t>(si)].data_base) +
+                       static_cast<long long>(t.offset);
+        long long oe = os + static_cast<long long>(t.nbytes);
+        for (const auto& iv : seg_intervals[static_cast<std::size_t>(si)]) {
+            if (os < iv.second && iv.first < oe) {
+                st = fail(Qwen4expPlanCode::ExpertIndexOverlap,
+                          where + ".segments",
+                          "分片 " + std::to_string(si) + " 段区间与其它张量重叠");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -834,6 +1444,17 @@ const char* to_string(Qwen4expPlanCode code) {
         case Qwen4expPlanCode::TensorExtra: return "TENSOR_EXTRA";
         case Qwen4expPlanCode::TensorShape: return "TENSOR_SHAPE";
         case Qwen4expPlanCode::TensorBytes: return "TENSOR_BYTES";
+        case Qwen4expPlanCode::ExpertIndexMismatch: return "EIA_SPEC_MISMATCH";
+        case Qwen4expPlanCode::ExpertIndexShard: return "EIA_SHARD_MISMATCH";
+        case Qwen4expPlanCode::ExpertIndexAlignment: return "EIA_BAD_ALIGNMENT";
+        case Qwen4expPlanCode::ExpertIndexGeometry: return "EIA_BAD_GEOMETRY";
+        case Qwen4expPlanCode::ExpertIndexTensor: return "EIA_BAD_TENSOR";
+        case Qwen4expPlanCode::ExpertIndexRange: return "EIA_OUT_OF_RANGE";
+        case Qwen4expPlanCode::ExpertIndexOverlap: return "EIA_OVERLAP";
+        case Qwen4expPlanCode::ExpertIndexRow: return "EIA_DUPLICATE_ROW";
+        case Qwen4expPlanCode::ExpertIndexLimit: return "EIA_KERNEL_LIMIT";
+        case Qwen4expPlanCode::ExpertIndexChecksum: return "EIA_BAD_TYPE";
+        case Qwen4expPlanCode::ExpertIndexUnknown: return "EIA_UNKNOWN";
     }
     return "UNKNOWN";
 }
@@ -976,6 +1597,9 @@ struct Qwen4expPlanBuilder {
             return set_fail(Qwen4expPlanCode::ParseError, "shards",
                             "必需数组 shards 缺失或为空");
         }
+        // 头部事实（header_end/alignment/data_base）只在有 expert_index 段时
+        // 才做 C3 校验；本标志让无该段的旧 spec 走原路径、行为逐位不变。
+        const bool need_header_facts = root.find("expert_index") != nullptr;
         for (const JsonValue& item : arr->arr) {
             if (!item.is_object()) {
                 return set_fail(Qwen4expPlanCode::ParseError, "shards",
@@ -995,6 +1619,48 @@ struct Qwen4expPlanBuilder {
             }
             const JsonValue* sha = item.find("sha256");
             if (sha != nullptr && sha->is_string()) s.sha256 = sha->str;
+            // 头部事实（VC01 附注 C3 校验用）。仅在 spec 带 expert_index 段时
+            // 才强制要求并给出确定值；无该段时给生效对齐默认 32、其余缺省 0，
+            // 使旧 spec 的 read_shards 结果与改动前逐位一致。
+            if (need_header_facts) {
+                const JsonValue* he = item.find("header_end");
+                if (he == nullptr || !he->is_number() || !he->is_int ||
+                    he->i < 0) {
+                    return set_fail(Qwen4expPlanCode::ExpertIndexShard,
+                                    "shards[" + std::to_string(out.size()) +
+                                        "].header_end",
+                                    "分片头部事实 header_end 缺失或非负整数");
+                }
+                s.header_end = static_cast<std::uint64_t>(he->i);
+                const JsonValue* al = item.find("alignment");
+                if (al == nullptr || !al->is_number() || !al->is_int) {
+                    return set_fail(Qwen4expPlanCode::ExpertIndexShard,
+                                    "shards[" + std::to_string(out.size()) +
+                                        "].alignment",
+                                    "分片头部事实 alignment 缺失或不是整数");
+                }
+                if (al->i > 0) {
+                    s.alignment = static_cast<std::uint64_t>(al->i);
+                } else if (al->i == 0) {
+                    s.alignment = 32;  // 生效值默认 32
+                } else {
+                    return set_fail(Qwen4expPlanCode::ExpertIndexAlignment,
+                                    "shards[" + std::to_string(out.size()) +
+                                        "].alignment",
+                                    "分片 alignment 为负");
+                }
+                const JsonValue* db = item.find("data_base");
+                if (db == nullptr || !db->is_number() || !db->is_int ||
+                    db->i < 0) {
+                    return set_fail(Qwen4expPlanCode::ExpertIndexShard,
+                                    "shards[" + std::to_string(out.size()) +
+                                        "].data_base",
+                                    "分片头部事实 data_base 缺失或非负整数");
+                }
+                s.data_base = static_cast<std::uint64_t>(db->i);
+            } else {
+                s.alignment = 32;  // 旧 spec 无该键：生效对齐默认 32（不参与校验）
+            }
             out.push_back(std::move(s));
         }
         return true;
@@ -1212,7 +1878,8 @@ struct Qwen4expPlanBuilder {
         return out;
     }
 
-    bool build(const JsonValue& root, Qwen4expPlan& plan) {
+    bool build(const JsonValue& root, Qwen4expPlan& plan,
+               const std::string& spec_text) {
         if (!root.is_object()) {
             return set_fail(Qwen4expPlanCode::ParseError, "spec",
                             "spec 根应为 JSON 对象");
@@ -1237,6 +1904,10 @@ struct Qwen4expPlanBuilder {
                             "architecture",
                             "只支持 qwen4exp 架构，实为 " + hp.architecture);
         }
+        // VC01：expert_index 附注的 C1–C11 校验放在 shards/tensors 读入之后（C3
+        // 交叉核对分片头部事实、C5/C10 交叉核对 spec 张量）。段缺失=非错误回退；
+        // 段存在但任一校验不过=明确拒收。
+        bool has_expert_index = root.find("expert_index") != nullptr;
         const JsonValue* label = root.find("model_label");
         if (label != nullptr && label->is_string()) hp.model_label = label->str;
         if (!read_shards(root, hp.shards)) return false;
@@ -1271,6 +1942,16 @@ struct Qwen4expPlanBuilder {
                                     "张量 " + names[k] + " 在 spec 里出现多次");
                 }
             }
+        }
+
+        // VC01：expert_index 附注 C1–C11（需 shards/tensors 已读入）。
+        if (has_expert_index) {
+            Qwen4expExpertIndexAnnotation annotation;
+            if (!parse_expert_index_annotation(root, spec_text, hp.shards,
+                                               tensors, annotation, st)) {
+                return false;
+            }
+            plan.expert_index_annotation_ = annotation;
         }
 
         // 先定位 token_embd.weight / per_layer_token_embd.weight 以取出
@@ -1583,7 +2264,7 @@ Qwen4expPlanStatus Qwen4expPlan::parse(const std::string& json_text,
         return fail(Qwen4expPlanCode::ParseError, "spec", err);
     }
     Qwen4expPlanBuilder builder;
-    if (!builder.build(root, out)) return builder.st;
+    if (!builder.build(root, out, json_text)) return builder.st;
     return Qwen4expPlanStatus{};
 }
 

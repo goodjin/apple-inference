@@ -58,6 +58,7 @@
 // 剩余 prompt 块不再追加（J04c 口径；J04bc 用例覆盖跨线程 request_cancel × 分块）。
 #include "qwen4exp_scheduler.hpp"
 #include "force_baseline.hpp"
+#include "qwen4exp_guard.hpp"  // VG01 统一预算守卫（准入侧；env QWEN4EXP_GUARD 默认 0 = 关）
 
 #include <algorithm>
 #include <atomic>
@@ -96,6 +97,22 @@ HybridStatus capacity(const std::string& object, std::string message, std::strin
     st.task = std::string(task);
     st.message = std::move(message);
     return st;
+}
+
+// VG01 预算守卫入参（env QWEN4EXP_GUARD_M_AVAIL / _H / _B_CAP，十进制字节 int64）。
+// 未设/空/解析失败 → 返回 def（守卫缺省保守默认）。仅用于开态守卫入参，off 路径不读。
+long long guardEnvLL(const char* name, long long def) {
+    if (const char* env = std::getenv(name)) {
+        if (env[0] == '\0') return def;
+        try {
+            std::size_t idx = 0;
+            long long v = std::stoll(env, &idx);
+            if (idx == std::char_traits<char>::length(env)) return v;
+        } catch (...) {
+            return def;
+        }
+    }
+    return def;
 }
 
 // 虚拟轮转的 pass 单位（weighted/aging）：pass += kPassUnit / 有效权重。
@@ -549,6 +566,62 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
     // logits 缓冲是 [chunk, vocab]，不是 [prompt_tokens, vocab]（J04a 找茬 N5）。
     const std::uint32_t effectiveChunk = (chunk > 0 && chunk < prompt_tokens) ? chunk : 0;
     const std::uint32_t execCapacity = effectiveChunk > 0 ? effectiveChunk : prompt_tokens;
+
+    // VG01 统一预算守卫（准入侧；architecture.md §2.1/§11）。env QWEN4EXP_GUARD
+    // 默认 0 = 关：本段不执行，submit 行为逐位不变（off 默认路径）。开态下：以本
+    // job 的「并发总预留」保守上界（执行器 logits/result 缓冲 + 会话私有状态占比，
+    // 只读引用 plan/会话字节口径，不另记一份账）作为准入快照，交守卫核「总预留 ≤
+    // 限额 L」；超限即拒收（不建 job、不入队，不杀进程、不强收在途）。守卫是
+    // 「编排 + 断言」层，压力动作次序/分项追踪/失效采样由 qwen4exp_guard.{hpp,cpp}
+    // 提供，本处只接准入核一个真实调用点（全入口守卫的分发侧由 B2g 在 serve 入口补）。
+    {
+        bool guardOn = false;
+        HybridStatus genv = guardEnabledFromEnv(&guardOn, task);
+        if (!genv.ok()) return genv;  // QWEN4EXP_GUARD 非法值 → invalidArg 拒收（不静默）
+        if (guardOn) {
+            // 本 job 的私有预留上界（保守：把执行器最大工作集整笔计入）。
+            //   t_peak：执行器块 logits 缓冲 = execCapacity × vocab × 4（read-only
+            //           引用 qwen4exp_run_block 口径；此处保守用 execCapacity×vocab×4）。
+            //   s_state：会话私有状态占比（position/max_ctx × plan 总权重字节）。
+            const std::uint64_t vocab =
+                static_cast<std::uint64_t>(impl_->plan.hparams().n_vocab);
+            const std::uint64_t tPeak =
+                static_cast<std::uint64_t>(execCapacity) * vocab * 4u;
+            std::uint64_t sState = 0;
+            if (session.max_ctx > 0) {
+                const std::uint64_t weightBytes =
+                    static_cast<std::uint64_t>(impl_->weights.total_weight_bytes);
+                const std::uint64_t pos = static_cast<std::uint64_t>(session.position);
+                const std::uint64_t maxCtx = static_cast<std::uint64_t>(session.max_ctx);
+                sState = pos >= maxCtx ? weightBytes : (weightBytes * pos) / maxCtx;
+            }
+            GuardBreakdown bd{};
+            bd.t_peak = tPeak;
+            bd.s_state = sState;
+            // 限额 L = min(M_avail − H, B_cap)（VB02 口径）。env QWEN4EXP_GUARD_
+            // M_AVAIL / _H / _B_CAP 给；缺省用保守默认（不放大预留：M_avail/B_cap
+            // 取大值使 L 由实际分项约束，H=0）。缺采样（M_avail<=0 经 env 显式给 0
+            // 且 memory_available=false）由守卫 LIMIT_UNAVAILABLE 拒收。
+            const long long mAvail = guardEnvLL("QWEN4EXP_GUARD_M_AVAIL", /*def=*/(1ll << 40));
+            const long long hBytes = guardEnvLL("QWEN4EXP_GUARD_H", /*def=*/0);
+            const long long bCap = guardEnvLL("QWEN4EXP_GUARD_B_CAP", /*def=*/(1ll << 40));
+            const bool memAvail = mAvail > 0;
+            MemoryGuard guard(mAvail, hBytes, bCap, memAvail);
+            GuardDecision d = guard.admit(bd);
+            if (!d.ok()) {
+                HybridStatus rej;
+                rej.code = (d.code == GuardCode::LimitUnavailable)
+                               ? HybridCode::SpecError
+                               : HybridCode::CapacityExceeded;
+                rej.stage = "engine";
+                rej.object = "qwen4exp_guard";
+                rej.task = std::string(task);
+                rej.message = "VG01 预算守卫拒收（超支不继续）: " + d.detail;
+                return rej;
+            }
+        }
+    }
+
     Qwen4expBlockExecutor* exec = nullptr;
     HybridStatus st = qwen4exp_block_executor_create(impl_->pool, impl_->plan, execCapacity,
                                                      &exec, task);

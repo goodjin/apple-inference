@@ -216,9 +216,21 @@ struct Qwen4expWeights {
 // 权重加载：读 spec 指定的三分片（model_dir/<shard.name>），全部张量上传到
 // pool。maxBufferLength 取设备实测（探针），每块 ≤ min(maxBufferLength, 2GB)。
 // 失败时释放已分配缓冲、out 不变。
+// VC04：overmem 非空（execute 侧已通过加载前预检）时按「预留→填充」两步走
+// （allocAndRead 拆分）；为空 = 默认全内存路径，逐位不变。
 HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                    const std::string& model_dir, Qwen4expWeights& out,
                                    std::string_view task = "g09.hybrid");
+
+// VC04 显式接口：execute 侧已解析的超内存请求 + 预留记账（B2d 之后改槽位）。
+// 语义与上面的默认入口 + 两个尾参 overload 一一对应。
+struct OverMemRequest;
+struct OverMemReservationLedger;
+HybridStatus load_qwen4exp_weights(::rt::BufferPool& pool, const Qwen4expPlan& plan,
+                                   const std::string& model_dir, Qwen4expWeights& out,
+                                   std::string_view task, const OverMemRequest* overmem,
+                                   OverMemReservationLedger* reserve,
+                                   std::vector<std::unique_ptr<::rt::VESlotPool>>* slot_pools_out = nullptr);
 
 // 释放全部权重缓冲。
 void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights);

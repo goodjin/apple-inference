@@ -30,10 +30,15 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+// 计算 spec.json 字节的 SHA-256（与 engine 的 sha256_hex 同口径），用于构造
+// C2 要求的 model_fingerprint。用 CommonCrypto（engine 也用它）。
+#include <CommonCrypto/CommonDigest.h>
 
 namespace {
 
@@ -120,6 +125,7 @@ struct ModelCfg {
     int n_vocab = 0;
     int ple_rows = 0;
     int n_shards = 2;
+    long long shard_alignment = 32;  // 分片生效对齐（VC01 C3 alignment 上限测试用）
 };
 
 ModelCfg small_cfg() {
@@ -412,9 +418,15 @@ std::string make_spec(const ModelCfg& c, const Mutate& mut = Mutate{}) {
     o << "  \"shards\": [";
     for (int s = 0; s < c.n_shards; ++s) {
         if (s > 0) o << ", ";
+        // 分片头部事实（VC01 附注 C3 用）：header_end/alignment/data_base。
+        // 与 build_valid_expert_index_body 生成的 expert_index.shards 完全一致。
+        const long long he = 4096;
+        const long long db = (he + c.shard_alignment - 1) / c.shard_alignment * c.shard_alignment;
         o << "{\"name\": \"model-0000" << (s + 1) << "-of-00000"
-          << c.n_shards << ".gguf\", \"bytes\": " << (100000 + s)
-          << ", \"sha256\": \"00\"}";
+          << c.n_shards << ".gguf\", \"bytes\": " << (100000000 + s)
+          << ", \"sha256\": \"00\", \"header_end\": " << he
+          << ", \"alignment\": " << c.shard_alignment
+          << ", \"data_base\": " << db << "}";
     }
     o << "],\n";
     o << "  \"tensor_count\": " << tensors.size() << ",\n";
@@ -1265,6 +1277,645 @@ void test_real_spec() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// VC01：spec.expert_index 段 → Qwen4expExpertIndexAnnotation（附注，非权威）
+// ---------------------------------------------------------------------------
+
+// 在既有 make_spec 生成的合成 spec 文本里追加/替换 expert_index 段。
+// expert_index 是 spec.json 的顶层可选键（与 qwen4exp/kv/shards 同级），
+// 不是 qwen4exp 对象内部的字段。
+std::string with_expert_index(const ModelCfg& c, const std::string& expert_index_json,
+                              bool replace_existing) {
+    std::string js = make_spec(c);
+    const std::string existing = "  \"expert_index\": ";
+    const std::size_t epos = js.find(existing);
+    if (replace_existing && epos != std::string::npos) {
+        // 找到该顶层值的结束位置（对象：匹配花括号；数组：匹配方括号）。
+        std::size_t i = epos + existing.size();
+        while (i < js.size() && (js[i] == ' ' || js[i] == '\t' || js[i] == '\n' ||
+                                 js[i] == '\r'))
+            ++i;
+        if (i < js.size() && js[i] == '{') {
+            int depth = 0;
+            for (; i < js.size(); ++i) {
+                if (js[i] == '{') ++depth;
+                else if (js[i] == '}') {
+                    --depth;
+                    if (depth == 0) { ++i; break; }
+                }
+            }
+            std::size_t j = i;
+            while (j < js.size() && (js[j] == ' ' || js[j] == '\t' || js[j] == '\n' ||
+                                     js[j] == '\r'))
+                ++j;
+            if (j < js.size() && js[j] == ',') i = j + 1;
+            js.erase(epos, i - epos);
+        }
+    } else if (epos != std::string::npos) {
+        // 非 replace 模式但已存在：先删掉再加（避免重复键）。
+        std::size_t i = epos + existing.size();
+        while (i < js.size() && (js[i] == ' ' || js[i] == '\t' || js[i] == '\n' ||
+                                 js[i] == '\r'))
+            ++i;
+        if (i < js.size() && js[i] == '{') {
+            int depth = 0;
+            for (; i < js.size(); ++i) {
+                if (js[i] == '{') ++depth;
+                else if (js[i] == '}') {
+                    --depth;
+                    if (depth == 0) { ++i; break; }
+                }
+            }
+            std::size_t j = i;
+            while (j < js.size() && (js[j] == ' ' || js[j] == '\t' || js[j] == '\n' ||
+                                     js[j] == '\r'))
+                ++j;
+            if (j < js.size() && js[j] == ',') i = j + 1;
+            js.erase(epos, i - epos);
+        }
+    }
+    // 插入点：在最终 "}" 之前（spec 对象的最后一个键后面加逗号）。
+    const std::size_t close = js.rfind('}');
+    if (close == std::string::npos) return js;
+    // 找到 "}" 前的最后一个非空白字符，确认它前面有逗号或者我们加一个。
+    std::size_t insert_at = close;
+    // 往前找最后一个非空白字符
+    std::size_t last_content = close;
+    while (last_content > 0 && (js[last_content - 1] == ' ' || js[last_content - 1] == '\t' ||
+                                js[last_content - 1] == '\n' || js[last_content - 1] == '\r'))
+        --last_content;
+    // 如果最后一个非空白字符不是 '}'（即 qwen4exp 对象的结束），那说明 spec
+    // 对象的最后一个键是 qwen4exp，它后面应该有 '}' 和换行。
+    // 实际上 make_spec 的最后是: ...  }\n}\n（qwen4exp 的 } 然后 spec 的 }）
+    // 所以 close 指向 spec 的 }，last_content 指向 qwen4exp 的 }。
+    // 我们在 close 前插入 ",\n" + expert_index_json。
+    std::string insertion = ",\n" + expert_index_json;
+    js.insert(insert_at, insertion);
+    return js;
+}
+
+// SHA-256（小写 hex），与 engine 的 sha256_hex / compiler/fingerprint 同口径，
+// 用于构造 C2 的 model_fingerprint。
+std::string sha256_hex(const std::string& data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), digest);
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(2 * CC_SHA256_DIGEST_LENGTH);
+    for (unsigned char b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+// 计算几何辅助：Q4_K 行步长、段字节（与 engine 校验口径一致）。
+long long ceil_div_ll(long long a, long long b) {
+    return b > 0 ? (a + b - 1) / b : 0;
+}
+long long row_stride_q4k(long long n) { return ceil_div_ll(n, 256) * 144; }
+
+// 生成一份「与 spec 完全一致」的合法 expert_index 段 JSON（不含末尾逗号），
+// 通过 with_expert_index 追加到 make_spec 生成的 spec 上。段/shards/几何/
+// 段行全部现算自 c，指纹 = SHA-256(spec 文本)。供 C1–C11 正例与各反例基线。
+//
+// 分片命名/大小与 make_spec 一致：model-0000<s+1>-of-00000<n>.gguf，
+// bytes=100000+s。shards 元素含 header_end/alignment/data_base（C3 头部事实）。
+// segments 按 C11 行序（layer↑→seg↑→expert↑）逐段现算：张量名、shard、
+// offset、length、rows、n、row_stride、align_rem、checksum（占位 64 位 hex，
+// 因 C12 读字节核校验不在本附注导入期做，只核格式）。
+std::string build_valid_expert_index_body(const ModelCfg& c,
+                                          const std::string& fingerprint) {
+    const int n_shards = c.n_shards;
+    const long long bc = c.block_count;
+    const long long E = c.n_expert;
+    const long long n_embd = c.n_embd;
+    const long long n_ff = c.n_ff_exp;
+    const long long row_count = bc * E * 3;
+    const long long page_size = 256;
+    // 段字节：gate/up = n_ff×row_stride(n_embd)；down = n_embd×row_stride(n_ff)。
+    // 每段 length = rows×row_stride（rows=out_dim）。这里只算 length 供段界用。
+    auto seg_len = [&](int seg) -> long long {
+        long long in_dim = (seg != 2) ? n_embd : n_ff;
+        long long out_dim = (seg != 2) ? n_ff : n_embd;
+        return out_dim * row_stride_q4k(in_dim);
+    };
+    const long long len_gate = seg_len(0);
+    const long long len_up = seg_len(1);
+    const long long len_down = seg_len(2);
+    // 路由段放置基准：选一个「远超所有 spec 张量」的绝对偏移，使段区间不与任何
+    // 非路由张量区间重叠（跨张量重叠检查按名跳过路由张量，故只需避开非路由张量）。
+    // make_spec 的张量 offset=k*1024（k 为排序后序号，共约百张量），非路由张量
+    // 上界 < 200000；取 SEG_BASE=4_000_000 安全越过，bytes 同步放大到容纳段区。
+    const long long SEG_BASE = 4'000'000;
+    // spec.shards 一致（make_spec 固定 100000+s）。故改为：把每片的段都排在
+    // [0, bytes) 内且互不重叠——用 (shard, seg, expert) 线性分配 offset。
+    std::ostringstream o;
+    o << "  \"expert_index\": {\n";
+    o << "    \"expert_index_version\": 1,\n";
+    o << "    \"layout\": \"gguf_shards_route_expert_last_v1\",\n";
+    o << "    \"model_fingerprint\": \"" << fingerprint << "\",\n";
+    o << "    \"checksum_algorithm\": \"sha256\",\n";
+    // geometry：moe_layers==[0..bc-1]，row_count==bc×E×3。
+    o << "    \"geometry\": {\"block_count\": " << bc << ", \"moe_layers\": [";
+    for (long long l = 0; l < bc; ++l) { if (l) o << ", "; o << l; }
+    o << "], \"n_expert\": " << E << ", \"n_expert_used\": " << c.n_expert_used
+      << ", \"n_embd\": " << n_embd << ", \"n_ff_exp\": " << n_ff
+      << ", \"row_count\": " << row_count << "},\n";
+    o << "    \"page_size\": " << page_size << ",\n";
+    // shards：name/bytes/sha256 + 头部事实 header_end/alignment/data_base。
+    // name/sha256 必须与 make_spec 的 spec.shards 一致（C3 逐字比对）；
+    // bytes 取足够大以容纳本片所有路由段（段区从 SEG_BASE 起，见下）。
+    const long long align = c.shard_alignment;
+    const long long header_end = 4096;  // < bytes，所有片统一
+    const long long data_base = ceil_div_ll(header_end, align) * align;
+    // 先现算每片段区（从 SEG_BASE 起按页紧密排布）以核 bytes 足够大。
+    std::vector<long long> shard_seg_end(n_shards, SEG_BASE);
+    for (long long idx = 0; idx < row_count; ++idx) {
+        const long long si = idx % n_shards;
+        const long long seg = (idx % (E * 3)) / E;
+        const long long len = (seg == 2) ? len_down : (seg == 1 ? len_up : len_gate);
+        long long off = shard_seg_end[static_cast<std::size_t>(si)];
+        off = ceil_div_ll(off, page_size) * page_size;
+        shard_seg_end[static_cast<std::size_t>(si)] = off + len;
+    }
+    // make_spec 的 bytes 必须 ≥ 本片段区终点；用固定大值（100000000）确保容纳，
+    // 且 make_spec 与生成器用同一常量。
+    const long long kShardBytes = 100000000;
+    o << "    \"shards\": [";
+    for (int s = 0; s < n_shards; ++s) {
+        if (s) o << ", ";
+        const long long bytes = kShardBytes + s;
+        o << "{\"name\": \"model-0000" << (s + 1) << "-of-00000" << n_shards
+          << ".gguf\", \"bytes\": " << bytes << ", \"sha256\": \"00\", "
+          << "\"header_end\": " << header_end << ", \"alignment\": " << align
+          << ", \"data_base\": " << data_base << "}";
+    }
+    o << "],\n";
+    // segments：按行序 layer↑→seg↑→expert↑。offset 逐段在所属分片内从 SEG_BASE
+    // 起按页紧密排布，保证同分片不重叠、offset+length ≤ bytes、align_rem 一致，
+    // 且段区远超所有 spec 张量（跨张量重叠检查按名跳过路由张量）。
+    o << "    \"segments\": [";
+    bool first = true;
+    std::vector<long long> cursor(n_shards, SEG_BASE);  // 每片段区当前终点
+    for (long long idx = 0; idx < row_count; ++idx) {
+        const long long per_layer = E * 3;
+        const long long layer = idx / per_layer;
+        const long long rem = idx % per_layer;
+        const long long seg = rem / E;
+        const long long expert = rem % E;
+        const char* seg_name = (seg == 0) ? "gate" : (seg == 1) ? "up" : "down";
+        const long long len = (seg == 2) ? len_down : (seg == 1 ? len_up : len_gate);
+        const long long si = idx % n_shards;
+        long long off = ceil_div_ll(cursor[static_cast<std::size_t>(si)], page_size) *
+                        page_size;
+        cursor[static_cast<std::size_t>(si)] = off + len;
+        const long long in_dim = (seg != 2) ? n_embd : n_ff;
+        const long long out_dim = (seg != 2) ? n_ff : n_embd;
+        const long long rs = row_stride_q4k(in_dim);
+        const long long align_rem = off % page_size;
+        if (!first) o << ", ";
+        first = false;
+        o << "{\"layer\": " << layer << ", \"expert\": " << expert << ", \"seg\": "
+          << seg << ", \"tensor\": \"blk." << layer << ".ffn_" << seg_name
+          << "_exps.weight\", \"shard\": \"model-0000" << (si + 1) << "-of-00000"
+          << n_shards << ".gguf\", \"shard_index\": " << si << ", \"offset\": " << off
+          << ", \"length\": " << len << ", \"rows\": " << out_dim << ", \"n\": "
+          << in_dim << ", \"row_stride\": " << rs << ", \"dtype\": \"Q4_K\", "
+          << "\"type_id\": 12, \"align_rem\": " << align_rem << ", \"checksum\": \""
+          << std::string(64, 'a') << "\"}";
+    }
+    o << "]\n";
+    o << "  }\n";
+    return o.str();
+}
+
+// 从 spec 文本剔除顶层 "expert_index" 键（与 engine 的 strip_expert_index_key
+// 同口径），得到「独立 spec.json 正文」字节。
+std::string strip_expert_index_key(const std::string& spec_text) {
+    const std::string key = "\"expert_index\"";
+    const std::size_t k = spec_text.find(key);
+    if (k == std::string::npos) return spec_text;
+    std::size_t i = k + key.size();
+    auto skip_ws = [&]() {
+        while (i < spec_text.size() &&
+               (spec_text[i] == ' ' || spec_text[i] == '\t' ||
+                spec_text[i] == '\n' || spec_text[i] == '\r' || spec_text[i] == ':'))
+            ++i;
+    };
+    skip_ws();
+    if (i >= spec_text.size()) return spec_text;
+    const char open = spec_text[i];
+    const char close = (open == '{') ? '}' : (open == '[') ? ']' : '\0';
+    if (close == '\0') return spec_text;
+    int depth = 0;
+    std::size_t j = i;
+    bool in_str = false, esc = false;
+    for (; j < spec_text.size(); ++j) {
+        char ch = spec_text[j];
+        if (in_str) {
+            if (esc) esc = false;
+            else if (ch == '\\') esc = true;
+            else if (ch == '"') in_str = false;
+            continue;
+        }
+        if (ch == '"') { in_str = true; continue; }
+        if (ch == open) ++depth;
+        else if (ch == close) {
+            --depth;
+            if (depth == 0) { ++j; break; }
+        }
+    }
+    std::size_t end = j;
+    std::size_t m = end;
+    while (m < spec_text.size() &&
+           (spec_text[m] == ' ' || spec_text[m] == '\t' ||
+            spec_text[m] == '\n' || spec_text[m] == '\r'))
+        ++m;
+    if (m < spec_text.size() && spec_text[m] == ',') end = m + 1;
+    return spec_text.substr(0, k) + spec_text.substr(end);
+}
+
+// C2 指纹口径：model_fingerprint = SHA-256(独立 spec.json 字节) —— 附表不属
+// spec.json 正文。故指纹对「剔除 expert_index 键后的 spec 文本」计算（与 engine
+// 的 strip+hash 同口径）。装配：先插占位段得最终 spec，strip 后取指纹，写回段内。
+std::string make_spec_with_valid_expert_index(const ModelCfg& c) {
+    std::string out = with_expert_index(
+        c, build_valid_expert_index_body(c, std::string(64, '0')), false);
+    const std::string fp = sha256_hex(strip_expert_index_key(out));
+    const std::string real = build_valid_expert_index_body(c, fp);
+    const std::string placeholder =
+        build_valid_expert_index_body(c, std::string(64, '0'));
+    const std::size_t pos = out.find(placeholder);
+    if (pos != std::string::npos) out.replace(pos, placeholder.size(), real);
+    return out;
+}
+
+// 反例用：把一段（可能被改坏的）expert_index 文本插进 spec，并把段内
+// model_fingerprint 重算为 SHA-256(strip(最终 spec)) —— 使 C2 始终通过，让各反例
+// 精确命中各自要验的校验码（不被 C2 抢先）。
+std::string spec_with(const ModelCfg& c, std::string seg_body) {
+    std::string out = with_expert_index(c, seg_body, false);
+    const std::string fp = sha256_hex(strip_expert_index_key(out));
+    const std::string key = "\"model_fingerprint\": \"";
+    const std::size_t k = out.find(key);
+    if (k != std::string::npos) {
+        const std::size_t vstart = k + key.size();
+        const std::size_t vend = out.find('"', vstart);
+        if (vend != std::string::npos) {
+            out.replace(vstart, vend - vstart, fp);
+        }
+    }
+    return out;
+}
+
+void test_expert_index_annotation() {
+    const ModelCfg c = small_cfg();
+
+    // 基线：一份「与 spec 完全一致」的合法 expert_index 段（C1–C11 全过）。
+    const std::string valid_seg = build_valid_expert_index_body(c, std::string(64, '0'));
+    const std::string good_spec = make_spec_with_valid_expert_index(c);
+    // 便捷：断言拒收且错误码匹配。各反例用自由函数 spec_with(c, bad) 装配
+    // （重算指纹使 C2 通过，精确命中各自校验码）。
+    auto reject = [&](const std::string& name, const std::string& spec,
+                      Qwen4expPlanCode code) {
+        Qwen4expPlan plan;
+        const Qwen4expPlanStatus st = Qwen4expPlan::parse(spec, plan);
+        const bool ok = !st.ok() && st.code == code;
+        report(name, ok, ok ? "" : "应拒收且码=" + std::string(engine::to_string(code)) +
+                                       "，实际 " + status_str(st));
+    };
+
+    // 1) 正例：合法 expert_index 段 → 附注回填，has_expert_index_annotation()==true。
+    {
+        Qwen4expPlan plan;
+        const Qwen4expPlanStatus st = Qwen4expPlan::parse(good_spec, plan);
+        bool ok = st.ok();
+        std::string why = ok ? "" : status_str(st);
+        if (ok && !plan.has_expert_index_annotation()) {
+            ok = false;
+            why = "合法 expert_index 段未被采集（has_expert_index_annotation==false）";
+        }
+        if (ok) {
+            const auto& a = plan.expert_index_annotation();
+            const long long row_count =
+                static_cast<long long>(c.block_count) * c.n_expert * 3;
+            if (a.expert_index_version != engine::K_EXPERT_INDEX_VERSION) {
+                ok = false;
+                why = "expert_index_version 回填不符";
+            } else if (a.layout != "gguf_shards_route_expert_last_v1") {
+                ok = false;
+                why = "layout 回填不符：" + a.layout;
+            } else if (a.checksum_algorithm != "sha256") {
+                ok = false;
+                why = "checksum_algorithm 回填不符";
+            } else if (a.page_size != 256) {
+                ok = false;
+                why = "page_size 回填不符";
+            } else if (a.shard_count != static_cast<std::size_t>(c.n_shards)) {
+                ok = false;
+                why = "shard_count 回填不符";
+            } else if (a.segment_count != static_cast<std::size_t>(row_count)) {
+                ok = false;
+                why = "segment_count 回填不符";
+            } else if (a.model_fingerprint !=
+                       sha256_hex(strip_expert_index_key(good_spec))) {
+                ok = false;
+                why = "model_fingerprint 与 SHA-256(spec) 不符";
+            }
+        }
+        report("expert_index_annotation_valid", ok, why);
+    }
+
+    // 2) 无该段 = 非错误回退（旧 spec 无此段照常加载，附注标记未采集）。
+    {
+        Qwen4expPlan plan;
+        const Qwen4expPlanStatus st = Qwen4expPlan::parse(make_spec(c), plan);
+        const bool ok = st.ok() && !plan.has_expert_index_annotation() &&
+                        plan.expert_index_annotation().expert_index_version == 0;
+        report("expert_index_absent_not_error", ok,
+               ok ? "" : "缺 expert_index 段应视为非错误回退，实际 " + status_str(st));
+    }
+
+    // C1：未知版本（!= 1）→ EIA_UNKNOWN。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"expert_index_version\": 1";
+        bad.replace(bad.find(from), from.size(), "\"expert_index_version\": 2");
+        reject("eia_c1_unknown_version", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexUnknown);
+    }
+
+    // C1：未知 layout → EIA_UNKNOWN。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"layout\": \"gguf_shards_route_expert_last_v1\"";
+        bad.replace(bad.find(from), from.size(),
+                    "\"layout\": \"layer_expert_segment\"");
+        reject("eia_c1_unknown_layout", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexUnknown);
+    }
+
+    // C1：未知 checksum_algorithm → EIA_UNKNOWN。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"checksum_algorithm\": \"sha256\"";
+        bad.replace(bad.find(from), from.size(), "\"checksum_algorithm\": \"md5\"");
+        reject("eia_c1_unknown_checksum_algo", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexUnknown);
+    }
+
+    // C1：含未定义顶层键 → EIA_UNKNOWN。
+    {
+        std::string bad = valid_seg;
+        const std::string anchor = "\"segments\": [";
+        bad.insert(bad.find(anchor), "\"bogus_key\": 1, ");
+        reject("eia_c1_unknown_field", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexUnknown);
+    }
+
+    // C2：model_fingerprint 与 SHA-256(spec) 不符 → EIA_SPEC_MISMATCH。
+    // 本条故意不重算指纹（用原始 with_expert_index），保留「错误指纹」。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"model_fingerprint\": \"" + std::string(64, '0');
+        const std::size_t pos = bad.find(from);
+        bad.replace(pos, from.size(), "\"model_fingerprint\": \"" + std::string(64, 'f'));
+        reject("eia_c2_fingerprint_mismatch", with_expert_index(c, bad, false),
+               Qwen4expPlanCode::ExpertIndexMismatch);
+    }
+
+    // C3：分片头部事实 data_base 重算不符 → EIA_SHARD_MISMATCH。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"header_end\": 4096, \"alignment\": 32, "
+                                 "\"data_base\": 4096";
+        bad.replace(bad.find(from), from.size(),
+                    "\"header_end\": 4096, \"alignment\": 32, \"data_base\": 9999");
+        reject("eia_c3_data_base_mismatch", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexShard);
+    }
+
+    // C3：分片 alignment > 2^20 → EIA_BAD_ALIGNMENT。alignment 取自「实测分片头」
+    // （spec.shards.alignment），附表 shards 须与之相等；故用高对齐配置让实测值
+    // 越界（附表同步生成高对齐，先过头部事实一致性，再由 >2^20 拒）。
+    {
+        ModelCfg hc = c;
+        hc.shard_alignment = 2097152;  // 2^21
+        const std::string seg =
+            build_valid_expert_index_body(hc, std::string(64, '0'));
+        reject("eia_c3_alignment_too_big",
+               spec_with(hc, seg), Qwen4expPlanCode::ExpertIndexAlignment);
+    }
+
+    // C4：几何现算自 spec.kv/qwen4exp（非附表 geometry 字段）。几何各维为正整数
+    // 由 read_kv/read_qwen4exp 的 read_positive_int 先行保证（非正即 MISSING_FIELD
+    // 拒收），附表的 C4 几何校验是其防御性复核。故 C4 不另设反例（避免与 read_kv
+    // 的 MISSING_FIELD 抢先），几何正向由正例 expert_index_annotation_valid 覆盖。
+
+    // C8：n_embd > 2^20 → EIA_KERNEL_LIMIT。改 spec.kv.embedding_length 为 2^21。
+    {
+        ModelCfg gc = c;
+        std::string spec = with_expert_index(
+            c, build_valid_expert_index_body(gc, std::string(64, '0')), false);
+        const std::string from = "\"embedding_length\": 16";
+        const std::string to = "\"embedding_length\": 2097152";
+        const std::size_t p = spec.find(from);
+        if (p != std::string::npos) {
+            spec.replace(p, from.size(), to);
+            const std::string fp = sha256_hex(strip_expert_index_key(spec));
+            const std::string key = "\"model_fingerprint\": \"";
+            const std::size_t k = spec.find(key);
+            spec.replace(k + key.size(), 64, fp);
+        }
+        reject("eia_c8_n_embd_over_limit", spec,
+               Qwen4expPlanCode::ExpertIndexLimit);
+    }
+
+    // C4（附表 geometry 对象）：moe_layers != [0..bc-1]（改首元素 0→99 越界/不连续）
+    //     → EIA_BAD_GEOMETRY。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"moe_layers\": [0,";
+        bad.replace(bad.find(from), from.size(), "\"moe_layers\": [99,");
+        reject("eia_c4_moe_layers_out_of_range", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexGeometry);
+    }
+
+    // C4：moe_layers 长度 != block_count（截断掉末元素）→ EIA_BAD_GEOMETRY。
+    {
+        std::string bad = valid_seg;
+        // moe_layers 形如 [0, 1, 2, 3]（bc=4）；把 "3]" 改成 "2]"（长度变 3）。
+        const std::string from = ", 3]";
+        const std::size_t p = bad.find(from);
+        if (p != std::string::npos) bad.replace(p, from.size(), "]");
+        reject("eia_c4_moe_layers_length", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexGeometry);
+    }
+
+    // C4：row_count != moe_layers×n_expert×3（+1）→ EIA_BAD_GEOMETRY。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"row_count\": 96";
+        bad.replace(bad.find(from), from.size(), "\"row_count\": 97");
+        reject("eia_c4_row_count_mismatch", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexGeometry);
+    }
+
+    // C4：geometry 含未定义字段 → EIA_BAD_GEOMETRY。
+    {
+        std::string bad = valid_seg;
+        const std::string anchor = "\"row_count\": 96}";
+        bad.replace(bad.find(anchor), anchor.size(),
+                    "\"row_count\": 96, \"bogus\": 1}");
+        reject("eia_c4_geometry_unknown_field", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexGeometry);
+    }
+
+    // C7：段 row_stride 与 ceil(n/256)×144 不符（small_cfg n=16→144，改 145）
+    //     → EIA_BAD_TYPE。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"row_stride\": 144";
+        bad.replace(bad.find(from), from.size(), "\"row_stride\": 145");
+        reject("eia_c7_row_stride_mismatch", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexChecksum);
+    }
+
+    // C7：段 length != rows×row_stride → EIA_BAD_TYPE。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"length\": 2304";
+        bad.replace(bad.find(from), from.size(), "\"length\": 2305");
+        reject("eia_c7_length_mismatch", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexChecksum);
+    }
+
+    // C6：段非 Q4_K（type_id 12→8）→ EIA_BAD_TENSOR。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"type_id\": 12";
+        bad.replace(bad.find(from), from.size(), "\"type_id\": 8");
+        reject("eia_c6_bad_tensor_type", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexTensor);
+    }
+
+    // C9：段界超分片大小（首段 offset 改到接近分片末尾）→ EIA_OUT_OF_RANGE。
+    // 段区从 SEG_BASE 起，故把首段 offset 改成近末尾的大值。
+    {
+        std::string bad = valid_seg;
+        const std::string key = "\"offset\": ";
+        const std::size_t p = bad.find(key);
+        if (p != std::string::npos) {
+            const std::size_t vs = p + key.size();
+            const std::size_t ve = bad.find(',', vs);
+            bad.replace(vs, ve - vs, "99999999");
+        }
+        reject("eia_c9_segment_out_of_range", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexRange);
+    }
+
+    // C10：段间重叠（把同分片的次段 offset 改成与首段相同）→ EIA_OVERLAP。
+    // 同分片段相隔 n_shards 个序号（idx % n_shards 相同）。把第 (n_shards+1)
+    // 段的 offset 改成与第 1 段相同，且两段同分片、区间相交。
+    {
+        std::string bad = valid_seg;
+        const std::string key = "\"offset\": ";
+        auto nth_offset = [&](int n) -> std::pair<std::size_t, std::string> {
+            std::size_t p = std::string::npos;
+            for (int i = 0; i <= n; ++i) p = bad.find(key, p == std::string::npos ? 0 : p + 1);
+            std::size_t vs = p + key.size();
+            std::size_t ve = bad.find(',', vs);
+            return {vs, bad.substr(vs, ve - vs)};
+        };
+        auto o0 = nth_offset(0);
+        auto o1 = nth_offset(static_cast<int>(c.n_shards));
+        if (o1.first != std::string::npos) {
+            bad.replace(o1.first, o1.second.size(), o0.second);
+        }
+        reject("eia_c10_segment_overlap", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexOverlap);
+    }
+
+    // C11：段行序不符（交换头两段，各自内部自洽但顺序错乱 layer↑→seg↑→expert↑）
+    //     → EIA_DUPLICATE_ROW。
+    {
+        std::string bad = valid_seg;
+        const std::string anchor = "\"segments\": [";
+        std::size_t s = bad.find(anchor) + anchor.size();
+        // 定位第 1、2 个段对象 {...}。
+        auto find_obj = [&](std::size_t from) -> std::pair<std::size_t, std::size_t> {
+            std::size_t ob = bad.find('{', from);
+            int d = 0;
+            std::size_t i = ob;
+            for (; i < bad.size(); ++i) {
+                if (bad[i] == '{') ++d;
+                else if (bad[i] == '}') { --d; if (d == 0) break; }
+            }
+            return {ob, i + 1};
+        };
+        auto o1 = find_obj(s);
+        auto o2 = find_obj(o1.second);
+        std::string seg1 = bad.substr(o1.first, o1.second - o1.first);
+        std::string seg2 = bad.substr(o2.first, o2.second - o2.first);
+        bad.replace(o1.first, o2.second - o1.first, seg2 + ", " + seg1);
+        reject("eia_c11_row_order", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexRow);
+    }
+
+    // C11：段行数 != row_count（删一段）→ EIA_DUPLICATE_ROW。
+    {
+        std::string bad = valid_seg;
+        const std::string anchor = "\"segments\": [";
+        std::size_t close = bad.rfind(']');
+        std::size_t obj_end = bad.rfind('}', close);
+        std::size_t obj_start = bad.rfind('{', obj_end);
+        std::size_t del_start = obj_start;
+        if (obj_start >= 2 && bad.compare(obj_start - 2, 2, ", ") == 0) {
+            del_start = obj_start - 2;
+        }
+        bad.erase(del_start, obj_end + 1 - del_start);
+        reject("eia_c11_row_count_mismatch", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexRow);
+    }
+
+    // C11：checksum 非 64 位 hex → EIA_BAD_TYPE。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"checksum\": \"" + std::string(64, 'a');
+        bad.replace(bad.find(from), from.size(), "\"checksum\": \"xyz");
+        reject("eia_c11_bad_checksum_format", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexChecksum);
+    }
+
+    // C11：align_rem != offset % page_size（首段 align_rem 0→1）→ EIA_BAD_TYPE。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"align_rem\": 0";
+        bad.replace(bad.find(from), from.size(), "\"align_rem\": 1");
+        reject("eia_c11_align_rem_mismatch", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexChecksum);
+    }
+
+    // expert_index 不是对象（是数组）→ PARSE_ERROR。
+    {
+        reject("expert_index_not_object_rejected",
+               with_expert_index(c, "  \"expert_index\": [],\n", false),
+               Qwen4expPlanCode::ParseError);
+    }
+
+    // C3：shards 为空数组 → EIA_SHARD_MISMATCH。
+    {
+        std::string bad = valid_seg;
+        const std::string from = "\"shards\": [{";
+        const std::size_t pos = bad.find(from);
+        std::size_t arr_end = bad.find(']', pos);
+        bad.replace(pos, arr_end + 1 - pos, "\"shards\": []");
+        reject("eia_c3_empty_shards", spec_with(c, bad),
+               Qwen4expPlanCode::ExpertIndexShard);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1274,6 +1925,7 @@ int main() {
     test_main_shaped_dims_dtypes_offsets();
     test_negatives();
     test_real_spec();
+    test_expert_index_annotation();
 
     std::printf(
         "[qwen4exp_plan_selftest] 总计：通过 %d / 失败 %d / 跳过 %d\n",

@@ -26,8 +26,21 @@ set(CMAKE_BUILD_PARALLEL_LEVEL 2 CACHE STRING "Build parallelism limit (dispatch
 
 add_library(a04_core OBJECT
   src/build_info.cpp
-  src/cli_options.cpp)
-target_include_directories(a04_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  src/cli_options.cpp
+  runtime/buffer.cpp)
+target_include_directories(a04_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+
+# VC04：五入口的 C++ 入口实现（generate-qwen4exp 在 qwen4exp_cmd.cpp；serve 在
+# qwen4exp_serve.cpp；inspect/bench 为新增子命令；共享预检在
+# qwen4exp_overmem_cli.cpp）。qwen4exp_cmd.cpp / qwen4exp_serve.cpp 已由各目标
+# 各自的 target_sources 挂入 a04（见下），这里只补新增的 inspect/bench/共享预检。
+target_sources(a04_core PRIVATE
+  src/qwen4exp_inspect.cpp
+  src/qwen4exp_bench.cpp
+  src/qwen4exp_overmem_cli.cpp)
 
 add_executable(a04
   src/main.cpp
@@ -36,8 +49,41 @@ target_include_directories(a04 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 add_executable(a04_selftest
   tests/a04_selftest.cpp
-  $<TARGET_OBJECTS:a04_core>)
-target_include_directories(a04_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  src/build_info.cpp
+  src/cli_options.cpp
+  src/qwen4exp_inspect.cpp
+  src/qwen4exp_bench.cpp
+  src/qwen4exp_overmem_cli.cpp
+  engine/qwen4exp_plan.cpp
+  engine/qwen4exp.cpp
+  engine/qwen4exp_hc.cpp
+  engine/qwen4exp_ple.cpp
+  engine/qwen4exp_gdn.cpp
+  engine/qwen4exp_qsa.cpp
+  engine/qwen4exp_moe.cpp
+  engine/qwen4exp_scheduler.cpp
+  engine/qwen4exp_guard.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  runtime/qwen4exp_kernels_gdn.cpp
+  runtime/qwen4exp_kernels_qsa.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  runtime/tokenizer.cpp
+  runtime/q4_1_cpu.cpp
+  runtime/buffer.cpp  # B2d(c)：VESlotPool（load_qwen4exp_weights 生产接线引用）
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(a04_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+target_link_libraries(a04_selftest PRIVATE "-framework Metal" "-framework Foundation")
 
 # --- A05 bridge module (Objective-C++, links system Metal framework) ---------
 add_library(a05_bridge STATIC bridge/metal_bridge.mm)
@@ -1074,7 +1120,7 @@ endif()
 #
 # The two .mm sources are compiled with ARC because they use __bridge_retained
 # / __bridge_transfer to hand Metal objects to the shared_ptr deleters.
-add_library(runtime_core OBJECT runtime/runtime.mm)
+add_library(runtime_core OBJECT runtime/runtime.mm runtime/prefetch.cpp)
 target_include_directories(runtime_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
 target_link_libraries(runtime_core PUBLIC "-framework Metal" "-framework Foundation")
 target_compile_options(runtime_core PRIVATE
@@ -1522,6 +1568,7 @@ target_compile_options(compiler_fingerprint PRIVATE
 # main.cpp keeps all other commands/options unchanged).
 target_sources(a04 PRIVATE
   src/compile_cmd.cpp
+  src/qwen4exp_mix_branch.cpp
   $<TARGET_OBJECTS:compiler_json>
   $<TARGET_OBJECTS:compiler_plan>
   $<TARGET_OBJECTS:compiler_fingerprint>
@@ -1530,22 +1577,52 @@ target_sources(a04 PRIVATE
   $<TARGET_OBJECTS:runtime_core>)
 target_include_directories(a04 PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/compiler
-  ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(a04 PRIVATE "-framework Metal" "-framework Foundation")
 
 add_executable(f03_plan_selftest
   tests/compiler/f03_plan_test.cpp
   src/compile_cmd.cpp
+  src/qwen4exp_overmem_cli.cpp
+  src/qwen4exp_mix_branch.cpp  # B2b 整合：compile_cmd.cpp 旁路调用 mix_compile_branch_summary
+  engine/qwen4exp.cpp
+  engine/qwen4exp_plan.cpp
+  engine/qwen4exp_hc.cpp
+  engine/qwen4exp_ple.cpp
+  engine/qwen4exp_gdn.cpp
+  engine/qwen4exp_qsa.cpp
+  engine/qwen4exp_moe.cpp
+  engine/qwen4exp_scheduler.cpp
+  engine/qwen4exp_guard.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  runtime/qwen4exp_kernels_gdn.cpp
+  runtime/qwen4exp_kernels_qsa.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  runtime/tokenizer.cpp
+  runtime/q4_1_cpu.cpp
+  runtime/buffer.cpp  # B2d(c)：VESlotPool（load_qwen4exp_weights 生产接线引用）
   $<TARGET_OBJECTS:compiler_json>
   $<TARGET_OBJECTS:compiler_plan>
   $<TARGET_OBJECTS:compiler_fingerprint>
   $<TARGET_OBJECTS:compiler_ir>
   $<TARGET_OBJECTS:compiler_planner>
-  $<TARGET_OBJECTS:runtime_core>)
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_kernels>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_attention>
+  $<TARGET_OBJECTS:runtime_test_support>)
 target_include_directories(f03_plan_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/compiler
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime
-  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine)
+target_link_libraries(f03_plan_selftest PRIVATE "-framework Metal" "-framework Foundation")
 target_link_libraries(f03_plan_selftest PRIVATE "-framework Metal" "-framework Foundation")
 target_compile_options(f03_plan_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
@@ -1785,6 +1862,25 @@ add_executable(f07_greedy_selftest
   tests/engine/f07_greedy_test.cpp
   src/generate_cmd.cpp
   src/compile_cmd.cpp
+  src/qwen4exp_mix_branch.cpp  # mix_compile_branch_summary（compile_cmd.cpp 旁路调用）
+  src/qwen4exp_overmem_cli.cpp  # overmemRunPrecheck（compile_cmd.cpp 旁路调用）
+  engine/qwen4exp_plan.cpp
+  engine/qwen4exp.cpp
+  engine/qwen4exp_hc.cpp
+  engine/qwen4exp_ple.cpp
+  engine/qwen4exp_gdn.cpp
+  engine/qwen4exp_qsa.cpp
+  engine/qwen4exp_moe.cpp
+  engine/qwen4exp_scheduler.cpp
+  engine/qwen4exp_guard.cpp
+  runtime/qwen4exp_kernels_hc.cpp
+  runtime/qwen4exp_kernels_gdn.cpp
+  runtime/qwen4exp_kernels_qsa.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  runtime/buffer.cpp
+  runtime/gemm_q4_k_simdgroup.cpp
+  runtime/gemm_q8_0_simdgroup.cpp
+  runtime/mul_mat_id_q4_k_simdgroup.cpp
   $<TARGET_OBJECTS:engine_greedy>
   $<TARGET_OBJECTS:engine_dense>
   $<TARGET_OBJECTS:engine_kv>
@@ -2189,6 +2285,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -2209,6 +2306,264 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_test.cpp")
     G09_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
     G09_MODEL_DIR_DEFAULT="${G09_MODEL_DIR_DEFAULT}")
   add_test(NAME qwen4exp_selftest COMMAND qwen4exp_selftest)
+endif()
+
+# --- VC04.api : 超内存启动预检 + allocAndRead 拆分（C++ 轻测）---------------------
+# 任务卡 tasks/VC.md VC04「逐入口未传位置且有审定来源才用、无来源拒、显式非法不回落、
+# 显式合法按指定；注入缺必填/无专家/无须换入/每次分配失败，失败加载次数为零、缺额与
+# off 不变」。权威设计 v2/architecture.md §2.1/§3/§3.3/§3.4；参考
+# ws-va02/vc04/vc04_source_selection（Python 候选，逐位对照）。
+# tests/engine/qwen4exp_overmem_test.cpp：五入口参数面正反例 + 加载前预检 + 段地址算术
+# （对齐 openShard 口径）+ 预留→提交/回滚记账 + 默认路径入口语义不变。纯逻辑 + 微型
+# 合成（无性能/计时/压测/全量 ctest/整目录 pytest/长跑）。
+# VE01：固定槽位池轻测（B2d 拆小(b)）。VEBufferStats + VESlotPool（runtime/buffer.hpp，
+# buffer.cpp 入 a04_core）+ 段地址换算单一来源（注入引擎 overmem_compute_segment_
+# address trampoline）+ 反例（稳定借还/只读一次/未就绪绑定拒/提前复用拒）+ 池统计同构 +
+# off 不变依赖记录。纯逻辑 + 微型合成（无性能/计时/压测/全量 ctest/整目录 pytest/长跑）。
+# 注：a04_core 已含 overmem_cli.cpp（a04 目标也显式列它），故本目标不重复列该源。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_ve01_test.cpp")
+  add_executable(qwen4exp_ve01_selftest
+    tests/engine/qwen4exp_ve01_test.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_guard.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:a04_core>
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_ve01_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_ve01_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_ve01_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  add_test(NAME qwen4exp_ve01_selftest COMMAND qwen4exp_ve01_selftest)
+endif()
+
+# --- VE02 驱逐选择替换策略（按策略选受害者只改元数据，被驱逐专家仍可从存储重读）---
+# 权威设计 v2/architecture.md §7.2「层内 LRU」；join 计划 VE02。tests/engine/
+# qwen4exp_ve02_test.cpp：可配置驱逐策略（至少 LRU，默认 LowSlotIndex 保 VE01 逐位不变）
+# + 按策略选受害者 + 只清元数据（对抗验证：驱逐后缓冲数据未被覆写）+ 被驱逐专家再 assign
+# 走重读（bindSegment 重算段地址逐位一致）+ 元数据/内容一致 + evict_count 统计。纯逻辑 +
+# 微型合成（无性能/计时/压测/全量 ctest/整目录 pytest/长跑/真模型）。源列表与 ve01 目标一致。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_ve02_test.cpp")
+  add_executable(qwen4exp_ve02_selftest
+    tests/engine/qwen4exp_ve02_test.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_guard.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:a04_core>
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_ve02_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_ve02_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_ve02_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  add_test(NAME qwen4exp_ve02_selftest COMMAND qwen4exp_ve02_selftest)
+endif()
+
+# --- VE03 并发与取消专项（T/concur：多请求同专家并发命中 / 取消不回收在用槽位 / 锁序 /
+#     等待图无环 / 引用平衡 / 可控调度交错）---
+# 权威设计 v2/tasks/VE.md VE03 + v2/architecture.md §7.5（并发/锁）/§8（无死锁）；join 计划
+# VE03。tests/engine/qwen4exp_ve03_test.cpp：真 QueueSet 并发（完成回调线程 vs 取消/等待/遗忘，
+# 核无死锁/取消不写 finished/迟到完成粘住/看门狗超时记录不泄漏）+ 确定性交错（多请求同专家
+# reuse 不重复分配驱逐、pinners/pins 计数、取消不回收在用槽位、引用平衡）+ 锁序/等待图事实表。
+# 纯逻辑 + 短命 std::thread（join 收尾，不读墙钟、不跑性能/计时/压测/全量 ctest/真模型/GPU）。
+# 源列表与 ve01/ve02 目标一致（复用既有 selftest 源，只换测试主文件）。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_ve03_test.cpp")
+  add_executable(qwen4exp_ve03_selftest
+    tests/engine/qwen4exp_ve03_test.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_guard.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:a04_core>
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_ve03_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_ve03_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_ve03_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  add_test(NAME qwen4exp_ve03_selftest COMMAND qwen4exp_ve03_selftest)
+endif()
+
+# --- B2d(a)(b) VC04/VE01：overmem 预检 + 段地址 + 预留记账 + VE01 固定槽位池轻测 -----
+# 权威设计 v2/architecture.md §2.1/§3/§3.3/§3.4/§7/§9.2；join 计划 VE01 / B2d；
+# 参考 ws-va02/vc04/vc04_source_selection + ve01_03_slotalloc + vd01_03_slotpool（Python 候选，
+# 逐位对照，不作运行时依赖）。tests/engine/qwen4exp_overmem_test.cpp：五入口参数面正反例 +
+# 加载前预检 + 段地址算术（对齐 openShard 口径）+ 预留→提交/回滚记账 + 默认路径入口语义不变。
+# 纯逻辑 + 微型合成（无性能/计时/压测/全量 ctest/整目录 pytest/长跑）。
+# 注：a04_core 已含 overmem_cli.cpp（a04 目标也显式列它），故本目标不重复列该源。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_overmem_test.cpp")
+  add_executable(qwen4exp_overmem_selftest
+    tests/engine/qwen4exp_overmem_test.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_guard.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:a04_core>
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_overmem_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_overmem_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_overmem_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  add_test(NAME qwen4exp_overmem_selftest COMMAND qwen4exp_overmem_selftest)
+endif()
+
+# --- B2j VH01：装载门（存储带宽自测→读线程数/单双缓冲默认值 + 装载前预检顺序证据 +
+# 超内存证据记录）轻测 -------------------------------------------------------------
+# 权威依据：v2/tasks/VH.md VH01 + v2/architecture.md §9.4（分波单双缓冲 N≥2·top-k）/
+# §12–§13（真机先测本机单/多线程存储带宽再定读取线程数与单双缓冲默认值；真机阈值本设计
+# 不预设、由用户定）+ §13 真机验证表:371；v2/local.md L-VH01。tests/engine/qwen4exp_vh01_selftest.cpp：
+# 存储带宽自测（纯顺序读计时、单例小文件）+ 决策纯逻辑 + 预检分支/顺序证据 + 超内存证据结构。
+# 纯逻辑 + 只读存储顺序读计时（无真推理/GPU/压测/全量 ctest/整目录 pytest/长跑）。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_vh01_selftest.cpp")
+  add_executable(qwen4exp_vh01_selftest
+    tests/engine/qwen4exp_vh01_selftest.cpp
+    engine/qwen4exp_vh01.cpp
+    engine/qwen4exp.cpp
+    engine/qwen4exp_plan.cpp
+    engine/qwen4exp_hc.cpp
+    engine/qwen4exp_ple.cpp
+    engine/qwen4exp_gdn.cpp
+    engine/qwen4exp_qsa.cpp
+    engine/qwen4exp_moe.cpp
+    engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_guard.cpp
+    runtime/qwen4exp_kernels_hc.cpp
+    runtime/qwen4exp_kernels_gdn.cpp
+    runtime/qwen4exp_kernels_qsa.cpp
+    runtime/qwen4exp_kernels_moe.cpp
+    runtime/tokenizer.cpp
+    runtime/q4_1_cpu.cpp
+    $<TARGET_OBJECTS:a04_core>
+    $<TARGET_OBJECTS:runtime_core>
+    $<TARGET_OBJECTS:runtime_kernels>
+    $<TARGET_OBJECTS:runtime_gemv>
+    $<TARGET_OBJECTS:runtime_gemm>
+    $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+    $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>
+    $<TARGET_OBJECTS:runtime_attention>
+    $<TARGET_OBJECTS:runtime_test_support>)
+  target_include_directories(qwen4exp_vh01_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_vh01_selftest PRIVATE "-framework Metal" "-framework Foundation")
+  target_compile_options(qwen4exp_vh01_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  add_test(NAME qwen4exp_vh01_selftest COMMAND qwen4exp_vh01_selftest)
+endif()
+
+# --- B2h VG01：统一预算守卫（总预留 / 压力动作 / 失效采样）轻测 ------------------
+# 权威依据：v2/tasks/VG.md VG01「接统一预算守卫覆盖并发总预留与运行中快照；按去无
+# 引用副本→缩批→暂停接收→仍不足终止处理；云端验证 模拟同时准入、分配竞态、压力阶梯
+# 和失效采样；无绕行、无强收在途、无杀外部进程；交付 交全入口守卫与分项追踪；超支
+# 不继续」；v2/architecture.md §2.1/§6.1/§11/§14；参考 ws-va02/vg01/guard.py +
+# trace.py（Python 候选，逐位对照，不作运行时依赖）。tests/engine/qwen4exp_guard_test.cpp：
+# 总预留可核 + 压力动作次序升级 + 失效采样一致 + 拒绝无未确认输出 + 超支不继续 +
+# 缺陷可判别性 + 分项追踪。纯逻辑 + 微型合成（无性能/计时/压测/全量 ctest/整目录
+# pytest/长跑）。
+# 注：守卫是独立纯逻辑模块（engine/qwen4exp_guard.{hpp,cpp}），不依赖 a04_core /
+# buffer.cpp（VESlotPool）等重运行时库，故本目标只编守卫源 + 测试源，独立成 OBJECT/
+# 可执行文件，避免与既有 selftest 的预存链接问题耦合（守卫自身不引用未定义符号）。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_guard_test.cpp")
+  add_executable(qwen4exp_guard_selftest
+    tests/engine/qwen4exp_guard_test.cpp
+    engine/qwen4exp_guard.cpp)
+  target_include_directories(qwen4exp_guard_selftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_guard_selftest PRIVATE "-framework Foundation")
+  target_compile_options(qwen4exp_guard_selftest PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+  add_test(NAME qwen4exp_guard_selftest COMMAND qwen4exp_guard_selftest)
 endif()
 
 # --- G10.replay : 新会话 / 切块 / 长生成 ≥128 步 / 取消后状态对拍（C++ 测试卡）--
@@ -2243,6 +2598,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_replay_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -2537,6 +2893,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_txn_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -2595,6 +2952,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_verify_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -2671,6 +3029,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_mtp_test.cpp"
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -2730,6 +3089,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_dflash_test.c
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     compiler/json.cpp
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
@@ -2793,6 +3153,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_sampling_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -2855,6 +3216,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_int_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     compiler/json.cpp
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
@@ -2918,6 +3280,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_adaptive_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     compiler/json.cpp
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
@@ -2975,6 +3338,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_pages_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -3031,6 +3395,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_prefix_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -3091,6 +3456,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_evict_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -3141,6 +3507,9 @@ foreach(_j04_target a04 qwen4exp_selftest qwen4exp_replay_selftest qwen4exp_txn_
                    qwen4exp_int_selftest qwen4exp_adaptive_selftest)
   if(TARGET ${_j04_target})
     target_sources(${_j04_target} PRIVATE engine/qwen4exp_scheduler.cpp)
+    # B2h VG01：调度器 submit 在准入侧接统一预算守卫（env QWEN4EXP_GUARD 默认 0 =
+    # 关，off 逐位不变），故凡编 scheduler.cpp 的 target 一并编守卫源（独立纯逻辑）。
+    target_sources(${_j04_target} PRIVATE engine/qwen4exp_guard.cpp)
   endif()
 endforeach()
 
@@ -3157,6 +3526,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_scheduler_test.cpp"
     tests/engine/qwen4exp_scheduler_test.cpp
     engine/qwen4exp.cpp
     engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_guard.cpp
     engine/qwen4exp_prefix.cpp
     engine/qwen4exp_plan.cpp
     engine/qwen4exp_hc.cpp
@@ -3170,6 +3540,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_scheduler_test.cpp"
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -3206,14 +3577,17 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_serve_test.cpp")
   # J-wire：serve 接线 J02 前缀 / J03 驱逐 → a04 与 serve selftest 追加这两个模块。
   target_sources(a04 PRIVATE src/qwen4exp_serve.cpp
+    engine/qwen4exp_vh01.cpp
     engine/qwen4exp_prefix.cpp engine/qwen4exp_evict.cpp)
   add_executable(qwen4exp_serve_selftest
     tests/engine/qwen4exp_serve_test.cpp
     src/qwen4exp_serve.cpp
+    engine/qwen4exp_vh01.cpp
     engine/qwen4exp_autotune.cpp
     engine/qwen4exp_tune.cpp
     engine/qwen4exp.cpp
     engine/qwen4exp_scheduler.cpp
+    engine/qwen4exp_guard.cpp
     engine/qwen4exp_prefix.cpp
     engine/qwen4exp_evict.cpp
     engine/qwen4exp_plan.cpp
@@ -3228,6 +3602,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_serve_test.cpp")
     runtime/qwen4exp_kernels_moe.cpp
     runtime/tokenizer.cpp
     runtime/q4_1_cpu.cpp
+    runtime/buffer.cpp  # VE01：VESlotPool（load_qwen4exp_weights 生产接线引用）
     $<TARGET_OBJECTS:runtime_core>
     $<TARGET_OBJECTS:runtime_kernels>
     $<TARGET_OBJECTS:runtime_gemv>
@@ -3311,3 +3686,141 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_fallback_test.cpp")
     K06_TUNE_TABLE="${CMAKE_CURRENT_SOURCE_DIR}/engine/qwen4exp_tune_table.json")
   add_test(NAME k06_fallback_selftest COMMAND k06_fallback_selftest)
 endif()
+
+# --- B2b 整合：VC02 mix_branch_selftest ---
+# --- VC01/VC02 (B2b) : 专家索引导出表附注 + compile 混合编译分支 ------------
+# 云端纯逻辑卡（B2b 批次）：把已 ACCEPTED 的 ws-va02/vc01（EIA v1 专家索引
+# 附注）、ws-va02/vc02（compile_branch.py 混合编译分支校验器）逻辑落到 v1
+# 原生 C++ 的真实调用点（engine/qwen4exp_plan.cpp 的 Qwen4expPlanBuilder::build
+# 附注采集 + src/compile_cmd.cpp 的 compile() 旁路分支）。
+#   - qwen4exp_plan_selftest（VC01）：复用既有 G01.layerplan 验收套件的离线
+#     synthetic spec 生成器，追加 expert_index 段解析（正例+反例：未知版本/
+#     未定义键/缺字段/类型错）+「无该段=非错误回退」证据。
+#   - qwen4exp_mix_branch_selftest（VC02）：合成 spec/plan_annotation 段的
+#     正例 + 反例（模式识别、annotation_version 已知才放行、plan_bytes 七项
+#     齐全才反算 N、plan_id 两侧同公式），逐位对照 compile_branch.py。
+# 两条套件的 spec 解析/JSON 解析/plan_key 复用 engine/ 与 compiler/ 既有实现，
+# 不新增公共头、不改默认路径（无 expert_index 段/非 qwen4exp 架构时行为不变）。
+add_executable(qwen4exp_mix_branch_selftest
+  tests/engine/qwen4exp_mix_branch_test.cpp
+  src/qwen4exp_mix_branch.cpp
+  compiler/json.cpp
+  compiler/plan.cpp
+  compiler/ir.cpp)
+target_include_directories(qwen4exp_mix_branch_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/compiler
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine)
+target_compile_options(qwen4exp_mix_branch_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+add_test(NAME qwen4exp_mix_branch_selftest COMMAND qwen4exp_mix_branch_selftest)
+
+# --- B2c 整合：VD01 syncread selftest ---
+# --- VD01 syncread : 同步按需读纯逻辑验收套件（qwen4exp_vd01_selftest）----------
+# 任务卡 VD01（architecture.md §9.1）；vd01/syncread.py + vd01/tests/test_syncread.py
+# 逐位对照。段地址逐位对照独立重算公式（对齐 vc01.validator 与 v1 id×sliceBytes）；
+# 原序去重（乱序/重复）；越界/空/工作集超 top-k/预算超限确定性拒绝带 EIA 码；只读
+# 执行无写回、短读拒、三段齐备才发布；verify 回调强制全覆盖；首差定位带 layer/
+# 专家/段名。门控 QWEN4EXP_VD01_SYNCREAD（默认关）。测试直接 #include 本文件（取
+# 匿名命名空间纯逻辑层），故不再单独编译 engine/qwen4exp_moe.cpp，避免重复符号。
+add_executable(qwen4exp_vd01_selftest
+  tests/engine/qwen4exp_vd01_test.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>)
+target_compile_options(qwen4exp_vd01_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_include_directories(qwen4exp_vd01_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_vd01_selftest PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME qwen4exp_vd01_selftest COMMAND qwen4exp_vd01_selftest)
+
+# --- B2c 整合：VD02 grouped selftest ---
+# --- VD02 grouped : 整组偏移 + 读错分类纯逻辑验收套件（qwen4exp_vd02_selftest）----
+# 任务卡 VD02（architecture.md §9.1/§10/§11）；vd02/groupoffset.py + vd02/errpath.py
+# + vd02/tests/test_groupoffset.py / test_vd02_03.py 逐位对照。聚组保持路由顺序不排序
+# 不去重；组按 expert_id 升序、组内 slot 升序、offset 从 0 连续、count 之和 = total，
+# 与 rt::MoeGroupPlan 逐项一致（不变量自检对齐 kernels_moe.cpp:670-713）；切片位置
+# slice_bytes=out_dim×ceil(in_dim/256)×144、源切片起点=expert_id×slice_bytes 逐位对照
+# 独立 oracle；预算上限超/为 0 → EIA_OUT_OF_RANGE；七类注入（中断/短读/EOF/校验错/
+# 越界/异常对齐/截断）逐一分类；可重试最多一次、损坏不重试、不发布半结果；越界/截断
+# → REJECT_SESSION、短读/校验错 → FAIL_LAYER、全干净 → PUBLISH_LAYER；等待上限常量
+# K_MOE_WAIT_TIMEOUT_MS==60000。门控 QWEN4EXP_VD02_GROUPED（默认关）。测试直接 #include
+# 本文件（取匿名命名空间纯逻辑层），故不再单独编译 engine/qwen4exp_moe.cpp，避免重复符号。
+add_executable(qwen4exp_vd02_selftest
+  tests/engine/qwen4exp_vd02_test.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>)
+target_compile_options(qwen4exp_vd02_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_include_directories(qwen4exp_vd02_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_vd02_selftest PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME qwen4exp_vd02_selftest COMMAND qwen4exp_vd02_selftest)
+
+# --- B2e 整合：VD03 cancel-isolation selftest ---
+# --- VD03 cancel-isolation completion teardown (card B2e / VD03) -----------
+# Design of record: docs/engine/design/E-runtime-core.md（v5.3）+ 已 ACCEPTED 的
+# Python 候选 vd03（vd03_reference/，逐位对照用，不作运行时依赖）。
+#
+# runtime_vd03_selftest : the VD03 isolation-accounting suite (取消先停提交 /
+#                         取消不写 finished / 迟到完成粘住 / 真实完成清理只清一次 /
+#                         超时隔离 + GPU 超时不重提 / 显式终止 / 另开会话重新准入 /
+#                         收尾时序固定 / 未排空不得复用地址 / 默认关 inert）。用合成
+#                         批次 + 合成 Completion 直驱 finishBatch，确定性、无 GPU 计时
+#                         依赖。退出码 0/2/4/5 via src/exit_codes.h unchanged；复用
+#                         E01 对象库（QueueSet 实现在 runtime/runtime.mm）。默认关
+#                         QWEN4EXP_VD03_ISOLATE（用例内 setenv 开启）。
+add_executable(runtime_vd03_selftest
+  runtime/runtime_vd03_selftest.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(runtime_vd03_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_vd03_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_vd03_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_vd03_selftest COMMAND runtime_vd03_selftest)
+
+# --- B2f 整合：VF02 async prefetch selftest ---
+# --- VF02 async-prefetch bounded queue + reread judge (card B2f / VF02) --------
+# Design of record: v2/architecture.md §9.3 + 已 ACCEPTED 的 Python 候选 vf02
+# (vf02/ve02_prefetch/prefetch.py，逐位对照用，不作运行时依赖)。
+#
+# runtime_vf02_selftest : the VF02 async-prefetch suite (有界队列队满拒/撤销未
+#                         领取/读线程退出隔离/补读准入/真实排空回收/迟到写只清
+#                         一次/事件计数/守卫默认关 inert）。用合成事件
+#                         (PrefetchReadEvent) 与注入时钟 (submitWithWatchdog)
+#                         驱动纯逻辑状态转移，确定性、无 GPU 计时依赖。退出码
+#                         0/2/4/5 via src/exit_codes.h unchanged；复用 E01 对象库
+#                         (PrefetchController 实现在 runtime/prefetch.cpp)。
+#                         默认关 QWEN4EXP_VF02_PREFETCH（用例内 setenv 开启）。
+add_executable(runtime_vf02_selftest
+  runtime/runtime_vf02_selftest.cpp
+  engine/qwen4exp_prefetch.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_test_support>)
+target_include_directories(runtime_vf02_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(runtime_vf02_selftest PRIVATE "-framework Metal" "-framework Foundation")
+target_compile_options(runtime_vf02_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+
+add_test(NAME runtime_vf02_selftest COMMAND runtime_vf02_selftest)

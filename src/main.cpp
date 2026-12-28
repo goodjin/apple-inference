@@ -8,7 +8,9 @@
 #include "compile_cmd.hpp"
 #include "exit_codes.h"
 #include "generate_cmd.hpp"
+#include "qwen4exp_bench.hpp"
 #include "qwen4exp_cmd.hpp"
+#include "qwen4exp_inspect.hpp"
 #include "qwen4exp_serve.hpp"
 
 #include <cstdio>
@@ -49,6 +51,14 @@ int main(int argc, char** argv) {
     // J05：serve 子命令（本地端口服务；显式子命令才启动，不影响既有 CLI）。
     if (argc >= 2 && std::string_view(argv[1]) == "serve") {
         return a04::serve::serveMain(argc, argv);
+    }
+    // VC04：inspect 子命令（只读检查摘要；显式子命令才启动，不影响既有 CLI）。
+    if (argc >= 2 && std::string_view(argv[1]) == "inspect") {
+        return a04::qwen4exp::inspectMain(argc, argv);
+    }
+    // VC04：bench 子命令（本机测量入口骨架；显式子命令才启动，不影响既有 CLI）。
+    if (argc >= 2 && std::string_view(argv[1]) == "bench") {
+        return a04::qwen4exp::benchMain(argc, argv);
     }
     a04::cli::ParseResult parsed = a04::cli::parseArguments(argc, argv);
     if (parsed.exitCode != a04::kExitOk) {

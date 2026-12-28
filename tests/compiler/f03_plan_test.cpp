@@ -1026,6 +1026,9 @@ void test_spec_gguf_consistency() {
         } else if (!fs::exists(out.summary.prefillPlan) ||
                    !fs::exists(out.summary.decodePlan)) {
             failure = "合成模型未产出两份 Plan";
+        } else if (out.summary.mode != "full_memory") {
+            // VC04：compile 摘要带 mode（默认 full_memory）。
+            failure = "compile 摘要 mode 应为 full_memory，实为 " + out.summary.mode;
         }
     }
 
@@ -1458,6 +1461,37 @@ void test_compile_main_usage() {
     report("compile_main_usage", failure.empty(), failure);
 }
 
+// VC04：compile 入口超内存预检的独立拒绝测试（缺模式 / 未知来源），直测 compileMain。
+// 用 /dev/null 作为 spec/model（预检在 compile() 之前完成，不会真读 spec）。
+void test_compile_overmem_reject() {
+    std::string failure;
+    // 缺模式（只带预算）→ overmem_params_missing，退出 2。
+    const char* a1[] = {"a04", "compile", "--spec", "/dev/null", "--model", "/dev/null",
+                        "--plan-dir", "/tmp", "--overmem-budget", "1024"};
+    if (a04::compile::compileMain(8, const_cast<char**>(a1)) != a04::kExitInvalidUsage) {
+        failure = "compile 缺模式（只带预算）应返回 2";
+    }
+    // 未知来源（s3）→ explicit_source_kind_unknown，退出 2。
+    if (failure.empty()) {
+        const char* a2[] = {"a04", "compile", "--spec", "/dev/null", "--model", "/dev/null",
+                            "--plan-dir", "/tmp", "--overmem-mode", "m", "--overmem-budget",
+                            "1024", "--overmem-source", "s3"};
+        if (a04::compile::compileMain(12, const_cast<char**>(a2)) != a04::kExitInvalidUsage) {
+            failure = "compile 未知来源（s3）应返回 2";
+        }
+    }
+    // pack 来源 → source_pack_refused，退出 2。
+    if (failure.empty()) {
+        const char* a3[] = {"a04", "compile", "--spec", "/dev/null", "--model", "/dev/null",
+                            "--plan-dir", "/tmp", "--overmem-mode", "m", "--overmem-budget",
+                            "1024", "--overmem-source", "pack"};
+        if (a04::compile::compileMain(12, const_cast<char**>(a3)) != a04::kExitInvalidUsage) {
+            failure = "compile pack 来源应返回 2";
+        }
+    }
+    report("compile_overmem_reject", failure.empty(), failure);
+}
+
 void test_real_model_smoke() {
     const char* run = std::getenv("F03_PLAN_RUN_REAL");
     if (run == nullptr || std::string(run) != "1") {
@@ -1566,6 +1600,7 @@ int main() {
         {"deserialize_semantic_checks", test_deserialize_semantic_checks},
         {"compile_exit_codes", test_compile_exit_codes},
         {"compile_main_usage", test_compile_main_usage},
+        {"compile_overmem_reject", test_compile_overmem_reject},
         {"real_model_smoke", test_real_model_smoke},
     };
     for (const auto& entry : cases) entry.second();

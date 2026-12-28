@@ -10,3 +10,4 @@
 # Python bytecode caches must never be tracked.
 __pycache__/
 *.pyc
+.vc-b2b-build/

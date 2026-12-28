@@ -23,10 +23,13 @@
 #include "queue.hpp"
 #include "pipeline.hpp"
 #include "profile.hpp"
+#include "force_baseline.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -1439,6 +1442,8 @@ void QueueSet::finishBatch(const std::shared_ptr<BatchRecord>& record,
         // 之后，唤醒等待者的回调线程已经交还队列锁，不会再访问 queueCv_。
         queueCv_.notify_all();
     }
+    // VF02 生产接线：批次完成时的最小构造+驱动（默认关，逐位不变）。
+    vf02WireOnBatchComplete(record->id, record->state);
     if (callHook && hook) {
         // 锁外派钩子（观察代码不得经由本类加锁）。
         hook(record->id, c);
@@ -1589,6 +1594,442 @@ void QueueSet::setCompletionTransformForTest(
     // 回调入口锁内取副本、锁外调用。
     std::lock_guard<std::mutex> lock(queueMutex_);
     completionTransform_ = std::move(hook);
+}
+
+// ---------------------------------------------------------------------------
+// VD03 取消隔离与完成收尾（B2e）：会话级隔离记账层。
+//
+// 本层只消费并如实记录 BatchRecord 既有事实（state/finished 由 cancel/finishBatch
+// 置位），不改 submit/wait/cancel/forget/finishBatch 任一行为。默认关
+// （QWEN4EXP_VD03_ISOLATE 未设 = 0）：既有路径一行不碰，逐位不变。权威是
+// 已 ACCEPTED 的 Python 候选 vd03（随本卡参考置于 vd03_reference/）。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 隔离层总开关（与 force_baseline / profile 同形：只认 "1"）。默认关 → 本层
+// 方法与字段不被既有路径触碰，默认路径逐位不变。
+inline bool vd03IsolateEnabled() {
+    const char* v = std::getenv("QWEN4EXP_VD03_ISOLATE");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// 派生终态标签（与 Python drain_and_cleanup 的 terminal 分支一致）：cleanup==1
+// 且非隔离 → 按 state 取 FAILED/CANCELLED/COMPLETED；否则 ISOLATED。
+const char* deriveTerminal(BatchState state, unsigned cleanupCount, bool isolated) {
+    if (cleanupCount == 1 && !isolated) {
+        switch (state) {
+            case BatchState::Failed: return kTermFailed;
+            case BatchState::Cancelled: return kTermCancelled;
+            case BatchState::Completed: return kTermCompleted;
+            case BatchState::Committed:
+            default: return kTermCompleted;
+        }
+    }
+    return kTermIsolated;  // 隔离或未清理：隔离口径（architecture.md §7.6.3）
+}
+
+// 组 IsolationRecord（未排空 → 全额保留预留、保持计费、地址不可复用）。
+IsolationRecord makeIsolationRecord(bool isolated, Bytes reservedBytes, bool drained) {
+    IsolationRecord r;
+    r.isolated = isolated;
+    r.isolatedBytes = isolated ? reservedBytes : 0;  // 全额保留原预留
+    r.billingHeld = isolated;                        // 未排空保持计费
+    r.addressReusable = !isolated || drained;        // 未排空不可复用
+    return r;
+}
+
+// 默认关（QWEN4EXP_VD03_ISOLATE 未设）时，状态ful 编排方法一律早退成这个「禁用」
+// 裁决：不改任何批次字段（inert），code=Internal / stage=vd03、terminal 空。
+// 这样既有默认路径即便误调本层也零副作用；纯决策函数不受此门限。
+inline CancelDecision vd03DisabledDecision() {
+    CancelDecision d;
+    d.code = makeStatus(Status::Code::Internal, "vd03", "", 0, "vd03 isolate disabled");
+    d.terminal = "";
+    d.detail = "vd03 isolation layer disabled (QWEN4EXP_VD03_ISOLATE unset); no-op";
+    return d;
+}
+
+}  // namespace
+
+// 纯函数错误分档（§3.5 表）已在上方 classify(...) 定义；本层直接复用，不另造。
+
+// VD03 隔离层纯函数（architecture.md §7.6 / §11）：只决策、不触设备/锁/批次。
+
+ReuploadVerdict assessReupload(const ReuploadContext& ctx) {
+    // 优先级（硬边界优先于可重试性）：GPU 超时 > 请求失效 > 契约不允许 > 有副作用
+    // 未回滚 > 重试耗尽 > 不可重试 > 输入未保护 > ALLOW。
+    if (ctx.isGpuWaitTimeout) return ReuploadVerdict::DenyGpuTimeout;
+    if (!ctx.requestValid) return ReuploadVerdict::DenyRequestInvalid;
+    if (!ctx.contractAllowsRetry) return ReuploadVerdict::DenyContractDenied;
+    if (!ctx.sideEffectFreeOrRolledBack) return ReuploadVerdict::DenySideEffect;
+    if (ctx.retriesUsed >= ctx.maxRetries) return ReuploadVerdict::DenyRetryExhausted;
+    if (!ctx.retryable) return ReuploadVerdict::DenyNoRetryable;
+    if (!ctx.inputStillProtected) return ReuploadVerdict::DenyRequestInvalid;
+    return ReuploadVerdict::Allow;
+}
+
+ReentryDecision assessIsolationReentry(bool explicitTerminated, bool drained) {
+    // 旧会话必须先显式终止、且已排空，才允许另开会话重新准入回全内存（§11 末）。
+    if (!explicitTerminated) {
+        return ReentryDecision{ReentryKind::DenyOldSessionAlive, false,
+                                "old isolated session not explicitly terminated"};
+    }
+    if (!drained) {
+        return ReentryDecision{ReentryKind::DenyNotDrained, false,
+                                "undrained: address not reusable, isolation billing held"};
+    }
+    return ReentryDecision{ReentryKind::Allow, true,
+                            "old session terminated and drained; new session may re-admit"};
+}
+
+std::vector<TeardownStep> buildTeardownSteps(bool undrained, bool explicitTerminate,
+                                             bool reentryNewSession) {
+    // §7.6 固定顺序：关入口 → 撤销未开始 → 等真实完成 → 排空后清理。之后按状态分支。
+    std::vector<TeardownStep> steps;
+    unsigned seq = 0;
+    steps.push_back({TeardownKind::CloseEntries, ++seq});
+    steps.push_back({TeardownKind::RevokeUnstarted, ++seq});
+    steps.push_back({TeardownKind::AwaitRealCompletion, ++seq});
+    steps.push_back({TeardownKind::CleanupOnDrain, ++seq});
+    if (undrained) {
+        steps.push_back({TeardownKind::IsolateIfUndrained, ++seq});
+        if (explicitTerminate) {
+            steps.push_back({TeardownKind::ExplicitTerminate, ++seq});
+        }
+    } else if (reentryNewSession) {
+        steps.push_back({TeardownKind::ReentryNewSession, ++seq});
+    }
+    return steps;
+}
+
+bool teardownIsOrdered(const std::vector<TeardownStep>& steps) {
+    if (steps.empty()) return false;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        if (steps[i].seq != static_cast<unsigned>(i) + 1) return false;  // seq 从 1 起
+    }
+    // kind 序列必须是固定四步前缀 + 可选分支。
+    const TeardownKind prefix[] = {TeardownKind::CloseEntries, TeardownKind::RevokeUnstarted,
+                                   TeardownKind::AwaitRealCompletion, TeardownKind::CleanupOnDrain};
+    for (std::size_t i = 0; i < 4 && i < steps.size(); ++i) {
+        if (steps[i].kind != prefix[i]) return false;
+    }
+    if (steps.size() > 4) {
+        const TeardownKind k = steps[4].kind;
+        if (k != TeardownKind::IsolateIfUndrained && k != TeardownKind::ReentryNewSession) {
+            return false;
+        }
+        // IsolateIfUndrained 后可接 ExplicitTerminate（第 6 步）。
+        if (steps.size() > 5 && !(steps[4].kind == TeardownKind::IsolateIfUndrained &&
+                                  steps[5].kind == TeardownKind::ExplicitTerminate)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- VD03 隔离收尾编排（QueueSet 方法实现）。----
+// 统一约定：方法先取队列锁读一份 BatchRecord 快照（含 shared_ptr 保活），锁外组裁决
+// 返回。凡需改状态的（cancel/isolate/terminate/cleanup）在锁内改记录字段，锁外
+// 触发既有的 wait 语义所需的 notify（cancel/finishBatch 自己会 notify；本层改完
+// 状态后也 notify_all 以唤醒可能在 wait 的调用方）。
+
+CancelDecision QueueSet::vd03Cancel(BatchId id, IsolationTrigger trigger) {
+    if (!vd03IsolateEnabled()) return vd03DisabledDecision();
+    CancelDecision d;
+    d.stage = "cancel";
+    std::shared_ptr<BatchRecord> record;
+    BatchState seenState = BatchState::Committed;
+    bool seenFinished = false;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto it = batches_.find(id);
+        if (it == batches_.end()) {
+            d.code = makeStatus(Status::Code::NotFound, kStageQueue, "", id, "no such batch");
+            d.terminal = kTermCancelled;
+            d.detail = "unknown batch";
+            return d;
+        }
+        record = it->second;
+        seenState = record->state;
+        seenFinished = record->finished;
+        // 取消先停提交（复用 cancel 语义，不写 finished、Cancelled 粘住）。
+        switch (record->state) {
+            case BatchState::Committed:
+                record->state = BatchState::Cancelled;  // 粘住起点（§3.1）
+                d.cancelApplied = true;
+                break;
+            case BatchState::Cancelled:
+                // 幂等：再取消不变。
+                d.cancelApplied = false;
+                break;
+            case BatchState::Completed:
+            case BatchState::Failed:
+            default:
+                // 已终态：取消 no-op，不改状态。
+                d.cancelApplied = false;
+                break;
+        }
+        // 记账：本批进入取消收尾口径；代次不因取消自增（取消不是新会话）。
+        record->isolated = true;               // 取消后未排空 → 隔离口径
+        record->isolatedBytes = record->reservedBytes;
+        d.cleanupCount = record->cleanupCount;
+        queueCv_.notify_all();
+    }
+    // 裁决字段（锁外，读快照值）。
+    d.isolation = IsolationRecord{true, record->reservedBytes, true, false, trigger};
+    if (d.cancelApplied) {
+        d.code = ok();
+        d.terminal = kTermCancelled;
+        d.detail = "cancel applied; submission stopped; not finished";
+    } else if (seenState == BatchState::Cancelled) {
+        d.code = ok();
+        d.terminal = kTermCancelled;
+        d.detail = "already cancelled (idempotent)";
+    } else {
+        // 已终态：Status{Cancelled, object=id}（与既有 cancel 一致）。
+        d.code = makeStatus(Status::Code::Cancelled, kStageQueue, "", id,
+                            "batch already finished; cancel is a no-op");
+        d.terminal = seenState == BatchState::Failed ? kTermFailed : kTermCompleted;
+        d.detail = "terminal batch; cancel no-op";
+    }
+    (void)seenFinished;
+    d.teardownSteps = buildTeardownSteps(/*undrained=*/true, /*explicitTerminate=*/false,
+                                         /*reentryNewSession=*/false);
+    return d;
+}
+
+CancelDecision QueueSet::vd03CleanupOnRealCompletion(BatchId id) {
+    if (!vd03IsolateEnabled()) return vd03DisabledDecision();
+    CancelDecision d;
+    d.stage = "complete";
+    std::shared_ptr<BatchRecord> record;
+    bool didCleanup = false;
+    BatchState seenState = BatchState::Committed;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto it = batches_.find(id);
+        if (it == batches_.end()) {
+            d.code = makeStatus(Status::Code::NotFound, kStageQueue, "", id, "no such batch");
+            d.terminal = kTermCancelled;
+            d.detail = "unknown batch";
+            return d;
+        }
+        record = it->second;
+        seenState = record->state;
+        // 核 finished 后再清理：只有真实完成回调把 finished 置位才可清理（取消/
+        // 超时不是完成证明）。未 finished → InvalidArgument 不清理。
+        if (!record->finished) {
+            d.code = makeStatus(Status::Code::InvalidArgument, kStageQueue, "", id,
+                                "batch not finished; cannot clean up on non-completion");
+            d.terminal = record->isolated ? kTermIsolated : kTermCancelled;
+            d.isolation = makeIsolationRecord(record->isolated, record->reservedBytes, record->drained);
+            d.cleanupCount = record->cleanupCount;
+            d.detail = "not a real completion; no cleanup";
+            return d;
+        }
+        // 真实完成才清理，且只清一次（幂等）。
+        if (record->cleanupCount < 1) {
+            record->cleanupCount = 1;
+            didCleanup = true;
+        }
+        // 排空口径：真实完成 → 视为已排空，解除隔离、允许复用地址。
+        record->drained = true;
+        record->isolated = false;
+        record->isolatedBytes = 0;
+        d.cleanupCount = record->cleanupCount;
+        queueCv_.notify_all();
+    }
+    d.code = ok();
+    d.terminal = deriveTerminal(record->state, record->cleanupCount, record->isolated);
+    d.isolation = makeIsolationRecord(record->isolated, record->reservedBytes, record->drained);
+    d.detail = didCleanup ? "real completion cleaned once on drain"
+                          : "real completion already cleaned once (idempotent)";
+    d.teardownSteps = buildTeardownSteps(/*undrained=*/false, /*explicitTerminate=*/false,
+                                         /*reentryNewSession=*/false);
+    (void)seenState;
+    return d;
+}
+
+CancelDecision QueueSet::vd03IsolateOnTimeout(BatchId id, IsolationTrigger trigger,
+                                              Bytes reservedBytes) {
+    if (!vd03IsolateEnabled()) return vd03DisabledDecision();
+    CancelDecision d;
+    d.stage = "isolate";
+    std::shared_ptr<BatchRecord> record;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto it = batches_.find(id);
+        if (it == batches_.end()) {
+            d.code = makeStatus(Status::Code::NotFound, kStageQueue, "", id, "no such batch");
+            d.terminal = kTermIsolated;
+            d.detail = "unknown batch";
+            return d;
+        }
+        record = it->second;
+        // 超时隔离：不改 finished（等待超时不是完成）；即使 retryable 也不重提。
+        if (reservedBytes != 0) record->reservedBytes = reservedBytes;
+        record->isolated = true;
+        record->isolatedBytes = record->reservedBytes;  // 全额保留原预留
+        d.cleanupCount = record->cleanupCount;
+        d.isolation = makeIsolationRecord(record->isolated, record->reservedBytes, record->drained);
+        queueCv_.notify_all();
+    }
+    // 超时是 retryable 的等待超时，但 GPU 等待超时即使 retryable 也不重提：返 Timeout
+    // （retryable=true，object=id）+ 隔离口径，调用方据此不再重提。
+    d.code = makeStatus(Status::Code::Timeout, kStageQueue, "", id,
+                        "wait timed out; isolated (no re-submit even if retryable)");
+    d.terminal = kTermIsolated;
+    d.detail = std::string("isolated on ") + isolationTriggerName(trigger) +
+               ": billing held, address not reusable, no re-submit";
+    d.teardownSteps = buildTeardownSteps(/*undrained=*/true, /*explicitTerminate=*/false,
+                                         /*reentryNewSession=*/false);
+    return d;
+}
+
+CancelDecision QueueSet::vd03ExplicitTerminate(BatchId id) {
+    if (!vd03IsolateEnabled()) return vd03DisabledDecision();
+    CancelDecision d;
+    d.stage = "teardown";
+    std::shared_ptr<BatchRecord> record;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto it = batches_.find(id);
+        if (it == batches_.end()) {
+            d.code = makeStatus(Status::Code::NotFound, kStageQueue, "", id, "no such batch");
+            d.terminal = kTermTerminated;
+            d.detail = "unknown batch";
+            return d;
+        }
+        record = it->second;
+        // 显式终止：不清理、不复用地址（须先排空）；代次自增（核对用）。
+        record->explicitTerminated = true;
+        record->generation += 1;
+        d.cleanupCount = record->cleanupCount;
+        d.isolation = makeIsolationRecord(record->isolated, record->reservedBytes, record->drained);
+        queueCv_.notify_all();
+    }
+    d.code = ok();
+    d.terminal = kTermTerminated;
+    d.detail = "explicitly terminated isolated session (no destructor force-reap)";
+    d.teardownSteps = buildTeardownSteps(/*undrained=*/record->isolated,
+                                         /*explicitTerminate=*/true,
+                                         /*reentryNewSession=*/false);
+    return d;
+}
+
+CancelDecision QueueSet::vd03ReentryNewSession(BatchId id) {
+    if (!vd03IsolateEnabled()) return vd03DisabledDecision();
+    CancelDecision d;
+    d.stage = "reentry";
+    std::shared_ptr<BatchRecord> record;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto it = batches_.find(id);
+        if (it == batches_.end()) {
+            d.code = makeStatus(Status::Code::NotFound, kStageQueue, "", id, "no such batch");
+            d.terminal = kTermIsolated;
+            d.detail = "unknown batch";
+            return d;
+        }
+        record = it->second;
+    }
+    // 锁外做纯函数判据（不触锁/设备）。
+    ReentryDecision rd = assessIsolationReentry(record->explicitTerminated, record->drained);
+    // 回全内存属新会话：重新准入则代次自增、解除隔离。
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        if (rd.allowed) {
+            record->generation += 1;
+            record->isolated = false;
+            record->isolatedBytes = 0;
+            record->drained = true;
+        }
+        d.isolation = makeIsolationRecord(record->isolated, record->reservedBytes, record->drained);
+        queueCv_.notify_all();
+    }
+    d.code = rd.allowed ? ok()
+                        : makeStatus(Status::Code::Cancelled, kStageQueue, "", id,
+                                     "reentry not allowed; old session must be terminated and drained");
+    d.terminal = kTermIsolated;
+    d.hasReentry = true;
+    d.reentry = rd;
+    d.cleanupCount = record->cleanupCount;
+    d.detail = rd.detail;
+    d.teardownSteps = buildTeardownSteps(/*undrained=*/!rd.allowed,
+                                         /*explicitTerminate=*/record->explicitTerminated,
+                                         /*reentryNewSession=*/rd.allowed);
+    return d;
+}
+
+ReuploadVerdict QueueSet::vd03AssessFailedBatchReupload(BatchId id, const ReuploadContext& ctx) {
+    // 已真实完成的失败批次重提准入（卡面 VD03「已真实完成的失败批次」）。先核该批
+    // 确为 **Failed 终态**（已真实完成：finished 且 state==Failed），只有真失败批才
+    // 走纯函数准入判据；未知 id / 未完成（!finished）/ 非 Failed（Committed /
+    // Cancelled / Completed）一律拒（DenyRequestInvalid）。GPU 等待超时即使 retryable
+    // 也由纯函数硬拒（DENY_GPU_TIMEOUT 优先于可重试性）。
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto it = batches_.find(id);
+        if (it == batches_.end()) return ReuploadVerdict::DenyRequestInvalid;
+        const BatchRecord& rec = *it->second;
+        if (!rec.finished || rec.state != BatchState::Failed) {
+            return ReuploadVerdict::DenyRequestInvalid;  // 非「已真实完成失败」→ 不重提
+        }
+    }
+    return assessReupload(ctx);
+}
+
+IsolationRecord QueueSet::vd03IsolationRecord(BatchId id) const {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    const auto it = batches_.find(id);
+    if (it == batches_.end()) return IsolationRecord{};
+    return makeIsolationRecord(it->second->isolated, it->second->reservedBytes, it->second->drained);
+}
+
+// ---- VD03 测试钩子实现。----
+BatchId QueueSet::registerSyntheticBatchForTest(BatchState state, bool finished) {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    // 取下一个批次号（与 submitOnce 的单调号不同源：合成批次从独立序列，仅供测试
+    // 隔离记账；不影响真实提交号——真实提交号由 submitter_ 分配）。
+    static std::atomic<BatchId> syntheticSeq{1000000};
+    BatchId id = syntheticSeq.fetch_add(1);
+    auto record = std::make_shared<BatchRecord>();
+    record->id = id;
+    record->state = state;
+    record->finished = finished;
+    record->registered = true;
+    batches_[id] = record;
+    return id;
+}
+
+bool QueueSet::driveCompletionForTest(BatchId id, const Completion& c) {
+    std::shared_ptr<BatchRecord> record;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        const auto it = batches_.find(id);
+        if (it == batches_.end()) return false;
+        record = it->second;
+    }
+    finishBatch(record, c);  // 等价真实完成回调进入（置态/置 finished/notify）
+    return true;
+}
+
+IsolationSnapshotForTest QueueSet::isolationSnapshotForTest(BatchId id) const {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    IsolationSnapshotForTest s;
+    const auto it = batches_.find(id);
+    if (it == batches_.end()) return s;
+    const BatchRecord& r = *it->second;
+    s.isolated = r.isolated;
+    s.isolatedBytes = r.isolatedBytes;
+    s.billingHeld = r.isolated;
+    s.addressReusable = !r.isolated || r.drained;
+    s.cleanupCount = r.cleanupCount;
+    s.drained = r.drained;
+    s.explicitTerminated = r.explicitTerminated;
+    s.generation = r.generation;
+    return s;
 }
 
 // ---------------------------------------------------------------------------

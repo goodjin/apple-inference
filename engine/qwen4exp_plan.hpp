@@ -64,7 +64,40 @@ enum class Qwen4expPlanCode : std::uint8_t {
     TensorExtra,           // 层内或全局多余/未知张量（message 带层号 + 张量名）
     TensorShape,           // dims 与语义表不符（message 带层号 + 张量名 + 期望/实际）
     TensorBytes,           // nbytes 与 GGML 块口径不符 / shard 不在分片表
+    // ---- VC01 专家索引附注（EIA v1）导入期校验码（validator.py 的 EIA_*）----
+    ExpertIndexMismatch,   // EIA_SPEC_MISMATCH：model_fingerprint 与 spec 不符
+    ExpertIndexShard,      // EIA_SHARD_MISMATCH：附表 shards/头部事实与 spec 不符
+    ExpertIndexAlignment,  // EIA_BAD_ALIGNMENT：分片 alignment > 2^20
+    ExpertIndexGeometry,   // EIA_BAD_GEOMETRY：几何非法（moe_layers/row_count 等）
+    ExpertIndexTensor,     // EIA_BAD_TENSOR：段张量/轴序/界 非法
+    ExpertIndexRange,      // EIA_OUT_OF_RANGE：段界/张量界超分片大小
+    ExpertIndexOverlap,    // EIA_OVERLAP：段间/跨张量区间重叠
+    ExpertIndexRow,        // EIA_DUPLICATE_ROW：行数/行序/重复行不符
+    ExpertIndexLimit,      // EIA_KERNEL_LIMIT：n/rows/length/n_embd/n_ff_exp 超上限
+    ExpertIndexChecksum,   // EIA_BAD_TYPE：checksum 非 64 位小写 hex / align_rem 不符
+    ExpertIndexUnknown,    // EIA_UNKNOWN_VERSION/LAYOUT/CHECKSUM_ALGO/FIELD：标签/字段未知
 };
+
+// 专家索引导出表（Expert Index Appendix，EIA v1）附注在 spec 上的标注。
+// VC01（VB04.spec 契约）：导入期从 spec 的 ``expert_index`` 段读出并校验
+// （版本必须 == K_EXPERT_INDEX_VERSION、字段闭集合法），随层描述表一并挂在
+// Qwen4expPlan 上，供下游（VC02 compile 混合编译分支等）消费。
+// 运行时地址权威仍是 spec 张量表的 offset/nbytes 与本表自算的段长/地址，本表
+// 只作附注（不替代任何既有字段的读取与校验）。
+struct Qwen4expExpertIndexAnnotation {
+    int expert_index_version = 0;  // == K_EXPERT_INDEX_VERSION（当前 1）
+    std::string model_fingerprint;  // SHA-256(spec.json 字节) 的十六进制串
+    std::string layout;             // 分片轴序（"gguf_shards_route_expert_last_v1"）
+    std::string checksum_algorithm; // 段校验值算法（"sha256"）
+    std::uint64_t page_size = 0;    // 页对齐（导入主机页大小）
+    std::size_t shard_count = 0;    // 分片数（== hp.shards.size()）
+    std::size_t segment_count = 0;  // 段总数（== row_count）
+};
+
+// 专家索引附表的版本常量（VC01.01 已冻结 expert_index_version=1，
+// VB04.spec 报告 0899f8fc）。与 VC02 compile 混合编译分支的
+// annotation_version 同版本线。
+constexpr int K_EXPERT_INDEX_VERSION = 1;
 
 // "OK" / "INVALID_ARGUMENT" / ...（稳定大写码名）。
 const char* to_string(Qwen4expPlanCode code);
@@ -119,6 +152,10 @@ struct Qwen4expShard {
     std::string name;
     std::uint64_t bytes = 0;
     std::string sha256;
+    // 分片头部事实（VC01 附注 C3 校验用；spec.shards 元素的可选键）。
+    std::uint64_t header_end = 0;
+    std::uint64_t alignment = 0;  // 生效值（缺失/0/非整数 → 32，见 Python effective_alignment）
+    std::uint64_t data_base = 0;  // = ceil(header_end/alignment)×alignment
 };
 
 struct Qwen4expLayerDesc {
@@ -219,6 +256,16 @@ public:
     const std::vector<Qwen4expTensor>& globals() const { return globals_; }
     std::size_t tensor_count() const { return tensor_count_; }
 
+    // expert_index 附注（VC01）：spec 带 expert_index 段且校验通过时非空，
+    // 否则（无该段 / 版本未知 / 字段非法）为默认值（expert_index_version==0），
+    // 表示本次加载未采集到附注——不视为错误（旧 spec 无此段照常加载）。
+    bool has_expert_index_annotation() const {
+        return expert_index_annotation_.expert_index_version == K_EXPERT_INDEX_VERSION;
+    }
+    const Qwen4expExpertIndexAnnotation& expert_index_annotation() const {
+        return expert_index_annotation_;
+    }
+
 private:
     Qwen4expHparams hp_;
     std::vector<Qwen4expTensor> globals_;
@@ -230,6 +277,7 @@ private:
     std::vector<FlatRef> flat_;  // 与 name_index_ 平行；下标稳定（构造后不再改）
     std::size_t tensor_count_ = 0;
     std::vector<std::pair<std::string, std::size_t>> name_index_;  // 排序过，名 → flat_ 下标
+    Qwen4expExpertIndexAnnotation expert_index_annotation_;
 
     friend struct Qwen4expPlanBuilder;
 };
