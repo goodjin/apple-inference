@@ -326,9 +326,17 @@ GuardDecision MemoryGuard::admit(const GuardBreakdown& breakdown) {
         d.limit_bytes = limit_.limit;
         d.has_breakdown = true;
         d.breakdown = breakdown;
+        // 缺额分项沿用现有分项字段：total reservation / limit L / 缺额（总量差 +
+        // 五分项各自对 L 的缺额，shortfallToLimit 口径，不另造分项算法）。
+        std::uint64_t sf[kGuardCategoryCount];
+        breakdown.shortfallTo(static_cast<long long>(limit_.limit), sf);
         d.detail = "total reservation " + std::to_string(total) +
                    " exceeds limit L(" + std::to_string(limit_.limit) +
-                   "); strict <= violated; pressure action required";
+                   "); strict <= violated; pressure action required; shortfall " +
+                   std::to_string(total - limit_.limit) + " (W_FIX=" + std::to_string(sf[0]) +
+                   " S_STATE=" + std::to_string(sf[1]) + " T_PEAK=" + std::to_string(sf[2]) +
+                   " R_INFLIGHT=" + std::to_string(sf[3]) + " P_SLOT=" + std::to_string(sf[4]) +
+                   ")";
         return d;
     }
     // 5. 全通过：登记快照、放行（无未确认输出——本方法只返裁决）。

@@ -64,6 +64,20 @@ struct OverMemParseResult {
 OverMemParseResult overmem_parse_request(const std::vector<std::pair<std::string, std::string>>& kv);
 
 // ---------------------------------------------------------------------------
+// 命令行 --overmem-budget → 守卫准入 B_cap 的进程级接缝（L-VADMIT-A 子项 a）
+// ---------------------------------------------------------------------------
+
+// 预算字符串（解析层已校验为十进制字节）→ 数值；超过 LLONG_MAX 饱和到 LLONG_MAX
+// （预算上限不被截断成更小值）。空串/非十进制返回 -1。
+long long overmem_budget_bytes(const std::string& budget);
+
+// 登记命令行 --overmem-budget 解析值（进程级；仅 execute 入口在 overmem 解析与
+// 加载前预检通过后调用）。-1 = 未给（默认）→ 守卫 B_cap 仍只读 env，行为逐位不变。
+// 守卫准入计算 B_cap 时取 min(env QWEN4EXP_GUARD_B_CAP, 该预算)：两个上限都须满足。
+void overmem_set_cli_budget(long long bytes);
+long long overmem_cli_budget();  // -1 = 未给
+
+// ---------------------------------------------------------------------------
 // 来源选择（对齐 ws-va02/vc04/vc04_source_selection/source.py，逐位对照）
 // ---------------------------------------------------------------------------
 

@@ -59,6 +59,7 @@
 #include "qwen4exp_scheduler.hpp"
 #include "force_baseline.hpp"
 #include "qwen4exp_guard.hpp"  // VG01 统一预算守卫（准入侧；env QWEN4EXP_GUARD 默认 0 = 关）
+#include "qwen4exp_overmem.hpp"  // --overmem-budget → 守卫 B_cap 接缝（overmem_cli_budget）
 
 #include <algorithm>
 #include <atomic>
@@ -604,7 +605,12 @@ HybridStatus Qwen4expScheduler::submit(Qwen4expSession& session, const std::int3
             // 且 memory_available=false）由守卫 LIMIT_UNAVAILABLE 拒收。
             const long long mAvail = guardEnvLL("QWEN4EXP_GUARD_M_AVAIL", /*def=*/(1ll << 40));
             const long long hBytes = guardEnvLL("QWEN4EXP_GUARD_H", /*def=*/0);
-            const long long bCap = guardEnvLL("QWEN4EXP_GUARD_B_CAP", /*def=*/(1ll << 40));
+            // 命令行 --overmem-budget 给出时作为预算上限参与 B_cap：与 env 上限取更严者
+            // （两个上限都须满足）；未给（-1）→ 只用 env，行为与现状逐位一致。
+            const long long envBCap = guardEnvLL("QWEN4EXP_GUARD_B_CAP", /*def=*/(1ll << 40));
+            const long long cliBudget = overmem_cli_budget();
+            const long long bCap =
+                (cliBudget >= 0 && cliBudget < envBCap) ? cliBudget : envBCap;
             const bool memAvail = mAvail > 0;
             MemoryGuard guard(mAvail, hBytes, bCap, memAvail);
             GuardDecision d = guard.admit(bd);

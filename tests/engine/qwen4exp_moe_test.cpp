@@ -2186,6 +2186,65 @@ void test_gpu_experts_determinism() {
     report("gpu_experts_determinism", ok, why);
 }
 
+// ---- 29. mul_mat_id 坏专家索引全拒（VC01 补充：负值回绕 / 远超上界）----
+// 既有 test_mul_mat_id_invalid_arguments 只测 id == n_expert（边界上界）。本测补
+// 核任务明确要求的三类：① 远超 n_expert（999999、0xFFFFFFFE）；② 「负值」以 uint32
+// 回绕（0xFFFFFFFF = -1、0x80000000 = INT_MIN）；③ 边界上界。ids 是 uint32_t*，
+// 负号索引以巨大无符号值表达，均 >= n_expert，须在 cache.get 之前确定性拒绝
+// （InvalidArgument, stage=queue），且不动 GPU/缓冲池/缓存。
+void test_mul_mat_id_bad_expert_indices_rejected() {
+    const std::uint32_t in_dim = 256, out_dim = 2, n_expert = 4, n_used = 2, tokens = 1;
+    const auto w = makeQ4K3D(in_dim, out_dim, n_expert, [](std::uint32_t, std::uint32_t,
+                                                           std::uint32_t) -> int { return 0; });
+    std::vector<float> x(in_dim, 0.0f);
+    x[0] = 1.0f;
+    GpuFixture fx;
+    std::string why;
+    bool ok = true;
+    rt::BufferId wId = 0, xId = 0, yId = 0;
+    void* host = nullptr;
+    float* xHost = nullptr;
+    void* yHost = nullptr;
+    if (!allocBytesCopy(fx.pool, w, wId, host, why) ||
+        !allocFloatsCopy(fx.pool, x, xId, xHost, why) ||
+        !allocRaw(fx.pool, static_cast<rt::Bytes>(n_used * out_dim * sizeof(float)), yId, yHost, why)) {
+        report("mul_mat_id_bad_expert_indices_rejected", false, why);
+        for (rt::BufferId id : {wId, xId, yId})
+            if (id != 0) fx.pool.release(id, "g08.moe.selftest");
+        return;
+    }
+    const std::uint64_t live0 = fx.pool.stats().liveCount;
+    const std::uint64_t compile0 = fx.cache.compileCount();
+    const std::uint32_t badIds[] = {
+        4u,           // 边界上界（== n_expert）
+        999999u,      // 远超
+        0xFFFFFFFEu,  // 远超
+        0xFFFFFFFFu,  // -1 回绕
+        0x80000000u,  // INT_MIN 回绕
+    };
+    for (std::uint32_t id : badIds) {
+        const std::vector<std::uint32_t> ids = {0u, id};  // 第一个合法、第二个坏
+        rt::Status st = rt::mul_mat_id_q4_k(fx.cache, fx.queues, fx.pool, wId, xId, yId, ids.data(),
+                                            in_dim, out_dim, n_expert, n_used, tokens, 1u,
+                                            "g08.moe.selftest");
+        const bool hit = st.code == rt::Status::Code::InvalidArgument && st.stage == "queue" &&
+                         st.task == "g08.moe.selftest" && st.message.find("越界") != std::string::npos;
+        if (!hit) {
+            ok = false;
+            why = "id=" + std::to_string(id) + " 未拒或 message=" + st.message;
+            break;
+        }
+    }
+    const rt::BufferStats stats = fx.pool.stats();
+    if (ok && (stats.liveCount != live0 || stats.inFlightCount != 0 ||
+               fx.cache.compileCount() != compile0)) {
+        ok = false;
+        why = "拒收路径动了 GPU/缓冲池或缓存";
+    }
+    for (rt::BufferId id : {wId, xId, yId}) fx.pool.release(id, "g08.moe.selftest");
+    report("mul_mat_id_bad_expert_indices_rejected", ok, why);
+}
+
 }  // namespace
 
 int main() {
@@ -2217,6 +2276,7 @@ int main() {
     test_gpu_experts_determinism();
     test_mul_mat_id_expert_boundary();
     test_mul_mat_id_x_used_mixed();
+    test_mul_mat_id_bad_expert_indices_rejected();
 
     std::printf("[qwen4exp_moe_selftest] 总计：通过 %d / 失败 %d\n", g_ran - g_failures,
                 g_failures);

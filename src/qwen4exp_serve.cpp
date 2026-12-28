@@ -1417,7 +1417,12 @@ struct Server::Impl {
         // 限额 L = min(M_avail − H, B_cap)（VB02 口径；env 给，缺省保守默认）。
         const long long mAvail = guardBudgetLL("QWEN4EXP_GUARD_M_AVAIL", /*def=*/(1ll << 40));
         const long long hBytes = guardBudgetLL("QWEN4EXP_GUARD_H", /*def=*/0);
-        const long long bCap = guardBudgetLL("QWEN4EXP_GUARD_B_CAP", /*def=*/(1ll << 40));
+        // 命令行 --overmem-budget 给出时作为预算上限参与 B_cap：与 env 上限取更严者
+        // （两个上限都须满足）；未给（-1）→ 只用 env，行为与现状逐位一致。
+        const long long envBCap = guardBudgetLL("QWEN4EXP_GUARD_B_CAP", /*def=*/(1ll << 40));
+        const long long cliBudget = engine::overmem_cli_budget();
+        const long long bCap =
+            (cliBudget >= 0 && cliBudget < envBCap) ? cliBudget : envBCap;
         const bool memAvail = mAvail > 0;
         engine::MemoryGuard guard(mAvail, hBytes, bCap, memAvail);
         engine::GuardBreakdown bd{};
@@ -3266,6 +3271,8 @@ int serveMain(int argc, char** argv) {
             }
             ovReqStorage = ovp.request;
             ovReq = &ovReqStorage;
+            // 命令行 --overmem-budget → 守卫准入 B_cap（预算维度接线；未给则保持 -1）。
+            engine::overmem_set_cli_budget(engine::overmem_budget_bytes(ovReqStorage.budget));
             std::fprintf(stderr,
                          "a04 serve: overmem mode=%s budget=%s source=%s\n",
                          ovReqStorage.mode.c_str(), ovReqStorage.budget.c_str(),

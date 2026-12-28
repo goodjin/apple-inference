@@ -184,6 +184,67 @@ void test_expert_out_of_range_rejected() {
            ok ? "" : "越界未拒或 code=" + code + " err=" + err);
 }
 
+// VC01 补充：坏专家索引「全拒」——除边界值 N_EXPERT 外，核三类极端坏索引：
+//   ① 远超 n_expert（如 999999、0xFFFFFFFE）；
+//   ② 「负值」以 uint32 回绕（0xFFFFFFFF = -1、0x80000000 = INT_MIN）——ids 是
+//      uint32_t*，负号索引以巨大无符号值表达，仍 >= n_expert，须确定性拒绝；
+//   ③ 混合列表中夹一个坏索引（首差定位须点到该专家号）。
+// 全部应拒绝且 code == EIA_BAD_TENSOR（对齐 vd01LocateSegment 的 >= n_expert 检查）。
+void test_bad_expert_indices_all_rejected() {
+    struct BadCase {
+        std::uint32_t id;
+        const char* needle;
+    };
+    // 覆盖：远超上界、uint32 回绕的「负值」、边界上界。
+    const BadCase cases[] = {
+        {999999u, "999999"},                                  // 远超 n_expert
+        {0xFFFFFFFEu, "4294967294"},                          // 远超
+        {0xFFFFFFFFu, "4294967295"},                          // -1 回绕
+        {0x80000000u, "2147483648"},                          // INT_MIN 回绕
+        {static_cast<std::uint32_t>(-1), "4294967295"},       // 显式 -1
+        {N_EXPERT, "8"},                                      // 边界上界（= n_expert）
+    };
+    bool ok = true;
+    std::string why;
+    for (const BadCase& c : cases) {
+        const std::uint32_t ids[1] = {c.id};
+        Vd01SyncReadPlan plan;
+        std::string err, code;
+        const bool rejected = !vd01PlanLayerSyncRead(0, ids, 1, DATA_BASE_BY_SEG, TENSOR_OFFSET_BY_SEG,
+                                                     N_EMBD, N_FF_EXP, N_EXPERT, TOP_K, kBigLimit, plan, err,
+                                                     code);
+        if (!rejected) {
+            ok = false;
+            why = "id=" + std::to_string(c.id) + " 未拒（应 EIA_BAD_TENSOR）";
+            break;
+        }
+        if (code != "EIA_BAD_TENSOR") {
+            ok = false;
+            why = "id=" + std::to_string(c.id) + " code=" + code + "（应 EIA_BAD_TENSOR）";
+            break;
+        }
+        // 首差定位信息应含该专家号。
+        if (err.find(c.needle) == std::string::npos) {
+            ok = false;
+            why = "id=" + std::to_string(c.id) + " 首差信息未含专家号：" + err;
+            break;
+        }
+    }
+    // 混合列表：合法 0/1 与一个坏索引 999999 并存——去重保留坏索引，定位层逐段判拒。
+    if (ok) {
+        const std::uint32_t ids[4] = {0u, 1u, 999999u, 0u};
+        Vd01SyncReadPlan plan;
+        std::string err, code;
+        const bool rejected = !vd01PlanLayerSyncRead(0, ids, 4, DATA_BASE_BY_SEG, TENSOR_OFFSET_BY_SEG, N_EMBD,
+                                                     N_FF_EXP, N_EXPERT, TOP_K, kBigLimit, plan, err, code);
+        if (!rejected || code != "EIA_BAD_TENSOR" || err.find("999999") == std::string::npos) {
+            ok = false;
+            why = "混合列表未拒或首差未点到 999999：code=" + code + " err=" + err;
+        }
+    }
+    report("bad_expert_indices_all_rejected", ok, why);
+}
+
 void test_empty_ids_rejected() {
     Vd01SyncReadPlan plan;
     std::string err, code;
@@ -440,6 +501,7 @@ int main() {
     test_offset_formula_data_base_plus_e_times_seg_bytes();
     test_last_segment_in_range();
     test_expert_out_of_range_rejected();
+    test_bad_expert_indices_all_rejected();
     test_empty_ids_rejected();
     test_workset_may_exceed_top_k();
     test_real_form_distinct4_top_k3_must_pass();

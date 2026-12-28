@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -758,6 +759,79 @@ void testOnPathSlotPoolsConstructedAndBorrowed() {
            "段地址经 trampoline 换算成功");
 }
 
+// L-VADMIT-B：默认全内存路径也强制预算校验。守卫关（QWEN4EXP_GUARD 不设/0）时，
+// 命令行显式 --overmem-budget 1（1 字节 vs 微型 plan 数千字节预留）→ 加载准入必拒
+// （现有拒绝码 CapacityExceeded，exit≠0 语义，带 total reservation / budget / 缺额）。
+// 对照：守卫关 + 不给 --overmem-budget（overmem_cli_budget()==-1）→ 默认全内存
+// 路径逐位不变（加载成功）。合成小模型，不碰真实权重。
+void testGuardOffForcedBudgetCheck() {
+    MiniWorld w;
+    std::string why;
+    if (!setupMiniWorld(&w, &why)) {
+        skip("guard_off_forced_budget_check", why);
+        return;
+    }
+    const std::string name = "guard_off_forced_budget_check";
+    // 守卫关（不设 QWEN4EXP_GUARD；子进程环境无该变量即默认 0）。
+    struct CliBudgetRestore {
+        long long old;
+        explicit CliBudgetRestore(long long v) : old(engine::overmem_cli_budget()) {
+            engine::overmem_set_cli_budget(v);
+        }
+        ~CliBudgetRestore() { engine::overmem_set_cli_budget(old); }
+    };
+    // (1) 守卫关 + --overmem-budget 1 → 必拒（CapacityExceeded，带缺额）。
+    {
+        CliBudgetRestore cb(engine::overmem_budget_bytes("1"));
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        engine::OverMemRequest req;
+        req.mode = "m";
+        req.budget = "1";
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger);
+        const bool rejected = !st.ok() &&
+                              st.code == engine::HybridCode::CapacityExceeded &&
+                              st.message.find("total reservation") != std::string::npos &&
+                              st.message.find("overmem budget(1)") != std::string::npos &&
+                              st.message.find("shortfall") != std::string::npos;
+        report(name + "_reject", rejected,
+               rejected ? std::string()
+                        : ("守卫关+budget=1 应 CapacityExceeded 拒收带缺额，实际 code=" +
+                           std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
+    }
+    // (2) 守卫关 + 不给 --overmem-budget（未登记 -1）→ 默认全内存路径逐位不变（放行）。
+    {
+        CliBudgetRestore cb(-1);
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", nullptr, &ledger);
+        const bool okPath = st.ok() && weights.token_embd_host != nullptr &&
+                             ledger.pending_count() == 0;
+        report(name + "_default_unchanged", okPath,
+               okPath ? std::string()
+                      : ("守卫关+无预算 应放行且 off 路径逐位不变，实际 code=" +
+                         std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
+    }
+    // (3) 守卫关 + --overmem-budget 足够大 → 放行（预算校验不误伤合法预算）。
+    {
+        CliBudgetRestore cb(engine::overmem_budget_bytes("1073741824"));
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        engine::OverMemRequest req;
+        req.mode = "m";
+        req.budget = "1073741824";
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger);
+        const bool okPath = st.ok() && weights.token_embd_host != nullptr;
+        report(name + "_budget_ok_passes", okPath,
+               okPath ? std::string()
+                      : ("守卫关+budget=1GiB 应放行，实际 code=" +
+                         std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
+    }
+}
+
 // 三态用例：通过引擎公开入口直接驱动 allocAndRead（不依赖完整 plan）。
 // 用 engine 内部 LoadCtx 不可行（匿名），改为经 load_qwen4exp_weights 的完整微型
 // plan——但完整 plan 体量大。折中：用 BufferPool + 自读分片复刻 allocAndRead 的
@@ -856,6 +930,26 @@ void testCompilePrecheckOk() {
     report("compile_precheck_ok", out.success && out.is_overmem);
 }
 
+// G. L-VADMIT-A(a)：--overmem-budget 十进制字节 → 守卫 B_cap 的进程级接缝。
+void testCliBudgetSeam() {
+    // 未登记（默认）→ -1（守卫 B_cap 只读 env，逐位不变）。
+    report("cli_budget_default_unset", engine::overmem_cli_budget() == -1);
+    // 十进制解析：普通/零/超长饱和/非法。
+    const long long llmax = std::numeric_limits<long long>::max();
+    const bool parseOk = engine::overmem_budget_bytes("1") == 1 &&
+                         engine::overmem_budget_bytes("0") == 0 &&
+                         engine::overmem_budget_bytes("1073741824") == 1073741824ll &&
+                         engine::overmem_budget_bytes("99999999999999999999999999") == llmax &&
+                         engine::overmem_budget_bytes("") == -1 &&
+                         engine::overmem_budget_bytes("12x4") == -1;
+    report("cli_budget_parse_decimal", parseOk);
+    // 登记/读回。
+    engine::overmem_set_cli_budget(engine::overmem_budget_bytes("1"));
+    const bool setOk = engine::overmem_cli_budget() == 1;
+    engine::overmem_set_cli_budget(-1);
+    report("cli_budget_set_get_reset", setOk && engine::overmem_cli_budget() == -1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -889,6 +983,8 @@ int main(int argc, char** argv) {
     testDefaultPathUnchanged();
     testOffPath7ParamUnchanged();
     testOnPathSlotPoolsConstructedAndBorrowed();
+    // L-VADMIT-B：默认路径强制预算校验（守卫关 + --overmem-budget 超限必拒）
+    testGuardOffForcedBudgetCheck();
     // E. 五入口共享预检（inspect/bench/generate/serve 同口径）
     testSharedPrecheckDefault();
     testSharedPrecheckValid();
@@ -901,6 +997,8 @@ int main(int argc, char** argv) {
     testCompilePrecheckPackRefused();
     testCompilePrecheckBudgetInvalid();
     testCompilePrecheckOk();
+    // G. --overmem-budget → 守卫 B_cap 接缝
+    testCliBudgetSeam();
     std::printf("[qwen4exp_overmem_selftest] summary: ran=%d failures=%d skipped=%d\n", g_ran,
                 g_failures, g_skipped);
     if (g_ran == 0) return a04::kExitNoTestsRun;

@@ -405,6 +405,8 @@ int generateMain(int argc, char** argv) {
             }
             ovReqStorage = ovp.request;
             ovReq = &ovReqStorage;
+            // 命令行 --overmem-budget → 守卫准入 B_cap（预算维度接线；未给则保持 -1）。
+            engine::overmem_set_cli_budget(engine::overmem_budget_bytes(ovReqStorage.budget));
             std::fprintf(stderr,
                          "a04 generate-qwen4exp: overmem mode=%s budget=%s source=%s\n",
                          ovReqStorage.mode.c_str(), ovReqStorage.budget.c_str(),

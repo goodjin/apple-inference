@@ -47,6 +47,7 @@
 #include "qwen4exp_evict.hpp"
 #include "qwen4exp_prefix.hpp"
 #include "qwen4exp_prefix_fp.hpp"
+#include "qwen4exp_overmem.hpp"
 #include "qwen4exp_scheduler.hpp"
 
 #include "attention.hpp"
@@ -4816,11 +4817,126 @@ void testAgentsEvictionLoad(Fx& fx, Synth& sm) {
 
 }  // namespace
 
+// L-VADMIT-A(a)：命令行 --overmem-budget 接入守卫准入预算维度（B_cap）。
+// 反例：守卫开 + --overmem-budget 1（1 字节 vs 请求预留数千字节）→ 必拒
+// （serve 入口 guard_over_budget / scheduler submit CapacityExceeded，带 total/limit/缺额）。
+// 对照：不带 --overmem-budget（未登记，-1）→ 守卫开时仍正常 200 且 token 与直通逐位一致。
+void testGuardOvermemBudget(Fx& fx, Synth& sm) {
+    const std::string name = "serve_guard_overmem_budget";
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    struct CliBudgetRestore {
+        long long old;
+        explicit CliBudgetRestore(long long v) : old(engine::overmem_cli_budget()) {
+            engine::overmem_set_cli_budget(v);
+        }
+        ~CliBudgetRestore() { engine::overmem_set_cli_budget(old); }
+    };
+    std::vector<std::int32_t> ref;
+    std::string rwhy;
+    if (!referenceTokens(fx, sm, "hi", 2, &ref, rwhy)) {
+        report(name, false, "reference 失败: " + rwhy);
+        return;
+    }
+    auto runServe = [&](const std::string& rid, HttpResponse* out) -> bool {
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, baseCfg(),
+                               fakeHooks());
+        std::string err;
+        if (!srv.start(&err)) {
+            why = "start 失败: " + err;
+            return false;
+        }
+        *out = httpDo(srv.port(), "POST", "/v1/chat/completions", chatBody("hi", 2, false, rid));
+        return true;
+    };
+    // (1) 守卫开 + --overmem-budget 1 → 必拒（serve 入口 guard_over_budget）。
+    {
+        EnvGuard g("QWEN4EXP_GUARD", "1");
+        CliBudgetRestore cb(engine::overmem_budget_bytes("1"));
+        HttpResponse r;
+        if (!runServe("gob-reject", &r)) {
+            report(name, false, why);
+            return;
+        }
+        expect(r.status == 500, "守卫开+budget=1 应 500 拒收，实际 " + std::to_string(r.status) +
+                                    " body=" + r.body.substr(0, 180));
+        expect(errorCode(r.body) == "guard_over_budget",
+               "拒绝码应 guard_over_budget，实际 " + errorCode(r.body));
+        expect(r.body.find("exceeds limit L(1)") != std::string::npos &&
+                   r.body.find("total reservation") != std::string::npos &&
+                   r.body.find("shortfall") != std::string::npos,
+               "拒收信息应含 total reservation / limit L(1) / shortfall: " +
+                   r.body.substr(0, 260));
+    }
+    // (2) 守卫开 + 不带 --overmem-budget（未登记 → -1）→ 行为不变：200 且 token 与直通一致。
+    {
+        EnvGuard g("QWEN4EXP_GUARD", "1");
+        EnvGuard cb0("QWEN4EXP_GUARD_B_CAP", nullptr);  // 确保 env 缺省
+        CliBudgetRestore cb(-1);
+        HttpResponse r;
+        if (!runServe("gob-default", &r)) {
+            report(name, false, why);
+            return;
+        }
+        expect(r.status == 200, "守卫开+无预算 应 200，实际 " + std::to_string(r.status));
+        TJ j;
+        std::string jerr;
+        expect(tparse(r.body, &j, &jerr) && tjTokenIds(j.get("token_ids")) == ref,
+               "默认路径 token 应与直通逐位一致");
+    }
+    // (3) scheduler submit admit（QWEN4EXP_SCHEDULER=1）：同样尊重 CLI 预算。
+    {
+        EnvGuard g("QWEN4EXP_GUARD", "1");
+        EnvGuard se("QWEN4EXP_SCHEDULER", "1");
+        engine::Qwen4expSession s;
+        std::string owhy;
+        if (!openSess(fx, sm.plan, sm.max_ctx, s, owhy)) {
+            report(name, false, owhy);
+            return;
+        }
+        const std::vector<std::int32_t> prompt = fakeEncode(promptTextOf("hi"));
+        {
+            CliBudgetRestore cb(engine::overmem_budget_bytes("1"));
+            engine::Qwen4expGenerateResult out;
+            const engine::HybridStatus st = engine::generate_qwen4exp(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s, prompt.data(),
+                static_cast<std::uint32_t>(prompt.size()), 248046, 2, false, out, {});
+            expect(st.code == engine::HybridCode::CapacityExceeded,
+                   "scheduler submit 应 CapacityExceeded，实际 [" +
+                       std::string(engine::to_string(st.code)) + "] " + st.message);
+            expect(st.object == "qwen4exp_guard" &&
+                       st.message.find("exceeds limit L(1)") != std::string::npos &&
+                       st.message.find("shortfall") != std::string::npos,
+                   "scheduler 拒收应含 qwen4exp_guard + limit L(1) + shortfall: " + st.message);
+        }
+        {
+            CliBudgetRestore cb(-1);
+            engine::Qwen4expGenerateResult out2;
+            const engine::HybridStatus st2 = engine::generate_qwen4exp(
+                fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, s, prompt.data(),
+                static_cast<std::uint32_t>(prompt.size()), 248046, 2, false, out2, {});
+            expect(st2.ok(), "scheduler 默认路径应成功: " + st2.message);
+            expect(out2.tokens == ref, "scheduler 默认路径 token 应与直通逐位一致");
+        }
+        engine::release_qwen4exp_session(fx.pool, &s);
+    }
+    info = "on+budget=1 → guard_over_budget/CapacityExceeded；无预算 → 200/成功且 token 逐位一致";
+    report(name, ok, why, info);
+}
+
 int main() {
     testArgContract();
     {
         Fx fx;
         const char* deviceCases[] = {"serve_bind_endpoints", "serve_errors",
+                                     "serve_guard_overmem_budget",
                                      "serve_chat_idempotency", "serve_sse_utf8",
                                      "serve_cancel", "serve_disconnect_reclaim",
                                      "serve_concurrency_queue", "serve_graceful_shutdown",
@@ -4844,6 +4960,7 @@ int main() {
             } else {
                 testBindEndpoints(fx, sm);
                 testErrors(fx, sm);
+                testGuardOvermemBudget(fx, sm);
                 testChatAndIdempotency(fx, sm);
                 testSseUtf8(fx, sm);
                 testCancel(fx, sm);

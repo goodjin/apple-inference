@@ -49,6 +49,7 @@
 #include "runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -856,6 +857,40 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
     if (hp.block_count <= 0) return specError("block_count", "层数非法", task);
     if (overmem != nullptr && reserve == nullptr) {
         return specError("overmem", "超内存加载缺预留记账（reserve）", task);
+    }
+
+    // L-VADMIT-B：命令行显式 --overmem-budget 时，即使守卫关（QWEN4EXP_GUARD 默认 0），
+    // 也在加载准入做强制预算校验（§3.1/§3.3：超限必须被确定性拒绝，现有拒绝码
+    // CapacityExceeded + 缺额明细）。total reservation = 计划全部张量字节（与
+    // 预留记账 reserved 同口径，逐位一致）；未给预算（overmem_cli_budget()==-1）
+    // 跳过本校验，默认全内存路径逐位不变。此处在开分片/分配前拒绝，失败加载次数为零。
+    if (overmem != nullptr && reserve != nullptr) {
+        const long long cliBudget = overmem_cli_budget();
+        if (cliBudget >= 0) {
+            std::uint64_t totalReservation = 0;
+            for (const Qwen4expTensor* t : plan.tensors_by_category(
+                     Qwen4expTensorCategory::Global)) {
+                totalReservation += t->nbytes;
+            }
+            for (const Qwen4expLayerDesc& layer : plan.layers()) {
+                for (const Qwen4expTensor& t : layer.tensors) {
+                    totalReservation += t.nbytes;
+                }
+            }
+            if (static_cast<long long>(totalReservation) > cliBudget) {
+                HybridStatus st;
+                st.code = HybridCode::CapacityExceeded;
+                st.stage = "load";
+                st.object = "overmem";
+                st.task = std::string(task);
+                st.message = "total reservation " + std::to_string(totalReservation) +
+                             " exceeds overmem budget(" + std::to_string(cliBudget) +
+                             "); forced budget check (guard off); shortfall " +
+                             std::to_string(totalReservation -
+                                            static_cast<std::uint64_t>(cliBudget));
+                return st;
+            }
+        }
     }
 
     LoadCtx lc;
@@ -5160,6 +5195,32 @@ bool overmem_segment_address_trampoline(const rt::VEShardSource& shard, std::uin
     }
     if (addr_code != nullptr) *addr_code = static_cast<int>(code);
     return ok;
+}
+
+namespace {
+// 命令行 --overmem-budget 的进程级登记（-1 = 未给；入口在起线程前登记一次）。
+std::atomic<long long> g_overmem_cli_budget{-1};
+}  // namespace
+
+long long overmem_budget_bytes(const std::string& budget) {
+    if (budget.empty()) return -1;
+    const long long kMax = std::numeric_limits<long long>::max();
+    long long v = 0;
+    for (const char c : budget) {
+        if (c < '0' || c > '9') return -1;
+        const int d = c - '0';
+        if (v > (kMax - d) / 10) return kMax;  // 饱和：过大等同不设额外上限
+        v = v * 10 + d;
+    }
+    return v;
+}
+
+void overmem_set_cli_budget(long long bytes) {
+    g_overmem_cli_budget.store(bytes, std::memory_order_release);
+}
+
+long long overmem_cli_budget() {
+    return g_overmem_cli_budget.load(std::memory_order_acquire);
 }
 
 engine::OverMemParseResult overmem_parse_request(
