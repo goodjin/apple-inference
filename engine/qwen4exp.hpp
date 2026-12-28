@@ -58,6 +58,7 @@
 #include "qwen4exp_hc.hpp"
 #include "qwen4exp_moe.hpp"
 #include "qwen4exp_plan.hpp"
+#include "qwen4exp_storage.hpp"  // 批4：真实存储读取器 / 同步按需读段几何与校验表
 #include "qwen4exp_ple.hpp"
 #include "qwen4exp_qsa.hpp"
 
@@ -236,6 +237,12 @@ struct Qwen4expWeights {
         std::uint64_t seg_offset = 0;    // 该专家段在整专家张量内的偏移
     };
     std::vector<OverMemSlotSegment> slot_segments;
+
+    // ---- 批4：真实存储读取器上下文（overmem 开时由 load 构建；off 为空 = 逐位不变）----
+    // 分片只读 fd（F_NOCACHE）+ 三层张量各自 shard/offset 的段几何（§5.1，与批2 同几何）+
+    // 导入期段校验表（SHA-256）。VD01 同步按需读（无槽位/无缓存）与批3 槽位驱逐重读共用；
+    // 模型级共享给各会话（runFfnBlock 经 const weights 读）。
+    std::shared_ptr<OverMemStorage> overmem_storage;
 };
 
 // 权重加载：读 spec 指定的三分片（model_dir/<shard.name>），全部张量上传到
@@ -498,6 +505,13 @@ struct Qwen4expSessionBudgetInput {
 HybridStatus qwen4exp_session_slot_budget_recheck(const Qwen4expSession& session,
                                                   const Qwen4expSessionBudgetInput& in,
                                                   std::string_view task = "g09.hybrid");
+
+// ---- 批4：execute 期 R_inflight 口径（会话预算复核用）----
+// overmem 关 → 0（逐位不变）；槽位分派路径 → 0（§6.1「槽位阶段此项为 0」）；
+// 同步按需读路径（显式 QWEN4EXP_VD01_SYNCREAD=1 或槽位不可用=回退终点）→ 上界
+// max_l(n_expert × b_l)（b_l 与批1 准入/批2 逐槽位预留同口径，见 OverMemStorage）。
+std::int64_t qwen4exp_overmem_r_inflight(const Qwen4expWeights& weights,
+                                         bool slot_pools_available);
 
 // ---- 批1：H06 grouped 与超内存槽位路径互斥（未知④）----
 //

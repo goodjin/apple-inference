@@ -257,7 +257,8 @@ Status mul_mat_id_q4_k_grouped(PipelineCache& cache, QueueSet& queues, BufferPoo
 // slot×yRowBytes。结果与「逐 slot 拷 w→wSlice + gemv_q4_k」逐位相同（同一内核、同一
 // 参数、同一调度）。校验同 mul_mat_id_q4_k（in/out/ids/x_used 范围 + x/y 互异），另
 // 要求 w_bufs/w_offs 大小 == n_tokens*n_used、w_bufs[slot] 非零、w_offs[slot] % 144
-// == 0；全部 InvalidArgument(stage=queue)，失败在碰 GPU 之前。
+// == 0、**w_offs[slot]+sliceBytes ≤ 缓冲字节**（批4，BufferPool::bufferBytes 口径）；
+// 全部 InvalidArgument(stage=queue)，失败在碰 GPU 之前。
 Status mul_mat_id_q4_k_per_expert(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
                                   const std::vector<BufferId>& w_bufs,
                                   const std::vector<std::uint64_t>& w_offs,

@@ -44,6 +44,7 @@
 #include "qwen4exp_kernels_qsa.hpp"
 #include "qwen4exp_overmem.hpp"  // VC04：超内存预检 / allocAndRead 拆分
 #include "h06_switch.hpp"        // 批1：H06 grouped 开关（与超内存槽位路径互斥判定）
+#include "vd01_switch.hpp"       // 批4：VD01 同步按需读开关（显式同步路径 / 回退终点）
 #include "qwen4exp_guard.hpp"    // VC03-2：§6.1 纯预算函数 guardSolveSlotBudget（准入反算 N）
 #include "qwen4exp_scheduler.hpp"  // J04a：generate 的 QWEN4EXP_SCHEDULER=1 路径
 #include "profile.hpp"
@@ -1153,6 +1154,75 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         }
     }
 
+    // ---- 批4：真实存储读取器上下文（overmem 开时构建；off 不构建 = 逐位不变）----
+    // 打开分片只读 fd（F_NOCACHE 绕页缓存）；记录三张量各自 shard/offset 的段几何
+    // （§5.1：每段 = nbytes/n_expert，第 e 段相对偏移 = tensor.offset + e×每段字节；
+    // 绝对地址经 overmem_compute_segment_address 单一来源换算，与批2 槽位填充同几何）；
+    // 导入期按段核一遍算 SHA-256 校验表（§5.2）。VD01 同步按需读（§9.1）与批3 槽位
+    // 驱逐重读共用本上下文；off（overmem==nullptr）不构建、逐位不变。
+    if (overmem != nullptr) {
+        auto storage = std::make_shared<OverMemStorage>();
+        for (std::size_t si = 0; si < hp.shards.size(); ++si) {
+            StorageShardInfo info;
+            info.path = (std::filesystem::path(model_dir) / hp.shards[si].name).string();
+            // 声明大小优先取 spec.shards[].bytes（实际 < 声明 → 读取器 Truncated 拒绝）。
+            info.expected_file_size = hp.shards[si].bytes != 0 ? hp.shards[si].bytes
+                                                               : lc.shards[si].file_size;
+            info.header_end = lc.shards[si].header_end;
+            info.alignment = lc.shards[si].alignment != 0
+                                 ? lc.shards[si].alignment
+                                 : engine::kOverMemDefaultAlignment;
+            std::string oerr;
+            if (!storage->openShard(static_cast<int>(si), info, &oerr)) {
+                return fail(specError("overmem", "存储读取器打开分片失败: " + oerr, task));
+            }
+        }
+        if (hp.n_expert <= 0 || !storage->setExpertCount(static_cast<std::uint32_t>(hp.n_expert))) {
+            return fail(specError("overmem", "存储读取器专家数非法（n_expert<=0）", task));
+        }
+        constexpr std::uint64_t kAlign = engine::kOverMemDefaultAlignment;  // =32
+        const char* segNames[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
+        for (int il = 0; il < hp.block_count; ++il) {
+            const Qwen4expLayerDesc& desc = plan.layer(il);
+            for (int seg = 0; seg < 3; ++seg) {
+                const Qwen4expTensor* t = desc.find(segNames[seg]);
+                if (t == nullptr || t->nbytes == 0 || t->nbytes % static_cast<std::uint64_t>(hp.n_expert) != 0) {
+                    return fail(specError(segNames[seg],
+                                          "存储读取器段几何非法（缺张量或 nbytes 不整除 n_expert）",
+                                          task));
+                }
+                const ShardFile& sf = lc.shards.at(t->shard_index);
+                OverMemExpertGeom g;
+                g.shard_index = static_cast<int>(t->shard_index);
+                g.header_end = sf.header_end;
+                g.alignment = sf.alignment != 0 ? sf.alignment : kAlign;
+                g.file_size = sf.file_size;
+                g.data_base = ((g.header_end + g.alignment - 1) / g.alignment) * g.alignment;
+                g.tensor_offset = t->offset;
+                g.seg_bytes = t->nbytes / static_cast<std::uint64_t>(hp.n_expert);
+                g.seg_alloc_bytes = ((g.seg_bytes + kAlign - 1) / kAlign) * kAlign;
+                // 异常对齐判定（Q4_K row_stride = ceil(in_dim/256)×144）：仅当整除段长时
+                // 启用（真实模型成立；微型合成 spec 段几何不满足行步长，不作对齐拒绝）。
+                const std::uint64_t inDim =
+                    seg == 2 ? static_cast<std::uint64_t>(hp.n_ff_exp)
+                             : static_cast<std::uint64_t>(hp.n_embd);
+                const std::uint64_t rs0 = ((inDim + 255ull) / 256ull) * 144ull;
+                g.row_stride = (rs0 != 0 && g.seg_bytes % rs0 == 0) ? rs0 : 0;
+                g.valid = true;
+                std::string gerr;
+                if (!storage->setLayerGeom(il, seg, g, &gerr)) {
+                    return fail(specError("overmem", "存储读取器段几何登记失败: " + gerr, task));
+                }
+            }
+        }
+        std::string cerr;
+        if (!storage->buildChecksumTable(hp.block_count,
+                                         static_cast<std::uint32_t>(hp.n_expert), &cerr)) {
+            return fail(specError("overmem", "存储读取器校验表构建失败: " + cerr, task));
+        }
+        w.overmem_storage = std::move(storage);
+    }
+
     // ---- 全局张量 ----
     {
         const Qwen4expTensor* t = plan.find_global("token_embd.weight");
@@ -1723,6 +1793,8 @@ void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights) {
     }
     weights->slot_segments.clear();
     weights->slot_segments.shrink_to_fit();
+    // 批4：存储读取器上下文（关分片 fd；overmem off 时空 = no-op）。
+    weights->overmem_storage.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -3044,46 +3116,74 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
     if (!ms.ok()) return fromMoe(ms, task);
     {
         RT_PROFILE_SCOPE("moe.experts");
-        // 批3：overmem 开 + 本层槽位池已构造 + 槽位填充已落地 → 走槽位分派（VE01/VE02
-        // 借还：路由专家按 (层,专家) assign/bind 段地址/逐段 gemv/release）。否则走原
-        // 整张量 mul_mat_id 路径（逐位不变；三护栏：池空/段几何不全/填充未落地都回退）。
-        const bool slotDispatch = !session.slot_pools.empty() &&
-                                  layer >= 0 &&
-                                  layer < static_cast<int>(session.slot_pools.size()) &&
-                                  session.slot_pools[static_cast<std::size_t>(layer)] != nullptr &&
-                                  !weights.slot_segments.empty() &&
-                                  lw.ffn_gate_exps == 0 && lw.ffn_up_exps == 0 &&
-                                  lw.ffn_down_exps == 0;
-        if (slotDispatch) {
-            // 段几何：从 weights.slot_segments 解析本层每个专家段的 (buffer_id, seg_offset)。
-            // slot_segments 按 (layer×N + slot_index)×3+segment 排；按段缓冲 id 聚合到
-            // 专家号（第 si 槽放第 si 专家，段缓冲已 bind 到该专家段）。
+        // 批4 路径选择（off 逐位不变）：overmem 关 → 原整张量 moe_experts；overmem 开 →
+        // 显式 QWEN4EXP_VD01_SYNCREAD=1 或槽位不可用（池空/段几何不全/填充未落地）→
+        // VD01 同步按需读真执行（无槽位、无缓存；槽位/预取不可用时的回退终点）；
+        // 否则槽位分派（批3 + 批4 驱逐/重读）。
+        const bool overmemOn = weights.overmem_storage != nullptr;
+        const bool poolReady = !session.slot_pools.empty() && layer >= 0 &&
+                               layer < static_cast<int>(session.slot_pools.size()) &&
+                               session.slot_pools[static_cast<std::size_t>(layer)] != nullptr;
+        // 三护栏（批3）：池空 / 段几何不全 / 填充未落地 → 不走槽位；overmem 开时由
+        // 同步按需读接住（回退终点），off 时回落原整张量路径（逐位不变）。
+        bool slotGeomComplete = false;
+        if (poolReady && !weights.slot_segments.empty()) {
+            const int slotsPerLayer =
+                session.slot_pools[static_cast<std::size_t>(layer)]->slotsPerLayer();
+            const int need = slotsPerLayer > 0 ? slotsPerLayer * 3 : 0;
+            std::vector<std::uint8_t> seen(static_cast<std::size_t>(need), 0);
+            for (const auto& s : weights.slot_segments) {
+                if (s.layer != layer || s.slot_index < 0 || s.slot_index >= slotsPerLayer ||
+                    s.segment < 0 || s.segment > 2 || s.buffer_id == 0) {
+                    continue;
+                }
+                seen[static_cast<std::size_t>(s.slot_index) * 3u +
+                     static_cast<std::size_t>(s.segment)] = 1;
+            }
+            slotGeomComplete = need > 0;
+            for (std::uint8_t v : seen) {
+                if (v == 0) {
+                    slotGeomComplete = false;
+                    break;
+                }
+            }
+        }
+        const bool slotAvailable = poolReady && slotGeomComplete &&
+                                   lw.ffn_gate_exps == 0 && lw.ffn_up_exps == 0 &&
+                                   lw.ffn_down_exps == 0;
+        const bool storageReady =
+            overmemOn && layer >= 0 &&
+            weights.overmem_storage->hasLayerGeom(layer);
+        const engine::OverMemExpertPath expertPath = engine::selectOverMemExpertPath(
+            overmemOn, rt::vd01SyncReadEnabled(), slotAvailable, storageReady);
+        if (expertPath == engine::OverMemExpertPath::SyncRead) {
+            ms = engine::moe_experts_sync_read_dispatch(
+                cache, queues, pool, layer, *weights.overmem_storage, cur,
+                lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
+                route.expert_ids.data(), route.weights.data(), ffn_out,
+                static_cast<std::uint32_t>(g.n_embd), static_cast<std::uint32_t>(g.n_ff), tokens,
+                static_cast<std::uint32_t>(g.n_expert), static_cast<std::uint32_t>(g.n_used),
+                task);
+        } else if (expertPath == engine::OverMemExpertPath::SlotDispatch) {
+            // 批4：槽位段缓冲按 slot_index 索引（内容随 assign/驱逐复用变化）；未命中由
+            // slot_dispatch 从 weights.overmem_storage 重读并校验，唯一专家 > 槽数时分波。
             engine::MoeExpertSlotGeom geom;
-            const int nSlots = session.slot_pools[static_cast<std::size_t>(layer)]->slotsPerLayer();
-            const int nExpert = static_cast<int>(g.n_expert);
-            geom.gate_w_bufs.assign(static_cast<std::size_t>(nExpert), 0);
-            geom.up_w_bufs.assign(static_cast<std::size_t>(nExpert), 0);
-            geom.down_w_bufs.assign(static_cast<std::size_t>(nExpert), 0);
-            geom.gate_w_offs.assign(static_cast<std::size_t>(nExpert), 0);
-            geom.up_w_offs.assign(static_cast<std::size_t>(nExpert), 0);
-            geom.down_w_offs.assign(static_cast<std::size_t>(nExpert), 0);
+            const int slotsPerLayer =
+                session.slot_pools[static_cast<std::size_t>(layer)]->slotsPerLayer();
+            geom.slot_gate_bufs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
+            geom.slot_up_bufs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
+            geom.slot_down_bufs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
+            geom.slot_gate_offs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
+            geom.slot_up_offs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
+            geom.slot_down_offs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
             for (const auto& s : weights.slot_segments) {
                 if (s.layer != layer) continue;
                 const std::size_t idx = static_cast<std::size_t>(s.slot_index);
-                if (idx >= geom.gate_w_bufs.size()) continue;
+                if (idx >= geom.slot_gate_bufs.size()) continue;
                 switch (s.segment) {
-                    case 0:
-                        geom.gate_w_bufs[idx] = s.buffer_id;
-                        geom.gate_w_offs[idx] = 0;  // 段缓冲只装一段（整段 Q4_K）
-                        break;
-                    case 1:
-                        geom.up_w_bufs[idx] = s.buffer_id;
-                        geom.up_w_offs[idx] = 0;
-                        break;
-                    case 2:
-                        geom.down_w_bufs[idx] = s.buffer_id;
-                        geom.down_w_offs[idx] = 0;
-                        break;
+                    case 0: geom.slot_gate_bufs[idx] = s.buffer_id; break;
+                    case 1: geom.slot_up_bufs[idx] = s.buffer_id; break;
+                    case 2: geom.slot_down_bufs[idx] = s.buffer_id; break;
                     default: break;
                 }
             }
@@ -3094,7 +3194,7 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
                 route.expert_ids.data(), route.weights.data(), ffn_out,
                 static_cast<std::uint32_t>(g.n_embd), static_cast<std::uint32_t>(g.n_ff), tokens,
                 static_cast<std::uint32_t>(g.n_expert), static_cast<std::uint32_t>(g.n_used),
-                task);
+                task, weights.overmem_storage.get());
         } else {
             ms = moe_experts(cache, queues, pool, cur, lw.ffn_gate_exps, lw.ffn_up_exps,
                              lw.ffn_down_exps, lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp,
@@ -5547,72 +5647,8 @@ const char* to_string(OverMemAddrCode code) {
     return "unknown";
 }
 
-bool overmem_compute_segment_address(const engine::OverMemShardSource& shard, std::uint64_t relative_offset,
-                                     std::uint64_t nbytes, engine::OverMemSegmentAddress* out,
-                                     engine::OverMemAddrCode* addr_code) {
-    // 对齐 compute_data_base（source.py:275-294）：未声明或 0 → 默认 32；
-    // >1MiB 拒绝；base = ceil(header_end / alignment) * alignment。
-    std::uint64_t alignment = shard.alignment;
-    if (alignment == 0) alignment = kOverMemDefaultAlignment;
-    if (alignment > kOverMemMaxAlignment) {
-        if (addr_code) *addr_code = engine::OverMemAddrCode::AlignmentTooLarge;
-        return false;
-    }
-    // 与 C++ openShard 同口径（先算 base 再比 file_size，不额外加 header_end 守卫）。
-    const std::uint64_t base =
-        ((shard.header_end + alignment - 1) / alignment) * alignment;
-    if (base > shard.file_size) {
-        if (addr_code) *addr_code = engine::OverMemAddrCode::DataBaseOverFileSize;
-        return false;
-    }
-    // 相对偏移 / 段长为无符号；负值经无符号回绕由后续越界/溢出比较兜住
-    // （对齐 Python 的拒绝语义，不静默环绕）。
-    if (relative_offset > shard.file_size - base) {
-        if (addr_code) *addr_code = engine::OverMemAddrCode::AddressOverflow;
-        return false;
-    }
-    const std::uint64_t absolute_start = base + relative_offset;
-    if (nbytes > shard.file_size - absolute_start) {
-        if (addr_code) *addr_code = engine::OverMemAddrCode::SegmentEndOverFileSize;
-        return false;
-    }
-    if (out != nullptr) {
-        out->shard_id = shard.shard_id;
-        out->data_base = base;
-        out->offset = relative_offset;
-        out->absolute_start = absolute_start;
-        out->absolute_end = absolute_start + nbytes;
-        out->nbytes = nbytes;
-    }
-    return true;
-}
-
-// rt::VESlotPool 段地址换算的注入实现（硬前置②）：把引擎 overmem_compute_segment_
-// address（与 openShard 同口径的段地址算法）适配成 rt::VESegmentAddressFn，注入固定
-// 槽位池，使槽位池段地址换算单一来源在本函数、不另造地址算法。addr_code 用 int 透传
-// OverMemAddrCode（同枚举值，rt 侧不依赖引擎头）。
-bool overmem_segment_address_trampoline(const rt::VEShardSource& shard, std::uint64_t relative_offset,
-                                        std::uint64_t nbytes, rt::VESegmentAddress* out,
-                                        int* addr_code) {
-    OverMemShardSource s;
-    s.shard_id = shard.shard_id;
-    s.header_end = shard.header_end;
-    s.alignment = shard.alignment;
-    s.file_size = shard.file_size;
-    OverMemSegmentAddress r;
-    OverMemAddrCode code{};  // 零初始化 = 无错误码（成功）；失败时由 overmem_compute_segment_address 填
-    const bool ok = overmem_compute_segment_address(s, relative_offset, nbytes, &r, &code);
-    if (out != nullptr) {
-        out->shard_id = r.shard_id;
-        out->data_base = r.data_base;
-        out->offset = r.offset;
-        out->absolute_start = r.absolute_start;
-        out->absolute_end = r.absolute_end;
-        out->nbytes = r.nbytes;
-    }
-    if (addr_code != nullptr) *addr_code = static_cast<int>(code);
-    return ok;
-}
+// 段地址换算（overmem_compute_segment_address / overmem_segment_address_trampoline）
+// 批4 起与真实存储读取器同址于 engine/qwen4exp_storage.cpp（单一来源，链接任一处即可）。
 
 namespace {
 // 命令行 --overmem-budget 的进程级登记（-1 = 未给；入口在起线程前登记一次）。
@@ -5728,6 +5764,16 @@ HybridStatus qwen4exp_session_slot_budget_recheck(const Qwen4expSession& session
                  std::to_string(r.b_min) + " shortfall[" + sf + "] limit=" +
                  std::to_string(in.limit_bytes);
     return st;
+}
+
+// 批4：execute 期 R_inflight 口径（同步按需读路径计入在途读字节；槽位阶段为 0）。
+std::int64_t qwen4exp_overmem_r_inflight(const Qwen4expWeights& weights,
+                                         bool slot_pools_available) {
+    if (!weights.overmem_storage) return 0;  // overmem 关：逐位不变
+    const bool syncPath = rt::vd01SyncReadEnabled() || !slot_pools_available ||
+                          weights.slot_segments.empty();
+    if (!syncPath) return 0;  // 槽位分派阶段：R_inflight = 0（§6.1）
+    return static_cast<std::int64_t>(weights.overmem_storage->rInflightWorstCaseBytes());
 }
 
 // H06 grouped 与超内存槽位路径互斥（未知④）：超内存开时 H06 grouped 同开 =

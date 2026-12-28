@@ -2429,14 +2429,20 @@ void test_slot_dispatch_hit_evict_bitexact() {
 
     // (c) 逐位比对：slot_dispatch ffn_out == off moe_experts ffn_out。
     bool bitexact = ok && (offOut.size() == slotOut.size());
+    std::string diffDetail;
     for (std::size_t i = 0; bitexact && i < slotOut.size(); ++i) {
         bitexact = bits(offOut[i]) == bits(slotOut[i]);
+        if (!bitexact) {
+            diffDetail = " 首差下标 " + std::to_string(i) + " off=" + hex(bits(offOut[i])) +
+                         " slot=" + hex(bits(slotOut[i]));
+        }
     }
     // (d) 借还平衡：池 stats liveBytes == 0（assign/release 对称）。
     const auto stats = fx.pools[0]->stats();
     const bool drained = stats.liveBytes == 0;
     report("slot_dispatch_hit_evict_bitexact", bitexact && drained,
-           !bitexact ? "slot_dispatch 与 moe_experts 不一致（命中/驱逐/重读有偏差）"
+           !bitexact ? (why.empty() ? "slot_dispatch 与 moe_experts 不一致（命中/驱逐/重读有偏差）"
+                                     : why) + diffDetail
                      : (!drained ? "借还未平衡（liveBytes != 0，在途槽未释放）" : std::string()));
 }
 
@@ -2523,6 +2529,75 @@ void test_slot_dispatch_empty_geom_rejects() {
            ok ? std::string() : "空段几何应确定性拒绝（InvalidArgument），不静默回退");
 }
 
+
+// 反例④（批4 / 批3 评审非阻断①）：mul_mat_id_q4_k_per_expert 上界校验：
+// w_offs[slot] + sliceBytes ≤ 该槽缓冲实际字节（BufferPool::bufferBytes 口径）；
+// 越界/过小缓冲在碰 GPU 前确定性 InvalidArgument（不越界拷贝、不编译内核）。
+void test_per_expert_bounds_rejected() {
+    GpuFixture fx;
+    std::string why;
+    bool ok = true;
+    // 情形 A：缓冲过小（申报 64B → 页对齐后仍 < sliceBytes=128×144=18432），w_offs=0。
+    const std::uint32_t inA = 256, outA = 128;
+    const std::uint64_t sliceA = static_cast<std::uint64_t>(outA) * q4kRowStride(inA);
+    rt::BufferId wA = 0, xA = 0, yA = 0;
+    void* host = nullptr;
+    float* xh = nullptr;
+    float* yh = nullptr;
+    const std::vector<float> xvA(inA, 0.5f);
+    const std::vector<float> yvA(outA, 0.0f);
+    ok = allocRaw(fx.pool, 64, wA, host, why);
+    if (ok) ok = fx.pool.bufferBytes(wA) < sliceA;  // 夹具判别力：对齐后仍小于切片
+    if (ok) ok = allocFloatsCopy(fx.pool, xvA, xA, xh, why);
+    if (ok) ok = allocFloatsCopy(fx.pool, yvA, yA, yh, why);
+    const std::uint64_t comp0 = fx.cache.compileCount();
+    if (ok) {
+        std::vector<rt::BufferId> wb = {wA};
+        std::vector<std::uint64_t> wo = {0};
+        const std::uint32_t ids[1] = {0};
+        const rt::Status st = rt::mul_mat_id_q4_k_per_expert(fx.cache, fx.queues, fx.pool, wb, wo,
+                                                             ids, xA, yA, inA, outA, 1, 1, 1, 1,
+                                                             "g08.moe.selftest");
+        ok = st.code == rt::Status::Code::InvalidArgument && st.stage == "queue" &&
+             st.message.find("超出缓冲字节") != std::string::npos;
+        if (!ok) why = "过小缓冲未按上界拒绝: " + st.message;
+    }
+    // 情形 B：w_offs 144 对齐但 w_offs+sliceBytes 超缓冲字节。
+    const std::uint32_t inB = 8, outB = 8;
+    const std::uint64_t sliceB = static_cast<std::uint64_t>(outB) * q4kRowStride(inB);
+    rt::BufferId wB = 0, xB = 0, yB = 0;
+    const std::uint64_t wOff = 144ull * 113ull;
+    if (ok) ok = allocRaw(fx.pool, sliceB, wB, host, why);
+    if (ok) {
+        const std::uint64_t wbBytes = fx.pool.bufferBytes(wB);
+        ok = (wOff % 144u == 0) && (wOff + sliceB > wbBytes);
+        if (!ok) why = "夹具 B 无判别力";
+    }
+    if (ok) {
+        const std::vector<float> xvB(inB, 0.5f);
+        const std::vector<float> yvB(outB, 0.0f);
+        ok = allocFloatsCopy(fx.pool, xvB, xB, xh, why) &&
+             allocFloatsCopy(fx.pool, yvB, yB, yh, why);
+    }
+    if (ok) {
+        std::vector<rt::BufferId> wb = {wB};
+        std::vector<std::uint64_t> wo = {wOff};
+        const std::uint32_t ids[1] = {0};
+        const rt::Status st = rt::mul_mat_id_q4_k_per_expert(
+            fx.cache, fx.queues, fx.pool, wb, wo, ids, xB, yB, inB, outB, 1, 1, 1, 1,
+            "g08.moe.selftest");
+        ok = st.code == rt::Status::Code::InvalidArgument &&
+             st.message.find("超出缓冲字节") != std::string::npos;
+        if (!ok) why = "w_offs 越界未按上界拒绝: " + st.message;
+    }
+    // 拒收路径不碰 GPU：未编译新内核。
+    ok = ok && fx.cache.compileCount() == comp0;
+    for (rt::BufferId id : {wA, xA, yA, wB, xB, yB}) {
+        if (id != 0) fx.pool.release(id, "g08.moe.selftest");
+    }
+    report("per_expert_bounds_rejected", ok, ok ? std::string() : why);
+}
+
 }  // namespace
 
 int main() {
@@ -2559,6 +2634,8 @@ int main() {
     test_slot_dispatch_hit_evict_bitexact();
     test_slot_dispatch_inflight_protection();
     test_slot_dispatch_empty_geom_rejects();
+    // 批4（批3 评审①）：per_expert 上界校验 w_offs+sliceBytes ≤ 缓冲字节
+    test_per_expert_bounds_rejected();
 
     std::printf("[qwen4exp_moe_selftest] 总计：通过 %d / 失败 %d\n", g_ran - g_failures,
                 g_failures);

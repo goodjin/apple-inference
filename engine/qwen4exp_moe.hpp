@@ -43,6 +43,7 @@
 
 #include "buffer.hpp"
 #include "pipeline.hpp"
+#include "qwen4exp_storage.hpp"  // 批4：真实存储读取器 / OverMemStorage
 #include "queue.hpp"
 #include "runtime.hpp"
 
@@ -199,12 +200,38 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
 struct MoeExpertSlotGeom {
     // 三个专家张量（gate/up/down）各自：w_bufs[e] = 承载第 e 个专家段的缓冲 id，
     // w_offs[e] = 该段在 w_bufs[e] 内的字节偏移（144 块对齐）。大小 = n_expert。
+    // 批3 口径：geom 按专家号索引（每专家预填好的段缓冲，无存储重读；storage==nullptr
+    // 时用这一组字段，保 VE02/既有用例逐位不变）。
     std::vector<rt::BufferId> gate_w_bufs;
     std::vector<std::uint64_t> gate_w_offs;
     std::vector<rt::BufferId> up_w_bufs;
     std::vector<std::uint64_t> up_w_offs;
     std::vector<rt::BufferId> down_w_bufs;
     std::vector<std::uint64_t> down_w_offs;
+    // 批4：槽位段缓冲（按 slot_index 索引；大小 = slots_per_layer）。storage 非空时
+    // 用这一组：assign 命中/驱逐后，未命中槽从存储真实重读到 slot_*_bufs[slot] 对应
+    // 段缓冲（内容随槽位复用而变化，故不能按专家号索引）。空 = storage 模式缺几何，
+    // 确定性拒绝（InvalidArgument，不静默回退）。
+    std::vector<rt::BufferId> slot_gate_bufs;
+    std::vector<rt::BufferId> slot_up_bufs;
+    std::vector<rt::BufferId> slot_down_bufs;
+    std::vector<std::uint64_t> slot_gate_offs;
+    std::vector<std::uint64_t> slot_up_offs;
+    std::vector<std::uint64_t> slot_down_offs;
+};
+
+// 批4：专家路径统计（同步按需读 / 槽位分派共用；测试与证据用）。
+struct MoeExpertPathStats {
+    bool ok = false;
+    std::uint32_t unique_experts = 0;  // 本层路由专家去重数（原序去重）
+    std::uint32_t waves = 0;           // 分波数（槽位路径：0 = 未用槽位）
+    std::uint32_t evictions = 0;       // 槽位路径：驱逐次数（assign evicted）
+    std::uint32_t content_hits = 0;    // 槽位路径：命中已有内容次数
+    std::uint64_t read_bytes = 0;      // 实际从存储读入的原始字节
+    std::uint64_t inflight_bytes = 0;  // R_inflight / 层工作集字节（= unique × b_l）
+    std::uint64_t temp_bytes = 0;      // 本层临时段缓冲分配字节（对齐后）
+    std::uint64_t reads = 0;           // 存储 readSegment 次数
+    std::uint64_t retries = 0;         // 存储重读次数
 };
 
 // 批3 VE01/VE02 槽位分派的 moe_experts（overmem 开时的真执行路径）：与 moe_experts
@@ -217,13 +244,34 @@ struct MoeExpertSlotGeom {
 // 参数语义与 moe_experts 一致（cur/ffn_*_shexp/expert_ids/weights/ffn_out/…），
 // 另加 layer（槽位池层号）、slot_pool（本层池）、geom（本层段几何）。共享专家仍走
 // 原整张量缓冲（ffn_*_shexp 不变）。
+// 批4 升级（槽位路径真驱逐/重读）：storage 非空时按槽位号取槽段缓冲（geom.slot_*），
+// 每次 assign 未命中（空槽新放/驱逐复用）从存储真实读入该槽三段并校验；本层唯一路由
+// 专家数 > 槽数时按槽数分波（每波 assign→（按需重读）→逐波 gemv/swiglu→release），
+// 逐位与 moe_experts 相同（同内核、同参数、同路由顺序；分波只改「同时驻留哪些」）。
+// storage 为空 = 批3 行为（geom 按专家号预填段缓冲、无重读；既有用例逐位不变）。
 MoeStatus moe_experts_slot_dispatch(
     rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool, int layer,
     rt::VESlotPool& slot_pool, const MoeExpertSlotGeom& geom, rt::BufferId cur,
     rt::BufferId ffn_gate_inp_shexp, rt::BufferId ffn_gate_shexp, rt::BufferId ffn_up_shexp,
     rt::BufferId ffn_down_shexp, const std::uint32_t* expert_ids, const float* weights,
     rt::BufferId ffn_out, std::uint32_t n_embd, std::uint32_t ff, std::uint32_t tokens,
-    std::uint32_t n_expert, std::uint32_t n_used, std::string_view task = "g08.moe");
+    std::uint32_t n_expert, std::uint32_t n_used, std::string_view task = "g08.moe",
+    OverMemStorage* storage = nullptr, MoeExpertPathStats* stats = nullptr);
+
+// 批4：VD01 同步按需读真执行（architecture.md §9.1）——无槽位、无缓存。
+// 每层：路由专家原序去重 → 逐专家逐段从分片文件真实读入临时缓冲并校验（OverMemStorage：
+// 绕页缓存 + 边界检查 + SHA-256 校验 + 读错分类/重试 + R_inflight 记账）→ 提交本层专家
+// 批次（与 moe_experts / 槽位分派同一 mul_mat_id_q4_k_per_expert 内核、同一路由顺序）→
+// 等完成 → 交还临时缓冲。合法工作集不设 ≤top-k 上限（层并集可到 n_expert）。
+// 数值与全内存 moe_experts 路径逐位一致（同内核、同参数、同序、只读专家字节）。
+MoeStatus moe_experts_sync_read_dispatch(
+    rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool, int layer,
+    OverMemStorage& storage, rt::BufferId cur, rt::BufferId ffn_gate_inp_shexp,
+    rt::BufferId ffn_gate_shexp, rt::BufferId ffn_up_shexp, rt::BufferId ffn_down_shexp,
+    const std::uint32_t* expert_ids, const float* weights, rt::BufferId ffn_out,
+    std::uint32_t n_embd, std::uint32_t ff, std::uint32_t tokens, std::uint32_t n_expert,
+    std::uint32_t n_used, std::string_view task = "g08.moe",
+    MoeExpertPathStats* stats = nullptr);
 
 }  // namespace engine
 

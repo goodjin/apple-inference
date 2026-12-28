@@ -71,6 +71,12 @@ class BufferPool {
     // 纯转发 Device::usableAlignment()。
     Bytes usableAlignment() const;
 
+    // 已分配块信息（只读快照）：对齐后的实际字节数 / CPU 可见指针；未知 id → 0 / nullptr。
+    // 批4：mul_mat_id_q4_k_per_expert 的 w_offs+sliceBytes ≤ 缓冲字节 上界校验（按
+    // allocate 返回的 outBytes 记账口径）与槽位重读/同步按需读的临时缓冲直写用。
+    Bytes bufferBytes(BufferId id) const;
+    void* bufferCpuPtr(BufferId id) const;
+
   private:
     friend class Submitter;
     friend struct test_support_access;
@@ -162,6 +168,8 @@ struct VESlotResult {
     int layer = -1;             // 涉及层（成功时为目标槽层）
     int slot_index = -1;        // 涉及槽位序（成功时为目标槽）
     BufferId buffer_id = 0;     // 涉及缓冲 ID（成功时为目标槽）
+    bool content_hit = false;   // 批4：assign 命中已有内容（reuse；不重读）
+    bool evicted = false;       // 批4：assign 驱逐了旧内容（无空槽按策略复用受害者）
     std::string message;        // 诊断（自测不断言其文本）
 };
 
@@ -253,6 +261,12 @@ class VESlotPool {
     // 执行线程减一个占用 pin（§7.4）。只 pins-=1（不为负），不触发驱逐。batch_id
     // 给出时同步从该槽 pinners 移除（同批重复归还幂等 no-op，不重复减 pin）。
     VESlotResult releaseOccupancy(int layer, int slot_index, std::uint64_t batch_id);
+
+    // 批4：内容失效——assign 已把 (层,专家) 标成 Ready（纯元数据），若随后从存储重读/
+    // 校验失败，调用方必须清掉该内容标记（content/load 复位、反查移除），否则下次
+    // assign 同专家会误当命中跳过重读（读到旧缓冲字节）。不动 pins/pinners（调用方
+    // 仍按对称还 pin）；不计驱逐次数。
+    VESlotResult invalidateContent(int layer, int slot_index);
 
     // 提交前断言（§7.3「绑定」）：槽位存在、内容 == (layer, expert)、已就绪，否则
     // ContentMismatch / SlotNotFound 确定性拒绝（绝不提交不一致槽位）。

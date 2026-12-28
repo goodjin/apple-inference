@@ -19,6 +19,7 @@
 #include "vd02_switch.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1337,14 +1338,72 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
 // slot_segments 的 (buffer_id, seg_offset) 定位段；releaseOccupancy 按 batch_id 还槽。
 // 在途保护：VE02 evictable() 要求 pins==0 ∧ inflight 空 ∧ 不在读取中——本函数在
 // mul_mat_id 前 assign（pin+1），mul_mat_id 完成后 release（pin-1），故在途槽不被覆盖。
+namespace {
+
+// 批4：槽位分派批次号（唯一；供 pinners/releaseOccupancy 记账；不参与任何算术）。
+std::uint64_t nextSlotBatchId() {
+    static std::atomic<std::uint64_t> counter{0x0B04'0000'0000'0000ull};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+// 路由专家去重（保留首次出现次序，不排序）——与 VD01 纯逻辑层同口径。
+std::vector<std::uint32_t> dedupRouteExperts(const std::uint32_t* ids, std::size_t total,
+                                             std::uint32_t n_expert) {
+    std::vector<std::uint32_t> uniq;
+    uniq.reserve(total);
+    std::vector<std::uint8_t> seen(static_cast<std::size_t>(n_expert), 0);
+    for (std::size_t i = 0; i < total; ++i) {
+        const std::uint32_t e = ids[i];
+        if (e < n_expert && seen[e] == 0) {
+            seen[e] = 1;
+            uniq.push_back(e);
+        }
+    }
+    return uniq;
+}
+
+// 批4：存储读失败 → MoeStatus（错误带对象定位；stage="storage"；message 已含
+// layer/expert/seg/shard/offset/length/首差字节；底层错误码 Internal 不可重试）。
+MoeStatus storageFailureStatus(const StorageReadResult& rr, std::string_view task) {
+    rt::Status es;
+    es.code = rt::Status::Code::Internal;
+    es.stage = "storage";
+    es.object = static_cast<std::uint64_t>(rr.layer) << 32 |
+                static_cast<std::uint64_t>(rr.expert);
+    es.message = rr.message;
+    MoeStatus st;
+    st.code = MoeCode::RuntimeError;
+    st.stage = "storage";
+    st.object = "overmem_sync_read";
+    st.task = std::string(task);
+    st.message = rr.message;
+    st.runtime = es;
+    return st;
+}
+
+}  // namespace
+
+// ---- 批3/批4：VE01/VE02 槽位分派路径 ----
+//
+// moe_experts 的数值孪生：路由（moe_route）→ 被选专家 gate/up/down 三段按 (层,专家)
+// 借还槽位 → swiglu → 共享专家（原整张量路径）→ 合并。与 moe_experts 的差异只在
+// 「路由专家权重源」。批4 起：
+//   - storage 非空（生产 overmem 路径）：按 slot_index 取槽段缓冲（geom.slot_*）；
+//     assign 未命中（空槽新放 / 驱逐复用）从存储真实读入该槽三段并校验（不命中即
+//     重读，命中不再读）；本层唯一路由专家 > 槽数时按槽数分波（每波 assign→（按需
+//     重读）→逐波 gemv/swiglu→release），分波只改「同时驻留哪些」，不改任何算术。
+//   - storage 为空（批3 既有用例 / 无存储重读语义）：geom 按专家号预填段缓冲。
+// 逐位一致：同内核（mul_mat_id_q4_k_per_expert）、同参数、同路由顺序；分波把每波
+// slot 行拷进/拷出不影响任何数值。
 MoeStatus moe_experts_slot_dispatch(
     rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool, int layer,
     rt::VESlotPool& slot_pool, const MoeExpertSlotGeom& geom, rt::BufferId cur,
     rt::BufferId ffn_gate_inp_shexp, rt::BufferId ffn_gate_shexp, rt::BufferId ffn_up_shexp,
     rt::BufferId ffn_down_shexp, const std::uint32_t* expert_ids, const float* weights,
     rt::BufferId ffn_out, std::uint32_t n_embd, std::uint32_t ff, std::uint32_t tokens,
-    std::uint32_t n_expert, std::uint32_t n_used, std::string_view task) {
-    (void)geom;  // 段几何由调用方（runFfnBlock）解析进 (w_bufs, w_offs)；本函数只用段缓冲 id
+    std::uint32_t n_expert, std::uint32_t n_used, std::string_view task,
+    OverMemStorage* storage, MoeExpertPathStats* stats) {
+    if (stats != nullptr) *stats = MoeExpertPathStats{};
     // ---- 参数校验（与 moe_experts 同序同式；不碰 GPU / 不借缓冲）----
     if (n_embd == 0 || n_embd > 8192) {
         return invalidArg("n_embd", "n_embd 必须在 1..8192 内（实际 " +
@@ -1388,31 +1447,50 @@ MoeStatus moe_experts_slot_dispatch(
             }
         }
     }
-    // 槽位池 / 段几何：本层池必须存在且有槽位；段几何缓冲序列按专家号索引，大小须 =
-    // n_expert（不全 = 接入方违约，确定性拒绝，不静默回退整张量路径）。
+    // 槽位池 / 段几何校验。
     if (layer < 0 || layer >= slot_pool.layerCount()) {
         return invalidArg("layer", "槽位池层号越界: " + std::to_string(layer), task);
     }
-    if (slot_pool.slotCount() == 0) {
+    if (slot_pool.slotCount() == 0 || slot_pool.slotsPerLayer() <= 0) {
         return invalidArg("slot_pool", "槽位池无槽位（未构造或空层）", task);
     }
-    const std::size_t need = static_cast<std::size_t>(n_expert);
-    if (geom.gate_w_bufs.size() != need || geom.up_w_bufs.size() != need ||
-        geom.down_w_bufs.size() != need) {
-        return invalidArg("slot_geom", "段几何缓冲序列大小 != n_expert", task);
-    }
-    for (std::size_t e = 0; e < need; ++e) {
-        if (geom.gate_w_bufs[e] == 0 || geom.up_w_bufs[e] == 0 || geom.down_w_bufs[e] == 0) {
-            return invalidArg("slot_geom", "专家 " + std::to_string(e) + " 段缓冲 id 为 0", task);
+    const int nSlots = slot_pool.slotsPerLayer();
+    if (storage != nullptr) {
+        if (!storage->hasLayerGeom(layer)) {
+            return invalidArg("storage", "缺本层段几何（storage 槽位重读不可用）: layer " +
+                                             std::to_string(layer), task);
+        }
+        if (!storage->checksumsReady()) {
+            return invalidArg("storage", "槽位重读缺段校验表（读入后必核，导入期须建表）", task);
+        }
+        const std::size_t needSlots = static_cast<std::size_t>(nSlots);
+        if (geom.slot_gate_bufs.size() != needSlots || geom.slot_up_bufs.size() != needSlots ||
+            geom.slot_down_bufs.size() != needSlots) {
+            return invalidArg("slot_geom", "槽位段缓冲序列大小 != slots_per_layer", task);
+        }
+        for (int si = 0; si < nSlots; ++si) {
+            if (geom.slot_gate_bufs[static_cast<std::size_t>(si)] == 0 ||
+                geom.slot_up_bufs[static_cast<std::size_t>(si)] == 0 ||
+                geom.slot_down_bufs[static_cast<std::size_t>(si)] == 0) {
+                return invalidArg("slot_geom", "槽位 " + std::to_string(si) + " 段缓冲 id 为 0",
+                                  task);
+            }
+        }
+    } else {
+        const std::size_t need = static_cast<std::size_t>(n_expert);
+        if (geom.gate_w_bufs.size() != need || geom.up_w_bufs.size() != need ||
+            geom.down_w_bufs.size() != need) {
+            return invalidArg("slot_geom", "段几何缓冲序列大小 != n_expert", task);
+        }
+        for (std::size_t e = 0; e < need; ++e) {
+            if (geom.gate_w_bufs[e] == 0 || geom.up_w_bufs[e] == 0 || geom.down_w_bufs[e] == 0) {
+                return invalidArg("slot_geom", "专家 " + std::to_string(e) + " 段缓冲 id 为 0",
+                                  task);
+            }
         }
     }
 
-    // ---- 路由（与 moe_experts 同入口；G09 已算好 expert_ids/weights 时本函数直接
-    //      接收，不再路由——见下「已路由」分支：调用方传入的 expert_ids/weights 即
-    //      moe_route 的输出，本函数不再重复路由）。本函数签名的 expert_ids/weights
-    //      就是路由结果，故跳过 moe_route，直接进专家分派。----
-
-    // ---- 临时缓冲（与 moe_experts 同 10 块 + wBuf；逐位同口径）----
+    // ---- 临时缓冲（与 moe_experts 同口径；波内缓冲按波借还）----
     std::vector<rt::BufferId> temps;
     const std::string_view poolTask = task;
     auto allocTemp = [&](std::uint64_t bytes, const char* what, rt::BufferId& outId) -> rt::Status {
@@ -1434,28 +1512,26 @@ MoeStatus moe_experts_slot_dispatch(
         for (auto it = temps.rbegin(); it != temps.rend(); ++it) pool.release(*it, poolTask);
         temps.clear();
     };
+    auto releaseSince = [&](std::size_t mark) {
+        for (std::size_t i = temps.size(); i > mark; --i) pool.release(temps[i - 1], poolTask);
+        temps.resize(mark);
+    };
 
     const std::uint64_t T = tokens;
     const std::uint64_t used = n_used;
-    const std::uint64_t ffnSlots = T * used * ff;
+    const std::size_t totalSlots = static_cast<std::size_t>(T * used);
     const std::uint64_t downSlots = T * used * n_embd;
     const std::uint64_t shexpSlots = T * ff;
     const std::uint64_t outElems = T * n_embd;
-    rt::BufferId gateE = 0, upE = 0, hE = 0, downE = 0;
+    rt::BufferId downE = 0;
     rt::BufferId sGate = 0, sUp = 0, sH = 0, sVal = 0;
     rt::BufferId sigBuf = 0, wBuf = 0;
-    rt::Status rs = allocTemp(ffnSlots * sizeof(float), "gateE", gateE);
-    if (rs.code == rt::Status::Code::Ok)
-        rs = allocTemp(ffnSlots * sizeof(float), "upE", upE);
-    if (rs.code == rt::Status::Code::Ok) rs = allocTemp(ffnSlots * sizeof(float), "hE", hE);
-    if (rs.code == rt::Status::Code::Ok)
-        rs = allocTemp(downSlots * sizeof(float), "downE", downE);
+    rt::Status rs = allocTemp(downSlots * sizeof(float), "downE", downE);
     if (rs.code == rt::Status::Code::Ok)
         rs = allocTemp(shexpSlots * sizeof(float), "sGate", sGate);
     if (rs.code == rt::Status::Code::Ok)
         rs = allocTemp(shexpSlots * sizeof(float), "sUp", sUp);
-    if (rs.code == rt::Status::Code::Ok)
-        rs = allocTemp(shexpSlots * sizeof(float), "sH", sH);
+    if (rs.code == rt::Status::Code::Ok) rs = allocTemp(shexpSlots * sizeof(float), "sH", sH);
     if (rs.code == rt::Status::Code::Ok)
         rs = allocTemp(outElems * sizeof(float), "sVal", sVal);
     if (rs.code == rt::Status::Code::Ok) rs = allocTemp(T * sizeof(float), "sig", sigBuf);
@@ -1482,105 +1558,172 @@ MoeStatus moe_experts_slot_dispatch(
         return runtimeError(err, object, task);
     };
 
-    // ---- 借还计数（可核）：本批 batch_id，按 (层,专家) assign → pin；mul_mat_id 后
-    //      release。命中复用 / 未命中驱逐的计数由池 stats 核（reuse_hits/evict_count）。----
-    const std::uint64_t batch_id = 0xB01'0000ull + static_cast<std::uint64_t>(layer) * 0x100ull +
-                                   static_cast<std::uint64_t>(tokens);
-    // 逐专家借还：先对本层全部路由专家（去重）assign，再逐段 gemv，最后 release。去重
-    // 避免同专家多次 pin（assign 幂等：同 batch 已 pin → 不重复计数，但 release 也只一次）。
-    std::vector<std::uint32_t> uniq;
-    {
-        std::vector<std::uint32_t> seen(static_cast<std::size_t>(n_expert), 0);
-        for (std::size_t i = 0; i < static_cast<std::size_t>(tokens) * n_used; ++i) {
-            const std::uint32_t e = expert_ids[i];
-            if (!seen[e]) { seen[e] = 1; uniq.push_back(e); }
-        }
-    }
-    // assign 全部唯一专家（pin+1，记入 batch）。容量契约：路由专家的 gate/up 段须
-    // 同时驻留（gate/up mul_mat 读全部专家切片），故槽数 < 唯一专家数时 assign 必
-    // 返回 NotEvictable（在途保护：同批 pin 的槽不可驱逐）——确定性拒绝，不静默。
-    std::vector<std::pair<std::uint32_t, int>> assigned;  // (expert, slot_index)
-    for (const std::uint32_t e : uniq) {
-        const auto ar = slot_pool.assign(layer, static_cast<int>(e), batch_id);
-        if (ar.result.code != rt::VESlotResult::Code::Ok) {
-            // 借不到槽位（在途保护：全部 pin/在途/读取中）→ 确定性拒绝，已借的还回。
-            for (auto& pr : assigned)
-                slot_pool.releaseOccupancy(layer, pr.second, batch_id);
-            releaseTemps();
-            rt::Status es;
-            es.code = rt::Status::Code::InvalidArgument;
-            es.stage = "queue";
-            es.message = "moe_experts_slot_dispatch: 专家 " + std::to_string(e) +
-                         " 槽位分配失败（" + std::string(ar.result.message) +
-                         "；容量契约：槽数须 ≥ 本批唯一路由专家数）";
-            return runtimeError(es, "slot_assign", task);
-        }
-        assigned.emplace_back(e, ar.slot->slot_index);
-    }
-    // 段缓冲由 geom 给出（load 期已 bindSegment + 校验，逐位一致），assign/release
-    // 只在池上记账（借还计数可核）。
-    (void)geom;
+    // ---- 路由专家原序去重 ----
+    const std::vector<std::uint32_t> uniq = dedupRouteExperts(expert_ids, totalSlots, n_expert);
+    const std::uint64_t readsBefore = storage ? storage->reader().totalReads() : 0;
+    const std::uint64_t retriesBefore = storage ? storage->reader().totalRetries() : 0;
+    const std::uint64_t bytesBefore = storage ? storage->reader().totalBytesRead() : 0;
+    std::uint32_t waves = 0, evictions = 0, hits = 0;
 
-    // ---- 1. 被选专家 gate/up（按段 gemv：x_used=1）----
-    // gate/up：in_dim=n_embd, out_dim=ff；段缓冲 = geom 给出（专家 e 的 gate/up 段）。
-    {
-        RT_PROFILE_SCOPE("moe.slot.gate");
-        // 用 lambda 包一层以按段跑（in_dim=n_embd, out_dim=ff）。
-        const std::size_t totalSlots = static_cast<std::size_t>(tokens) * n_used;
-        std::vector<rt::BufferId> swb(totalSlots);
-        std::vector<std::uint64_t> swo(totalSlots);
+    // ---- 分波（每波 ≤ 槽数）：assign（+未命中重读）→ 逐波 gemv/swiglu → release ----
+    for (std::size_t w0 = 0; w0 < uniq.size(); w0 += static_cast<std::size_t>(nSlots)) {
+        const std::size_t w1 =
+            std::min(uniq.size(), w0 + static_cast<std::size_t>(nSlots));
+        const std::size_t W = w1 - w0;
+        const std::uint64_t batchId = nextSlotBatchId();
+        ++waves;
+        std::vector<std::pair<std::uint32_t, int>> assigned;  // (expert, slot_index)
+        assigned.reserve(W);
+        auto releaseAssigned = [&]() {
+            for (auto& pr : assigned) slot_pool.releaseOccupancy(layer, pr.second, batchId);
+            assigned.clear();
+        };
+        for (std::size_t i = w0; i < w1; ++i) {
+            const std::uint32_t e = uniq[i];
+            const auto ar = slot_pool.assign(layer, static_cast<int>(e), batchId);
+            if (ar.result.code != rt::VESlotResult::Code::Ok || ar.slot == nullptr) {
+                releaseAssigned();
+                releaseTemps();
+                if (stats != nullptr) stats->ok = false;
+                rt::Status es;
+                es.code = rt::Status::Code::InvalidArgument;
+                es.stage = "queue";
+                es.message = "moe_experts_slot_dispatch: 专家 " + std::to_string(e) +
+                             " 槽位分配失败（" + std::string(ar.result.message) + "）";
+                return runtimeError(es, "slot_assign", task);
+            }
+            const int slot = ar.slot->slot_index;
+            assigned.emplace_back(e, slot);
+            if (ar.result.content_hit) {
+                ++hits;
+                continue;
+            }
+            if (ar.result.evicted) ++evictions;
+            if (storage != nullptr) {
+                // 未命中（空槽新放 / 驱逐复用）→ 从存储真实读入该槽三段并校验。
+                const rt::BufferId bid[3] = {
+                    geom.slot_gate_bufs[static_cast<std::size_t>(slot)],
+                    geom.slot_up_bufs[static_cast<std::size_t>(slot)],
+                    geom.slot_down_bufs[static_cast<std::size_t>(slot)]};
+                std::uint8_t* dst[3] = {nullptr, nullptr, nullptr};
+                std::uint64_t cap[3] = {0, 0, 0};
+                for (int seg = 0; seg < 3; ++seg) {
+                    dst[seg] = static_cast<std::uint8_t*>(pool.bufferCpuPtr(bid[seg]));
+                    cap[seg] = pool.bufferBytes(bid[seg]);
+                }
+                StorageReadResult rr;
+                int failSeg = -1;
+                if (!storage->readExpertSegments(layer, e, dst, cap, &rr, &failSeg)) {
+                    // 失败不进缓存：assign 刚放入的内容标记必须失效（否则下次同专家
+                    // 误当命中跳过重读，读到未校验的旧字节）；再还 pin/临时缓冲。
+                    slot_pool.invalidateContent(layer, slot);
+                    releaseAssigned();
+                    releaseTemps();
+                    if (stats != nullptr) stats->ok = false;
+                    return storageFailureStatus(rr, task);
+                }
+            }
+        }
+        // 本波涉及的全局 slot 序（expert_ids 原序中的位置）。
+        std::vector<std::uint32_t> waveSlots;
+        std::vector<std::uint32_t> idsWave;
+        waveSlots.reserve(totalSlots);
+        idsWave.reserve(totalSlots);
         for (std::size_t s = 0; s < totalSlots; ++s) {
             const std::uint32_t e = expert_ids[s];
-            swb[s] = geom.gate_w_bufs[e];
-            swo[s] = geom.gate_w_offs[e];
+            bool inWave = false;
+            for (const auto& pr : assigned) {
+                if (pr.first == e) {
+                    inWave = true;
+                    break;
+                }
+            }
+            if (!inWave) continue;
+            waveSlots.push_back(static_cast<std::uint32_t>(s));
+            idsWave.push_back(e);
         }
-        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, swb, swo,
-                                             const_cast<std::uint32_t*>(expert_ids), cur, gateE,
-                                             n_embd, ff, n_expert, n_used, tokens, 1u, task);
-    }
-    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_exps");
-    {
-        RT_PROFILE_SCOPE("moe.slot.up");
-        const std::size_t totalSlots = static_cast<std::size_t>(tokens) * n_used;
-        std::vector<rt::BufferId> swb(totalSlots);
-        std::vector<std::uint64_t> swo(totalSlots);
-        for (std::size_t s = 0; s < totalSlots; ++s) {
-            const std::uint32_t e = expert_ids[s];
-            swb[s] = geom.up_w_bufs[e];
-            swo[s] = geom.up_w_offs[e];
+        const std::size_t M = waveSlots.size();
+        if (M == 0) {
+            releaseAssigned();
+            continue;
         }
-        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, swb, swo,
-                                             const_cast<std::uint32_t*>(expert_ids), cur, upE,
-                                             n_embd, ff, n_expert, n_used, tokens, 1u, task);
-    }
-    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_up_exps");
-
-    // ---- 2. swiglu（无 clamp；与 moe_experts 同）----
-    {
-        RT_PROFILE_SCOPE("moe.swiglu");
-        rs = rt::moe_swiglu(cache, queues, gateE, upE, hE, static_cast<std::uint32_t>(ffnSlots),
-                             task);
-    }
-    if (rs.code != rt::Status::Code::Ok) return fail(rs, "swiglu");
-
-    // ---- 3. 被选专家 down（x_used=n_used：每 slot 一行 swiglu 输出）----
-    {
-        RT_PROFILE_SCOPE("moe.slot.down");
-        const std::size_t totalSlots = static_cast<std::size_t>(tokens) * n_used;
-        std::vector<rt::BufferId> swb(totalSlots);
-        std::vector<std::uint64_t> swo(totalSlots);
-        for (std::size_t s = 0; s < totalSlots; ++s) {
-            const std::uint32_t e = expert_ids[s];
-            swb[s] = geom.down_w_bufs[e];
-            swo[s] = geom.down_w_offs[e];
+        std::vector<rt::BufferId> wbG(M, 0), wbU(M, 0), wbD(M, 0);
+        std::vector<std::uint64_t> woffsG(M, 0), woffsU(M, 0), woffsD(M, 0);
+        for (std::size_t j = 0; j < M; ++j) {
+            const std::uint32_t e = idsWave[j];
+            int slot = -1;
+            for (const auto& pr : assigned) {
+                if (pr.first == e) {
+                    slot = pr.second;
+                    break;
+                }
+            }
+            if (storage != nullptr) {
+                wbG[j] = geom.slot_gate_bufs[static_cast<std::size_t>(slot)];
+                wbU[j] = geom.slot_up_bufs[static_cast<std::size_t>(slot)];
+                wbD[j] = geom.slot_down_bufs[static_cast<std::size_t>(slot)];
+            } else {
+                wbG[j] = geom.gate_w_bufs[e];
+                wbU[j] = geom.up_w_bufs[e];
+                wbD[j] = geom.down_w_bufs[e];
+                woffsG[j] = geom.gate_w_offs[e];  // 批3：三段 w_offs 各自给
+                woffsU[j] = geom.up_w_offs[e];
+                woffsD[j] = geom.down_w_offs[e];
+            }
         }
-        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, swb, swo,
-                                             const_cast<std::uint32_t*>(expert_ids), hE, downE,
-                                             ff, n_embd, n_expert, n_used, tokens, n_used, task);
-    }
-    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_exps");
+        auto waveFail = [&](const rt::Status& err, const char* object) -> MoeStatus {
+            releaseAssigned();
+            return fail(err, object);
+        };
+        const std::size_t mark = temps.size();
+        rt::BufferId xW = 0, gW = 0, uW = 0, hW = 0, yW = 0;
+        rs = allocTemp(static_cast<std::uint64_t>(M) * n_embd * sizeof(float), "wave.x", xW);
+        if (rs.code == rt::Status::Code::Ok)
+            rs = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.g", gW);
+        if (rs.code == rt::Status::Code::Ok)
+            rs = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.u", uW);
+        if (rs.code == rt::Status::Code::Ok)
+            rs = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.h", hW);
+        if (rs.code == rt::Status::Code::Ok)
+            rs = allocTemp(static_cast<std::uint64_t>(M) * n_embd * sizeof(float), "wave.y", yW);
+        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "wave_temps");
 
-    // ---- 4. 共享专家（原整张量路径，逐位同 moe_experts）----
+        // gate/up 输入行（x_used=1）：xW 第 j 行 = cur 第 (slot/n_used) 行。
+        const float* curHost = static_cast<const float*>(pool.bufferCpuPtr(cur));
+        float* xHost = static_cast<float*>(pool.bufferCpuPtr(xW));
+        for (std::size_t j = 0; j < M; ++j) {
+            const std::size_t t = waveSlots[j] / n_used;
+            std::memcpy(xHost + j * n_embd, curHost + t * n_embd,
+                        static_cast<std::size_t>(n_embd) * sizeof(float));
+        }
+        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbG, woffsG, idsWave.data(), xW,
+                                             gW, n_embd, ff, n_expert, /*n_used=*/1u,
+                                             static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
+        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "ffn_gate_exps");
+        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbU, woffsU, idsWave.data(), xW,
+                                             uW, n_embd, ff, n_expert, /*n_used=*/1u,
+                                             static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
+        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "ffn_up_exps");
+        rs = rt::moe_swiglu(cache, queues, gW, uW, hW,
+                            static_cast<std::uint32_t>(M * ff), task);
+        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "swiglu");
+        // down 输入行（x_used=1）：hW 第 j 行 = 该 slot 的 swiglu 输出。
+        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbD, woffsD, idsWave.data(), hW,
+                                             yW, ff, n_embd, n_expert, /*n_used=*/1u,
+                                             static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
+        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "ffn_down_exps");
+        // 散射本波 down 输出回全局逐 slot 布局（merge 按路由原序加权）。
+        float* downHost = static_cast<float*>(pool.bufferCpuPtr(downE));
+        const float* yHost = static_cast<const float*>(pool.bufferCpuPtr(yW));
+        for (std::size_t j = 0; j < M; ++j) {
+            std::memcpy(downHost + static_cast<std::size_t>(waveSlots[j]) * n_embd,
+                        yHost + j * n_embd, static_cast<std::size_t>(n_embd) * sizeof(float));
+        }
+        releaseSince(mark);
+        releaseAssigned();
+    }
+
+    // ---- 共享专家（原整张量路径，逐位同 moe_experts）----
     {
         RT_PROFILE_SCOPE("moe.shexp.gemm_gate");
         if (rt::h04SimdgroupEnabled()) {
@@ -1627,7 +1770,7 @@ MoeStatus moe_experts_slot_dispatch(
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_shexp");
 
-    // ---- 5. 共享门：sigmoid(ffn_gate_inp_shexp · cur)（无 clamp）----
+    // ---- 共享门：sigmoid(ffn_gate_inp_shexp · cur)（无 clamp）----
     {
         RT_PROFILE_SCOPE("moe.shexp.sigmoid");
         rs = rt::moe_shexp_gate(cache, queues, cur, ffn_gate_inp_shexp, sigBuf, n_embd, tokens,
@@ -1635,7 +1778,7 @@ MoeStatus moe_experts_slot_dispatch(
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_inp_shexp");
 
-    // ---- 6. 加权合并（与 moe_experts 同）----
+    // ---- 加权合并（与 moe_experts 同）----
     {
         RT_PROFILE_SCOPE("moe.merge");
         rs = rt::moe_merge(cache, queues, downE, wBuf, sVal, sigBuf, ffn_out, n_embd, n_used,
@@ -1643,10 +1786,337 @@ MoeStatus moe_experts_slot_dispatch(
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_out");
 
-    // ---- 还槽（pin-1；与 assign 对称，幂等）----
-    for (auto& pr : assigned) slot_pool.releaseOccupancy(layer, pr.second, batch_id);
-
     releaseTemps();
+    if (stats != nullptr) {
+        stats->ok = true;
+        stats->unique_experts = static_cast<std::uint32_t>(uniq.size());
+        stats->waves = waves;
+        stats->evictions = evictions;
+        stats->content_hits = hits;
+        stats->read_bytes = storage ? storage->reader().totalBytesRead() - bytesBefore : 0;
+        stats->inflight_bytes = storage ? storage->layerWorkingSetBytes(
+                                              layer, static_cast<std::uint32_t>(uniq.size()))
+                                        : 0;
+        stats->reads = storage ? storage->reader().totalReads() - readsBefore : 0;
+        stats->retries = storage ? storage->reader().totalRetries() - retriesBefore : 0;
+    }
+    return okStatus(task);
+}
+
+// ---- 批4：VD01 同步按需读真执行（architecture.md §9.1）----
+//
+// 无槽位、无缓存：本层路由专家原序去重 → 逐专家逐段从分片文件真实读入临时缓冲并
+// 校验（OverMemStorage：绕页缓存 + 边界检查 + SHA-256 + 读错七类 + 可重试一次 +
+// R_inflight 记账）→ 提交本层专家批次（mul_mat_id_q4_k_per_expert：与 moe_experts /
+// 槽位分派同一内核、同一参数、同一路由顺序）→ 等完成（内核命令提交即 wait）→
+// 交还临时缓冲（releaseTemps）。合法工作集不设 ≤top-k 上限（层并集可到 n_expert）。
+// 数值与全内存路径逐位一致（同内核、同参数、同序、只读专家字节）。
+MoeStatus moe_experts_sync_read_dispatch(
+    rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool, int layer,
+    OverMemStorage& storage, rt::BufferId cur, rt::BufferId ffn_gate_inp_shexp,
+    rt::BufferId ffn_gate_shexp, rt::BufferId ffn_up_shexp, rt::BufferId ffn_down_shexp,
+    const std::uint32_t* expert_ids, const float* weights, rt::BufferId ffn_out,
+    std::uint32_t n_embd, std::uint32_t ff, std::uint32_t tokens, std::uint32_t n_expert,
+    std::uint32_t n_used, std::string_view task, MoeExpertPathStats* stats) {
+    if (stats != nullptr) *stats = MoeExpertPathStats{};
+    // ---- 参数校验（与 moe_experts 同序同式；不碰 GPU / 不借缓冲）----
+    if (n_embd == 0 || n_embd > 8192) {
+        return invalidArg("n_embd", "n_embd 必须在 1..8192 内（实际 " +
+                                       std::to_string(n_embd) + "）", task);
+    }
+    if (ff == 0 || ff > 8192) {
+        return invalidArg("ff", "ff 必须在 1..8192 内（实际 " + std::to_string(ff) + "）", task);
+    }
+    if (tokens == 0 || tokens > 2097152u) {
+        return invalidArg("tokens", "tokens 必须在 1..2097152 内（实际 " +
+                                        std::to_string(tokens) + "）", task);
+    }
+    if (n_expert == 0 || n_expert > 1048576u) {
+        return invalidArg("n_expert", "n_expert 必须在 1..1048576 内（实际 " +
+                                          std::to_string(n_expert) + "）", task);
+    }
+    if (n_used == 0 || n_used > 1024u) {
+        return invalidArg("n_used", "n_used 必须在 1..1024 内（实际 " + std::to_string(n_used) +
+                                        "）", task);
+    }
+    const std::uint64_t T = tokens;
+    const std::uint64_t used = n_used;
+    if (T * n_embd > 0xFFFFFFFFull || T * ff > 0xFFFFFFFFull ||
+        T * used * ff > 0xFFFFFFFFull || T * used * n_embd > 0xFFFFFFFFull) {
+        return invalidArg("tokens", "tokens·n_embd / tokens·ff / tokens·n_used·out 超过 2^32−1",
+                          task);
+    }
+    if (cur == 0) return invalidArg("cur", "cur 缓冲 id 为 0", task);
+    if (ffn_gate_inp_shexp == 0) {
+        return invalidArg("ffn_gate_inp_shexp", "ffn_gate_inp_shexp 缓冲 id 为 0", task);
+    }
+    if (ffn_gate_shexp == 0) return invalidArg("ffn_gate_shexp", "ffn_gate_shexp 缓冲 id 为 0", task);
+    if (ffn_up_shexp == 0) return invalidArg("ffn_up_shexp", "ffn_up_shexp 缓冲 id 为 0", task);
+    if (ffn_down_shexp == 0) {
+        return invalidArg("ffn_down_shexp", "ffn_down_shexp 缓冲 id 为 0", task);
+    }
+    if (ffn_out == 0) return invalidArg("ffn_out", "ffn_out 缓冲 id 为 0", task);
+    if (expert_ids == nullptr) return invalidArg("expert_ids", "expert_ids 指针为空", task);
+    if (weights == nullptr) return invalidArg("weights", "weights 指针为空", task);
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        for (std::uint32_t k = 0; k < n_used; ++k) {
+            const std::uint32_t id = expert_ids[static_cast<std::size_t>(t) * n_used + k];
+            if (id >= n_expert) {
+                return invalidArg("expert_ids", "expert_ids[" + std::to_string(t) + "][" +
+                                                  std::to_string(k) + "] = " + std::to_string(id) +
+                                                  " 越界：专家号必须在 [0, " +
+                                                  std::to_string(n_expert) + ") 内", task);
+            }
+        }
+    }
+    if (layer < 0 || !storage.hasLayerGeom(layer)) {
+        return invalidArg("layer", "同步按需读缺本层段几何: layer " + std::to_string(layer), task);
+    }
+    if (!storage.checksumsReady()) {
+        // §5.2：校验值读入后必核——无校验表不得放行只读专家（导入期未建表 = 拒绝）。
+        return invalidArg("storage", "同步按需读缺段校验表（读入后必核，导入期须建表）", task);
+    }
+
+    // ---- 临时缓冲（10 块全局临时 + 每个唯一专家 3 段临时缓冲；失败逆序归还）----
+    std::vector<rt::BufferId> temps;
+    const std::string_view poolTask = task;
+    auto allocTemp = [&](std::uint64_t bytes, const char* what, rt::BufferId& outId) -> rt::Status {
+        rt::BufferDesc desc;
+        desc.bytes = bytes;
+        desc.access = rt::Access::ReadWrite;
+        void* ptr = nullptr;
+        rt::Bytes outBytes = 0;
+        rt::Status st = pool.allocate(desc, outId, ptr, outBytes, poolTask);
+        if (st.code == rt::Status::Code::Ok) {
+            temps.push_back(outId);
+        } else {
+            st.message = std::string("moe_experts_sync_read_dispatch: 临时缓冲 ") + what +
+                         " 分配失败：" + st.message;
+        }
+        return st;
+    };
+    std::uint64_t heldInflight = 0;  // R_inflight 预留（层工作集字节）
+    auto releaseTemps = [&]() {
+        if (heldInflight != 0) {
+            storage.reader().releaseInflightBytes(heldInflight);
+            heldInflight = 0;
+        }
+        for (auto it = temps.rbegin(); it != temps.rend(); ++it) pool.release(*it, poolTask);
+        temps.clear();
+    };
+
+    const std::uint64_t ffnSlots = T * used * ff;
+    const std::uint64_t downSlots = T * used * n_embd;
+    const std::uint64_t shexpSlots = T * ff;
+    const std::uint64_t outElems = T * n_embd;
+    rt::BufferId gateE = 0, upE = 0, hE = 0, downE = 0;
+    rt::BufferId sGate = 0, sUp = 0, sH = 0, sVal = 0;
+    rt::BufferId sigBuf = 0, wBuf = 0;
+    rt::Status rs = allocTemp(ffnSlots * sizeof(float), "gateE", gateE);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(ffnSlots * sizeof(float), "upE", upE);
+    if (rs.code == rt::Status::Code::Ok) rs = allocTemp(ffnSlots * sizeof(float), "hE", hE);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(downSlots * sizeof(float), "downE", downE);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(shexpSlots * sizeof(float), "sGate", sGate);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(shexpSlots * sizeof(float), "sUp", sUp);
+    if (rs.code == rt::Status::Code::Ok) rs = allocTemp(shexpSlots * sizeof(float), "sH", sH);
+    if (rs.code == rt::Status::Code::Ok)
+        rs = allocTemp(outElems * sizeof(float), "sVal", sVal);
+    if (rs.code == rt::Status::Code::Ok) rs = allocTemp(T * sizeof(float), "sig", sigBuf);
+    void* wPtr = nullptr;
+    if (rs.code == rt::Status::Code::Ok) {
+        rt::BufferDesc desc;
+        desc.bytes = T * used * sizeof(float);
+        desc.access = rt::Access::ReadWrite;
+        rt::Bytes outBytes = 0;
+        rs = pool.allocate(desc, wBuf, wPtr, outBytes, poolTask);
+        if (rs.code == rt::Status::Code::Ok) {
+            temps.push_back(wBuf);
+            std::memcpy(wPtr, weights, static_cast<std::size_t>(T * used) * sizeof(float));
+        } else {
+            rs.message = "moe_experts_sync_read_dispatch: 临时缓冲 wBuf 分配失败：" + rs.message;
+        }
+    }
+    if (rs.code != rt::Status::Code::Ok) {
+        releaseTemps();
+        return runtimeError(rs, "temps", task);
+    }
+    auto fail = [&](const rt::Status& err, const char* object) -> MoeStatus {
+        releaseTemps();
+        return runtimeError(err, object, task);
+    };
+
+    const std::size_t totalSlots = static_cast<std::size_t>(T * used);
+    const std::vector<std::uint32_t> uniq =
+        dedupRouteExperts(expert_ids, totalSlots, n_expert);
+    const std::uint64_t readsBefore = storage.reader().totalReads();
+    const std::uint64_t retriesBefore = storage.reader().totalRetries();
+    const std::uint64_t bytesBefore = storage.reader().totalBytesRead();
+
+    // ---- 1. 读出本层工作集：唯一专家 × 三段 → 临时缓冲 + 校验（缺的专家执行线程自己读）----
+    // 先为整层工作集借齐临时段缓冲（对齐后字节 = b_l 口径）；R_inflight 预留整块
+    // 工作集（unique × b_l，与批2 逐槽位预留同口径），读数写入各缓冲并逐段校验。
+    std::vector<rt::BufferId> gateBufs(uniq.size(), 0), upBufs(uniq.size(), 0),
+        downBufs(uniq.size(), 0);
+    std::uint64_t tempBytes = 0;
+    for (std::size_t i = 0; i < uniq.size(); ++i) {
+        rt::BufferId ids[3] = {0, 0, 0};
+        for (int seg = 0; seg < 3; ++seg) {
+            const OverMemExpertGeom* g = storage.layerGeom(layer, seg);
+            if (g == nullptr || g->seg_bytes == 0 || g->seg_alloc_bytes == 0) {
+                releaseTemps();
+                return invalidArg("storage", "段几何非法（seg_bytes/seg_alloc_bytes 为 0）", task);
+            }
+            const char* what = seg == 0 ? "expert.gate" : (seg == 1 ? "expert.up" : "expert.down");
+            rs = allocTemp(g->seg_alloc_bytes, what, ids[seg]);
+            if (rs.code != rt::Status::Code::Ok) return fail(rs, "expert_temps");
+            tempBytes += g->seg_alloc_bytes;
+        }
+        gateBufs[i] = ids[0];
+        upBufs[i] = ids[1];
+        downBufs[i] = ids[2];
+    }
+    if (tempBytes != 0) {
+        storage.reader().holdInflightBytes(tempBytes);  // R_inflight = 层工作集
+        heldInflight = tempBytes;
+    }
+    for (std::size_t i = 0; i < uniq.size(); ++i) {
+        const std::uint32_t e = uniq[i];
+        const rt::BufferId ids[3] = {gateBufs[i], upBufs[i], downBufs[i]};
+        std::uint8_t* dst[3] = {nullptr, nullptr, nullptr};
+        std::uint64_t cap[3] = {0, 0, 0};
+        for (int seg = 0; seg < 3; ++seg) {
+            dst[seg] = static_cast<std::uint8_t*>(pool.bufferCpuPtr(ids[seg]));
+            cap[seg] = pool.bufferBytes(ids[seg]);
+        }
+        StorageReadResult rr;
+        int failSeg = -1;
+        // 在途账已由 holdInflightBytes 预留整层工作集 → 逐段读不再重复计账。
+        if (!storage.readExpertSegments(layer, e, dst, cap, &rr, &failSeg, nullptr,
+                                        /*count_inflight=*/false)) {
+            releaseTemps();
+            if (stats != nullptr) stats->ok = false;
+            return storageFailureStatus(rr, task);
+        }
+    }
+
+    // w_bufs 按路由 slot 原序取对应专家的临时段缓冲（唯一表线性查；unique 小，
+    // 不按 n_expert 分配 O(n_expert) 的映射表）。
+    std::vector<rt::BufferId> wbGate(totalSlots, 0), wbUp(totalSlots, 0), wbDown(totalSlots, 0);
+    std::vector<std::uint64_t> woffs(totalSlots, 0);
+    for (std::size_t s = 0; s < totalSlots; ++s) {
+        const std::uint32_t e = expert_ids[s];
+        std::size_t idx = 0;
+        while (idx < uniq.size() && uniq[idx] != e) ++idx;
+        wbGate[s] = gateBufs[idx];
+        wbUp[s] = upBufs[idx];
+        wbDown[s] = downBufs[idx];
+    }
+
+    // ---- 2. 提交本层专家批次（同内核、同参数、同路由顺序）----
+    {
+        RT_PROFILE_SCOPE("moe.sync.gate");
+        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbGate, woffs, expert_ids, cur,
+                                             gateE, n_embd, ff, n_expert, n_used, tokens, 1u, task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_exps");
+    {
+        RT_PROFILE_SCOPE("moe.sync.up");
+        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbUp, woffs, expert_ids, cur,
+                                             upE, n_embd, ff, n_expert, n_used, tokens, 1u, task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_up_exps");
+    {
+        RT_PROFILE_SCOPE("moe.swiglu");
+        rs = rt::moe_swiglu(cache, queues, gateE, upE, hE, static_cast<std::uint32_t>(ffnSlots),
+                             task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "swiglu");
+    {
+        RT_PROFILE_SCOPE("moe.sync.down");
+        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbDown, woffs, expert_ids, hE,
+                                             downE, ff, n_embd, n_expert, n_used, tokens, n_used,
+                                             task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_exps");
+
+    // ---- 3. 共享专家（与 moe_experts 逐句同口径）----
+    {
+        RT_PROFILE_SCOPE("moe.shexp.gemm_gate");
+        if (rt::h04SimdgroupEnabled()) {
+            rs = rt::gemm_q8_0_simdgroup(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff,
+                                         tokens, nullptr, task);
+        } else if (tokens == 1u) {
+            rs = rt::gemv_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, nullptr, task);
+        } else {
+            rs = rt::gemm_q8_0(cache, queues, ffn_gate_shexp, cur, sGate, n_embd, ff, tokens,
+                               nullptr, task);
+        }
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_shexp");
+    {
+        RT_PROFILE_SCOPE("moe.shexp.gemm_up");
+        if (rt::h04SimdgroupEnabled()) {
+            rs = rt::gemm_q8_0_simdgroup(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, tokens,
+                                         nullptr, task);
+        } else if (tokens == 1u) {
+            rs = rt::gemv_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, nullptr, task);
+        } else {
+            rs = rt::gemm_q8_0(cache, queues, ffn_up_shexp, cur, sUp, n_embd, ff, tokens, nullptr,
+                               task);
+        }
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_up_shexp");
+    {
+        RT_PROFILE_SCOPE("moe.shexp.swiglu");
+        rs = rt::moe_swiglu(cache, queues, sGate, sUp, sH, static_cast<std::uint32_t>(shexpSlots),
+                             task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "shexp_swiglu");
+    {
+        RT_PROFILE_SCOPE("moe.shexp.gemm_down");
+        if (rt::h04SimdgroupEnabled()) {
+            rs = rt::gemm_q8_0_simdgroup(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd,
+                                         tokens, nullptr, task);
+        } else if (tokens == 1u) {
+            rs = rt::gemv_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, nullptr, task);
+        } else {
+            rs = rt::gemm_q8_0(cache, queues, ffn_down_shexp, sH, sVal, ff, n_embd, tokens,
+                               nullptr, task);
+        }
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_down_shexp");
+    {
+        RT_PROFILE_SCOPE("moe.shexp.sigmoid");
+        rs = rt::moe_shexp_gate(cache, queues, cur, ffn_gate_inp_shexp, sigBuf, n_embd, tokens,
+                                task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_gate_inp_shexp");
+    {
+        RT_PROFILE_SCOPE("moe.merge");
+        rs = rt::moe_merge(cache, queues, downE, wBuf, sVal, sigBuf, ffn_out, n_embd, n_used,
+                           tokens, task);
+    }
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_out");
+
+    // ---- 4. 等完成（各内核 submit+wait 已返回）→ 交还临时缓冲 ----
+    releaseTemps();
+    if (stats != nullptr) {
+        stats->ok = true;
+        stats->unique_experts = static_cast<std::uint32_t>(uniq.size());
+        stats->waves = 0;
+        stats->evictions = 0;
+        stats->content_hits = 0;
+        stats->read_bytes = storage.reader().totalBytesRead() - bytesBefore;
+        stats->inflight_bytes = storage.layerWorkingSetBytes(
+            layer, static_cast<std::uint32_t>(uniq.size()));
+        stats->temp_bytes = tempBytes;
+        stats->reads = storage.reader().totalReads() - readsBefore;
+        stats->retries = storage.reader().totalRetries() - retriesBefore;
+    }
     return okStatus(task);
 }
 

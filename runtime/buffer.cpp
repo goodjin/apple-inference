@@ -181,16 +181,20 @@ VESlotPool::AssignResult VESlotPool::assign(int layer, int expert, std::uint64_t
         r.layer = layer;
         r.slot_index = existing->slot_index;
         r.buffer_id = existing->buffer_id;
+        r.content_hit = true;
         r.message = "idempotent: batch already pinned this expert";
         return AssignResult{r, existing};
     }
 
     VESlot* target = nullptr;
+    bool content_hit = false;
+    bool evicted = false;
     if (existing != nullptr) {
         // 命中已有内容（本批次未 pin）→ reuse，不另开槽（共用一个槽位、只读一次）。
         target = slots_.data() + (static_cast<std::size_t>(existing->layer) * slots_per_layer_ +
                                   existing->slot_index);
         reuse_hits_ += 1;
+        content_hit = true;
     } else {
         // 空槽优先：本层第一个空槽放入新内容。
         for (int si = 0; si < slots_per_layer_; ++si) {
@@ -214,6 +218,7 @@ VESlotPool::AssignResult VESlotPool::assign(int layer, int expert, std::uint64_t
             victim->load = VESlot::Load::Ready;
             indexContent(*victim);
             target = victim;
+            evicted = true;
         } else {
             indexContent(*target);
         }
@@ -234,6 +239,8 @@ VESlotPool::AssignResult VESlotPool::assign(int layer, int expert, std::uint64_t
     r.layer = layer;
     r.slot_index = target->slot_index;
     r.buffer_id = target->buffer_id;
+    r.content_hit = content_hit;
+    r.evicted = evicted;
     r.message = (existing != nullptr) ? "reuse hit: content already present" : "placed into slot";
     return AssignResult{r, target};
 }
@@ -281,6 +288,24 @@ VESlotResult VESlotPool::releaseOccupancy(int layer, int slot_index, std::uint64
 // ---------------------------------------------------------------------------
 // 绑定断言 / 段绑定
 // ---------------------------------------------------------------------------
+
+VESlotResult VESlotPool::invalidateContent(int layer, int slot_index) {
+    VESlot* s = const_cast<VESlot*>(getSlot(layer, slot_index));
+    VESlotResult r;
+    r.layer = layer;
+    r.slot_index = slot_index;
+    if (s == nullptr) {
+        r.code = VESlotResult::Code::SlotNotFound;
+        r.message = "slot not found";
+        return r;
+    }
+    r.buffer_id = s->buffer_id;
+    unindexContent(*s);
+    s->content.reset();
+    s->load = VESlot::Load::Empty;
+    r.code = VESlotResult::Code::Ok;
+    return r;
+}
 
 VESlotResult VESlotPool::assertReadyFor(int layer, int expert, int slot_index) const {
     const VESlot* s = getSlot(layer, slot_index);

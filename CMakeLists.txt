@@ -61,6 +61,7 @@ add_executable(a04_selftest
   engine/qwen4exp_gdn.cpp
   engine/qwen4exp_qsa.cpp
   engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   engine/qwen4exp_scheduler.cpp
   engine/qwen4exp_guard.cpp
   runtime/qwen4exp_kernels_hc.cpp
@@ -1594,6 +1595,7 @@ add_executable(f03_plan_selftest
   engine/qwen4exp_gdn.cpp
   engine/qwen4exp_qsa.cpp
   engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   engine/qwen4exp_scheduler.cpp
   engine/qwen4exp_guard.cpp
   runtime/qwen4exp_kernels_hc.cpp
@@ -1871,6 +1873,7 @@ add_executable(f07_greedy_selftest
   engine/qwen4exp_gdn.cpp
   engine/qwen4exp_qsa.cpp
   engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   engine/qwen4exp_scheduler.cpp
   engine/qwen4exp_guard.cpp
   runtime/qwen4exp_kernels_hc.cpp
@@ -2168,6 +2171,7 @@ add_test(NAME qwen4exp_qsa_selftest COMMAND qwen4exp_qsa_selftest)
 add_executable(qwen4exp_moe_selftest
   tests/engine/qwen4exp_moe_test.cpp
   engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   runtime/qwen4exp_kernels_moe.cpp
   runtime/buffer.cpp
   $<TARGET_OBJECTS:runtime_core>
@@ -2240,6 +2244,7 @@ target_sources(a04 PRIVATE
   engine/qwen4exp_gdn.cpp
   engine/qwen4exp_qsa.cpp
   engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   # I07 CLI 投机接线：a04 generate-qwen4exp 走 int 驱动层（选源/胶水/接受路径/自适应）
   engine/qwen4exp_int.cpp
   engine/qwen4exp_verify.cpp
@@ -2280,6 +2285,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -2332,6 +2338,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_ve01_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     engine/qwen4exp_scheduler.cpp
     engine/qwen4exp_guard.cpp
     runtime/qwen4exp_kernels_hc.cpp
@@ -2376,6 +2383,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_ve02_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     engine/qwen4exp_scheduler.cpp
     engine/qwen4exp_guard.cpp
     runtime/qwen4exp_kernels_hc.cpp
@@ -2422,6 +2430,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_ve03_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     engine/qwen4exp_scheduler.cpp
     engine/qwen4exp_guard.cpp
     runtime/qwen4exp_kernels_hc.cpp
@@ -2467,6 +2476,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_overmem_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     engine/qwen4exp_scheduler.cpp
     engine/qwen4exp_guard.cpp
     runtime/qwen4exp_kernels_hc.cpp
@@ -2513,6 +2523,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_vh01_selftest.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     engine/qwen4exp_scheduler.cpp
     engine/qwen4exp_guard.cpp
     runtime/qwen4exp_kernels_hc.cpp
@@ -2593,6 +2604,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_replay_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -2711,6 +2723,7 @@ add_executable(h04_simdgroup_selftest
   tests/runtime/h04_simdgroup_selftest.cpp
   engine/qwen4exp_hc.cpp
   engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   runtime/buffer.cpp  # 批3：moe_experts_slot_dispatch 引用 VESlotPool::assign/releaseOccupancy
   runtime/qwen4exp_kernels_hc.cpp
   runtime/qwen4exp_kernels_moe.cpp
@@ -2823,6 +2836,7 @@ add_test(NAME h05_submit_selftest COMMAND h05_submit_selftest)
 add_executable(h06_grouped_selftest
   tests/engine/qwen4exp_moe_group_test.cpp
   engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   runtime/buffer.cpp  # 批3：moe_experts_slot_dispatch 引用 VESlotPool::assign/releaseOccupancy
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
@@ -2890,6 +2904,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_txn_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -2949,6 +2964,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_verify_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3026,6 +3042,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_mtp_test.cpp"
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3086,6 +3103,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_draft_dflash_test.c
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3150,6 +3168,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_sampling_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3213,6 +3232,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_int_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3277,6 +3297,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_adaptive_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3335,6 +3356,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_pages_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3392,6 +3414,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_prefix_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3453,6 +3476,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_evict_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3537,6 +3561,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_scheduler_test.cpp"
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3599,6 +3624,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/qwen4exp_serve_test.cpp")
     engine/qwen4exp_gdn.cpp
     engine/qwen4exp_qsa.cpp
     engine/qwen4exp_moe.cpp
+    engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
     runtime/qwen4exp_kernels_hc.cpp
     runtime/qwen4exp_kernels_gdn.cpp
     runtime/qwen4exp_kernels_qsa.cpp
@@ -3728,6 +3754,7 @@ add_test(NAME qwen4exp_mix_branch_selftest COMMAND qwen4exp_mix_branch_selftest)
 # 匿名命名空间纯逻辑层），故不再单独编译 engine/qwen4exp_moe.cpp，避免重复符号。
 add_executable(qwen4exp_vd01_selftest
   tests/engine/qwen4exp_vd01_test.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   runtime/buffer.cpp  # 批3：测试 #include qwen4exp_moe.cpp，引用 VESlotPool::assign/releaseOccupancy
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
@@ -3759,6 +3786,7 @@ add_test(NAME qwen4exp_vd01_selftest COMMAND qwen4exp_vd01_selftest)
 # 本文件（取匿名命名空间纯逻辑层），故不再单独编译 engine/qwen4exp_moe.cpp，避免重复符号。
 add_executable(qwen4exp_vd02_selftest
   tests/engine/qwen4exp_vd02_test.cpp
+  engine/qwen4exp_storage.cpp  # 批4：真实存储读取器（同步按需读/槽位重读）
   runtime/buffer.cpp  # 批3：测试 #include qwen4exp_moe.cpp，引用 VESlotPool::assign/releaseOccupancy
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
@@ -3829,3 +3857,30 @@ target_compile_options(runtime_vf02_selftest PRIVATE
   $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
 
 add_test(NAME runtime_vf02_selftest COMMAND runtime_vf02_selftest)
+
+# --- 批4：真实存储读取器 + VD01 同步按需读真执行（qwen4exp_storage_selftest）-----
+# 任务卡批4（architecture.md §5/§6.1/§9.1/§10/§11）：StorageReader（F_NOCACHE 绕页
+# 缓存、边界检查、SHA-256 校验、七类读错分类、可重试一次/损坏不重试、R_inflight 记
+# 账）；OverMemStorage（三张量各自 shard/offset 段几何 + 导入期校验表 + 已审段地址）；
+# moe_experts_sync_read_dispatch（无槽位/无缓存同步按需读，与全内存逐位一致）；
+# moe_experts_slot_dispatch 槽位驱逐重读 + 分波（slots < 唯一路由专家数逐位一致）。
+add_executable(qwen4exp_storage_selftest
+  tests/engine/qwen4exp_storage_test.cpp
+  engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp
+  runtime/buffer.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>)
+target_compile_options(qwen4exp_storage_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_include_directories(qwen4exp_storage_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_storage_selftest PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME qwen4exp_storage_selftest COMMAND qwen4exp_storage_selftest)

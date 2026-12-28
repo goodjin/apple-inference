@@ -18,6 +18,8 @@
 #include "device.hpp"
 #include "exit_codes.h"
 #include "qwen4exp_overmem.hpp"
+
+#include <CommonCrypto/CommonDigest.h>
 #include "qwen4exp_plan.hpp"
 #include "qwen4exp_overmem_cli.hpp"
 
@@ -1612,6 +1614,121 @@ void testCliBudgetSeam() {
     report("cli_budget_set_get_reset", setOk && engine::overmem_cli_budget() == -1);
 }
 
+
+// 批4：overmem 开时 load 构建真实存储读取器上下文（OverMemStorage）：分片只读 fd 置
+// F_NOCACHE（绕页缓存）、三张量各自 shard/offset 的段几何（与批2 槽位填充同几何）、
+// 导入期 SHA-256 校验表；段绝对地址 = data_base + tensor.offset + e×seg_bytes（已审
+// 公式）；b_l = 三段 alignUp32 后求和（与批1 准入/批2 逐槽位预留同口径）；off 不构建
+// （overmem_storage 为空 = 逐位不变）。
+void testOverMemStorageContextBuilt() {
+    MiniWorld w;
+    std::string why;
+    if (!setupMiniWorld(&w, &why)) {
+        skip("overmem_storage_context_built", why);
+        return;
+    }
+    const auto& hp = w.plan.hparams();
+    engine::Qwen4expWeights weights;
+    engine::OverMemReservationLedger ledger;
+    std::vector<std::unique_ptr<rt::VESlotPool>> pools;
+    engine::OverMemRequest req;
+    req.mode = "m";
+    req.budget = "1073741824";
+    const HybridStatus st = engine::load_qwen4exp_weights(
+        w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger, &pools);
+    if (!st.ok()) {
+        report("overmem_storage_context_built", false, "加载失败: " + st.message);
+        return;
+    }
+    bool ok = weights.overmem_storage != nullptr;
+    std::string detail;
+    if (ok) {
+        engine::OverMemStorage& stg = *weights.overmem_storage;
+        ok = stg.expertCount() == static_cast<std::uint32_t>(hp.n_expert) &&
+             stg.layerCount() >= 1 && stg.hasLayerGeom(0) && stg.reader().opened(0) &&
+             stg.reader().nocacheEnabled(0);
+        if (!ok) detail = "存储上下文/分片打开/F_NOCACHE 不符";
+        const Qwen4expTensor* tensors[3] = {w.plan.layer(0).find("ffn_gate_exps"),
+                                            w.plan.layer(0).find("ffn_up_exps"),
+                                            w.plan.layer(0).find("ffn_down_exps")};
+        std::ifstream in(w.dir + "/" + w.shard.shard_name, std::ios::binary);
+        for (int seg = 0; ok && seg < 3; ++seg) {
+            const Qwen4expTensor* t = tensors[seg];
+            const engine::OverMemExpertGeom* g = stg.layerGeom(0, seg);
+            if (t == nullptr || g == nullptr) {
+                ok = false;
+                detail = "段几何缺失";
+                break;
+            }
+            const std::uint64_t segRaw = t->nbytes / static_cast<std::uint64_t>(hp.n_expert);
+            const std::uint64_t segAlloc = (segRaw + 31u) / 32u * 32u;
+            ok = g->tensor_offset == t->offset &&
+                 g->shard_index == static_cast<int>(t->shard_index) &&
+                 g->data_base == w.shard.data_base && g->file_size == w.shard.file_size &&
+                 g->seg_bytes == segRaw && g->seg_alloc_bytes == segAlloc;
+            if (!ok) {
+                detail = "段几何与 plan/§5.1 不符 seg=" + std::to_string(seg);
+                break;
+            }
+            for (std::uint32_t e = 0; ok && e < static_cast<std::uint32_t>(hp.n_expert); ++e) {
+                std::uint64_t off = 0, len = 0;
+                const bool addr = stg.segmentAddress(0, e, seg, &off, &len);
+                const std::uint64_t want = w.shard.data_base + t->offset +
+                                           static_cast<std::uint64_t>(e) * segRaw;
+                if (!addr || off != want || len != segRaw) {
+                    ok = false;
+                    detail = "段地址与已审公式不符 seg=" + std::to_string(seg) +
+                             " expert=" + std::to_string(e);
+                    break;
+                }
+                // 校验值 = SHA-256(分片内该段字节)（独立 ifstream 重读 + CommonCrypto）。
+                std::vector<std::uint8_t> bytes(static_cast<std::size_t>(segRaw));
+                in.clear();
+                in.seekg(static_cast<std::streamoff>(want), std::ios::beg);
+                in.read(reinterpret_cast<char*>(bytes.data()),
+                        static_cast<std::streamsize>(segRaw));
+                if (in.gcount() != static_cast<std::streamsize>(segRaw)) {
+                    ok = false;
+                    detail = "分片读不足（校验值复核）";
+                    break;
+                }
+                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest);
+                const std::uint8_t* exp = stg.expectedChecksum(0, e, seg);
+                if (exp == nullptr || std::memcmp(exp, digest, 32) != 0) {
+                    ok = false;
+                    detail = "校验表与独立 SHA-256 不符 seg=" + std::to_string(seg) +
+                             " expert=" + std::to_string(e);
+                    break;
+                }
+            }
+        }
+        // b_l（每段 alignUp32 后求和）与工作集/上界口径（与批2 逐槽位预留同口径）。
+        std::uint64_t b_l = 0;
+        for (int seg = 0; seg < 3; ++seg) {
+            const std::uint64_t segRaw = tensors[seg]->nbytes / static_cast<std::uint64_t>(hp.n_expert);
+            b_l += (segRaw + 31u) / 32u * 32u;
+        }
+        ok = ok && stg.layerExpertBytes(0) == b_l &&
+             stg.layerWorkingSetBytes(0, 3) == 3u * b_l &&
+             stg.rInflightWorstCaseBytes() == static_cast<std::uint64_t>(hp.n_expert) * b_l;
+        if (!ok && detail.empty()) detail = "b_l / 工作集口径不符";
+    }
+    engine::release_qwen4exp_weights(w.pool, &weights);
+    ok = ok && weights.overmem_storage == nullptr;
+    // off：默认全内存加载不构建存储上下文（逐位不变）。
+    MiniWorld w2;
+    if (!setupMiniWorld(&w2, &why)) {
+        skip("overmem_storage_context_built_off", why);
+        return;
+    }
+    engine::Qwen4expWeights offW;
+    const HybridStatus ost = engine::load_qwen4exp_weights(w2.pool, w2.plan, w2.dir, offW);
+    ok = ok && ost.ok() && offW.overmem_storage == nullptr;
+    engine::release_qwen4exp_weights(w2.pool, &offW);
+    report("overmem_storage_context_built", ok, ok ? std::string() : detail);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1666,6 +1783,8 @@ int main(int argc, char** argv) {
     testCliBudgetSeam();
     // 批2：槽位填充（专家张量按槽位分配 + 逐槽位预留 + off 不激活）
     testOverMemSlotSegmentFills();
+    // 批4：存储读取器上下文（F_NOCACHE / 段几何 / 校验表 / 段地址 / R_inflight 口径）
+    testOverMemStorageContextBuilt();
     std::printf("[qwen4exp_overmem_selftest] summary: ran=%d failures=%d skipped=%d\n", g_ran,
                 g_failures, g_skipped);
     if (g_ran == 0) return a04::kExitNoTestsRun;

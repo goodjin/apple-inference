@@ -583,6 +583,9 @@ int generateMain(int argc, char** argv) {
         engine::Qwen4expSessionBudgetInput binput;
         binput.limit_bytes = session.slot_budget.limit_bytes;  // 守卫口径 L（load 期已存）
         binput.s_state = static_cast<std::int64_t>(session.state_bytes);
+        // 批4：同步按需读路径（显式同步 env 或槽位不可用）在途读计入 R_inflight；
+        // 槽位分派阶段为 0（§6.1）；overmem 关为 0（逐位不变）。
+        binput.r_inflight = engine::qwen4exp_overmem_r_inflight(weights, !session.slot_pools.empty());
         st = engine::qwen4exp_session_slot_budget_recheck(session, binput, "g09.hybrid");
         if (!st.ok()) {
             std::fprintf(stderr, "a04 generate-qwen4exp: 会话预算复核拒绝: %s\n",

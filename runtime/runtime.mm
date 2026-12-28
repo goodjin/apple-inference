@@ -612,6 +612,18 @@ BufferStats BufferPool::stats() const {
 
 Bytes BufferPool::usableAlignment() const { return impl_->device.usableAlignment(); }
 
+Bytes BufferPool::bufferBytes(BufferId id) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto it = impl_->blocks.find(id);
+    return it == impl_->blocks.end() ? 0 : it->second.bytes;
+}
+
+void* BufferPool::bufferCpuPtr(BufferId id) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto it = impl_->blocks.find(id);
+    return it == impl_->blocks.end() ? nullptr : it->second.cpu;
+}
+
 Status BufferPool::allocate(const BufferDesc& desc, BufferId& out, void*& cpuPtr, Bytes& outBytes,
                             std::string_view task) {
     out = 0;

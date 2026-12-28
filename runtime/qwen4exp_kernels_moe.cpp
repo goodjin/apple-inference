@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -912,6 +913,22 @@ Status mul_mat_id_q4_k_per_expert(PipelineCache& cache, QueueSet& queues, Buffer
     const std::uint64_t sliceBytes = static_cast<std::uint64_t>(out_dim) * rowStride;
     if (sliceBytes > (1ull << 30)) {
         return invalidArgument(task, "mul_mat_id_per_expert: expert slice exceeds 2^30 bytes");
+    }
+    // 批4（批3 评审非阻断①）：w_offs[slot] + sliceBytes ≤ 该槽缓冲实际字节（按 allocate
+    // 返回的 outBytes 记账口径，BufferPool::bufferBytes）。与参考路径同口径的边界校验：
+    // 越界/过小缓冲在碰 GPU 前确定性拒绝（InvalidArgument），绝不越界拷贝。
+    for (std::uint64_t slot = 0; slot < totalSlots; ++slot) {
+        const BufferId wb = w_bufs[static_cast<std::size_t>(slot)];
+        const std::uint64_t wo = w_offs[static_cast<std::size_t>(slot)];
+        const Bytes wbBytes = pool.bufferBytes(wb);
+        if (wo > std::numeric_limits<std::uint64_t>::max() - sliceBytes ||
+            wo + sliceBytes > static_cast<std::uint64_t>(wbBytes)) {
+            return invalidArgument(
+                task, "mul_mat_id_per_expert: slot " + std::to_string(slot) + " w_offs(" +
+                          std::to_string(wo) + ")+sliceBytes(" + std::to_string(sliceBytes) +
+                          ") 超出缓冲字节 " + std::to_string(wbBytes) +
+                          "（上界校验，上界 = w_offs+sliceBytes ≤ 缓冲字节）");
+        }
     }
     const std::uint64_t xRowBytes = static_cast<std::uint64_t>(in_dim) * sizeof(float);
     const std::uint64_t yRowBytes = static_cast<std::uint64_t>(out_dim) * sizeof(float);
