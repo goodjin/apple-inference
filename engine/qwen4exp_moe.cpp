@@ -14,6 +14,8 @@
 #include "h06_switch.hpp"
 #include "mul_mat_id_q4_k_simdgroup.hpp"
 #include "qwen4exp_kernels_moe.hpp"
+#include "qwen4exp_prefetch_async.hpp"
+#include "force_baseline.hpp"
 #include "profile.hpp"
 #include "vd01_switch.hpp"
 #include "vd02_switch.hpp"
@@ -22,6 +24,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <functional>
@@ -1563,100 +1566,46 @@ MoeStatus moe_experts_slot_dispatch(
     const std::uint64_t readsBefore = storage ? storage->reader().totalReads() : 0;
     const std::uint64_t retriesBefore = storage ? storage->reader().totalRetries() : 0;
     const std::uint64_t bytesBefore = storage ? storage->reader().totalBytesRead() : 0;
-    std::uint32_t waves = 0, evictions = 0, hits = 0;
+    std::uint32_t waves = 0, evictions = 0, hits = 0, misses = 0;
+    // 批5 异步分支计数（prefetchOn=false 时全部保持零值）。
+    bool asyncActive = false, asyncDoubleBuf = false;
+    std::uint32_t asyncWaveCap = 0;
+    std::uint64_t asyncSubmitted = 0, asyncClaimed = 0, asyncSettled = 0, asyncCancelled = 0;
+    std::uint64_t asyncFbSync = 0, asyncQueueFull = 0, asyncEnqTimeouts = 0;
+    std::uint64_t asyncLateW = 0, asyncReclaimed = 0, asyncIsolates = 0, asyncReaderExits = 0;
+    std::string asyncReason;
 
-    // ---- 分波（每波 ≤ 槽数）：assign（+未命中重读）→ 逐波 gemv/swiglu → release ----
-    for (std::size_t w0 = 0; w0 < uniq.size(); w0 += static_cast<std::size_t>(nSlots)) {
-        const std::size_t w1 =
-            std::min(uniq.size(), w0 + static_cast<std::size_t>(nSlots));
-        const std::size_t W = w1 - w0;
-        const std::uint64_t batchId = nextSlotBatchId();
-        ++waves;
-        std::vector<std::pair<std::uint32_t, int>> assigned;  // (expert, slot_index)
-        assigned.reserve(W);
-        auto releaseAssigned = [&]() {
-            for (auto& pr : assigned) slot_pool.releaseOccupancy(layer, pr.second, batchId);
-            assigned.clear();
-        };
-        for (std::size_t i = w0; i < w1; ++i) {
-            const std::uint32_t e = uniq[i];
-            const auto ar = slot_pool.assign(layer, static_cast<int>(e), batchId);
-            if (ar.result.code != rt::VESlotResult::Code::Ok || ar.slot == nullptr) {
-                releaseAssigned();
-                releaseTemps();
-                if (stats != nullptr) stats->ok = false;
-                rt::Status es;
-                es.code = rt::Status::Code::InvalidArgument;
-                es.stage = "queue";
-                es.message = "moe_experts_slot_dispatch: 专家 " + std::to_string(e) +
-                             " 槽位分配失败（" + std::string(ar.result.message) + "）";
-                return runtimeError(es, "slot_assign", task);
-            }
-            const int slot = ar.slot->slot_index;
-            assigned.emplace_back(e, slot);
-            if (ar.result.content_hit) {
-                ++hits;
-                continue;
-            }
-            if (ar.result.evicted) ++evictions;
-            if (storage != nullptr) {
-                // 未命中（空槽新放 / 驱逐复用）→ 从存储真实读入该槽三段并校验。
-                const rt::BufferId bid[3] = {
-                    geom.slot_gate_bufs[static_cast<std::size_t>(slot)],
-                    geom.slot_up_bufs[static_cast<std::size_t>(slot)],
-                    geom.slot_down_bufs[static_cast<std::size_t>(slot)]};
-                std::uint8_t* dst[3] = {nullptr, nullptr, nullptr};
-                std::uint64_t cap[3] = {0, 0, 0};
-                for (int seg = 0; seg < 3; ++seg) {
-                    dst[seg] = static_cast<std::uint8_t*>(pool.bufferCpuPtr(bid[seg]));
-                    cap[seg] = pool.bufferBytes(bid[seg]);
-                }
-                StorageReadResult rr;
-                int failSeg = -1;
-                if (!storage->readExpertSegments(layer, e, dst, cap, &rr, &failSeg)) {
-                    // 失败不进缓存：assign 刚放入的内容标记必须失效（否则下次同专家
-                    // 误当命中跳过重读，读到未校验的旧字节）；再还 pin/临时缓冲。
-                    slot_pool.invalidateContent(layer, slot);
-                    releaseAssigned();
-                    releaseTemps();
-                    if (stats != nullptr) stats->ok = false;
-                    return storageFailureStatus(rr, task);
-                }
-            }
-        }
-        // 本波涉及的全局 slot 序（expert_ids 原序中的位置）。
-        std::vector<std::uint32_t> waveSlots;
-        std::vector<std::uint32_t> idsWave;
-        waveSlots.reserve(totalSlots);
-        idsWave.reserve(totalSlots);
-        for (std::size_t s = 0; s < totalSlots; ++s) {
-            const std::uint32_t e = expert_ids[s];
-            bool inWave = false;
-            for (const auto& pr : assigned) {
-                if (pr.first == e) {
-                    inWave = true;
-                    break;
-                }
-            }
-            if (!inWave) continue;
-            waveSlots.push_back(static_cast<std::uint32_t>(s));
-            idsWave.push_back(e);
-        }
-        const std::size_t M = waveSlots.size();
-        if (M == 0) {
-            releaseAssigned();
-            continue;
-        }
+    // 波内计算（给定路由槽位子集 + 专家→槽位映射）：与批3/批4 逐句同口径（同内核、
+    // 同参数、同路由原序），只把「哪几个槽位同批算」参数化——逐槽位 gemv 相互独立，
+    // 拆批不改任何数值（§10 同核同序）。errObj 非空 = 失败环节名；失败时调用方
+    // releaseTemps 统一归还。
+    auto computeSlots = [&](const std::vector<std::uint32_t>& slotIdx,
+                            const std::vector<std::pair<std::uint32_t, int>>& assigned,
+                            const char*& errObj) -> rt::Status {
+        errObj = nullptr;
+        const std::size_t M = slotIdx.size();
+        rt::Status st;
+        if (M == 0) return st;
         std::vector<rt::BufferId> wbG(M, 0), wbU(M, 0), wbD(M, 0);
         std::vector<std::uint64_t> woffsG(M, 0), woffsU(M, 0), woffsD(M, 0);
+        std::vector<std::uint32_t> idsWave(M, 0);
         for (std::size_t j = 0; j < M; ++j) {
-            const std::uint32_t e = idsWave[j];
+            const std::uint32_t e = expert_ids[slotIdx[j]];
+            idsWave[j] = e;
             int slot = -1;
             for (const auto& pr : assigned) {
                 if (pr.first == e) {
                     slot = pr.second;
                     break;
                 }
+            }
+            if (slot < 0) {
+                st.code = rt::Status::Code::Internal;
+                st.stage = "engine";
+                st.message = "moe_experts_slot_dispatch: 波内专家无槽位映射: " +
+                             std::to_string(e);
+                errObj = "wave_map";
+                return st;
             }
             if (storage != nullptr) {
                 wbG[j] = geom.slot_gate_bufs[static_cast<std::size_t>(slot)];
@@ -1671,56 +1620,538 @@ MoeStatus moe_experts_slot_dispatch(
                 woffsD[j] = geom.down_w_offs[e];
             }
         }
-        auto waveFail = [&](const rt::Status& err, const char* object) -> MoeStatus {
-            releaseAssigned();
-            return fail(err, object);
-        };
         const std::size_t mark = temps.size();
         rt::BufferId xW = 0, gW = 0, uW = 0, hW = 0, yW = 0;
-        rs = allocTemp(static_cast<std::uint64_t>(M) * n_embd * sizeof(float), "wave.x", xW);
-        if (rs.code == rt::Status::Code::Ok)
-            rs = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.g", gW);
-        if (rs.code == rt::Status::Code::Ok)
-            rs = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.u", uW);
-        if (rs.code == rt::Status::Code::Ok)
-            rs = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.h", hW);
-        if (rs.code == rt::Status::Code::Ok)
-            rs = allocTemp(static_cast<std::uint64_t>(M) * n_embd * sizeof(float), "wave.y", yW);
-        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "wave_temps");
-
+        st = allocTemp(static_cast<std::uint64_t>(M) * n_embd * sizeof(float), "wave.x", xW);
+        if (st.code == rt::Status::Code::Ok)
+            st = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.g", gW);
+        if (st.code == rt::Status::Code::Ok)
+            st = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.u", uW);
+        if (st.code == rt::Status::Code::Ok)
+            st = allocTemp(static_cast<std::uint64_t>(M) * ff * sizeof(float), "wave.h", hW);
+        if (st.code == rt::Status::Code::Ok)
+            st = allocTemp(static_cast<std::uint64_t>(M) * n_embd * sizeof(float), "wave.y", yW);
+        if (st.code != rt::Status::Code::Ok) {
+            errObj = "wave_temps";
+            return st;
+        }
         // gate/up 输入行（x_used=1）：xW 第 j 行 = cur 第 (slot/n_used) 行。
         const float* curHost = static_cast<const float*>(pool.bufferCpuPtr(cur));
         float* xHost = static_cast<float*>(pool.bufferCpuPtr(xW));
         for (std::size_t j = 0; j < M; ++j) {
-            const std::size_t t = waveSlots[j] / n_used;
+            const std::size_t t = static_cast<std::size_t>(slotIdx[j]) / n_used;
             std::memcpy(xHost + j * n_embd, curHost + t * n_embd,
                         static_cast<std::size_t>(n_embd) * sizeof(float));
         }
-        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbG, woffsG, idsWave.data(), xW,
-                                             gW, n_embd, ff, n_expert, /*n_used=*/1u,
-                                             static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
-        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "ffn_gate_exps");
-        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbU, woffsU, idsWave.data(), xW,
-                                             uW, n_embd, ff, n_expert, /*n_used=*/1u,
-                                             static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
-        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "ffn_up_exps");
-        rs = rt::moe_swiglu(cache, queues, gW, uW, hW,
-                            static_cast<std::uint32_t>(M * ff), task);
-        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "swiglu");
+        st = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbG, woffsG, idsWave.data(), xW,
+                                            gW, n_embd, ff, n_expert, /*n_used=*/1u,
+                                            static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
+        if (st.code != rt::Status::Code::Ok) {
+            errObj = "ffn_gate_exps";
+            return st;
+        }
+        st = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbU, woffsU, idsWave.data(), xW,
+                                            uW, n_embd, ff, n_expert, /*n_used=*/1u,
+                                            static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
+        if (st.code != rt::Status::Code::Ok) {
+            errObj = "ffn_up_exps";
+            return st;
+        }
+        st = rt::moe_swiglu(cache, queues, gW, uW, hW, static_cast<std::uint32_t>(M * ff), task);
+        if (st.code != rt::Status::Code::Ok) {
+            errObj = "swiglu";
+            return st;
+        }
         // down 输入行（x_used=1）：hW 第 j 行 = 该 slot 的 swiglu 输出。
-        rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbD, woffsD, idsWave.data(), hW,
-                                             yW, ff, n_embd, n_expert, /*n_used=*/1u,
-                                             static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
-        if (rs.code != rt::Status::Code::Ok) return waveFail(rs, "ffn_down_exps");
-        // 散射本波 down 输出回全局逐 slot 布局（merge 按路由原序加权）。
+        st = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbD, woffsD, idsWave.data(), hW,
+                                            yW, ff, n_embd, n_expert, /*n_used=*/1u,
+                                            static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
+        if (st.code != rt::Status::Code::Ok) {
+            errObj = "ffn_down_exps";
+            return st;
+        }
+        // 散射本批 down 输出回全局逐 slot 布局（merge 按路由原序加权）。
         float* downHost = static_cast<float*>(pool.bufferCpuPtr(downE));
         const float* yHost = static_cast<const float*>(pool.bufferCpuPtr(yW));
         for (std::size_t j = 0; j < M; ++j) {
-            std::memcpy(downHost + static_cast<std::size_t>(waveSlots[j]) * n_embd,
+            std::memcpy(downHost + static_cast<std::size_t>(slotIdx[j]) * n_embd,
                         yHost + j * n_embd, static_cast<std::size_t>(n_embd) * sizeof(float));
         }
         releaseSince(mark);
-        releaseAssigned();
+        return st;
+    };
+
+    // 批5：异步预取开关（env QWEN4EXP_VF02_PREFETCH；默认关 → 批4 同步槽位分派逐位不变；
+    // 存储未就绪不启用）。K04 强制基线由 vf02PrefetchEnabledFromEnv 内处理。
+    // 与 engine/qwen4exp_prefetch.cpp 的 vf02PrefetchEnabledFromEnv 同口径（只认
+    // 1/true/on；默认关；K04 强制基线关闭）；此处内联以免新增链接单元。
+    bool prefetchOn = false;
+    if (storage != nullptr && !rt::forceBaselineEnabled()) {
+        if (const char* env = std::getenv("QWEN4EXP_VF02_PREFETCH")) {
+            prefetchOn = std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
+                         std::strcmp(env, "on") == 0;
+        }
+    }
+
+    if (!prefetchOn) {
+        // ---- 批4 同步槽位分派（逐位不变）：每波 assign（+未命中重读）→ 逐波 gemv/swiglu → release ----
+        for (std::size_t w0 = 0; w0 < uniq.size(); w0 += static_cast<std::size_t>(nSlots)) {
+            const std::size_t w1 =
+                std::min(uniq.size(), w0 + static_cast<std::size_t>(nSlots));
+            const std::size_t W = w1 - w0;
+            const std::uint64_t batchId = nextSlotBatchId();
+            ++waves;
+            std::vector<std::pair<std::uint32_t, int>> assigned;  // (expert, slot_index)
+            assigned.reserve(W);
+            auto releaseAssigned = [&]() {
+                for (auto& pr : assigned) slot_pool.releaseOccupancy(layer, pr.second, batchId);
+                assigned.clear();
+            };
+            for (std::size_t i = w0; i < w1; ++i) {
+                const std::uint32_t e = uniq[i];
+                const auto ar = slot_pool.assign(layer, static_cast<int>(e), batchId);
+                if (ar.result.code != rt::VESlotResult::Code::Ok || ar.slot == nullptr) {
+                    releaseAssigned();
+                    releaseTemps();
+                    if (stats != nullptr) stats->ok = false;
+                    rt::Status es;
+                    es.code = rt::Status::Code::InvalidArgument;
+                    es.stage = "queue";
+                    es.message = "moe_experts_slot_dispatch: 专家 " + std::to_string(e) +
+                                 " 槽位分配失败（" + std::string(ar.result.message) + "）";
+                    return runtimeError(es, "slot_assign", task);
+                }
+                const int slot = ar.slot->slot_index;
+                assigned.emplace_back(e, slot);
+                if (ar.result.content_hit) {
+                    ++hits;
+                    continue;
+                }
+                ++misses;
+                if (ar.result.evicted) ++evictions;
+                if (storage != nullptr) {
+                    // 未命中（空槽新放 / 驱逐复用）→ 从存储真实读入该槽三段并校验。
+                    const rt::BufferId bid[3] = {
+                        geom.slot_gate_bufs[static_cast<std::size_t>(slot)],
+                        geom.slot_up_bufs[static_cast<std::size_t>(slot)],
+                        geom.slot_down_bufs[static_cast<std::size_t>(slot)]};
+                    std::uint8_t* dst[3] = {nullptr, nullptr, nullptr};
+                    std::uint64_t cap[3] = {0, 0, 0};
+                    for (int seg = 0; seg < 3; ++seg) {
+                        dst[seg] = static_cast<std::uint8_t*>(pool.bufferCpuPtr(bid[seg]));
+                        cap[seg] = pool.bufferBytes(bid[seg]);
+                    }
+                    StorageReadResult rr;
+                    int failSeg = -1;
+                    if (!storage->readExpertSegments(layer, e, dst, cap, &rr, &failSeg)) {
+                        // 失败不进缓存：assign 刚放入的内容标记必须失效（否则下次同专家
+                        // 误当命中跳过重读，读到未校验的旧字节）；再还 pin/临时缓冲。
+                        slot_pool.invalidateContent(layer, slot);
+                        releaseAssigned();
+                        releaseTemps();
+                        if (stats != nullptr) stats->ok = false;
+                        return storageFailureStatus(rr, task);
+                    }
+                }
+            }
+            // 本波涉及的全局 slot 序（expert_ids 原序中的位置）。
+            std::vector<std::uint32_t> waveSlots;
+            waveSlots.reserve(totalSlots);
+            for (std::size_t s = 0; s < totalSlots; ++s) {
+                const std::uint32_t e = expert_ids[s];
+                bool inWave = false;
+                for (const auto& pr : assigned) {
+                    if (pr.first == e) {
+                        inWave = true;
+                        break;
+                    }
+                }
+                if (inWave) waveSlots.push_back(static_cast<std::uint32_t>(s));
+            }
+            if (waveSlots.empty()) {
+                releaseAssigned();
+                continue;
+            }
+            const char* errObj = nullptr;
+            rs = computeSlots(waveSlots, assigned, errObj);
+            if (rs.code != rt::Status::Code::Ok) {
+                releaseAssigned();
+                return fail(rs, errObj != nullptr ? errObj : "wave_compute");
+            }
+            releaseAssigned();
+        }
+    } else {
+        // ---- 批5：VF02 异步预取 + 分波接真实执行路径（§9.3/§9.4）----
+        // 固定 1 个读线程 + 有界队列；波 k 计算时读波 k+1（双缓冲 C=⌊N/2⌋ 时波 k+1
+        // 的槽位来自当前波未 pin 的另一半）；波内先算就绪（命中/同步回退）再等预取读
+        // 完成的余下部分。预取不可用 → 撤销未领取/孤儿（无旧写）后原槽同步补读；旧读
+        // 未停（已领取且等待超时）→ 隔离计费、零重写，等旧读真实返回后回收一次。
+        const PrefetchAsyncConfig cfg = prefetchAsyncConfigFromEnv();
+        std::size_t C = static_cast<std::size_t>(nSlots);
+        bool doubleBuf = false;
+        if (cfg.wave_capacity > 0) {
+            C = std::min<std::size_t>(cfg.wave_capacity, static_cast<std::size_t>(nSlots));
+        } else if (nSlots >= 2 * static_cast<int>(n_used)) {
+            C = static_cast<std::size_t>(nSlots / 2);
+            doubleBuf = true;
+        }
+        if (C == 0) C = 1;
+        bool planFallback = false;
+        const std::vector<PrefetchWave> wplan =
+            planPrefetchWaves(expert_ids, T, used, n_expert, C, &planFallback);
+        if (wplan.empty()) {
+            releaseTemps();
+            if (stats != nullptr) stats->ok = false;
+            rt::Status es;
+            es.code = rt::Status::Code::InvalidArgument;
+            es.stage = "engine";
+            es.message = "moe_experts_slot_dispatch: 异步分波计划为空";
+            return runtimeError(es, "wave_plan", task);
+        }
+        // 默认队列容量 = 2×波容量：足够同时容纳本波与下一波的未命中请求（双缓冲预取
+        // 不该因队列过小误报队满）；测试/Plan 可用 QWEN4EXP_VF02_QUEUE_CAP 显式限小。
+        const std::size_t qcap = cfg.queue_capacity > 0 ? cfg.queue_capacity : 2 * C;
+        PrefetchReader reader(storage, qcap);
+        reader.start();
+
+        std::string reason;
+        auto noteReason = [&](const std::string& r) {
+            if (reason.empty()) reason = r;
+        };
+        std::uint64_t settledLocal = 0, fbSync = 0, isolates = 0;
+        std::uint64_t lateW = 0, reclaimed = 0;
+
+        struct JobEntry {
+            std::uint64_t id = 0;
+            std::uint32_t expert = 0;
+            int slot = -1;
+            std::vector<std::uint32_t> routeSlots;
+        };
+        struct Prepared {
+            std::uint64_t batchId = 0;
+            std::vector<std::pair<std::uint32_t, int>> assigned;
+            std::vector<std::uint32_t> readySlots;
+            std::vector<JobEntry> jobs;
+        };
+
+        auto releasePrepared = [&](Prepared& p) {
+            for (auto& pr : p.assigned) slot_pool.releaseOccupancy(layer, pr.second, p.batchId);
+            p.assigned.clear();
+        };
+        // 清理：关闭读线程（撤销未领取；在途读等真实返回后 join）→ 未落地的槽内容
+        // 失效（不留下「正在读/未校验」的内容标记）→ 还 pin → 还临时缓冲。
+        auto cleanupAsync = [&](Prepared& cur, Prepared& nxt, bool releaseTempBufs) {
+            reader.shutdown();
+            for (Prepared* p : {&cur, &nxt}) {
+                for (auto& je : p->jobs) {
+                    const rt::VESlot* sl = slot_pool.getSlot(layer, je.slot);
+                    if (sl != nullptr && sl->load != rt::VESlot::Load::Ready) {
+                        slot_pool.invalidateContent(layer, je.slot);
+                    }
+                }
+                releasePrepared(*p);
+            }
+            // 正常成功路径不能还临时缓冲（共享专家/合并还要用）；仅失败清理才全还。
+            if (releaseTempBufs) releaseTemps();
+        };
+        // 同步补读一个已 assign、无旧写的槽（预取不可用回退路径）。
+        auto syncFillSlot = [&](std::uint32_t e, int slot, StorageReadResult* outRr) -> bool {
+            const rt::BufferId bid[3] = {
+                geom.slot_gate_bufs[static_cast<std::size_t>(slot)],
+                geom.slot_up_bufs[static_cast<std::size_t>(slot)],
+                geom.slot_down_bufs[static_cast<std::size_t>(slot)]};
+            std::uint8_t* dst[3] = {nullptr, nullptr, nullptr};
+            std::uint64_t cap[3] = {0, 0, 0};
+            for (int seg = 0; seg < 3; ++seg) {
+                dst[seg] = static_cast<std::uint8_t*>(pool.bufferCpuPtr(bid[seg]));
+                cap[seg] = pool.bufferBytes(bid[seg]);
+            }
+            StorageReadResult rr;
+            int failSeg = -1;
+            if (!storage->readExpertSegments(layer, e, dst, cap, &rr, &failSeg)) {
+                slot_pool.invalidateContent(layer, slot);
+                if (outRr != nullptr) *outRr = rr;
+                return false;
+            }
+            slot_pool.setSlotLoad(layer, slot, rt::VESlot::Load::Ready);
+            return true;
+        };
+
+        // 准备一波：assign 本波全部专家（pin）；命中→就绪；未命中→Reading + 入队预取，
+        // 入队被拒（队满/入队超时/读线程退出）→ 无旧写 → 原槽同步补读（记原因/计数）。
+        auto prepareWave = [&](const PrefetchWave& w, Prepared& out, MoeStatus* errOut) -> bool {
+            out = Prepared{};
+            out.batchId = nextSlotBatchId();
+            for (const std::uint32_t e : w.experts) {
+                const auto ar = slot_pool.assign(layer, static_cast<int>(e), out.batchId);
+                if (ar.result.code != rt::VESlotResult::Code::Ok || ar.slot == nullptr) {
+                    for (auto& je : out.jobs) (void)reader.cancel(je.id);
+                    for (auto& je : out.jobs) {
+                        const rt::VESlot* sl = slot_pool.getSlot(layer, je.slot);
+                        if (sl != nullptr && sl->load != rt::VESlot::Load::Ready)
+                            slot_pool.invalidateContent(layer, je.slot);
+                    }
+                    releasePrepared(out);
+                    rt::Status es;
+                    es.code = rt::Status::Code::InvalidArgument;
+                    es.stage = "queue";
+                    es.message = "moe_experts_slot_dispatch: 专家 " + std::to_string(e) +
+                                 " 槽位分配失败（" + std::string(ar.result.message) + "）";
+                    *errOut = runtimeError(es, "slot_assign", task);
+                    return false;
+                }
+                const int slot = ar.slot->slot_index;
+                out.assigned.emplace_back(e, slot);
+                std::vector<std::uint32_t> rs;
+                for (const std::size_t s : w.route_slots) {
+                    if (expert_ids[s] == e) rs.push_back(static_cast<std::uint32_t>(s));
+                }
+                if (ar.result.content_hit) {
+                    ++hits;
+                    out.readySlots.insert(out.readySlots.end(), rs.begin(), rs.end());
+                    continue;
+                }
+                ++misses;
+                if (ar.result.evicted) ++evictions;
+                slot_pool.setSlotLoad(layer, slot, rt::VESlot::Load::Reading);
+                PrefetchJobSpec spec;
+                spec.layer = layer;
+                spec.expert = e;
+                spec.slot_index = slot;
+                const rt::BufferId bid[3] = {
+                    geom.slot_gate_bufs[static_cast<std::size_t>(slot)],
+                    geom.slot_up_bufs[static_cast<std::size_t>(slot)],
+                    geom.slot_down_bufs[static_cast<std::size_t>(slot)]};
+                for (int seg = 0; seg < 3; ++seg) {
+                    spec.dst[seg] = static_cast<std::uint8_t*>(pool.bufferCpuPtr(bid[seg]));
+                    spec.cap[seg] = pool.bufferBytes(bid[seg]);
+                }
+                std::uint64_t jid = 0;
+                const PrefetchSubmitStatus ss =
+                    reader.submit(spec, &jid, cfg.enqueue_timeout_ms);
+                if (ss == PrefetchSubmitStatus::Accepted) {
+                    JobEntry je;
+                    je.id = jid;
+                    je.expert = e;
+                    je.slot = slot;
+                    je.routeSlots = std::move(rs);
+                    out.jobs.push_back(std::move(je));
+                    continue;
+                }
+                // 预取不可用（无旧写）：原槽同步补读并记录原因。
+                noteReason(prefetchSubmitStatusName(ss));
+                StorageReadResult rr;
+                if (!syncFillSlot(e, slot, &rr)) {
+                    for (auto& je : out.jobs) (void)reader.cancel(je.id);
+                    for (auto& je : out.jobs) {
+                        const rt::VESlot* sl = slot_pool.getSlot(layer, je.slot);
+                        if (sl != nullptr && sl->load != rt::VESlot::Load::Ready)
+                            slot_pool.invalidateContent(layer, je.slot);
+                    }
+                    releasePrepared(out);
+                    *errOut = storageFailureStatus(rr, task);
+                    return false;
+                }
+                ++fbSync;
+                out.readySlots.insert(out.readySlots.end(), rs.begin(), rs.end());
+            }
+            return true;
+        };
+
+        Prepared cur, nxt;
+        MoeStatus perr;
+        if (!prepareWave(wplan[0], cur, &perr)) {
+            cleanupAsync(cur, nxt, true);
+            if (stats != nullptr) stats->ok = false;
+            return perr;
+        }
+        waves = static_cast<std::uint32_t>(wplan.size());
+        bool asyncFailed = false;
+        MoeStatus asyncErr;
+        for (std::size_t wi = 0; wi < wplan.size() && !asyncFailed; ++wi) {
+            // 1) 本波计算前先把下一波 assign+入队（本波计算时读下一波）。仅当两波 expert
+            //    数之和 ≤ 槽数 N（双缓冲 C ≤ N/2 自动满足）才提前；否则等本波还 pin 后再准备。
+            bool nextPrepared = false;
+            if (wi + 1 < wplan.size()) {
+                const std::size_t need = cur.assigned.size() + wplan[wi + 1].experts.size();
+                if (need <= static_cast<std::size_t>(nSlots)) {
+                    if (!prepareWave(wplan[wi + 1], nxt, &perr)) {
+                        asyncErr = perr;
+                        asyncFailed = true;
+                        break;
+                    }
+                    nextPrepared = true;
+                }
+            }
+            // 2) 先算本波已就绪部分（命中 + 同步回退补读）——与在途预取读重叠。
+            std::sort(cur.readySlots.begin(), cur.readySlots.end());
+            const char* errObj = nullptr;
+            if (!cur.readySlots.empty()) {
+                rs = computeSlots(cur.readySlots, cur.assigned, errObj);
+                if (rs.code != rt::Status::Code::Ok) {
+                    asyncErr = runtimeError(rs, errObj != nullptr ? errObj : "wave_compute", task);
+                    asyncFailed = true;
+                    break;
+                }
+            }
+            // 3) 等本波预取读完成（带超时）。超时/预取不可用按 §9.3 判：
+            //    未领取 → 撤销（无旧写）→ 原槽同步补读；旧读未停（已领取）→ 隔离计费、零重写。
+            std::vector<std::uint32_t> afterWait;
+            for (auto& je : cur.jobs) {
+                PrefetchJobOutcome oc;
+                bool got = reader.waitFor(je.id, cfg.wait_timeout_ms, &oc);
+                if (!got) {
+                    const PrefetchJobState js = reader.jobState(je.id);
+                    if (js == PrefetchJobState::Done || js == PrefetchJobState::AbandonedDone) {
+                        got = reader.waitFor(je.id, 0, &oc);
+                    } else if (js == PrefetchJobState::Queued ||
+                               js == PrefetchJobState::Orphaned ||
+                               js == PrefetchJobState::Cancelled) {
+                        // 封住旧请求：锁内撤销未领取（或孤儿/已撤）→ 无旧写 → 原槽同步补读。
+                        const PrefetchCancelStatus cs = reader.cancel(je.id);
+                        if (cs == PrefetchCancelStatus::Revoked ||
+                            cs == PrefetchCancelStatus::Orphaned) {
+                            noteReason(cs == PrefetchCancelStatus::Revoked
+                                           ? "prefetch_cancel_unclaimed"
+                                           : "prefetch_reader_exited");
+                            StorageReadResult rr;
+                            if (!syncFillSlot(je.expert, je.slot, &rr)) {
+                                asyncErr = storageFailureStatus(rr, task);
+                                asyncFailed = true;
+                                break;
+                            }
+                            ++fbSync;
+                            afterWait.insert(afterWait.end(), je.routeSlots.begin(),
+                                             je.routeSlots.end());
+                            continue;
+                        }
+                        // 状态在判定后变化（刚被领取）→ 落到隔离路径。
+                    }
+                    // 旧读未停（已领取/在途）：veAssessReread 复核 → 隔离计费、零重写。
+                    const rt::VESlot* v = slot_pool.getSlot(layer, je.slot);
+                    rt::RereadContext rctx;
+                    rctx.slot = v;
+                    rctx.in_flight_writer = &je.id;  // 非空 = 旧读未停（归属明确）
+                    rctx.request_valid = true;
+                    rctx.prefetch_unavailable = true;
+                    const rt::RereadAssessment ra = rt::veAssessReread(rctx);
+                    const bool isolate =
+                        ra.verdict == rt::RereadVerdict::IsolateAndBill ||
+                        ra.verdict == rt::RereadVerdict::CorruptNotReread ||
+                        ra.verdict == rt::RereadVerdict::RequestInvalid;
+                    if (isolate) ++isolates;
+                    // 隔离是终止性裁决：回退原因记为隔离码（覆盖先前的非致命回退原因）。
+                    reason = rt::prefetchCodeName(ra.verdict == rt::RereadVerdict::CorruptNotReread
+                                                      ? rt::PrefetchCode::CorruptNotReread
+                                                      : rt::PrefetchCode::IsolateAndBill);
+                    // 在途读标 abandoned：读真实返回时只计迟到写 + 回收一次（不消费/不使用）。
+                    (void)reader.markAbandoned(je.id);
+                    // 先记录迟到写/回收（cleanupAsync 的 shutdown 会等旧读真实返回并 join）。
+                    asyncErr = MoeStatus{};
+                    rt::Status es;
+                    es.code = rt::Status::Code::Internal;
+                    es.stage = "prefetch";
+                    es.message = "moe_experts_slot_dispatch: 预取不可用且旧读未停（隔离计费、零"
+                                 "重写）layer=" + std::to_string(layer) + " expert=" +
+                                 std::to_string(je.expert) + " slot=" + std::to_string(je.slot) +
+                                 " verdict=" + rt::rereadVerdictName(ra.verdict);
+                    asyncErr.code = MoeCode::RuntimeError;
+                    asyncErr.stage = "prefetch";
+                    asyncErr.object = "overmem_prefetch";
+                    asyncErr.task = std::string(task);
+                    asyncErr.message = es.message;
+                    asyncErr.runtime = es;
+                    asyncFailed = true;
+                    break;
+                }
+                // got == true：读请求终态。
+                if (oc.ok) {
+                    slot_pool.setSlotLoad(layer, je.slot, rt::VESlot::Load::Ready);
+                    ++settledLocal;
+                    afterWait.insert(afterWait.end(), je.routeSlots.begin(),
+                                     je.routeSlots.end());
+                } else {
+                    // 读失败/校验损坏：损坏不掩盖，不走预取回退、不重读；内容失效后返回。
+                    slot_pool.invalidateContent(layer, je.slot);
+                    if (oc.corrupt) noteReason("prefetch_corrupt_not_reread");
+                    asyncErr = storageFailureStatus(oc.rr, task);
+                    asyncFailed = true;
+                    break;
+                }
+            }
+            if (asyncFailed) break;
+            // 4) 计算本波余下（预取/同步补读完成）的槽位。
+            std::sort(afterWait.begin(), afterWait.end());
+            if (!afterWait.empty()) {
+                errObj = nullptr;
+                rs = computeSlots(afterWait, cur.assigned, errObj);
+                if (rs.code != rt::Status::Code::Ok) {
+                    asyncErr = runtimeError(rs, errObj != nullptr ? errObj : "wave_compute", task);
+                    asyncFailed = true;
+                    break;
+                }
+            }
+            // 5) 还本波 pin；推进到下一波（已提前准备的直接切换，否则现在准备）。
+            releasePrepared(cur);
+            if (nextPrepared) {
+                cur = std::move(nxt);
+                nxt = Prepared{};
+            } else if (wi + 1 < wplan.size()) {
+                if (!prepareWave(wplan[wi + 1], cur, &perr)) {
+                    asyncErr = perr;
+                    asyncFailed = true;
+                    break;
+                }
+            }
+        }
+        cleanupAsync(cur, nxt, asyncFailed);
+        lateW = reader.lateWriteCount();
+        reclaimed = reader.reclaimedCount();
+        if (asyncFailed) {
+            if (stats != nullptr) {
+                stats->ok = false;
+                stats->content_hits = hits;
+                stats->content_misses = misses;
+                stats->evictions = evictions;
+                stats->waves = waves;
+                stats->wave_capacity = static_cast<std::uint32_t>(C);
+                stats->prefetch_active = true;
+                stats->prefetch_double_buffer = doubleBuf;
+                stats->prefetch_submitted = reader.submittedCount();
+                stats->prefetch_claimed = reader.claimedCount();
+                stats->prefetch_settled = settledLocal;
+                stats->prefetch_cancelled = reader.cancelledCount() + reader.orphanedCount();
+                stats->prefetch_fallback_sync = fbSync;
+                stats->prefetch_queue_full = reader.queueFullCount();
+                stats->prefetch_enqueue_timeouts = reader.enqueueTimeoutCount();
+                stats->prefetch_late_writes = lateW;
+                stats->prefetch_reclaimed = reclaimed;
+                stats->prefetch_isolated = isolates;
+                stats->prefetch_reader_exits = reader.readerExitCount();
+                stats->fallback_reason = reason;
+                stats->reads = storage->reader().totalReads() - readsBefore;
+                stats->retries = storage->reader().totalRetries() - retriesBefore;
+                stats->read_bytes = storage->reader().totalBytesRead() - bytesBefore;
+            }
+            return asyncErr;
+        }
+        // 异步分支统计在末尾统一填（与同步分支共用 stats 赋值处）；reader 计数在
+        // cleanupAsync（shutdown/join）之后才完整。
+        asyncActive = true;
+        asyncDoubleBuf = doubleBuf;
+        asyncWaveCap = static_cast<std::uint32_t>(C);
+        asyncSubmitted = reader.submittedCount();
+        asyncClaimed = reader.claimedCount();
+        asyncSettled = settledLocal;
+        asyncCancelled = reader.cancelledCount() + reader.orphanedCount();
+        asyncFbSync = fbSync;
+        asyncQueueFull = reader.queueFullCount();
+        asyncEnqTimeouts = reader.enqueueTimeoutCount();
+        asyncLateW = lateW;
+        asyncReclaimed = reclaimed;
+        asyncIsolates = isolates;
+        asyncReaderExits = reader.readerExitCount();
+        asyncReason = reason;
     }
 
     // ---- 共享专家（原整张量路径，逐位同 moe_experts）----
@@ -1799,6 +2230,22 @@ MoeStatus moe_experts_slot_dispatch(
                                         : 0;
         stats->reads = storage ? storage->reader().totalReads() - readsBefore : 0;
         stats->retries = storage ? storage->reader().totalRetries() - retriesBefore : 0;
+        stats->content_misses = misses;
+        stats->prefetch_active = asyncActive;
+        stats->prefetch_double_buffer = asyncDoubleBuf;
+        stats->wave_capacity = asyncActive ? asyncWaveCap : static_cast<std::uint32_t>(nSlots);
+        stats->prefetch_submitted = asyncSubmitted;
+        stats->prefetch_claimed = asyncClaimed;
+        stats->prefetch_settled = asyncSettled;
+        stats->prefetch_cancelled = asyncCancelled;
+        stats->prefetch_fallback_sync = asyncFbSync;
+        stats->prefetch_queue_full = asyncQueueFull;
+        stats->prefetch_enqueue_timeouts = asyncEnqTimeouts;
+        stats->prefetch_late_writes = asyncLateW;
+        stats->prefetch_reclaimed = asyncReclaimed;
+        stats->prefetch_isolated = asyncIsolates;
+        stats->prefetch_reader_exits = asyncReaderExits;
+        stats->fallback_reason = asyncReason;
     }
     return okStatus(task);
 }

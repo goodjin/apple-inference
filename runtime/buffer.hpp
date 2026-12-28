@@ -262,6 +262,11 @@ class VESlotPool {
     // 给出时同步从该槽 pinners 移除（同批重复归还幂等 no-op，不重复减 pin）。
     VESlotResult releaseOccupancy(int layer, int slot_index, std::uint64_t batch_id);
 
+    // 批5：载入态发布（异步预取用）——assign 把新放入的 (层,专家) 标成 Ready；异步读
+    // 未完成前执行线程先置 Reading（不可驱逐、绑定断言拒绝），读返回后置 Ready（或失败
+    // 时由调用方 invalidateContent 清内容）。只改 load；槽位不存在 → SlotNotFound。
+    VESlotResult setSlotLoad(int layer, int slot_index, VESlot::Load load);
+
     // 批4：内容失效——assign 已把 (层,专家) 标成 Ready（纯元数据），若随后从存储重读/
     // 校验失败，调用方必须清掉该内容标记（content/load 复位、反查移除），否则下次
     // assign 同专家会误当命中跳过重读（读到旧缓冲字节）。不动 pins/pinners（调用方

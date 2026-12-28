@@ -120,8 +120,6 @@ class StorageReader {
     bool opened(int shard_id) const;
     // F_NOCACHE 是否在打开时成功设置（绕页缓存证据）。
     bool nocacheEnabled(int shard_id) const;
-    std::uint64_t shardFileSize(int shard_id) const;
-    std::uint64_t shardDeclaredFileSize(int shard_id) const;
 
     // 读一段：边界检查 →（按需）绕页缓存读 → 校验 → 错误分类 → 可重试一次。
     StorageReadResult readSegment(const StorageReadRequest& req, void* dst);

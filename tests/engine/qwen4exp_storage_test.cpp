@@ -22,6 +22,7 @@
 //
 // 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误、4=有失败、5=无用例。
 #include "qwen4exp_moe.hpp"
+#include "qwen4exp_prefetch_async.hpp"
 #include "qwen4exp_storage.hpp"
 
 #include "buffer.hpp"
@@ -1277,6 +1278,686 @@ void test_slot_dispatch_failure_no_stale_cache() {
                                         std::to_string(stGood.reads)));
 }
 
+
+// ---------------------------------------------------------------------------
+// E. 批5：VF02 异步预取/分波接真实执行路径（槽位分派）
+// ---------------------------------------------------------------------------
+
+struct SlotEnv {
+    int slots = 0;
+    std::uint32_t tokens = 0;
+    std::unique_ptr<rt::VESlotPool> pool;
+    MoeExpertSlotGeom geom;
+    std::vector<rt::BufferId> slotSegs;
+    std::vector<rt::BufferId> own;
+    rt::BufferId curId = 0, giId = 0, sgId = 0, suId = 0, sdId = 0, outId = 0;
+    float* outHost = nullptr;
+};
+
+bool setupSlotEnv(StorageFixture& fx, int slots, std::uint32_t tokens, SlotEnv& env,
+                  std::string& why) {
+    env = SlotEnv{};
+    env.slots = slots;
+    env.tokens = tokens;
+    const std::uint64_t seg_alloc = (fx.slice_bytes + 31u) / 32u * 32u;
+    env.pool = std::unique_ptr<rt::VESlotPool>(
+        new rt::VESlotPool(rt::VESlotPool::test_access::make()));
+    if (!rt::VESlotPool::build(1, slots, 3, seg_alloc, static_cast<int>(fx.w.n_expert),
+                               env.pool.get(), nullptr)) {
+        why = "建池失败";
+        return false;
+    }
+    env.geom.slot_gate_bufs.assign(static_cast<std::size_t>(slots), 0);
+    env.geom.slot_up_bufs.assign(static_cast<std::size_t>(slots), 0);
+    env.geom.slot_down_bufs.assign(static_cast<std::size_t>(slots), 0);
+    for (int si = 0; si < slots; ++si) {
+        for (int seg = 0; seg < 3; ++seg) {
+            void* host = nullptr;
+            rt::BufferId id = 0;
+            if (!allocRaw(fx.pool, seg_alloc, id, host, why)) return false;
+            env.slotSegs.push_back(id);
+            if (seg == 0) env.geom.slot_gate_bufs[static_cast<std::size_t>(si)] = id;
+            if (seg == 1) env.geom.slot_up_bufs[static_cast<std::size_t>(si)] = id;
+            if (seg == 2) env.geom.slot_down_bufs[static_cast<std::size_t>(si)] = id;
+        }
+    }
+    std::vector<float> cur(static_cast<std::size_t>(tokens) * fx.w.n_embd);
+    for (std::size_t i = 0; i < cur.size(); ++i) cur[i] = static_cast<float>((i % 5) - 2);
+    void* host = nullptr;
+    float* curHost = nullptr;
+    float* giHost = nullptr;
+    float* outHost = nullptr;
+    bool ok = allocFloatsCopy(fx.pool, cur, env.curId, curHost, why);
+    if (ok) env.own.push_back(env.curId);
+    if (ok) {
+        ok = allocFloatsCopy(fx.pool, fx.w.sh_gate_inp, env.giId, giHost, why);
+        if (ok) env.own.push_back(env.giId);
+    }
+    if (ok) {
+        ok = allocBytesCopy(fx.pool, fx.w.sh_gate, env.sgId, host, why);
+        if (ok) env.own.push_back(env.sgId);
+    }
+    if (ok) {
+        ok = allocBytesCopy(fx.pool, fx.w.sh_up, env.suId, host, why);
+        if (ok) env.own.push_back(env.suId);
+    }
+    if (ok) {
+        ok = allocBytesCopy(fx.pool, fx.w.sh_down, env.sdId, host, why);
+        if (ok) env.own.push_back(env.sdId);
+    }
+    const rt::Bytes outBytes =
+        static_cast<rt::Bytes>(static_cast<std::size_t>(tokens) * fx.w.n_embd * sizeof(float));
+    if (ok) {
+        ok = allocRaw(fx.pool, outBytes, env.outId, reinterpret_cast<void*&>(outHost), why);
+        if (ok) env.own.push_back(env.outId);
+    }
+    env.outHost = ok ? outHost : nullptr;
+    if (!ok) {
+        for (rt::BufferId id : env.own) fx.pool.release(id, "q08.storage.selftest");
+        for (rt::BufferId id : env.slotSegs) fx.pool.release(id, "q08.storage.selftest");
+        return false;
+    }
+    return true;
+}
+
+void teardownSlotEnv(StorageFixture& fx, SlotEnv& env) {
+    for (rt::BufferId id : env.own) fx.pool.release(id, "q08.storage.selftest");
+    for (rt::BufferId id : env.slotSegs) fx.pool.release(id, "q08.storage.selftest");
+    env.own.clear();
+    env.slotSegs.clear();
+}
+
+MoeStatus runSlotEnv(StorageFixture& fx, SlotEnv& env, const std::vector<std::uint32_t>& ids,
+                     const std::vector<float>& weights, std::uint32_t tokens, std::uint32_t n_used,
+                     MoeExpertPathStats* st) {
+    return engine::moe_experts_slot_dispatch(
+        fx.cache, fx.queues, fx.pool, /*layer=*/0, *env.pool, env.geom, env.curId, env.giId,
+        env.sgId, env.suId, env.sdId, ids.data(), weights.data(), env.outId, fx.w.n_embd,
+        fx.w.ff, tokens, fx.w.n_expert, n_used, "q08.storage.selftest", &fx.storage, st);
+}
+
+std::vector<float> envOut(const SlotEnv& env) {
+    return std::vector<float>(env.outHost,
+                              env.outHost + static_cast<std::size_t>(env.tokens) * 8u);
+}
+
+// env 开关 + 测试钩子的 RAII 复位（每例独立，不泄露给下一例）。
+struct PrefetchEnvGuard {
+    PrefetchEnvGuard() { clear(); }
+    ~PrefetchEnvGuard() { clear(); }
+    static void clear() {
+        ::unsetenv("QWEN4EXP_VF02_PREFETCH");
+        ::unsetenv("QWEN4EXP_VF02_QUEUE_CAP");
+        ::unsetenv("QWEN4EXP_VF02_WAVE_CAP");
+        ::unsetenv("QWEN4EXP_VF02_WAIT_MS");
+        ::unsetenv("QWEN4EXP_VF02_ENQ_MS");
+        engine::setPrefetchTestHooks(engine::PrefetchTestHooks{});
+    }
+};
+
+
+// E0：分波计划纯函数边界（确定性、连续位置贪心、唯一专家>槽数退化、>2N）。
+void test_wave_plan_boundaries() {
+    const std::uint32_t ids[] = {3, 1, 0, 2};  // T=2, n_used=2, n_expert=4
+    bool fb = false;
+    auto w4 = engine::planPrefetchWaves(ids, 2, 2, 4, 4, &fb);
+    auto w2 = engine::planPrefetchWaves(ids, 2, 2, 4, 2, &fb);
+    const bool w2fb = fb;
+    auto w1 = engine::planPrefetchWaves(ids, 2, 2, 4, 1, &fb);
+    const bool w1fb = fb;
+    bool ok = !w2fb && w2.size() == 2 && w2[0].route_slots.size() == 2 &&
+              w2[1].route_slots.size() == 2 && w2[0].experts == std::vector<std::uint32_t>({3, 1}) &&
+              w2[1].experts == std::vector<std::uint32_t>({0, 2});
+    ok = ok && w4.size() == 1 && w4[0].experts.size() == 4 && w4[0].route_slots.size() == 4;
+    ok = ok && w1fb && w1.size() == 4 && w1[0].experts == std::vector<std::uint32_t>({3});
+    // 重复专家不涨并集：{0,0,0,1} T=2,n_used=2 union {0,1} ≤ 2 → 1 波。
+    const std::uint32_t idsrep[] = {0, 0, 0, 1};
+    auto r = engine::planPrefetchWaves(idsrep, 2, 2, 4, 2, &fb);
+    ok = ok && !fb && r.size() == 1 && r[0].experts.size() == 2 && r[0].route_slots.size() == 4;
+    // 确定性：同输入两次同结果。
+    auto w2b = engine::planPrefetchWaves(ids, 2, 2, 4, 2, &fb);
+    ok = ok && w2b.size() == w2.size() && w2b[1].route_slots == w2[1].route_slots &&
+         w2b[0].experts == w2[0].experts;
+    report("wave_plan_boundaries", ok, ok ? "" : "分波计划边界不符");
+}
+
+// E1：三路逐位一致（全内存 / 同步按需读 / 异步预取+槽位分派），覆盖槽数边界：
+//     N=4（双缓冲 C=2，2 波，预取跨波）、N=2（单缓冲 C=2，2 波）、N=1（4 波 > 2N，
+//     C<n_used 退化按唯一专家切块）、N=8（单波、命中/未命中混合由重复路由覆盖）。
+void test_async_prefetch_three_paths_bitexact() {
+    StorageFixture fx;
+    std::string why;
+    if (!setupStorageFixture(&fx, &why)) {
+        report("async_prefetch_three_paths_bitexact", false, why);
+        return;
+    }
+    const std::uint32_t tokens = 2, n_used = 2;
+    const std::vector<std::uint32_t> ids = {3, 1, 0, 2};  // 唯一 4 专家（> N=1 的 2N）
+    const std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.25f};
+    const FullMemoryRun full = runFullMemory(fx, ids, weights, tokens, n_used);
+    if (!full.ok) {
+        report("async_prefetch_three_paths_bitexact", false, "全内存参照失败: " + full.why);
+        return;
+    }
+    const SyncRun sync = runSyncRead(fx, ids, weights, tokens, n_used);
+    std::string sd;
+    bool ok = sync.st.ok() && bitwiseEqual(full.out, sync.out, &sd);
+    std::string detail;
+    const std::uint64_t b_l = fx.storage.layerExpertBytes(0);
+
+    struct Case { int slots; bool expectDouble; std::uint32_t expectWaves; std::uint64_t expectEvict; };
+    const Case cases[] = {{4, true, 2, 0}, {2, false, 2, 2}, {1, false, 4, 3}, {8, true, 1, 0}};
+    for (const Case& c : cases) {
+        PrefetchEnvGuard guard;
+        ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+        SlotEnv env;
+        if (!setupSlotEnv(fx, c.slots, tokens, env, why)) {
+            ok = false;
+            detail = why;
+            break;
+        }
+        fx.storage.reader().resetTransferCounters();
+        MoeExpertPathStats st;
+        const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+        const std::vector<float> out = envOut(env);
+        std::string diff;
+        const bool bitexact = ms.ok() && bitwiseEqual(full.out, out, &diff);
+        const bool statsOk = st.ok && st.prefetch_active && st.waves == c.expectWaves &&
+                             st.wave_capacity <= static_cast<std::uint32_t>(c.slots) &&
+                             st.prefetch_double_buffer == c.expectDouble &&
+                             st.evictions == c.expectEvict && st.prefetch_fallback_sync == 0 &&
+                             st.prefetch_cancelled == 0 && st.prefetch_isolated == 0 &&
+                             st.prefetch_submitted == 4 && st.prefetch_claimed == 4 &&
+                             st.prefetch_settled == 4 && st.unique_experts == 4 &&
+                             st.content_hits == 0 && st.content_misses == 4 &&
+                             st.reads == 12 && st.read_bytes == 4u * b_l;
+        const bool drained = env.pool->stats().liveBytes == 0;
+        const bool okCase = bitexact && statsOk && drained;
+        if (!okCase) {
+            ok = false;
+            detail = "N=" + std::to_string(c.slots) +
+                     (ms.ok() ? (bitexact ? std::string(" 统计不符") : (" 不一致: " + diff))
+                              : (" 失败: " + ms.stage + "/" + ms.object + " " + ms.message + " rtobj=" + std::to_string(ms.runtime.object))) +
+                     " waves=" + std::to_string(st.waves) + " sub=" +
+                     std::to_string(st.prefetch_submitted) + " claimed=" +
+                     std::to_string(st.prefetch_claimed) + " settled=" +
+                     std::to_string(st.prefetch_settled) + " fb=" +
+                     std::to_string(st.prefetch_fallback_sync) + " ev=" +
+                     std::to_string(st.evictions) + " hits=" + std::to_string(st.content_hits) +
+                     " reads=" + std::to_string(st.reads) + " double=" +
+                     std::to_string(static_cast<int>(st.prefetch_double_buffer)) + " drained=" +
+                     std::to_string(static_cast<int>(drained));
+            teardownSlotEnv(fx, env);
+            break;
+        }
+        teardownSlotEnv(fx, env);
+    }
+    report("async_prefetch_three_paths_bitexact", ok,
+           ok ? "" : (sd.empty() ? detail : "同步路不一致: " + sd));
+}
+
+// E2：真实路由重放级反例——路由由 moe_route_logits 产出（多位置、含重复专家），
+//     全内存/同步/异步（N=2 分波）逐位一致。
+void test_async_prefetch_replay_route_bitexact() {
+    StorageFixture fx;
+    std::string why;
+    if (!setupStorageFixture(&fx, &why)) {
+        report("async_prefetch_replay_route_bitexact", false, why);
+        return;
+    }
+    const std::uint32_t tokens = 4, n_expert = fx.w.n_expert, top_k = 2;
+    std::vector<float> logits(static_cast<std::size_t>(tokens) * n_expert);
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        for (std::uint32_t i = 0; i < n_expert; ++i) {
+            logits[static_cast<std::size_t>(t) * n_expert + i] =
+                static_cast<float>(static_cast<int>((t * 3u + i * 5u) % 7u) - 3) * 0.5f +
+                (i == (t % n_expert) ? 2.0f : 0.0f);
+        }
+    }
+    engine::MoeRouteResult route;
+    const MoeStatus rs = engine::moe_route_logits(logits.data(), tokens, n_expert, top_k,
+                                                  route, "q08.storage.selftest");
+    if (!rs.ok()) {
+        report("async_prefetch_replay_route_bitexact", false, "路由失败: " + rs.message);
+        return;
+    }
+    const FullMemoryRun full = runFullMemory(fx, route.expert_ids, route.weights, tokens, top_k);
+    if (!full.ok) {
+        report("async_prefetch_replay_route_bitexact", false, "全内存参照失败: " + full.why);
+        return;
+    }
+    const SyncRun sync = runSyncRead(fx, route.expert_ids, route.weights, tokens, top_k);
+    std::string d1, d2;
+    bool ok = sync.st.ok() && bitwiseEqual(full.out, sync.out, &d1);
+    PrefetchEnvGuard guard;
+    ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+    SlotEnv env;
+    if (ok && !setupSlotEnv(fx, /*slots=*/2, tokens, env, why)) {
+        ok = false;
+        d2 = why;
+    }
+    MoeExpertPathStats st;
+    std::uint32_t uniqCount = 0;
+    if (ok) {
+        for (std::uint32_t e = 0; e < n_expert; ++e) {
+            if (std::find(route.expert_ids.begin(), route.expert_ids.end(), e) !=
+                route.expert_ids.end())
+                ++uniqCount;
+        }
+        fx.storage.reader().resetTransferCounters();
+        const MoeStatus ms = runSlotEnv(fx, env, route.expert_ids, route.weights, tokens, top_k, &st);
+        const std::vector<float> out = envOut(env);
+        ok = ms.ok() && bitwiseEqual(full.out, out, &d2) && st.ok && st.prefetch_active &&
+             st.unique_experts == uniqCount && st.prefetch_fallback_sync == 0 &&
+             st.prefetch_submitted == st.content_misses &&
+             st.prefetch_settled == st.content_misses &&
+             st.reads == 3u * st.content_misses && st.prefetch_isolated == 0 &&
+             env.pool->stats().liveBytes == 0;
+        if (!ok && d2.empty()) {
+            d2 = "路由重放异步路统计/一致不符: waves=" + std::to_string(st.waves) +
+                 " uniq=" + std::to_string(st.unique_experts) + "/" + std::to_string(uniqCount) +
+                 " settled=" + std::to_string(st.prefetch_settled) + " misses=" +
+                 std::to_string(st.content_misses) + " reads=" + std::to_string(st.reads) +
+                 " fb=" + std::to_string(st.prefetch_fallback_sync) + " msg=" + ms.message;
+        }
+        teardownSlotEnv(fx, env);
+    }
+    report("async_prefetch_replay_route_bitexact", ok,
+           ok ? "" : (!d1.empty() ? d1 : d2));
+}
+
+// E3：队满 → 预取不可用回退原槽同步补读（不改数值、不静默降级、计数可核）。
+void test_async_prefetch_queue_full_fallback() {
+    StorageFixture fx;
+    std::string why;
+    if (!setupStorageFixture(&fx, &why)) {
+        report("async_prefetch_queue_full_fallback", false, why);
+        return;
+    }
+    const std::uint32_t tokens = 2, n_used = 2;
+    const std::vector<std::uint32_t> ids = {3, 1, 0, 2};
+    const std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.25f};
+    const FullMemoryRun full = runFullMemory(fx, ids, weights, tokens, n_used);
+    std::string why2;
+    bool ok = full.ok;
+    const std::uint64_t b_l = fx.storage.layerExpertBytes(0);
+    PrefetchEnvGuard guard;
+    ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+    ::setenv("QWEN4EXP_VF02_QUEUE_CAP", "1", 1);
+    ::setenv("QWEN4EXP_VF02_WAVE_CAP", "2", 1);  // 单缓冲 C=2（非双缓冲，便于计数确定）
+    SlotEnv env;
+    if (ok && !setupSlotEnv(fx, /*slots=*/2, tokens, env, why)) {
+        ok = false;
+        why2 = why;
+    }
+    if (ok) {
+        fx.storage.reader().resetTransferCounters();
+        MoeExpertPathStats st;
+        const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+        const std::vector<float> out = envOut(env);
+        std::string diff;
+        // 波 0 两个未命中：第一个入队（读线程立即领取后队列空出）→ 第二个也入队；
+        // 波 1 在波 0 计算前准备：队满（容量 1 被波 0 的第二条占着）→ 两条同步补读。
+        const bool core = ms.ok() && bitwiseEqual(full.out, out, &diff) && st.ok &&
+                          st.prefetch_active && st.prefetch_fallback_sync >= 1 &&
+                          st.prefetch_submitted + st.prefetch_fallback_sync == 4 &&
+                          st.prefetch_settled == st.prefetch_submitted &&
+                          st.prefetch_queue_full + st.prefetch_enqueue_timeouts >= 1 &&
+                          st.fallback_reason == "prefetch_queue_full" &&
+                          st.prefetch_isolated == 0 && st.read_bytes == 4u * b_l &&
+                          st.reads == 12 && env.pool->stats().liveBytes == 0;
+        if (!core) {
+            ok = false;
+            why2 = "队满回退不符: msg=" + ms.message + " fb=" +
+                   std::to_string(st.prefetch_fallback_sync) + " sub=" +
+                   std::to_string(st.prefetch_submitted) + " settled=" +
+                   std::to_string(st.prefetch_settled) + " qfull=" +
+                   std::to_string(st.prefetch_queue_full) + " reason=" + st.fallback_reason +
+                   " reads=" + std::to_string(st.reads) + " bytes=" +
+                   std::to_string(st.read_bytes) + "/" + std::to_string(4u * b_l) + " diff=" + diff;
+        } else {
+            ok = true;
+        }
+        teardownSlotEnv(fx, env);
+    }
+    report("async_prefetch_queue_full_fallback", ok,
+           ok ? "" : (why2.empty() ? "全内存参照失败: " + full.why : why2));
+}
+
+// E4：入队超时 → 预取不可用回退同步（慢读占用读线程 + 队满 + ENQ_MS 超时）。
+void test_async_prefetch_enqueue_timeout_fallback() {
+    StorageFixture fx;
+    std::string why;
+    if (!setupStorageFixture(&fx, &why)) {
+        report("async_prefetch_enqueue_timeout_fallback", false, why);
+        return;
+    }
+    const std::uint32_t tokens = 2, n_used = 2;
+    const std::vector<std::uint32_t> ids = {3, 1, 0, 2};
+    const std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.25f};
+    const FullMemoryRun full = runFullMemory(fx, ids, weights, tokens, n_used);
+    std::string why2;
+    bool ok = full.ok;
+    PrefetchEnvGuard guard;
+    ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+    ::setenv("QWEN4EXP_VF02_QUEUE_CAP", "1", 1);
+    ::setenv("QWEN4EXP_VF02_ENQ_MS", "30", 1);
+    ::setenv("QWEN4EXP_VF02_WAIT_MS", "5000", 1);
+    engine::PrefetchTestHooks hooks;
+    hooks.slow_expert = 3;
+    hooks.slow_delay_ms = 200;
+    engine::setPrefetchTestHooks(hooks);
+    SlotEnv env;
+    if (ok && !setupSlotEnv(fx, /*slots=*/4, tokens, env, why)) {
+        ok = false;
+        why2 = why;
+    }
+    if (ok) {
+        fx.storage.reader().resetTransferCounters();
+        MoeExpertPathStats st;
+        const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+        const std::vector<float> out = envOut(env);
+        std::string diff;
+        const bool core = ms.ok() && bitwiseEqual(full.out, out, &diff) && st.ok &&
+                          st.prefetch_active && st.prefetch_enqueue_timeouts >= 1 &&
+                          st.prefetch_fallback_sync >= 1 && st.prefetch_isolated == 0 &&
+                          st.prefetch_late_writes == 0 &&
+                          st.fallback_reason == "prefetch_enqueue_timeout" &&
+                          st.prefetch_submitted + st.prefetch_fallback_sync == 4 &&
+                          env.pool->stats().liveBytes == 0;
+        ok = core;
+        if (!core) {
+            why2 = "入队超时回退不符: msg=" + ms.message + " enq=" +
+                   std::to_string(st.prefetch_enqueue_timeouts) + " fb=" +
+                   std::to_string(st.prefetch_fallback_sync) + " sub=" +
+                   std::to_string(st.prefetch_submitted) + " reason=" + st.fallback_reason +
+                   " diff=" + diff;
+        }
+        teardownSlotEnv(fx, env);
+    }
+    report("async_prefetch_enqueue_timeout_fallback", ok,
+           ok ? "" : (why2.empty() ? "全内存参照失败: " + full.why : why2));
+}
+
+// E5：读线程退出 → 未领取请求撤销/孤儿（无旧写）→ 原槽同步补读；计数可核。
+void test_async_prefetch_reader_exit_fallback() {
+    StorageFixture fx;
+    std::string why;
+    if (!setupStorageFixture(&fx, &why)) {
+        report("async_prefetch_reader_exit_fallback", false, why);
+        return;
+    }
+    const std::uint32_t tokens = 2, n_used = 2;
+    const std::vector<std::uint32_t> ids = {3, 1, 0, 2};
+    const std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.25f};
+    const FullMemoryRun full = runFullMemory(fx, ids, weights, tokens, n_used);
+    std::string why2;
+    bool ok = full.ok;
+    const std::uint64_t b_l = fx.storage.layerExpertBytes(0);
+    PrefetchEnvGuard guard;
+    ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+    engine::PrefetchTestHooks hooks;
+    hooks.reader_exit_after_jobs = 1;  // 领取 1 个作业后读线程退出
+    hooks.slow_expert = 3;             // 让读线程在第一个作业上停留，保证 4 条请求先入队
+    hooks.slow_delay_ms = 150;
+    engine::setPrefetchTestHooks(hooks);
+    SlotEnv env;
+    if (ok && !setupSlotEnv(fx, /*slots=*/4, tokens, env, why)) {
+        ok = false;
+        why2 = why;
+    }
+    if (ok) {
+        fx.storage.reader().resetTransferCounters();
+        MoeExpertPathStats st;
+        const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+        const std::vector<float> out = envOut(env);
+        std::string diff;
+        // 波序列（双缓冲 C=2）：波0 {3,1}、波1 {0,2}。job(3) 被领取并完成；job(1) 孤儿；
+        // 波1 两个提交遇 ReaderExited → 同步补读（fb 3）；job(1) 等超时/孤儿 → 撤销后同步补读。
+        const bool core = ms.ok() && bitwiseEqual(full.out, out, &diff) && st.ok &&
+                          st.prefetch_active && st.prefetch_reader_exits == 1 &&
+                          st.prefetch_submitted == 4 && st.prefetch_claimed == 1 &&
+                          st.prefetch_settled == 1 && st.prefetch_fallback_sync == 3 &&
+                          st.prefetch_cancelled == 3 && st.prefetch_isolated == 0 &&
+                          st.prefetch_late_writes == 0 &&
+                          st.fallback_reason == "prefetch_reader_exited" &&
+                          st.reads == 12 && st.read_bytes == 4u * b_l &&
+                          env.pool->stats().liveBytes == 0;
+        ok = core;
+        if (!core) {
+            why2 = "读线程退出回退不符: msg=" + ms.message + " exits=" +
+                   std::to_string(st.prefetch_reader_exits) + " sub=" +
+                   std::to_string(st.prefetch_submitted) + " claimed=" +
+                   std::to_string(st.prefetch_claimed) + " settled=" +
+                   std::to_string(st.prefetch_settled) + " fb=" +
+                   std::to_string(st.prefetch_fallback_sync) + " cancel=" +
+                   std::to_string(st.prefetch_cancelled) + " reason=" + st.fallback_reason +
+                   " diff=" + diff;
+        }
+        teardownSlotEnv(fx, env);
+    }
+    report("async_prefetch_reader_exit_fallback", ok,
+           ok ? "" : (why2.empty() ? "全内存参照失败: " + full.why : why2));
+}
+
+// E6：等待就绪超时且请求已被领取（旧读未停）→ 隔离计费、零重写；迟到写/回收只一次。
+void test_async_prefetch_isolate_late_write() {
+    StorageFixture fx;
+    std::string why;
+    if (!setupStorageFixture(&fx, &why)) {
+        report("async_prefetch_isolate_late_write", false, why);
+        return;
+    }
+    const std::uint32_t tokens = 2, n_used = 2;
+    const std::vector<std::uint32_t> ids = {3, 1, 0, 2};
+    const std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.25f};
+    std::string why2;
+    bool ok = true;
+    PrefetchEnvGuard guard;
+    ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+    ::setenv("QWEN4EXP_VF02_WAIT_MS", "30", 1);
+    engine::PrefetchTestHooks hooks;
+    hooks.slow_expert = 3;
+    hooks.slow_delay_ms = 250;
+    engine::setPrefetchTestHooks(hooks);
+    SlotEnv env;
+    if (ok && !setupSlotEnv(fx, /*slots=*/4, tokens, env, why)) {
+        ok = false;
+        why2 = why;
+    }
+    if (ok) {
+        fx.storage.reader().resetTransferCounters();
+        MoeExpertPathStats st;
+        const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+        // 隔离：返回预取错误（不是存储错），零重写（无同步补读旧专家 3）。
+        bool noStaleSlot = true;
+        for (int si = 0; si < env.slots; ++si) {
+            const rt::VESlot* sl = env.pool->getSlot(0, si);
+            if (sl == nullptr) continue;
+            if (sl->load == rt::VESlot::Load::Reading) noStaleSlot = false;
+            if (sl->hasContent() && sl->content->second == 3 &&
+                sl->load == rt::VESlot::Load::Ready)
+                noStaleSlot = false;
+        }
+        const std::uint64_t readsAfter = fx.storage.reader().totalReads();
+        const bool core = ms.code == MoeCode::RuntimeError && ms.stage == "prefetch" &&
+                          st.prefetch_isolated == 1 && st.prefetch_late_writes == 1 &&
+                          st.prefetch_reclaimed == 1 && st.prefetch_submitted == 4 &&
+                          st.prefetch_claimed == 1 && st.prefetch_cancelled == 3 &&
+                          st.prefetch_fallback_sync == 0 &&
+                          st.fallback_reason == "prefetch_isolate_and_bill" && noStaleSlot &&
+                          env.pool->stats().liveBytes == 0 && fx.pool.stats().liveCount ==
+                          static_cast<std::uint64_t>(env.own.size() + env.slotSegs.size()) &&
+                          // 只有被领取的那次旧读真实执行（专家 3 三段）；零同步重写/补读。
+                          readsAfter == 3;
+        ok = core;
+        if (!core) {
+            why2 = "隔离/迟到写不符: msg=" + ms.message + " isolate=" +
+                   std::to_string(st.prefetch_isolated) + " late=" +
+                   std::to_string(st.prefetch_late_writes) + " reclaim=" +
+                   std::to_string(st.prefetch_reclaimed) + " claimed=" +
+                   std::to_string(st.prefetch_claimed) + " cancelled=" +
+                   std::to_string(st.prefetch_cancelled) + " fb=" +
+                   std::to_string(st.prefetch_fallback_sync) + " reason=" +
+                   st.fallback_reason + " reads=" + std::to_string(readsAfter) + " noStale=" +
+                   std::to_string(static_cast<int>(noStaleSlot));
+        }
+        teardownSlotEnv(fx, env);
+    }
+    report("async_prefetch_isolate_late_write", ok, ok ? "" : why2);
+}
+
+// E7：损坏不掩盖 + VD02 读错类型注入（异步路径）：校验损坏不补读不改值直接失败；
+//     可重试读（中断/短读）注入一次→重试成功逐位一致；两次均败→存储失败不重试。
+void test_async_prefetch_read_errors() {
+    StorageFixture fx;
+    std::string why;
+    if (!setupStorageFixture(&fx, &why)) {
+        report("async_prefetch_read_errors", false, why);
+        return;
+    }
+    const std::uint32_t tokens = 2, n_used = 2;
+    const std::vector<std::uint32_t> ids = {3, 1, 0, 2};
+    const std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.25f};
+    const FullMemoryRun full = runFullMemory(fx, ids, weights, tokens, n_used);
+    std::string why2;
+    bool ok = full.ok;
+    const std::uint64_t gateE0 = fx.tensor_off[0] + 0ull * fx.slice_bytes;
+    const std::uint64_t gateE3 = fx.tensor_off[0] + 3ull * fx.slice_bytes;
+    const std::uint64_t gateE1 = fx.tensor_off[0] + 1ull * fx.slice_bytes;
+
+    // (a) 可重试一次成功：中断注入 times=1（专家 3 gate 段）→ 重试成功，逐位一致。
+    if (ok) {
+        PrefetchEnvGuard guard;
+        ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+        SlotEnv env;
+        if (!setupSlotEnv(fx, 4, tokens, env, why)) { ok = false; why2 = why; }
+        if (ok) {
+            fx.storage.reader().resetTransferCounters();
+            StorageReader::Fault f;
+            f.shard_id = 0;
+            f.offset = gateE3;
+            f.length = fx.slice_bytes;
+            f.kind = StorageErrorKind::Interrupted;
+            f.retryable = true;
+            f.times = 1;
+            fx.storage.reader().injectFaultForTest(f);
+            MoeExpertPathStats st;
+            const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+            const std::vector<float> out = envOut(env);
+            std::string diff;
+            const bool core = ms.ok() && bitwiseEqual(full.out, out, &diff) && st.ok &&
+                              st.prefetch_active && st.prefetch_settled == 4 &&
+                              st.prefetch_fallback_sync == 0 && st.prefetch_isolated == 0 &&
+                              st.retries == 1 && st.reads == 12 &&
+                              env.pool->stats().liveBytes == 0;
+            if (!core) { ok = false; why2 = "中断重试一次成功不符: msg=" + ms.message + " retries=" + std::to_string(st.retries) + " settled=" + std::to_string(st.prefetch_settled) + " fb=" + std::to_string(st.prefetch_fallback_sync) + " diff=" + diff; }
+            fx.storage.reader().clearFaultsForTest();
+            teardownSlotEnv(fx, env);
+        }
+    }
+    // (b) 两次均败（times=2）→ 存储失败，不补读不隔离。
+    if (ok) {
+        PrefetchEnvGuard guard;
+        ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+        SlotEnv env;
+        if (!setupSlotEnv(fx, 4, tokens, env, why)) { ok = false; why2 = why; }
+        if (ok) {
+            fx.storage.reader().resetTransferCounters();
+            StorageReader::Fault f;
+            f.shard_id = 0; f.offset = gateE3; f.length = fx.slice_bytes;
+            f.kind = StorageErrorKind::ShortRead; f.times = 2;
+            fx.storage.reader().injectFaultForTest(f);
+            MoeExpertPathStats st;
+            const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+            const bool core = ms.code == MoeCode::RuntimeError && ms.stage == "storage" &&
+                              st.prefetch_fallback_sync == 0 && st.prefetch_isolated == 0 &&
+                              st.prefetch_cancelled >= 1 && st.retries == 1 &&
+                              env.pool->stats().liveBytes == 0;
+            if (!core) { ok = false; why2 = "短读两次失败不符: msg=" + ms.message + " retries=" + std::to_string(st.retries) + " fb=" + std::to_string(st.prefetch_fallback_sync) + " cancel=" + std::to_string(st.prefetch_cancelled); }
+            fx.storage.reader().clearFaultsForTest();
+            teardownSlotEnv(fx, env);
+        }
+    }
+    // (c) 七类注入（非可重试类 Eof/OutOfRange/Misaligned/Truncated/ChecksumMismatch）→
+    //     均不重试、不补读、不隔离，返回存储失败。
+    if (ok) {
+        const StorageErrorKind kinds[] = {StorageErrorKind::Eof, StorageErrorKind::OutOfRange,
+                                          StorageErrorKind::Misaligned,
+                                          StorageErrorKind::ChecksumMismatch,
+                                          StorageErrorKind::Truncated};
+        for (const StorageErrorKind k : kinds) {
+            PrefetchEnvGuard guard;
+            ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+            SlotEnv env;
+            if (!setupSlotEnv(fx, 4, tokens, env, why)) { ok = false; why2 = why; break; }
+            fx.storage.reader().resetTransferCounters();
+            StorageReader::Fault f;
+            f.shard_id = 0; f.offset = gateE3; f.length = fx.slice_bytes;
+            f.kind = k; f.times = 1;
+            fx.storage.reader().injectFaultForTest(f);
+            MoeExpertPathStats st;
+            const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+            const bool core = ms.code == MoeCode::RuntimeError && ms.stage == "storage" &&
+                              st.retries == 0 && st.prefetch_fallback_sync == 0 &&
+                              st.prefetch_isolated == 0 &&
+                              ms.message.find(engine::to_string(k)) != std::string::npos;
+            if (!core) {
+                ok = false;
+                why2 = std::string("读错类型注入不符 ") + engine::to_string(k) + ": msg=" +
+                       ms.message + " retries=" + std::to_string(st.retries) + " fb=" +
+                       std::to_string(st.prefetch_fallback_sync);
+            }
+            fx.storage.reader().clearFaultsForTest();
+            teardownSlotEnv(fx, env);
+            if (!ok) break;
+        }
+    }
+    // (d) 篡改文件（真实校验损坏，ChecksumMismatch）→ 损坏不掩盖：失败、不补读。
+    if (ok) {
+        PrefetchEnvGuard guard;
+        ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+        SlotEnv env;
+        if (!setupSlotEnv(fx, 4, tokens, env, why)) { ok = false; why2 = why; }
+        if (ok) {
+            std::vector<std::uint8_t> orig;
+            readFileRange(fx.shard_path, gateE0, fx.slice_bytes, &orig);
+            pokeByte(fx.shard_path, gateE0 + 5, static_cast<std::uint8_t>(orig[5] ^ 0x33));
+            fx.storage.reader().resetTransferCounters();
+            MoeExpertPathStats st;
+            const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+            const bool core = ms.code == MoeCode::RuntimeError && ms.stage == "storage" &&
+                              st.prefetch_fallback_sync == 0 && st.prefetch_isolated == 0 &&
+                              st.retries == 0 && st.fallback_reason == "prefetch_corrupt_not_reread";
+            pokeByte(fx.shard_path, gateE0 + 5, orig[5]);
+            if (!core) { ok = false; why2 = "篡改损坏不符: msg=" + ms.message + " reason=" + st.fallback_reason + " fb=" + std::to_string(st.prefetch_fallback_sync); }
+            teardownSlotEnv(fx, env);
+        }
+    }
+    // (e) 修复后重跑：完整重读逐位一致（失败不污染缓存）。
+    if (ok) {
+        PrefetchEnvGuard guard;
+        ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+        SlotEnv env;
+        if (!setupSlotEnv(fx, 4, tokens, env, why)) { ok = false; why2 = why; }
+        if (ok) {
+            fx.storage.reader().resetTransferCounters();
+            MoeExpertPathStats st;
+            const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
+            const std::vector<float> out = envOut(env);
+            std::string diff;
+            const bool core = ms.ok() && bitwiseEqual(full.out, out, &diff) && st.ok &&
+                              st.prefetch_settled == 4 && st.prefetch_fallback_sync == 0 &&
+                              st.content_hits == 0 && st.reads == 12;
+            if (!core) { ok = false; why2 = "修复后重跑不符: msg=" + ms.message + " diff=" + diff; }
+            teardownSlotEnv(fx, env);
+        }
+    }
+    (void)gateE1;
+    report("async_prefetch_read_errors", ok,
+           ok ? "" : (why2.empty() ? "全内存参照失败: " + full.why : why2));
+}
+
 }  // namespace
 
 int main() {
@@ -1295,6 +1976,15 @@ int main() {
     test_path_selection_matrix();
     test_slot_dispatch_evict_reread_below_unique();
     test_slot_dispatch_failure_no_stale_cache();
+    // 批5：VF02 异步预取/分波接真实执行路径（三路逐位一致 + 回退/隔离/读错）
+    test_wave_plan_boundaries();
+    test_async_prefetch_three_paths_bitexact();
+    test_async_prefetch_replay_route_bitexact();
+    test_async_prefetch_queue_full_fallback();
+    test_async_prefetch_enqueue_timeout_fallback();
+    test_async_prefetch_reader_exit_fallback();
+    test_async_prefetch_isolate_late_write();
+    test_async_prefetch_read_errors();
 
     std::printf("[qwen4exp_storage_selftest] 总计：通过 %d / 失败 %d\n",
                 g_ran - g_failures, g_failures);

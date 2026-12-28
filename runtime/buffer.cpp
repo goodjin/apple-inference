@@ -289,6 +289,22 @@ VESlotResult VESlotPool::releaseOccupancy(int layer, int slot_index, std::uint64
 // 绑定断言 / 段绑定
 // ---------------------------------------------------------------------------
 
+VESlotResult VESlotPool::setSlotLoad(int layer, int slot_index, VESlot::Load load) {
+    VESlot* s = const_cast<VESlot*>(getSlot(layer, slot_index));
+    VESlotResult r;
+    r.layer = layer;
+    r.slot_index = slot_index;
+    if (s == nullptr) {
+        r.code = VESlotResult::Code::SlotNotFound;
+        r.message = "slot not found";
+        return r;
+    }
+    r.buffer_id = s->buffer_id;
+    s->load = load;
+    r.code = VESlotResult::Code::Ok;
+    return r;
+}
+
 VESlotResult VESlotPool::invalidateContent(int layer, int slot_index) {
     VESlot* s = const_cast<VESlot*>(getSlot(layer, slot_index));
     VESlotResult r;

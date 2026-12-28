@@ -215,9 +215,6 @@ struct MoeExpertSlotGeom {
     std::vector<rt::BufferId> slot_gate_bufs;
     std::vector<rt::BufferId> slot_up_bufs;
     std::vector<rt::BufferId> slot_down_bufs;
-    std::vector<std::uint64_t> slot_gate_offs;
-    std::vector<std::uint64_t> slot_up_offs;
-    std::vector<std::uint64_t> slot_down_offs;
 };
 
 // 批4：专家路径统计（同步按需读 / 槽位分派共用；测试与证据用）。
@@ -232,6 +229,23 @@ struct MoeExpertPathStats {
     std::uint64_t temp_bytes = 0;      // 本层临时段缓冲分配字节（对齐后）
     std::uint64_t reads = 0;           // 存储 readSegment 次数
     std::uint64_t retries = 0;         // 存储重读次数
+    // ---- 批5：异步预取/分波计数（VF02；槽位路径）----
+    std::uint32_t content_misses = 0;        // assign 未命中（需重读）
+    std::uint32_t wave_capacity = 0;         // 实际波容量 C（≤ 槽数 N）
+    bool prefetch_active = false;            // 本次是否走异步预取（env 开 + 存储就绪）
+    bool prefetch_double_buffer = false;     // 是否双缓冲（C = N/2，本波计算时读下一波）
+    std::uint64_t prefetch_submitted = 0;    // 成功入队（读线程将领取）
+    std::uint64_t prefetch_claimed = 0;      // 读线程已领取
+    std::uint64_t prefetch_settled = 0;      // 读完成且校验通过、被执行线程消费
+    std::uint64_t prefetch_cancelled = 0;    // 撤销未领取的旧请求（含孤儿）
+    std::uint64_t prefetch_fallback_sync = 0;  // 预取不可用后的原槽同步补读（安全）
+    std::uint64_t prefetch_queue_full = 0;   // 队满拒绝次数
+    std::uint64_t prefetch_enqueue_timeouts = 0;  // 入队超时次数
+    std::uint64_t prefetch_late_writes = 0;  // 迟到写（隔离放弃后旧读才返回；只回收一次）
+    std::uint64_t prefetch_reclaimed = 0;    // 真实排空后回收（只做一次）
+    std::uint64_t prefetch_isolated = 0;     // 隔离计费次数（旧读未停/零重写）
+    std::uint64_t prefetch_reader_exits = 0; // 读线程退出次数
+    std::string fallback_reason;             // 首个回退原因（稳定码；空 = 无回退）
 };
 
 // 批3 VE01/VE02 槽位分派的 moe_experts（overmem 开时的真执行路径）：与 moe_experts
@@ -249,6 +263,11 @@ struct MoeExpertPathStats {
 // 专家数 > 槽数时按槽数分波（每波 assign→（按需重读）→逐波 gemv/swiglu→release），
 // 逐位与 moe_experts 相同（同内核、同参数、同路由顺序；分波只改「同时驻留哪些」）。
 // storage 为空 = 批3 行为（geom 按专家号预填段缓冲、无重读；既有用例逐位不变）。
+// 批5（VF02）：storage 非空且 QWEN4EXP_VF02_PREFETCH 开（默认关）时，槽位分派走异步
+// 预取 + 分波（engine/qwen4exp_prefetch_async.hpp）：固定 1 读线程 + 有界队列，波 k
+// 计算时读波 k+1（N ≥ 2·top-k 时双缓冲 C=⌊N/2⌋）；预取不可用（队满/入队超时/读线程
+// 退出）撤销未领取后原槽同步补读，旧读未停（等待超时且已领取）隔离计费零重写；计数
+// 落在 MoeExpertPathStats。开关关 → 批4 同步槽位分派逐位不变。
 MoeStatus moe_experts_slot_dispatch(
     rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool, int layer,
     rt::VESlotPool& slot_pool, const MoeExpertSlotGeom& geom, rt::BufferId cur,

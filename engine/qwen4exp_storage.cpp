@@ -241,18 +241,6 @@ bool StorageReader::nocacheEnabled(int shard_id) const {
            impl_->shards[static_cast<std::size_t>(shard_id)].nocache;
 }
 
-std::uint64_t StorageReader::shardFileSize(int shard_id) const {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (shard_id < 0 || static_cast<std::size_t>(shard_id) >= impl_->shards.size()) return 0;
-    return impl_->shards[static_cast<std::size_t>(shard_id)].file_size;
-}
-
-std::uint64_t StorageReader::shardDeclaredFileSize(int shard_id) const {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (shard_id < 0 || static_cast<std::size_t>(shard_id) >= impl_->shards.size()) return 0;
-    return impl_->shards[static_cast<std::size_t>(shard_id)].declared;
-}
-
 void StorageReader::resetTransferCounters() {
     std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->inflight = 0;

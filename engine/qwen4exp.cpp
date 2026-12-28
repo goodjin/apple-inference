@@ -3173,9 +3173,6 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
             geom.slot_gate_bufs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
             geom.slot_up_bufs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
             geom.slot_down_bufs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
-            geom.slot_gate_offs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
-            geom.slot_up_offs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
-            geom.slot_down_offs.assign(static_cast<std::size_t>(slotsPerLayer), 0);
             for (const auto& s : weights.slot_segments) {
                 if (s.layer != layer) continue;
                 const std::size_t idx = static_cast<std::size_t>(s.slot_index);
