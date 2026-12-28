@@ -1118,13 +1118,19 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         }
 
         for (int il = 0; il < hp.block_count; ++il) {
-            // 每槽 3 段（gate/up/down），每段字节按专家张量在分片内的几何上取（用首专家
-            // 张量作模板，段地址换算逐段独立）；页对齐取 32（与 openShard 默认对齐一致）。
+            // 每槽 3 段（gate/up/down），每段字节 = 该专家张量 nbytes / n_expert（§5.1），
+            // 页对齐取 32（与 openShard 默认对齐一致）；段数 = 3（gate/up/down 三段）。
+            // 槽位表 per_segment_bytes 与实分 alignUp32(每段) 一致（批3 MoE 分派按它定位）。
             const auto& desc = plan.layer(il);
             const Qwen4expTensor* gate = desc.find("ffn_gate_exps");
             const int segment_count = 3;
-            const std::uint64_t seg_bytes = (gate != nullptr && gate->nbytes > 0)
-                                                ? (gate->nbytes / static_cast<std::uint64_t>(segment_count))
+            std::uint64_t seg_raw = 0;
+            if (gate != nullptr && gate->nbytes > 0 && hp.n_expert > 0) {
+                // 三段等大（真实模型 gate/up/down 同型 [n_embd,ff,n_expert]）；取首张量。
+                seg_raw = gate->nbytes / static_cast<std::uint64_t>(hp.n_expert);
+            }
+            const std::uint64_t seg_bytes = seg_raw > 0
+                                                ? ((seg_raw + align - 1) / align) * align
                                                 : 0;
             // 池禁拷贝/移动：先在 unique_ptr 上默认构造，再由 build() 就地填槽位。
             auto pool_opt = std::unique_ptr<rt::VESlotPool>(new rt::VESlotPool(
@@ -1258,6 +1264,149 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         totalBytes += t->nbytes;
     }
 
+    // ---- 批2：overmem 槽位缓冲预建（按层×槽位分配 N 份/层真实缓冲，不整组常驻）----
+    // 激活条件（全部满足）：reserve!=nullptr 且 slot_pools_out!=nullptr 且每层池已建
+    // 且池已注入段地址 trampoline（VE01 接线，批1）。激活时：
+    //   1. 先按 §6.1 逐槽位登记预留 N×Σ_l b_l（替换逐张量全量登记；逐张量登记不再
+    //      发生，reserved 与 total_weight_bytes 的断言改为逐槽位口径）；
+    //   2. 逐层逐槽逐段（gate/up/down）分配真实缓冲（页对齐 32），段地址经池注入的
+    //      trampoline（单一来源在引擎 overmem_compute_segment_address）换算，逐段
+    //      读入并校验落在分片文件范围内；任一失败在加载任何权重前回滚（fail）。
+    // 未激活（off / 守卫关回落 / 调用方不要池）：整块跳过，allocAndRead 逐张量登记与
+    // 整张量分配逐位不变。
+    const bool slotFillActive = reserve != nullptr && slot_pools_out != nullptr;
+    std::vector<Qwen4expWeights::OverMemSlotSegment> slotSegments;
+    if (slotFillActive) {
+        // 池已注入 trampoline（缺它 bindSegment 确定性拒绝）：没有段地址换算能力就
+        // 不能建槽位缓冲，直接报错（不半激活）。
+        for (int il = 0; il < hp.block_count; ++il) {
+            if ((*slot_pools_out)[static_cast<std::size_t>(il)] == nullptr ||
+                (*slot_pools_out)[static_cast<std::size_t>(il)]->segmentAddressFn() == nullptr) {
+                return fail(specError("overmem", "槽位池缺段地址换算器（trampoline）", task));
+            }
+        }
+        constexpr std::uint64_t kAlign = engine::kOverMemDefaultAlignment;  // =32
+        auto alignUpU64 = [&](std::uint64_t v) -> std::uint64_t {
+            return (v + kAlign - 1) / kAlign * kAlign;
+        };
+        slotSegments.reserve(static_cast<std::size_t>(hp.block_count) *
+                             (*slot_pools_out)[0]->slotCount() * 3u);
+        for (int il = 0; il < hp.block_count; ++il) {
+            rt::VESlotPool& poolRef = *(*slot_pools_out)[static_cast<std::size_t>(il)];
+            const int nSlots = poolRef.slotsPerLayer();
+            // 本层段几何（§5.1 真实三张量）：gate/up/down 是三个独立张量，各含
+            // n_expert 个专家段，单专家单段字节 = 该张量 nbytes / n_expert，第 e 个
+            // 专家段在整张量内的偏移 = e × 每段字节。三张量的 offset 在分片数据区各占
+            // 一段（互不相同），故三段分别用自己的 shard/offset/每段字节，不能拿
+            // gate_exps 一张张量三等分当三段。
+            const Qwen4expTensor* gt = plan.layer(il).find("ffn_gate_exps");
+            const Qwen4expTensor* ut = plan.layer(il).find("ffn_up_exps");
+            const Qwen4expTensor* dt = plan.layer(il).find("ffn_down_exps");
+            if (gt == nullptr || ut == nullptr || dt == nullptr) {
+                return fail(specError("ffn_gate_exps", "槽位填充缺专家张量", task));
+            }
+            const Qwen4expTensor* const segTensor[3] = {gt, ut, dt};
+            if (hp.n_expert <= 0) {
+                return fail(specError("overmem", "槽位填充缺专家数（n_expert<=0）", task));
+            }
+            // 每段几何：segRaw[seg] = 该张量 nbytes / n_expert；段缓冲按 alignUp32
+            // （与 runtime/buffer.hpp「每段字节（页对齐后等大）」同口径）；段偏移
+            // segOffset[seg] = 该专家段在整专家张量内 = e × segRaw。槽位表
+            // per_segment_bytes 建池处须与此一致（批3 MoE 分派按它定位）。
+            std::uint64_t segRaw[3] = {0, 0, 0};
+            std::uint64_t segBytes[3] = {0, 0, 0};
+            std::uint64_t segOffset[3] = {0, 0, 0};
+            for (int seg = 0; seg < 3; ++seg) {
+                const Qwen4expTensor* t = segTensor[seg];
+                if (t->nbytes == 0 || t->nbytes % static_cast<std::uint64_t>(hp.n_expert) != 0) {
+                    return fail(specError(t->name, "槽位填充专家段几何不整除", task));
+                }
+                segRaw[seg] = t->nbytes / static_cast<std::uint64_t>(hp.n_expert);
+                segBytes[seg] = alignUpU64(segRaw[seg]);
+                segOffset[seg] = segRaw[seg];  // 段缓冲按段顺序 0..N-1 逐槽位填充
+            }
+            if (segBytes[0] != segBytes[1] || segBytes[0] != segBytes[2]) {
+                return fail(specError("overmem", "槽位填充三段段字节不等（建池口径不一致）", task));
+            }
+            const std::uint64_t segBufBytes = segBytes[0];  // 三段等大，建池 per_segment_bytes
+            const std::uint64_t segRel = segBufBytes;       // 段 i 相对整专家张量的偏移（预留用）
+            // 逐段分片来源：三张量各在自己的分片（offset 不同）。
+            rt::VEShardSource shardSrc[3];
+            for (int seg = 0; seg < 3; ++seg) {
+                const Qwen4expTensor* t = segTensor[seg];
+                ShardFile& sf = lc.shards.at(t->shard_index);
+                shardSrc[seg] = rt::VEShardSource{
+                    .shard_id = static_cast<int>(t->shard_index),
+                    .header_end = sf.header_end,
+                    .alignment = sf.alignment != 0 ? sf.alignment
+                                                   : engine::kOverMemDefaultAlignment,
+                    .file_size = sf.file_size,
+                };
+            }
+            for (int si = 0; si < nSlots; ++si) {
+                const rt::VESlot* slot = poolRef.getSlot(il, si);
+                if (slot == nullptr) {
+                    return fail(specError("overmem", "槽位表缺槽位", task));
+                }
+                if (slot->per_segment_bytes != segBufBytes) {
+                    return fail(specError("overmem",
+                                          "槽位表段字节与实分不一致: " +
+                                              std::to_string(slot->per_segment_bytes) +
+                                              " != " + std::to_string(segBufBytes),
+                                          task));
+                }
+                for (int seg = 0; seg < 3; ++seg) {
+                    // 段地址换算（池注入的 trampoline；与 bindSegment 同口径，单一
+                    // 来源在引擎 overmem_compute_segment_address）。第 si 槽位放第 si
+                    // 个专家：段相对整专家张量偏移 = si × 每段字节（§5.1 第 e 个专家段）。
+                    const std::uint64_t expertSegOffset =
+                        static_cast<std::uint64_t>(si) * segRaw[seg];
+                    rt::VESegmentAddress segAddr{};
+                    int addrCode = 0;
+                    if (!poolRef.segmentAddressFn()(shardSrc[seg], expertSegOffset,
+                                                    segRaw[seg], &segAddr, &addrCode)) {
+                        return fail(specError("overmem",
+                                              "槽位段地址换算失败: " +
+                                                  std::to_string(addrCode),
+                                              task));
+                    }
+                    // 预留逐槽位（§6.1 P_slot = N × Σ_l b_l；b_l 页对齐段字节）。
+                    overmem_reserve_add(reserve, segRel);
+                    // 分配真实缓冲（全有或全无由外层 fail 回滚兜住）。
+                    rt::BufferDesc desc;
+                    desc.bytes = segBufBytes;
+                    desc.access = rt::Access::ReadWrite;
+                    rt::BufferId id = 0;
+                    void* ptr = nullptr;
+                    rt::Bytes outBytes = 0;
+                    const rt::Status st = pool.allocate(desc, id, ptr, outBytes, task);
+                    if (st.code != rt::Status::Code::Ok) {
+                        return fail(runtimeError(st, "overmem_slot_segment", task));
+                    }
+                    // 逐段读入（readAt 吃文件绝对偏移 = 段绝对起点 + 张量在分片内偏移；
+                    // 与整张量读 sf.data_base + t.offset 同口径）。
+                    const Qwen4expTensor* t = segTensor[seg];
+                    ShardFile& sf = lc.shards.at(t->shard_index);
+                    if (!sf.readAt(segAddr.absolute_start + t->offset,
+                                   static_cast<std::uint8_t*>(ptr), segRaw[seg])) {
+                        pool.release(id, "g09.hybrid.overmem_slot");
+                        return fail(ioError("overmem_slot_segment", "读取槽位段失败", task));
+                    }
+                    Qwen4expWeights::OverMemSlotSegment rec;
+                    rec.layer = il;
+                    rec.slot_index = si;
+                    rec.segment = seg;
+                    rec.buffer_id = id;
+                    rec.host = static_cast<const std::uint8_t*>(ptr);
+                    rec.bytes = segBufBytes;
+                    rec.read_bytes = segRaw[seg];
+                    rec.seg_offset = segOffset[seg];
+                    slotSegments.push_back(rec);
+                }
+            }
+        }
+    }
+
     // ---- 逐层张量 ----
     for (int il = 0; il < hp.block_count; ++il) {
         Qwen4expLayerWeights& lw = w.layers[static_cast<std::size_t>(il)];
@@ -1322,52 +1471,26 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
                                       task));
             }
         }
-        st = up("ffn_gate_exps", &lw.ffn_gate_exps, 0);
-        if (!st.ok()) return fail(st);
-        st = up("ffn_up_exps", &lw.ffn_up_exps, 0);
-        if (!st.ok()) return fail(st);
-        st = up("ffn_down_exps", &lw.ffn_down_exps, 0);
-        if (!st.ok()) return fail(st);
-        // ---- VE01 固定槽位池会话侧消费（B2d(c) 生产接线）----
-        // 仅当本层槽位池已构造（overmem 开启且调用方给出 slot_pools_out）时：对该层每个
-        // 专家（0..n_expert-1）经池 assign 借槽（重复专家只读一次），并用 bindSegment 把
-        // 每专家 3 段（gate/up/down）经段地址 trampoline 换算成分片内段地址——这是
-        // overmem_compute_segment_address 经 trampoline 的**生产消费**（不再仅测试引用）。
-        // 缓冲体仍由上面的 up 正式分配（off 逐位不变）；池提供 (层,专家)→槽位身份与段地址
-        // 记账面，供会话侧 MoE 分派。段长用槽位表自记的 per_segment_bytes（与 gate_exps
-        // 模板同口径）；shard 取该专家张量所在分片。
-        if (slot_pools_out != nullptr && reserve != nullptr &&
-            (*slot_pools_out)[static_cast<std::size_t>(il)] != nullptr) {
-            rt::VESlotPool& pool = *(*slot_pools_out)[static_cast<std::size_t>(il)];
-            // 专家段所在分片来源（gate_exps 张量必非空，前面已校验 Q4_K）。
-            const Qwen4expTensor* gt = slot("ffn_gate_exps");
-            const std::size_t shard_idx = gt ? static_cast<std::size_t>(gt->shard_index) : 0;
-            const rt::VEShardSource shard_src{
-                .shard_id = gt ? static_cast<int>(gt->shard_index) : 0,
-                .header_end = gt ? lc.shards.at(shard_idx).header_end : 0,
-                .alignment = gt ? lc.shards.at(shard_idx).alignment : 0,
-                .file_size = gt ? lc.shards.at(shard_idx).file_size : 0,
-            };
-            for (int e = 0; e < hp.n_expert; ++e) {
-                const auto ar = pool.assign(il, e, /*batch_id=*/1);
-                if (ar.result.code != rt::VESlotResult::Code::Ok || ar.slot == nullptr) {
-                    return fail(specError("overmem", "VE01 槽位池 assign 失败", task));
-                }
-                std::vector<rt::VEShardSource> shards(
-                    static_cast<std::size_t>(ar.slot->segment_count), shard_src);
-                std::vector<rt::VESegmentAddress> segs;
-                const rt::VESlotResult br =
-                    pool.bindSegment(il, ar.slot->slot_index, shards, &segs);
-                if (br.code != rt::VESlotResult::Code::Ok) {
-                    return fail(specError("overmem", "VE01 槽位池 bindSegment 失败", task));
-                }
-                // 借还对称：本棒只验池被构造且借还与段地址换算发生，读完即还（不泄漏占用）。
-                const auto rr = pool.releaseOccupancy(il, ar.slot->slot_index, /*batch_id=*/1);
-                if (rr.code != rt::VESlotResult::Code::Ok) {
-                    return fail(specError("overmem", "VE01 槽位池 release 失败", task));
-                }
+        // 批2：槽位填充激活时，专家三段不整张量分配——lw.ffn_*_exps 保持 0，段缓冲
+        // 记账在上方预建的 slotSegments 里（(层,槽,段)→缓冲 id/指针），供批3 MoE 分派
+        // 消费；off / 未激活时本分支不走，逐张量分配逐位不变。
+        if (slotFillActive) {
+            if (slot("ffn_gate_exps") == nullptr || slot("ffn_up_exps") == nullptr ||
+                slot("ffn_down_exps") == nullptr) {
+                return fail(specError("ffn_gate_exps", "槽位填充缺专家张量", task));
             }
+        } else {
+            st = up("ffn_gate_exps", &lw.ffn_gate_exps, 0);
+            if (!st.ok()) return fail(st);
+            st = up("ffn_up_exps", &lw.ffn_up_exps, 0);
+            if (!st.ok()) return fail(st);
+            st = up("ffn_down_exps", &lw.ffn_down_exps, 0);
+            if (!st.ok()) return fail(st);
         }
+        // ---- VE01 固定槽位池（批1 接线 → 批2 槽位填充接管）----
+        // 批1 此处只做了「逐专家 assign→bindSegment→release」的验地址消费；批2 槽位
+        // 缓冲预建已在层循环前完成（真实段缓冲分配 + 逐槽位预留 + 逐段读入），池被真
+        // 实接管，此处不再逐专家借还（批2 改动）。
         {
             const Qwen4expTensor* t = slot("ffn_gate_shexp");
             if (t == nullptr || t->dtype != "Q8_0") {
@@ -1490,13 +1613,19 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
     // total_weight_bytes 逐位相等（reserved == total_weight_bytes）；任何不一致即
     // 说明有路径漏登记或多登记，属记账错误，确定性拒绝（不静默放行）。off 路径
     // （reserve==nullptr）本断言不触发，逐位不变。
-    if (reserve != nullptr && reserve->reserved != totalBytes) {
+    // 批2：槽位填充激活时预留口径改为逐槽位 N×Σ_l b_l（§6.1 P_slot），专家张量不再
+    // 逐张量登记——断言与 total_weight_bytes（仍计专家张量全量）解耦为逐槽位记账。
+    if (reserve != nullptr && !slotFillActive && reserve->reserved != totalBytes) {
         return fail(specError(
             "overmem",
             "预留记账与总权重字节数不一致: reserved=" +
                 std::to_string(reserve->reserved) +
                 " total_weight_bytes=" + std::to_string(totalBytes),
             task));
+    }
+    // 批2：槽位路径预留提交（§2.1 全有或全无）：逐槽位登记在此一次性提交。
+    if (slotFillActive) {
+        w.slot_segments = std::move(slotSegments);
     }
     commitReserve();
     // 进度类输出走 stderr（stdout 只留给 JSONL 结果，便于管道消费）。
@@ -1543,6 +1672,8 @@ void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights) {
         rel(lw.hc_ffn_up);
         rel(lw.ffn_gate_inp);
         rel(lw.ffn_gate_inp_shexp);
+        // 批2：槽位填充激活时 lw.ffn_*_exps 为 0（rel 对 0 no-op），专家段缓冲由
+        // slot_segments 记账单独归还。
         rel(lw.ffn_gate_exps);
         rel(lw.ffn_up_exps);
         rel(lw.ffn_down_exps);
@@ -1576,6 +1707,16 @@ void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights) {
     weights->output_host = nullptr;
     weights->output_row_bytes = 0;
     weights->total_weight_bytes = 0;
+    // 批2：槽位段缓冲归还（overmem 激活时非空；off 时为空 no-op）。
+    for (auto& seg : weights->slot_segments) {
+        if (seg.buffer_id != 0) {
+            pool.release(seg.buffer_id, "g09.hybrid.overmem_slot");
+            seg.buffer_id = 0;
+        }
+        seg.host = nullptr;
+    }
+    weights->slot_segments.clear();
+    weights->slot_segments.shrink_to_fit();
 }
 
 // ---------------------------------------------------------------------------

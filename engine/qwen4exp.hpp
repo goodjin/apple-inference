@@ -211,6 +211,31 @@ struct Qwen4expWeights {
     std::uint32_t ple_table_row_bytes = 0;
 
     std::vector<Qwen4expLayerWeights> layers;
+
+    // ---- 批2 槽位分段记账（overmem 激活时非空；off 为空 = 逐位不变）----
+    // overmem 开启且调用方给出 slot_pools_out 时，专家张量缓冲由 allocAndRead 整张量
+    // 全量分配改为「按层×槽位分配 N 份/层真实缓冲、逐槽位填充、不整组常驻」（每槽 3
+    // 段：gate/up/down）。本向量 (layer×N + slot_index)×3+segment 记每段缓冲 id、CPU
+    // 指针与该段字节；段地址经池注入 trampoline 换算。批3 起 MoE 分派经此向量取段
+    // 缓冲（moe_experts 本体不改）。
+    //
+    // 段几何按 §5.1 真实三张量：gate/up/down 是三个独立张量，各含 n_expert 个专家段，
+    // 单专家单段字节 = 该张量 nbytes / n_expert（示例每张量 144 B、n_expert=4 → 每段
+    // 36 B，不是 144/3=48 B）；第 e 个专家段在整张量内的偏移 = e × 每段字节。三张量的
+    // offset 各不相同（在分片数据区各占一段），故三段的相对偏移与读入量分别由 seg_offset
+    // / bytes 给出，不能用一个 perSegRaw 套三段。段缓冲按 alignUp32（槽位缓冲页对齐，
+    // 与 runtime/buffer.hpp「每段字节（页对齐后等大）」同口径）分配。
+    struct OverMemSlotSegment {
+        int layer = -1;
+        int slot_index = -1;
+        int segment = -1;  // 0=gate 1=up 2=down
+        rt::BufferId buffer_id = 0;
+        const std::uint8_t* host = nullptr;
+        std::uint64_t bytes = 0;         // 槽位段缓冲字节 = alignUp32(seg_raw)
+        std::uint64_t read_bytes = 0;    // 逐段读入量 = 该张量 nbytes / n_expert
+        std::uint64_t seg_offset = 0;    // 该专家段在整专家张量内的偏移
+    };
+    std::vector<OverMemSlotSegment> slot_segments;
 };
 
 // 权重加载：读 spec 指定的三分片（model_dir/<shard.name>），全部张量上传到

@@ -234,6 +234,11 @@ class VESlotPool {
     int slotsPerLayer() const { return slots_per_layer_; }
     const VESlot* getSlot(int layer, int slot_index) const;
 
+    // 段地址换算函数注入器（建池时注入；engine 经 trampoline 注入）。空 = 未注入
+    // （合成自测用）；生产路径（load 槽位填充激活）要求非空——缺它段地址不可换算，
+    // 确定性拒绝。const 可读。
+    VESegmentAddressFn segmentAddressFn() const { return segment_address_fn_; }
+
     // 选槽并占用（§7.4「占用」）。校验层/专家号（越界即确定性拒绝）；命中已有内容
     // （本次批次未 pin）→ reuse、不另开槽（共用一个槽位、只读一次，reuseHits+1）；
     // 未命中 → 空槽优先放入并占用；无空槽 → 按驱逐策略（evictionPolicy()，§7.2 层内
@@ -253,13 +258,22 @@ class VESlotPool {
     // ContentMismatch / SlotNotFound 确定性拒绝（绝不提交不一致槽位）。
     VESlotResult assertReadyFor(int layer, int expert, int slot_index) const;
 
-    // 整块段绑定：把槽位 segment_count 段（每段 per_segment_bytes 字节，段 i 相对偏移
-    // i×per_segment_bytes）按分片来源换算成段地址，写 out[0..segment_count)。shard 是
-    // 段所在分片来源（每段一个，按段顺序）；n 必须等于 segment_count。地址换算复用
-    // 引擎段地址算法（单一来源）；换算任一段失败即整体拒绝（已写出的段不回滚，调用方
-    // 据 false 丢弃）。段数与字节由槽位表自记（KernelArgDesc 无段内偏移）。
-    VESlotResult bindSegment(int layer, int slot_index, const std::vector<VEShardSource>& shards,
-                             std::vector<VESegmentAddress>* out) const;
+    // 整块段绑定：把槽位 segment_count 段按分片来源换算成段地址，写 out[0..n)。每段
+    // 的「分片内相对偏移 / 字节数」由 seg_bytes 给出（批3 起 MoE 分派按 §5.1 真实
+    // 三张量各自的专家段几何定位：gate/up/down 是三个独立张量，第 e 个专家段的相对
+    // 偏移 = e ×（该张量 nbytes / n_expert），各张量偏移互不相同，故段 i 不再等于
+    // i×per_segment_bytes）。为空时按旧口径（每段 per_segment_bytes、段 i 相对偏移
+    // i×per_segment_bytes）换算——VE01/VE02/VE03 既有用例逐位不变。地址换算复用引擎
+    // 段地址算法（单一来源）；换算任一段失败即整体拒绝（已写出的段不回滚，调用方据
+    // false 丢弃）。段数与字节由槽位表自记（KernelArgDesc 无段内偏移）。
+    struct SegmentBytes {
+        std::uint64_t offset = 0;  // 段在分片数据区内的相对偏移
+        std::uint64_t nbytes = 0;  // 段字节数（= 该张量 nbytes / n_expert）
+    };
+    VESlotResult bindSegment(int layer, int slot_index,
+                             const std::vector<VEShardSource>& shards,
+                             std::vector<VESegmentAddress>* out,
+                             const std::vector<SegmentBytes>* seg_bytes = nullptr) const;
 
     // 排空断言（§7.4）：本层占用数为 0 且无在途引用，否则 OccupancyNotDrained。
     VESlotResult assertLayerDrained(int layer) const;

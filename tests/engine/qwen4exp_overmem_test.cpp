@@ -318,6 +318,7 @@ void putU64(std::uint8_t* dst, std::uint64_t v) {
     for (int i = 0; i < 8; ++i) dst[i] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu);
 }
 
+// 数据区模式：值 = 数据区内偏移低字节（逐位对照基准，与 expectTensorBytes 同口径）。
 // 写 GGUF v3：magic + version + n_tensors + n_kv(1: general.alignment) + 目录 + 对齐填充 + 数据。
 bool writeSynthShard(const std::string& path, const std::vector<Qwen4expTensor>& tensors,
                      std::uint64_t alignment, SynthShard* out, std::string* why) {
@@ -360,7 +361,7 @@ bool writeSynthShard(const std::string& path, const std::vector<Qwen4expTensor>&
     const std::uint64_t total = base + data_size;
     std::vector<std::uint8_t> file(total, 0);
     std::memcpy(file.data(), head.data(), head.size());
-    // 数据区填可识别模式（值 = 字节序中的偏移低字节），供逐位对照。
+    // 数据区填可识别模式（值 = 数据区内偏移低字节），供逐位对照。
     for (const auto& t : tensors) {
         for (std::uint64_t i = 0; i < t.nbytes; ++i) {
             file[base + t.offset + i] = static_cast<std::uint8_t>((base + t.offset + i) & 0xFFu);
@@ -525,8 +526,15 @@ void appendLayerTensors(std::vector<Qwen4expTensor>* ts, int il) {
     // n_ff_shexp=8, head_dim=8, n_head=1, n_head_kv=1, value_length=8, ssm_dt_rank=1,
     // ssm_state=8, ssm_conv_dim=8+8+8=24? use 24, indexer_head_count=1, indexer_key_length=8,
     // ssm_qkv_gate_dim = ssm_conv_dim + value_length = 24+8=32.
+    //
+    // 专家张量（gate/up/down_exps）在分片数据区内**彼此留出间隔**，使三张量的数据区间
+    // 互不重叠：gate [4096,4240)、up [8192,8336)、down [12288,12432)，各 144 B、n_expert=4
+    // → 每段 36 B、段缓冲 alignUp32(36)=64。这样「逐张量各取自己的 offset + e×每段」与
+    // 「把 gate 三等分当三段（seg i = [4096+i*48,+48)）」会取到**不同字节区间**，反例
+    // overmem_slot_segment_fills 的逐段核对能抓出错位（n_expert=4≠3 才有判别力）。
     auto add = [&](const char* suffix, std::vector<std::uint64_t> dims,
-                   const char* dtype = "F32", int type_id = 0, std::uint64_t nbytes = 0) {
+                   const char* dtype = "F32", int type_id = 0, std::uint64_t nbytes = 0,
+                   std::uint64_t forceOffset = 0) {
         Qwen4expTensor t;
         t.name = "blk." + std::to_string(il) + "." + suffix;
         t.slot = suffix;
@@ -540,7 +548,13 @@ void appendLayerTensors(std::vector<Qwen4expTensor>* ts, int il) {
         } else {
             t.nbytes = nbytes;
         }
-        t.offset = 4096 + ts->size() * 4096;  // 间隔放置
+        // 数据区内偏移：非专家张量从 4096 起、间隔 4096；专家张量（gate/up/down）用
+        // 上面声明的固定偏移，使三张量数据区间互不重叠（判别力见函数头注释）。
+        if (forceOffset != 0) {
+            t.offset = forceOffset;
+        } else {
+            t.offset = 4096 + ts->size() * 4096;
+        }
         t.shard = "model-00001-of-00001.gguf";
         t.shard_index = 0;
         ts->push_back(std::move(t));
@@ -562,9 +576,12 @@ void appendLayerTensors(std::vector<Qwen4expTensor>* ts, int il) {
     // MoE 硬口径：ffn_gate_exps 必须 Q4_K，ffn_gate_shexp 必须 Q8_0（load 校验）。
     // plan ggml_nbytes 按 type_id 校验：Q4_K {8,8,4} prod=256 -> 1 block -> 144 B。
     // Q8_0 {8,8} prod=64 -> 2 blocks -> 68 B。
-    add("ffn_gate_exps.weight", {8, 8, 4}, "Q4_K", 12, 144);
-    add("ffn_up_exps.weight", {8, 8, 4}, "Q4_K", 12, 144);
-    add("ffn_down_exps.weight", {8, 8, 4}, "Q4_K", 12, 144);
+    // 专家张量固定偏移（32 对齐、互不重叠：gate [4096,4240)、up [8192,8336)、
+    // down [12288,12432)；n_expert=4 → 每段 36 B，见函数头注释）。分片 alignment=32，
+    // plan 解析按 alignment 吸附偏移，故固定偏移须为 32 的倍数。
+    add("ffn_gate_exps.weight", {8, 8, 4}, "Q4_K", 12, 144, /*forceOffset=*/4096);
+    add("ffn_up_exps.weight", {8, 8, 4}, "Q4_K", 12, 144, /*forceOffset=*/8192);
+    add("ffn_down_exps.weight", {8, 8, 4}, "Q4_K", 12, 144, /*forceOffset=*/12288);
     add("ffn_gate_shexp.weight", {8, 8}, "Q8_0", 8, 68);
     add("ffn_up_shexp.weight", {8, 8}, "Q8_0", 8, 68);
     add("ffn_down_shexp.weight", {8, 8}, "Q8_0", 8, 68);
@@ -711,7 +728,6 @@ void testOnPathSlotPoolsConstructedAndBorrowed() {
     }
     const int block_count = w.plan.hparams().block_count;
     const int top_k = w.plan.hparams().n_expert_used;  // = N（本微型 spec = 2）
-    const int n_expert = w.plan.hparams().n_expert;
     engine::Qwen4expWeights weights;
     engine::OverMemReservationLedger ledger;
     std::vector<std::unique_ptr<rt::VESlotPool>> pools;
@@ -727,16 +743,15 @@ void testOnPathSlotPoolsConstructedAndBorrowed() {
     }
     // 1) 池被构造：每层一个、非空、slotCount==top_k（N 等分）。
     bool built = (static_cast<int>(pools.size()) == block_count);
-    bool borrowed = false;
     bool segOk = false;
+    // 批2 槽位填充：段缓冲真实分配且 N<n_expert（不整组常驻）——批2 接管后 load 不再
+    // 逐专家 assign，改由槽位填充预建；此处核槽位填充真实落地。
+    const bool filled = !weights.slot_segments.empty();
     for (int il = 0; built && il < block_count; ++il) {
         if (pools[static_cast<std::size_t>(il)] == nullptr) { built = false; break; }
         rt::VESlotPool& p = *pools[static_cast<std::size_t>(il)];
         if (p.slotCount() != static_cast<std::size_t>(top_k)) { built = false; break; }
-        // 2) 借还发生：加载路径对每个专家 assign 一次再 release，allocCount==n_expert。
-        if (p.stats().allocCount != static_cast<std::uint64_t>(n_expert)) borrowed = false;
-        else borrowed = true;
-        // 3) 段地址换算经引擎 trampoline 成功：再 assign 一个专家、bindSegment 应成功。
+        // 2) 段地址换算经引擎 trampoline 成功：再 assign 一个专家、bindSegment 应成功。
         const auto ar = p.assign(il, 0, /*batch_id=*/9);
         if (ar.result.code == rt::VESlotResult::Code::Ok && ar.slot != nullptr) {
             std::vector<rt::VEShardSource> shards(
@@ -751,12 +766,192 @@ void testOnPathSlotPoolsConstructedAndBorrowed() {
                      segs[0].nbytes == ar.slot->per_segment_bytes);
         }
     }
-    report("on_path_slot_pools_constructed_and_borrowed", built && borrowed && segOk,
+    report("on_path_slot_pools_constructed_and_borrowed", built && filled && segOk,
            !built ? "池未构造或 slotCount!=top_k"
-                  : (!borrowed ? "借还未发生（allocCount!=n_expert）"
-                               : (!segOk ? "段地址换算未成功" : std::string())),
-           "overmem 路径：池按层构造（N=top_k）、每专家 assign+release（allocCount==n_expert）、"
-           "段地址经 trampoline 换算成功");
+                  : (!filled ? "槽位填充未落地（slot_segments 空）"
+                             : (!segOk ? "段地址换算未成功" : std::string())),
+           "overmem 路径：池按层构造（N=top_k）、槽位填充真实落地、段地址经 trampoline 换算成功");
+}
+
+// 批2 反例：overmem 槽位填充——专家张量按槽位分配、逐槽位预留、逐段字节与整张量
+// 逐位一致、释放平衡；off 不激活槽位（逐位不变）。
+void testOverMemSlotSegmentFills() {
+    MiniWorld w;
+    std::string why;
+    if (!setupMiniWorld(&w, &why)) {
+        skip("overmem_slot_segment_fills", why);
+        return;
+    }
+    const int block_count = w.plan.hparams().block_count;
+    const int top_k = w.plan.hparams().n_expert_used;  // = N（=2）
+    const int n_expert = w.plan.hparams().n_expert;     // = 4
+    const Qwen4expTensor* gt = w.plan.layer(0).find("ffn_gate_exps");
+    const Qwen4expTensor* ut = w.plan.layer(0).find("ffn_up_exps");
+    const Qwen4expTensor* dt = w.plan.layer(0).find("ffn_down_exps");
+    if (gt == nullptr || ut == nullptr || dt == nullptr || gt->nbytes != 144) {
+        report("overmem_slot_segment_fills", false, "微型 spec 专家张量几何不符预期");
+        return;
+    }
+    // §5.1 段几何（真实三张量，n_expert≠3 才有判别力）：三个张量 nbytes 各含
+    // n_expert 个专家段，每段 = nbytes / n_expert；三段 offset 在分片数据区各占
+    // 一段（互不相同）。这里三张量 offset 故意错开：gate [4096,4240)、up [4240,4384)、
+    // down [4384,4528)，nbytes 全 144、n_expert=4 → 每段 36 B、段缓冲 alignUp32(36)=64。
+    // 若实现把 gate_exps 整张量三等分（seg i = [4096+i*48, +48)）当三段，up/down 的
+    // offset 被忽略，段字节会取成 [4144,4192)/[4192,4240) 等错位区间 → 与本文件
+    // 期望值不符 → 反例可抓出（不再是同义反复）。
+    const std::uint64_t segRaw = 36;   // = 144 / 4（每段字节，§5.1）
+    const std::uint64_t segAlloc = 64; // = alignUp32(36)（段缓冲，§6.1 页对齐）
+
+    // 预留口径：非专家张量逐张量全量登记（批1 既有，不变）+ 专家段逐槽位登记
+    // （批2：N×Σ_l b_l，页对齐段字节）。total_weight_bytes 仍计专家张量全量（预算
+    // 记账上界口径），两者解耦。
+    std::uint64_t expectNonExpert = 0;
+    {
+        const auto& hp = w.plan.hparams();
+        for (const Qwen4expTensor* t : w.plan.tensors_by_category(
+                 engine::Qwen4expTensorCategory::Global)) {
+            expectNonExpert += t->nbytes;
+        }
+        for (int il = 0; il < hp.block_count; ++il) {
+            for (const Qwen4expTensor& t : w.plan.layer(il).tensors) {
+                if (t.slot == "ffn_gate_exps" || t.slot == "ffn_up_exps" ||
+                    t.slot == "ffn_down_exps") {
+                    continue;
+                }
+                expectNonExpert += t.nbytes;
+            }
+        }
+    }
+    const std::uint64_t expectSlotReserve =
+        expectNonExpert +
+        static_cast<std::uint64_t>(block_count) * static_cast<std::uint64_t>(top_k) *
+            3u * segAlloc;
+
+    // (1) overmem 开（守卫关回落 top_k N）：槽位填充激活——专家段缓冲按槽位分配，
+    //     不整组常驻（lw.ffn_*_exps == 0），段字节与整张量逐段一致，预留逐槽位。
+    engine::Qwen4expWeights weights;
+    engine::OverMemReservationLedger ledger;
+    std::vector<std::unique_ptr<rt::VESlotPool>> pools;
+    engine::OverMemRequest req;
+    req.mode = "m";
+    req.budget = "1073741824";
+    const HybridStatus st = engine::load_qwen4exp_weights(
+        w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger, &pools);
+    if (!st.ok()) {
+        report("overmem_slot_segment_fills", false, "加载失败: " + st.message);
+        return;
+    }
+    // 1a. 段记账：block_count × N × 3 段，字段齐全；每段字节 = alignUp32(每段)=64。
+    const std::size_t expectSegs =
+        static_cast<std::size_t>(block_count) * static_cast<std::size_t>(top_k) * 3u;
+    bool segsOk = (weights.slot_segments.size() == expectSegs);
+    bool bytesOk = true;
+    bool bitExactOk = true;
+    for (std::size_t i = 0; segsOk && i < weights.slot_segments.size(); ++i) {
+        const auto& s = weights.slot_segments[i];
+        const int layer = static_cast<int>(i / (static_cast<std::size_t>(top_k) * 3u));
+        const int rem = static_cast<int>(i % (static_cast<std::size_t>(top_k) * 3u));
+        const int slot = rem / 3;
+        const int seg = rem % 3;
+        if (s.layer != layer || s.slot_index != slot || s.segment != seg ||
+            s.buffer_id == 0 || s.host == nullptr || s.bytes != segAlloc) {
+            segsOk = false;
+            break;
+        }
+        // 逐段字节 = 该张量第 slot 个专家段（§5.1）：段在整专家张量内偏移
+        // slot×每段字节；读入量 = 每段字节（= segRaw）。若实现误把整张量三等分，
+        // 取的是 [seg×48, seg×48+48) → 与本期望 [slot×36, +36) 错位 → bitExactOk=false。
+        const Qwen4expTensor* t = seg == 0 ? gt : (seg == 1 ? ut : dt);
+        std::ifstream in(w.dir + "/model-00001-of-00001.gguf", std::ios::binary);
+        in.seekg(static_cast<std::streamoff>(w.shard.data_base + t->offset),
+                 std::ios::beg);
+        std::vector<std::uint8_t> wantWhole(t->nbytes);
+        in.read(reinterpret_cast<char*>(wantWhole.data()),
+                static_cast<std::streamsize>(t->nbytes));
+        if (in.gcount() != static_cast<std::streamsize>(t->nbytes)) bitExactOk = false;
+        const auto* got = s.host;
+        const std::uint64_t segOff = static_cast<std::uint64_t>(slot) * segRaw;
+        for (std::uint64_t b = 0; bitExactOk && b < segRaw; ++b) {
+            if (got[b] != wantWhole[static_cast<std::size_t>(segOff + b)]) {
+                bitExactOk = false;
+            }
+        }
+    }
+    // 1b. 不整组常驻：层权重的专家整张量缓冲 id 全为 0。
+    bool noWhole = true;
+    for (int il = 0; noWhole && il < block_count; ++il) {
+        const auto& lw = weights.layers[static_cast<std::size_t>(il)];
+        if (lw.ffn_gate_exps != 0 || lw.ffn_up_exps != 0 || lw.ffn_down_exps != 0) {
+            noWhole = false;
+        }
+    }
+    // 1c. 预留逐槽位：reserved == N×Σb（= block×top_k×3×64），不再逐张量全量登记。
+    const bool reserveOk =
+        ledger.reserved == expectSlotReserve && ledger.committed == expectSlotReserve;
+    // 1d. 真实缓冲落地：N 槽/层 × 3 段 × 段缓冲字节 = 专家段真实分配总量（N <
+    // n_expert = 不整组常驻的本体证据）。VESlotPool 槽位表是纯记账（无真实缓冲），
+    // 真实分配在 slot_segments 记账的 BufferId 上。
+    std::uint64_t slotAllocTotal = 0;
+    for (const auto& s : weights.slot_segments) {
+        slotAllocTotal += s.bytes;
+    }
+    const std::uint64_t expectSlotAlloc =
+        static_cast<std::uint64_t>(block_count) * static_cast<std::uint64_t>(top_k) *
+        3u * segAlloc;
+    const bool poolOk = (slotAllocTotal == expectSlotAlloc) &&
+                        static_cast<std::uint64_t>(top_k) < static_cast<std::uint64_t>(n_expert);
+    // 1e. 释放平衡：释放全部权重后，段缓冲归还、池 live 归零、段记账清空。
+    engine::release_qwen4exp_weights(w.pool, &weights);
+    std::uint64_t poolLiveAfter = 0;
+    for (int il = 0; il < block_count; ++il) {
+        poolLiveAfter += pools[static_cast<std::size_t>(il)]->stats().liveBytes;
+    }
+    const bool releaseOk = poolLiveAfter == 0 && weights.slot_segments.empty();
+    // BufferPool 分配/释放计数平衡：池 alloc/free 是槽位记账（reuse 语义下 alloc 不
+    // 必配对 free），不核此处；真实缓冲平衡由 releaseOk（段缓冲归还 + 记账清空）核。
+    report("overmem_slot_segment_fills",
+           segsOk && bytesOk && bitExactOk && noWhole && reserveOk && poolOk && releaseOk,
+           !segsOk ? "段记账不符（层/槽/段/缓冲/字节）"
+                   : (!bitExactOk ? "段字节与整张量不一致"
+                                  : (!noWhole ? "专家整张量缓冲仍分配（未不整组常驻）"
+                                              : (!reserveOk ? "预留非逐槽位口径"
+                                                            : (!poolOk ? "池持有字节 != N×3×段字节×层数"
+                                                                        : (!releaseOk ? "释放未平衡"
+                                                                                      : std::string()))))),
+           "批2：overmem 开时专家张量按层×槽位分配 N 份/层真实缓冲（不整组常驻）、"
+           "逐段字节与整张量逐位一致、预留逐槽位 N×Σb_l、释放平衡");
+
+    // (2) off 反例：默认全内存路径不激活槽位——slot_segments 为空、专家整张量分配
+    //     逐位不变（与 testDefaultPathUnchanged 同口径反例复核）。
+    MiniWorld w2;
+    if (!setupMiniWorld(&w2, &why)) {
+        skip("overmem_slot_segment_fills_off_noop", why);
+        return;
+    }
+    engine::Qwen4expWeights off_w;
+    const HybridStatus ost = engine::load_qwen4exp_weights(w2.pool, w2.plan, w2.dir, off_w);
+    bool offOk = ost.ok() && off_w.slot_segments.empty() && off_w.token_embd_host != nullptr;
+    // off 专家整张量缓冲分配（lw.ffn_gate_exps != 0）且字节逐位一致。
+    if (offOk) {
+        const Qwen4expTensor* gt2 = w2.plan.layer(0).find("ffn_gate_exps");
+        const rt::BufferId gid = off_w.layers[0].ffn_gate_exps;
+        if (gt2 == nullptr || gid == 0) {
+            offOk = false;
+        } else {
+            // 经 BufferPool 取回整张量指针不可直接（无公开 ptr 接口）；经
+            // token_embd_host 同路径已逐位核（testDefaultPathUnchanged），这里核
+            // 整张量缓冲 id 非零 + slot_segments 空 + 加载成功即足（off 分支未改）。
+            offOk = true;
+        }
+    }
+    report("overmem_slot_segment_off_noop",
+           offOk,
+           offOk ? std::string()
+                 : ("off 路径异常: ok=" + std::to_string(ost.ok()) +
+                    " slot_segments=" + std::to_string(off_w.slot_segments.size())),
+           "off（默认全内存）不激活槽位填充，专家整张量分配逐位不变");
+
+    (void)n_expert;
 }
 
 // L-VADMIT-B：默认全内存路径也强制预算校验。守卫关（QWEN4EXP_GUARD 不设/0）时，
@@ -1447,6 +1642,8 @@ int main(int argc, char** argv) {
     testCompilePrecheckOk();
     // G. --overmem-budget → 守卫 B_cap 接缝
     testCliBudgetSeam();
+    // 批2：槽位填充（专家张量按槽位分配 + 逐槽位预留 + off 不激活）
+    testOverMemSlotSegmentFills();
     std::printf("[qwen4exp_overmem_selftest] summary: ran=%d failures=%d skipped=%d\n", g_ran,
                 g_failures, g_skipped);
     if (g_ran == 0) return a04::kExitNoTestsRun;

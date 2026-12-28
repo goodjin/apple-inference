@@ -307,8 +307,10 @@ VESlotResult VESlotPool::assertReadyFor(int layer, int expert, int slot_index) c
     return r;
 }
 
-VESlotResult VESlotPool::bindSegment(int layer, int slot_index, const std::vector<VEShardSource>& shards,
-                                     std::vector<VESegmentAddress>* out) const {
+VESlotResult VESlotPool::bindSegment(int layer, int slot_index,
+                                     const std::vector<VEShardSource>& shards,
+                                     std::vector<VESegmentAddress>* out,
+                                     const std::vector<SegmentBytes>* seg_bytes) const {
     const VESlot* s = getSlot(layer, slot_index);
     VESlotResult r;
     r.layer = layer;
@@ -324,21 +326,34 @@ VESlotResult VESlotPool::bindSegment(int layer, int slot_index, const std::vecto
         r.message = "shard count != segment count";
         return r;
     }
+    // 逐段几何（§5.1 真实三张量）：seg_bytes 给出时每段用它自己的偏移/字节；缺省时回
+    // 旧口径（每段 per_segment_bytes、段 i 相对偏移 i×per_segment_bytes），VE01/VE02/
+    // VE03 既有用例逐位不变。批3 起 MoE 分派按它定位 gate/up/down 各自的第 e 个专家段。
+    if (seg_bytes != nullptr && static_cast<int>(seg_bytes->size()) != s->segment_count) {
+        r.code = VESlotResult::Code::InvalidArgument;
+        r.buffer_id = s->buffer_id;
+        r.message = "segment geometry count != segment count";
+        return r;
+    }
     if (out != nullptr) out->resize(static_cast<std::size_t>(s->segment_count));
     for (int seg = 0; seg < s->segment_count; ++seg) {
-        // 段 i 相对偏移 = i × 每段字节（整块绑定；KernelArgDesc 无段内偏移，每块长度
-        // 由槽位表自记）。地址换算复用引擎段地址算法（单一来源，经 trampoline 注入，
-        // 故 segment_address_fn_ 必非空；为空属接入方违约，确定性拒绝）。
+        // 段地址换算复用引擎段地址算法（单一来源，经 trampoline 注入，故
+        // segment_address_fn_ 必非空；为空属接入方违约，确定性拒绝）。
         if (segment_address_fn_ == nullptr) {
             r.code = VESlotResult::Code::InvalidArgument;
             r.buffer_id = s->buffer_id;
             r.message = "segment address fn not injected";
             return r;
         }
-        const std::uint64_t rel = static_cast<std::uint64_t>(seg) * s->per_segment_bytes;
+        const std::uint64_t rel =
+            (seg_bytes != nullptr) ? (*seg_bytes)[static_cast<std::size_t>(seg)].offset
+                                   : static_cast<std::uint64_t>(seg) * s->per_segment_bytes;
+        const std::uint64_t segLen =
+            (seg_bytes != nullptr) ? (*seg_bytes)[static_cast<std::size_t>(seg)].nbytes
+                                   : s->per_segment_bytes;
         VESegmentAddress addr;
         int addr_code = 0;
-        if (!segment_address_fn_(shards[seg], rel, s->per_segment_bytes, &addr, &addr_code)) {
+        if (!segment_address_fn_(shards[seg], rel, segLen, &addr, &addr_code)) {
             r.code = VESlotResult::Code::InvalidArgument;
             r.buffer_id = s->buffer_id;
             r.message = "segment address computation failed";
