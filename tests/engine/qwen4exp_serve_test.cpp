@@ -4931,12 +4931,134 @@ void testGuardOvermemBudget(Fx& fx, Synth& sm) {
     report(name, ok, why, info);
 }
 
+// 批1 复审②：execute 期会话预算复核走真实入口（HTTP → startReq → open 会话 → attach
+// 池 → 复核），不经手构 binput。守卫开 + 预算足（L 远大于 total）→ 200 放行；S_state
+// 模拟过大（经 test seam 注入一个 N=1 的预算，使 open 后复核必拒）→ 500 带
+// session_slot_budget_recheck_failed。off（未注入预算）→ 复核跳过、200 逐位一致。
+void testSessionBudgetRecheckRealEntry(Fx& fx, Synth& sm) {
+    const std::string name = "serve_session_budget_recheck";
+    bool ok = true;
+    std::string why;
+    std::string info;
+    auto expect = [&](bool cond, const std::string& msg) {
+        if (!cond && ok) {
+            ok = false;
+            why = msg;
+        }
+    };
+    struct CliBudgetRestore {
+        long long old;
+        explicit CliBudgetRestore(long long v) : old(engine::overmem_cli_budget()) {
+            engine::overmem_set_cli_budget(v);
+        }
+        ~CliBudgetRestore() { engine::overmem_set_cli_budget(old); }
+    };
+    std::vector<std::int32_t> ref;
+    std::string refwhy;
+    if (!referenceTokens(fx, sm, "hi", 2, &ref, refwhy)) {
+        report(name, false, "reference 失败: " + refwhy);
+        return;
+    }
+    // 直通参照（off，无 overmem 注入）→ 200 + token。
+    auto runServe = [&](const std::string& rid, HttpResponse* out) -> bool {
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, baseCfg(),
+                               fakeHooks());
+        std::string err;
+        if (!srv.start(&err)) {
+            why = "start 失败: " + err;
+            return false;
+        }
+        *out = httpDo(srv.port(), "POST", "/v1/chat/completions",
+                      chatBody("hi", 2, false, rid));
+        return true;
+    };
+    // (1) off：未注入 overmem → 复核跳过（逐位不变），200 + token 与直通一致。
+    {
+        HttpResponse r;
+        if (!runServe("recheck-off", &r)) {
+            report(name, false, why);
+            return;
+        }
+        expect(r.status == 200, "off 应 200（复核跳过），实际 " + std::to_string(r.status) +
+                                    " body=" + r.body.substr(0, 160));
+        TJ j;
+        std::string jerr;
+        expect(tparse(r.body, &j, &jerr) && tjTokenIds(j.get("token_ids")) == ref,
+               "off token 应与直通逐位一致");
+    }
+    // (2) on + 复核通过：守卫 L 足够（≥ fixed + top_k×per_expert）且 < total（不触发
+    //     NotNeeded）→ N 复核 ≥ top_k → 200 + token 与直通一致。预算几何：per_expert=1024、
+    //     top_k=2、n_expert=8（total=8192）、L = S_state + 4×1024 → N=4（∈[2,8)）。
+    //     S_state 由 open 期真实汇总（~800 KiB），故 L 取 806912。
+    {
+        EnvGuard g("QWEN4EXP_GUARD", "1");
+        engine::OverMemSlotBudget big;
+        big.valid = true;
+        big.guard_on = true;
+        big.limit_bytes = 806912;        // = S_state(~802816) + 4×1024 → N=4
+        big.per_expert_bytes = 1024;
+        big.top_k = 2;
+        big.total_aligned_experts_bytes = 8192;  // 8×1024
+        big.slots = 2;                     // load 期 N=top_k=2（等分）
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, baseCfg(),
+                               fakeHooks());
+        srv.test_inject_overmem_for_test({}, big);
+        std::string err;
+        if (!srv.start(&err)) {
+            report(name, false, "start 失败: " + err);
+            return;
+        }
+        HttpResponse r = httpDo(srv.port(), "POST", "/v1/chat/completions",
+                                chatBody("hi", 2, false, "recheck-on-ok"));
+        expect(r.status == 200, "on+预算足应 200，实际 " + std::to_string(r.status) +
+                                    " body=" + r.body.substr(0, 220));
+        TJ j;
+        std::string jerr;
+        expect(tparse(r.body, &j, &jerr) && tjTokenIds(j.get("token_ids")) == ref,
+               "on+预算足 token 应与直通逐位一致");
+    }
+    // (3) on + 复核必拒：注入 N=1（< top_k=2）的预算 → open 后 execute 期复核拒绝，
+    //     startReq 走 finishNoSession（session_slot_budget_recheck_failed）。HTTP 层
+    //     返回非 200（请求失败），不返回 token。
+    {
+        EnvGuard g("QWEN4EXP_GUARD", "1");
+        const engine::OverMemSlotBudget tight = [] {
+            engine::OverMemSlotBudget b;
+            b.valid = true;
+            b.guard_on = true;
+            b.limit_bytes = 1;  // 1 字节：远小于会话状态 → 复核必拒
+            b.per_expert_bytes = 1;
+            b.top_k = 2;
+            b.total_aligned_experts_bytes = 2;
+            b.slots = 1;  // N=1 < top_k=2
+            return b;
+        }();
+        a04::serve::Server srv(fx.cache, fx.queues, fx.pool, sm.plan, sm.weights, baseCfg(),
+                               fakeHooks());
+        srv.test_inject_overmem_for_test({}, tight);
+        std::string err;
+        if (!srv.start(&err)) {
+            report(name, false, "start 失败: " + err);
+            return;
+        }
+        HttpResponse r = httpDo(srv.port(), "POST", "/v1/chat/completions",
+                                chatBody("hi", 2, false, "recheck-on-reject"));
+        expect(r.status != 200, "on+复核必拒应非 200，实际 " + std::to_string(r.status));
+        expect(r.body.find("session_slot_budget_recheck") != std::string::npos ||
+                   r.body.find("error") != std::string::npos,
+               "拒绝响应应带 recheck/error 语义: " + r.body.substr(0, 200));
+    }
+    info = "off→200 逐位一致；on+预算足→200 逐位一致；on+N<top_k→非 200 拒绝（真实 startReq 链）";
+    report(name, ok, why, info);
+}
+
 int main() {
     testArgContract();
     {
         Fx fx;
         const char* deviceCases[] = {"serve_bind_endpoints", "serve_errors",
                                      "serve_guard_overmem_budget",
+                                     "serve_session_budget_recheck",
                                      "serve_chat_idempotency", "serve_sse_utf8",
                                      "serve_cancel", "serve_disconnect_reclaim",
                                      "serve_concurrency_queue", "serve_graceful_shutdown",
@@ -4961,6 +5083,7 @@ int main() {
                 testBindEndpoints(fx, sm);
                 testErrors(fx, sm);
                 testGuardOvermemBudget(fx, sm);
+                testSessionBudgetRecheckRealEntry(fx, sm);
                 testChatAndIdempotency(fx, sm);
                 testSseUtf8(fx, sm);
                 testCancel(fx, sm);

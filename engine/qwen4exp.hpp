@@ -226,11 +226,48 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
 // 语义与上面的默认入口 + 两个尾参 overload 一一对应。
 struct OverMemRequest;
 struct OverMemReservationLedger;
+
+// ---------------------------------------------------------------------------
+// 批1 接入面骨架：超内存槽位预算（load 期反算 → 会话持有 → execute 期复核）
+// ---------------------------------------------------------------------------
+//
+// 口径见 v2/architecture.md §6.1：N = ⌊(L − W_fix − S_state − T_peak − R_inflight) / Σ_l b_l⌋。
+//   b_l  = 第 l 层「一个专家」各段字节和（页对齐后）= layerAll_l / n_expert；
+//   Σ_l b_l = 跨层一个专家的总字节（喂纯函数 per_expert_bytes）；
+//   total_aligned_experts_bytes = Σ_l layerAll_l（= per_expert × n_expert）。
+//
+// load 期（准入）：四分项全置 0 → 反算出的 N 是**上界**（剩余最大时的槽位数）。
+// execute 期（会话）：用真实 W_fix/S_state/T_peak/R_inflight 复核 N；不满足 → 准入拒绝
+// （口径与守卫一致：同一个纯函数 guardSolveSlotBudget + 同一组稳定码）。
+struct OverMemSlotBudget {
+    bool valid = false;               // load 期反算得出（守卫开且结果 Ok）
+    bool guard_on = false;             // 守卫开（反算生效）；关 = 回落 top_k 等分
+    std::int64_t limit_bytes = 0;      // L（守卫口径 min(M_avail−H, B_cap)）
+    std::int64_t w_fix = 0;           // 常驻不可换出（除路由专家外的权重 + 固定开销）
+    std::int64_t s_state = 0;         // 会话状态（KV/indexer/SSM/PLE + 采样历史）
+    std::int64_t t_peak = 0;          // 临时区峰值（激活与中间量）
+    std::int64_t r_inflight = 0;      // 在途读取（槽位阶段 = 0，§6.1）
+    std::int64_t per_expert_bytes = 0;      // Σ_l b_l
+    std::int64_t top_k = 0;                 // top-k
+    std::int64_t total_aligned_experts_bytes = 0;  // Σ_l layerAll_l
+    std::uint64_t slots = 0;           // N（load 期反算值 = 每层槽位数）
+};
+
+// 守卫口径的限额 L（与 guardComputeLimit 同公式：L = min(M_avail − H, B_cap)）。
+// guard_on = 守卫开关是否开；limit_valid = L 是否取得（守卫关或 env 非法 → false）。
+struct OverMemBudgetLimit {
+    bool guard_on = false;
+    bool limit_valid = false;
+    std::int64_t limit_bytes = 0;
+};
+OverMemBudgetLimit qwen4exp_overmem_budget_limit();
+
 HybridStatus load_qwen4exp_weights(::rt::BufferPool& pool, const Qwen4expPlan& plan,
                                    const std::string& model_dir, Qwen4expWeights& out,
                                    std::string_view task, const OverMemRequest* overmem,
                                    OverMemReservationLedger* reserve,
-                                   std::vector<std::unique_ptr<::rt::VESlotPool>>* slot_pools_out = nullptr);
+                                   std::vector<std::unique_ptr<::rt::VESlotPool>>* slot_pools_out = nullptr,
+                                   OverMemSlotBudget* budget_out = nullptr);
 
 // 释放全部权重缓冲。
 void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights);
@@ -369,6 +406,18 @@ struct Qwen4expSession {
         std::vector<std::uint8_t> conv_snap_ssm_cur;  // 快照时逐层 ssm_conv_cur
         std::vector<std::uint8_t> conv_snap_ple_cur;  // 快照时逐层 ple_hist_cur
     } txn;
+
+    // ---- 批1 接入面骨架（显式超内存 MoE）----
+    // 槽位池（按层，load 期构造 → 会话持有）：供后续 MoE 分派按 (层,专家)→槽位取段地址。
+    // 本批只传到会话持有（moe_experts 本体在批3 改）；overmem 关时为空 = 逐位不变。
+    // 共享所有权：serve 每请求一个会话，池是模型级共享资源（不随会话复制）。
+    std::vector<std::shared_ptr<::rt::VESlotPool>> slot_pools;
+    // 槽位预算（load 期反算结果；execute 期复核用）。
+    OverMemSlotBudget slot_budget;
+    // 会话状态字节（open 期实际分配合计；execute 期 S_state 口径）。
+    std::uint64_t state_bytes = 0;
+    // 存储句柄占位（批4 用）：本批只占位，不消费。
+    std::vector<void*> overmem_storage_handles;
 };
 
 // I04 内联 nextn 钩子（可选；默认 nullptr = 不跑 nextn，主路径零变化）：
@@ -384,6 +433,21 @@ struct Qwen4expNextnHook {
                 std::uint32_t tokens, std::uint32_t pos_start) = nullptr;
 };
 
+// 批1 接线：load 期构造的槽位池（unique_ptr 拥有）转共享并挂进会话（会话侧消费面）。
+// 共享所有权：serve 每请求一个会话，池是模型级共享资源（不随会话复制/释放）；cmd
+// 单会话单进程，生命周期同进程。会话未构造池（off / 守卫关回落路径除外）时本函数不改
+// 会话（逐位不变）。池构造本身在 load 期，本函数只接线，不新建池。
+void qwen4exp_session_attach_slot_pools(
+    Qwen4expSession& session,
+    std::vector<std::unique_ptr<::rt::VESlotPool>>&& pools);
+
+// 多请求共享版（serve）：池以 shared_ptr 向量常驻模型级资源，每会话 attach 时复制
+// shared_ptr 引用（不独占、不移动）——首会话结束不析构池，后续会话仍可用。空向量
+// = 不改会话（逐位不变）。
+void qwen4exp_session_attach_slot_pools_shared(
+    Qwen4expSession& session,
+    const std::vector<std::shared_ptr<::rt::VESlotPool>>& pools);
+
 // 会话初始化：分配 KV/indexer/SSM/PLE 状态缓冲并清零。max_ctx ∈ [1, 2^24]。
 // J01：env QWEN4EXP_PAGED=1 时分页模式——SSM/conv/PLE 照旧全量分配；KV/indexer
 // 只分配页 0（每 ATTN 层一页 KV + 一页 indexer，清零），其余页在写入位置时惰性
@@ -392,6 +456,30 @@ struct Qwen4expNextnHook {
 HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& plan,
                                    std::uint32_t max_ctx, Qwen4expSession& out,
                                    std::string_view task = "g09.hybrid");
+
+// ---- 批1：execute 期会话预算复核（未知①）----
+//
+// load 期反算 N 时四分项全置 0（W_fix/S_state/T_peak/R_inflight 未知）→ 那是**上界**。
+// execute 期用真实四分项复核 N：口径与守卫一致（同一纯函数 guardSolveSlotBudget），
+// 不满足 → 准入拒绝（CapacityExceeded，带 B_min / 缺额分项），不放行。
+// 会话未带预算（overmem 关，或守卫关回落 top_k 等分）→ 直接通过（逐位不变）。
+struct Qwen4expSessionBudgetInput {
+    std::int64_t limit_bytes = -1;  // L（<0 = 取不到 → 拒绝，不放行）
+    std::int64_t w_fix = 0;         // 常驻不可换出（除路由专家外的权重 + 固定开销）
+    std::int64_t s_state = 0;       // 会话状态（open 期实际分配）
+    std::int64_t t_peak = 0;        // 临时区峰值
+    std::int64_t r_inflight = 0;    // 在途读取（槽位阶段 = 0）
+};
+HybridStatus qwen4exp_session_slot_budget_recheck(const Qwen4expSession& session,
+                                                  const Qwen4expSessionBudgetInput& in,
+                                                  std::string_view task = "g09.hybrid");
+
+// ---- 批1：H06 grouped 与超内存槽位路径互斥（未知④）----
+//
+// 超内存开（槽位分派路径）时若与 H06 grouped 同开 = 不支持的组合：显式拒绝（不静默
+// 二选一）。返回 true = 冲突；code/message 给出稳定错误码（overmem_h06_grouped_conflict）。
+bool qwen4exp_overmem_h06_conflict(bool overmem_on, std::string* code_out,
+                                   std::string* message_out);
 
 // J01：取 paged 会话某层某页的可写页（供引擎写路径与页测试使用）：
 //   - 缺页 → 分配一块清零新页（refs=1）；

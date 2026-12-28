@@ -679,6 +679,14 @@ struct Server::Impl {
     // 分词钩子互斥（tok::Tokenizer 是只读的；保护调用避免并发假设）。
     std::mutex tok_mu;
 
+    // 批1 接线（共享模型级资源）：load 期构造的槽位池与预算出参。startReq 每次开会话时
+    // 把池转 shared_ptr 挂进会话（attach），预算出参只读复核。空 = off / 未带预算。
+    // 多请求共享：池在 Server::Impl 上以 shared_ptr 向量常驻，每个会话 attach 时复制
+    // shared_ptr 引用（不移动、不独占），首会话结束不析构池 → 后续会话仍可用。
+    std::vector<std::shared_ptr<rt::VESlotPool>> shared_slot_pools;
+    engine::OverMemSlotBudget slot_budget;
+    engine::OverMemSlotBudget* session_budget = nullptr;  // 批1：execute 期复核入口（可空）
+
     enum class ReqState { Queued, Running, Done, Cancelled, Failed };
 
     struct Req {
@@ -1548,6 +1556,28 @@ struct Server::Impl {
             finishNoSession(req, ReqState::Failed, "error", false, "session_open_failed",
                             st.message);
             return;
+        }
+        // 批1 接线：load 期建好的槽位池转共享挂进会话（多请求共享：复制 shared_ptr
+        // 引用，首会话结束不析构池）。
+        engine::qwen4exp_session_attach_slot_pools_shared(*session, shared_slot_pools);
+        // 批1 接线：execute 期会话预算复核用 load 期反算 N（上界）与限额。
+        if (session_budget != nullptr) session->slot_budget = *session_budget;
+
+        // 批1 接线：execute 期会话预算复核（未知①）。用真实 S_state（open 期实际分配）
+        // 复核 load 期反算 N；不满足 → 准入拒绝（CapacityExceeded，带 B_min/缺额）。
+        // 会话未带预算（守卫关回落 top_k 等分）→ 通过（逐位不变）。
+        {
+            engine::Qwen4expSessionBudgetInput binput;
+            binput.limit_bytes = session->slot_budget.limit_bytes;  // 守卫口径 L（load 期已存）
+            binput.s_state = static_cast<std::int64_t>(session->state_bytes);
+            st = engine::qwen4exp_session_slot_budget_recheck(*session, binput, "jwire.serve");
+            if (!st.ok()) {
+                engine::release_qwen4exp_session(pool, session);
+                delete session;
+                finishNoSession(req, ReqState::Failed, "error", false,
+                                "session_slot_budget_recheck_failed", st.message);
+                return;
+            }
         }
         engine::Qwen4expSchedJobId job = engine::kQwen4expSchedInvalidJob;
         // 续起会话（position = L）：只把剩余 prompt [L, P) 交给调度器（J-int：submit 接受 position>0）。
@@ -2691,6 +2721,38 @@ Server::Server(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& p
     : impl_(std::make_unique<Impl>(cache, queues, pool, plan, weights, std::move(config),
                                    std::move(hooks))) {}
 
+// 批1 接线：会话侧消费面（只读预算出参）。池由 serveMain 经注入器写入（成员私有）。
+const engine::OverMemSlotBudget& Server::shared_slot_budget() const {
+    return impl_->slot_budget;
+}
+void Server::inject_shared_slot_pools(std::vector<std::unique_ptr<rt::VESlotPool>> pools) {
+    // 池禁拷贝/移动：转 shared_ptr 共享所有权（多请求共享，首会话结束不析构）。
+    impl_->shared_slot_pools.clear();
+    impl_->shared_slot_pools.reserve(pools.size());
+    for (auto& p : pools) {
+        impl_->shared_slot_pools.push_back(std::shared_ptr<rt::VESlotPool>(p.release()));
+    }
+}
+void Server::inject_slot_budget(const engine::OverMemSlotBudget& budget) {
+    impl_->slot_budget = budget;
+}
+// 会话侧消费面（Impl 内 startReq 使用）。
+std::vector<std::shared_ptr<rt::VESlotPool>> Server::take_shared_slot_pools() {
+    return impl_->shared_slot_pools;  // 复制 shared_ptr：多请求共享，首会话结束不析构
+}
+void Server::set_session_budget(engine::OverMemSlotBudget* budget) {
+    impl_->session_budget = budget;
+}
+engine::OverMemSlotBudget* Server::shared_slot_budget_ref() { return &impl_->slot_budget; }
+// 批1 测试 seam：注入 overmem 池/预算，下一个请求会话即带该预算走真实 startReq 复核链。
+void Server::test_inject_overmem_for_test(
+    std::vector<std::shared_ptr<rt::VESlotPool>> pools,
+    const engine::OverMemSlotBudget& budget) {
+    impl_->shared_slot_pools = std::move(pools);
+    impl_->slot_budget = budget;
+    impl_->session_budget = &impl_->slot_budget;
+}
+
 Server::~Server() = default;
 
 bool Server::start(std::string* error) { return impl_->start(error); }
@@ -3290,6 +3352,10 @@ int serveMain(int argc, char** argv) {
     rt::PipelineCache cache(device);
     rt::QueueSet queues(device, pool);
     engine::Qwen4expWeights weights;
+    // 批1 接入面骨架：load 期构造槽位池（overmem 开时；共享所有权，会话只接线不复制）
+    // 与预算出参（load 期反算 N，execute 期复核用）；load 成功后注入 Server。
+    engine::OverMemSlotBudget slotBudget;
+    std::vector<std::unique_ptr<rt::VESlotPool>> slotPools;  // load 期建池（unique_ptr 拥有）
 
     // 先监听（/health 报 loading，其余 503），权重加载一次常驻。
     cfg.start_ready = false;
@@ -3311,7 +3377,9 @@ int serveMain(int argc, char** argv) {
     // 逐位不变走到实际调用点）。
     engine::HybridStatus st =
         engine::load_qwen4exp_weights(pool, plan, modelDir, weights, "j05.serve", ovReq,
-                                      ovReq != nullptr ? &ovReserve : nullptr);
+                                      ovReq != nullptr ? &ovReserve : nullptr,
+                                      ovReq != nullptr ? &slotPools : nullptr,
+                                      ovReq != nullptr ? &slotBudget : nullptr);
     if (!st.ok()) {
         const std::string detail = std::string("[") + engine::to_string(st.code) + "] " +
                                    st.message;
@@ -3322,6 +3390,21 @@ int serveMain(int argc, char** argv) {
                    ? a04::kExitRuntimeError
                    : a04::kExitTestFailure;
     }
+    // 批1：H06 grouped 与超内存槽位路径互斥（未知④）——不支持的组合显式拒绝（不静默
+    // 二选一）。只在 overmem 开时检查；off 路径不检查、逐位不变。
+    if (ovReq != nullptr) {
+        std::string conflictCode, conflictMsg;
+        if (engine::qwen4exp_overmem_h06_conflict(true, &conflictCode, &conflictMsg)) {
+            std::fprintf(stderr, "a04 serve: %s: %s\n", conflictCode.c_str(), conflictMsg.c_str());
+            server.setReady(false, conflictCode);
+            server.stop();
+            return a04::kExitInvalidUsage;
+        }
+    }
+    // 批1 接线：load 成功后把池与预算出参注入 Server（每请求会话接线 / execute 期复核）。
+    server.inject_shared_slot_pools(std::move(slotPools));
+    server.inject_slot_budget(slotBudget);
+    server.set_session_budget(server.shared_slot_budget_ref());
     server.setReady(true, "weights loaded");
     std::fprintf(stderr, "a04 serve: ready (%s, %llu bytes weights)\n", cfg.model_id.c_str(),
                  static_cast<unsigned long long>(weights.total_weight_bytes));

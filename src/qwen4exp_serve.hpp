@@ -48,6 +48,7 @@
 #define A04_QWEN4EXP_SERVE_HPP
 
 #include "qwen4exp.hpp"
+#include "qwen4exp_overmem.hpp"  // OverMemSlotBudget（批1 会话侧持有）
 
 #include <cstddef>
 #include <cstdint>
@@ -218,7 +219,32 @@ class Server {
 
   private:
     struct Impl;
+    friend struct Impl;  // serveMain 注入共享模型级资源（批1 槽位池/预算）
     std::unique_ptr<Impl> impl_;
+
+    // 批1 接线（共享模型级资源）：load 期构造的槽位池与预算出参。startReq 每次开会话时
+    // 把池转 shared_ptr 挂进会话（attach），预算出参只读复核。空 = off / 未带预算，不改会话。
+    std::vector<std::unique_ptr<rt::VESlotPool>> shared_slot_pools;
+    engine::OverMemSlotBudget slot_budget;
+
+    // load 后由 serveMain 注入（一次所有权转移 / 只读引用）。
+    void inject_shared_slot_pools(std::vector<std::unique_ptr<rt::VESlotPool>> pools);
+    void inject_slot_budget(const engine::OverMemSlotBudget& budget);
+    const engine::OverMemSlotBudget& shared_slot_budget() const;
+
+    // 会话侧消费面（Impl 内 startReq 使用）。
+    std::vector<std::shared_ptr<rt::VESlotPool>> take_shared_slot_pools();
+    void set_session_budget(engine::OverMemSlotBudget* budget);
+    engine::OverMemSlotBudget* shared_slot_budget_ref();
+
+  public:
+    // serveMain 是 Server 的友元（注入批1 共享模型级资源）。
+    friend int serveMain(int argc, char** argv);
+
+    // 批1 测试 seam：自测经真实 HTTP→startReq 链验证 execute 期复核（不绕 startReq）。
+    // 生产不用；仅 qwen4exp_serve_selftest 调用。注入后下一个请求的会话即带该预算。
+    void test_inject_overmem_for_test(std::vector<std::shared_ptr<rt::VESlotPool>> pools,
+                                      const engine::OverMemSlotBudget& budget);
 };
 
 // `a04 serve` 子命令入口（argv[1] == "serve"）。显式子命令才启动服务。

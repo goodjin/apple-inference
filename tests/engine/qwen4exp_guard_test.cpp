@@ -52,6 +52,10 @@ using engine::guardComputeLimit;
 using engine::guardPressureCheck;
 using engine::guardSampleCheck;
 using engine::toString;
+using engine::GuardSlotBudgetCode;
+using engine::GuardSlotBudgetInput;
+using engine::GuardSlotBudgetResult;
+using engine::guardSolveSlotBudget;
 
 // 与 Python test 一致：L = 1000（m_avail=2000, H=1000, B_cap=1000 → L=min(1000,1000)）。
 MemoryGuard makeGuard1000() { return MemoryGuard(2000, 1000, 1000, /*memory_available=*/true); }
@@ -1123,6 +1127,205 @@ void testVI02ConfigRollback() {
 
 }  // namespace
 
+// ===========================================================================
+// L. VC03 §6.1 纯预算函数边界枚举（合成整数，不碰真实权重）
+// ===========================================================================
+
+GuardSlotBudgetInput SB(long long L, long long wf, long long ss, long long tp,
+                        long long ri, long long per_expert, long long top_k,
+                        long long total) {
+    GuardSlotBudgetInput in;
+    in.has_limit = true; in.limit_bytes = L;
+    in.has_w_fix = true; in.w_fix = wf;
+    in.has_s_state = true; in.s_state = ss;
+    in.has_t_peak = true; in.t_peak = tp;
+    in.has_r_inflight = true; in.r_inflight = ri;
+    in.has_per_expert_bytes = true; in.per_expert_bytes = per_expert;
+    in.has_top_k = true; in.top_k = top_k;
+    in.has_total_aligned_experts_bytes = true; in.total_aligned_experts_bytes = total;
+    return in;
+}
+
+// 合成 fixture：fixed = 100+50+30+20 = 200；per_expert = 50；top_k = 4；
+// 全部专家 = 16 × 50 = 800。B_min = 200 + 4×50 = 400。
+void testSlotBudgetNMinusOneRejectedWithBMin() {
+    GuardSlotBudgetResult r = guardSolveSlotBudget(SB(399, 100, 50, 30, 20, 50, 4, 800));
+    bool ok = r.code == GuardSlotBudgetCode::BelowTopK && r.n == 3 && r.b_min == 400 &&
+              r.fixed_bytes == 200 && r.residual_bytes == 199 && r.has_min_breakdown &&
+              r.min_breakdown.w_fix == 100 && r.min_breakdown.s_state == 50 &&
+              r.min_breakdown.t_peak == 30 && r.min_breakdown.r_inflight == 20 &&
+              r.min_breakdown.p_slot == 200 &&
+              r.shortfall == r.min_breakdown.shortfallToLimit(399) &&
+              r.detail.find("slot_budget_below_top_k") != std::string::npos;
+    report("L.N_minus_1_rejected_with_bmin", ok,
+           "code=" + std::string(toString(r.code)) + " n=" + std::to_string(r.n) +
+               " b_min=" + std::to_string(r.b_min), r.detail);
+}
+
+void testSlotBudgetNAtTopKAdmits() {
+    GuardSlotBudgetResult r = guardSolveSlotBudget(SB(400, 100, 50, 30, 20, 50, 4, 800));
+    report("L.N_eq_k_admits",
+           r.code == GuardSlotBudgetCode::Ok && r.n == 4 && r.residual_bytes == 200 &&
+               r.b_min == 400,
+           "code=" + std::string(toString(r.code)) + " n=" + std::to_string(r.n));
+}
+
+void testSlotBudgetN2KAdmits() {
+    GuardSlotBudgetResult r = guardSolveSlotBudget(SB(600, 100, 50, 30, 20, 50, 4, 800));
+    report("L.N_eq_2k_admits",
+           r.code == GuardSlotBudgetCode::Ok && r.n == 8 && r.residual_bytes == 400,
+           "code=" + std::string(toString(r.code)) + " n=" + std::to_string(r.n));
+}
+
+void testSlotBudgetFullResidencyNotNeeded() {
+    // 刚好全驻留：residual = 800 = 全部专家总字节 → 报错「不需要超内存」。
+    GuardSlotBudgetResult full =
+        guardSolveSlotBudget(SB(1000, 100, 50, 30, 20, 50, 4, 800));
+    bool okFull = full.code == GuardSlotBudgetCode::NotNeeded && full.n == 16 &&
+                  full.detail.find("slot_budget_not_needed") != std::string::npos &&
+                  full.detail.find("over-memory not needed") != std::string::npos;
+    // 少一字节：residual = 799 → N = 15（< 全部 16）→ 准入可行，不报不需要超内存。
+    GuardSlotBudgetResult below =
+        guardSolveSlotBudget(SB(999, 100, 50, 30, 20, 50, 4, 800));
+    bool okBelow = below.code == GuardSlotBudgetCode::Ok && below.n == 15;
+    // 超过全部专家同样报不需要超内存。
+    GuardSlotBudgetResult over =
+        guardSolveSlotBudget(SB(1200, 100, 50, 30, 20, 50, 4, 800));
+    bool okOver = over.code == GuardSlotBudgetCode::NotNeeded && over.n == 20;
+    report("L.full_residency_not_needed_boundary", okFull && okBelow && okOver,
+           "full=" + std::string(toString(full.code)) + " below=" +
+               std::string(toString(below.code)) + " over=" + std::string(toString(over.code)),
+           full.detail);
+}
+
+void testSlotBudgetMissingFieldRejected() {
+    bool allOk = true;
+    const int kFields = 8;
+    for (int i = 0; i < kFields; ++i) {
+        GuardSlotBudgetInput in = SB(400, 100, 50, 30, 20, 50, 4, 800);
+        switch (i) {
+            case 0: in.has_limit = false; break;
+            case 1: in.has_w_fix = false; break;
+            case 2: in.has_s_state = false; break;
+            case 3: in.has_t_peak = false; break;
+            case 4: in.has_r_inflight = false; break;
+            case 5: in.has_per_expert_bytes = false; break;
+            case 6: in.has_top_k = false; break;
+            case 7: in.has_total_aligned_experts_bytes = false; break;
+        }
+        GuardSlotBudgetResult r = guardSolveSlotBudget(in);
+        if (r.code != GuardSlotBudgetCode::MissingField || r.n != 0) allOk = false;
+    }
+    report("L.missing_field_rejected", allOk, "some missing-field case was accepted");
+}
+
+void testSlotBudgetNegativeResidualRejected() {
+    // L = 199 < fixed = 200 → 负剩余 → N 按 0，拒绝，B_min = 400，缺额分项按
+    // GuardBreakdown::shortfallToLimit(199)：p_slot 200−199 = 1，其余 0。
+    GuardSlotBudgetResult r = guardSolveSlotBudget(SB(199, 100, 50, 30, 20, 50, 4, 800));
+    bool ok = r.code == GuardSlotBudgetCode::NegativeResidual && r.n == 0 &&
+              r.residual_bytes == 0 && r.b_min == 400 && r.has_min_breakdown &&
+              r.min_breakdown.p_slot == 200 &&
+              r.shortfall == r.min_breakdown.shortfallToLimit(199) &&
+              r.shortfall[4] == 1 && r.shortfall[0] == 0 && r.shortfall[1] == 0 &&
+              r.shortfall[2] == 0 && r.shortfall[3] == 0;
+    // 剩余恰好为 0：非负剩余但 N = 0 < top-k → BelowTopK（不是负剩余）。
+    GuardSlotBudgetResult zero =
+        guardSolveSlotBudget(SB(200, 100, 50, 30, 20, 50, 4, 800));
+    bool okZero = zero.code == GuardSlotBudgetCode::BelowTopK && zero.n == 0 &&
+                  zero.b_min == 400;
+    report("L.negative_residual_rejected", ok && okZero,
+           "code=" + std::string(toString(r.code)) + " n=" + std::to_string(r.n) +
+               " zero=" + std::string(toString(zero.code)));
+}
+
+void testSlotBudgetOverflowRejected() {
+    const long long kMax = 9223372036854775807LL;
+    // fixed 加溢出（uint64 回绕）。
+    GuardSlotBudgetResult a = guardSolveSlotBudget(SB(400, kMax, kMax, 0, 0, 50, 4, 800));
+    // fixed 超出 int64。
+    GuardSlotBudgetResult b = guardSolveSlotBudget(SB(400, kMax, 1, 0, 0, 50, 4, 800));
+    // top_k × per_expert 乘溢出（uint64 回绕）。
+    GuardSlotBudgetResult c = guardSolveSlotBudget(SB(400, 0, 0, 0, 0, kMax, kMax, 800));
+    // top_k × per_expert 超出 int64。
+    GuardSlotBudgetResult d = guardSolveSlotBudget(SB(400, 0, 0, 0, 0, 2, kMax, 800));
+    // B_min 加溢出（product = INT64_MAX，fixed = 1）。
+    GuardSlotBudgetResult e = guardSolveSlotBudget(SB(400, 1, 0, 0, 0, 1, kMax, 800));
+    bool ok = a.code == GuardSlotBudgetCode::Overflow && b.code == GuardSlotBudgetCode::Overflow &&
+              c.code == GuardSlotBudgetCode::Overflow && d.code == GuardSlotBudgetCode::Overflow &&
+              e.code == GuardSlotBudgetCode::Overflow && !a.has_min_breakdown &&
+              !c.has_min_breakdown && !e.has_min_breakdown;
+    report("L.mul_add_overflow_rejected", ok,
+           "a=" + std::string(toString(a.code)) + " b=" + std::string(toString(b.code)) +
+               " c=" + std::string(toString(c.code)) + " d=" + std::string(toString(d.code)) +
+               " e=" + std::string(toString(e.code)));
+}
+
+void testSlotBudgetInvalidFieldsRejected() {
+    GuardSlotBudgetResult per0 = guardSolveSlotBudget(SB(400, 100, 50, 30, 20, 0, 4, 800));
+    GuardSlotBudgetResult perNeg = guardSolveSlotBudget(SB(400, 100, 50, 30, 20, -1, 4, 800));
+    GuardSlotBudgetResult k0 = guardSolveSlotBudget(SB(400, 100, 50, 30, 20, 50, 0, 800));
+    GuardSlotBudgetResult kNeg = guardSolveSlotBudget(SB(400, 100, 50, 30, 20, 50, -4, 800));
+    GuardSlotBudgetResult negL = guardSolveSlotBudget(SB(-1, 100, 50, 30, 20, 50, 4, 800));
+    GuardSlotBudgetResult negW = guardSolveSlotBudget(SB(400, -1, 50, 30, 20, 50, 4, 800));
+    GuardSlotBudgetResult noExp = guardSolveSlotBudget(SB(400, 100, 50, 30, 20, 50, 4, 0));
+    bool ok = per0.code == GuardSlotBudgetCode::InvalidField &&
+              perNeg.code == GuardSlotBudgetCode::InvalidField &&
+              k0.code == GuardSlotBudgetCode::InvalidField &&
+              kNeg.code == GuardSlotBudgetCode::InvalidField &&
+              negL.code == GuardSlotBudgetCode::InvalidField &&
+              negW.code == GuardSlotBudgetCode::InvalidField &&
+              noExp.code == GuardSlotBudgetCode::InvalidField;
+    report("L.invalid_fields_rejected", ok,
+           "per0=" + std::string(toString(per0.code)) + " k0=" + std::string(toString(k0.code)) +
+               " negL=" + std::string(toString(negL.code)));
+}
+
+void testSlotBudgetCodesStable() {
+    bool ok = std::string(toString(GuardSlotBudgetCode::Ok)) == "slot_budget_ok" &&
+              std::string(toString(GuardSlotBudgetCode::BelowTopK)) == "slot_budget_below_top_k" &&
+              std::string(toString(GuardSlotBudgetCode::NegativeResidual)) ==
+                  "slot_budget_negative_residual" &&
+              std::string(toString(GuardSlotBudgetCode::NotNeeded)) == "slot_budget_not_needed" &&
+              std::string(toString(GuardSlotBudgetCode::MissingField)) ==
+                  "slot_budget_missing_field" &&
+              std::string(toString(GuardSlotBudgetCode::InvalidField)) ==
+                  "slot_budget_invalid_field" &&
+              std::string(toString(GuardSlotBudgetCode::Overflow)) == "slot_budget_overflow";
+    report("L.codes_stable", ok, "unexpected code string");
+}
+
+// architecture.md §6.2 示例整数核对：40 层 × 256 专家，top-8；每层每专家
+// 1,769,472 字节 → Σ_l b_l = 70,778,880；全部专家 18,119,393,280；
+// W_fix = 14,633,746,944（其余分项 0）。
+void testSlotBudgetArchitectureExample() {
+    const long long w_fix = 14633746944LL;
+    const long long per_expert = 70778880LL;   // 40 × 1,769,472
+    const long long total = 18119393280LL;     // 256 × per_expert
+    GuardSlotBudgetResult n8 =
+        guardSolveSlotBudget(SB(w_fix + 566231040LL, w_fix, 0, 0, 0, per_expert, 8, total));
+    GuardSlotBudgetResult n16 =
+        guardSolveSlotBudget(SB(w_fix + 1132462080LL, w_fix, 0, 0, 0, per_expert, 8, total));
+    GuardSlotBudgetResult n32 =
+        guardSolveSlotBudget(SB(w_fix + 2264924160LL, w_fix, 0, 0, 0, per_expert, 8, total));
+    GuardSlotBudgetResult n256 =
+        guardSolveSlotBudget(SB(w_fix + total, w_fix, 0, 0, 0, per_expert, 8, total));
+    GuardSlotBudgetResult n255 =
+        guardSolveSlotBudget(SB(w_fix + total - 1, w_fix, 0, 0, 0, per_expert, 8, total));
+    bool ok = n8.code == GuardSlotBudgetCode::Ok && n8.n == 8 &&
+              n16.code == GuardSlotBudgetCode::Ok && n16.n == 16 &&
+              n32.code == GuardSlotBudgetCode::Ok && n32.n == 32 &&
+              n256.code == GuardSlotBudgetCode::NotNeeded && n256.n == 256 &&
+              n255.code == GuardSlotBudgetCode::Ok && n255.n == 255 &&
+              n256.b_min == w_fix + 8 * per_expert;
+    report("L.architecture_example_table", ok,
+           "n8=" + std::to_string(n8.n) + " n16=" + std::to_string(n16.n) +
+               " n32=" + std::to_string(n32.n) + " n256=" + std::to_string(n256.n) +
+               " code256=" + std::string(toString(n256.code)) +
+               " n255=" + std::to_string(n255.n));
+}
+
+
 int main() {
     std::printf("[qwen4exp_guard_selftest] B2h VG01 unified budget guard (pure logic)\n");
     // A. 总预留可核
@@ -1202,6 +1405,17 @@ int main() {
     testVI02ReAdmitAfterOverMemSessionEnds();
     testVI02UnloadCleanup();
     testVI02ConfigRollback();
+    // L. VC03 §6.1 纯预算函数边界枚举
+    testSlotBudgetNMinusOneRejectedWithBMin();
+    testSlotBudgetNAtTopKAdmits();
+    testSlotBudgetN2KAdmits();
+    testSlotBudgetFullResidencyNotNeeded();
+    testSlotBudgetMissingFieldRejected();
+    testSlotBudgetNegativeResidualRejected();
+    testSlotBudgetOverflowRejected();
+    testSlotBudgetInvalidFieldsRejected();
+    testSlotBudgetCodesStable();
+    testSlotBudgetArchitectureExample();
 
     std::printf("[qwen4exp_guard_selftest] summary: ran=%d failures=%d skipped=%d\n", g_ran,
                 g_failures, g_skipped);

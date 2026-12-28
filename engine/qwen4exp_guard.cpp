@@ -732,4 +732,170 @@ HybridStatus guardEnabledFromEnv(bool* out, std::string_view task) {
     return ok_st;
 }
 
+// ---------------------------------------------------------------------------
+// VC03 §6.1 槽位预算纯函数（N 求解 + 边界拒绝）。只做十进制整数算术：不读
+// 时钟/系统状态、不分配资源、不接准入。
+// ---------------------------------------------------------------------------
+
+const char* toString(GuardSlotBudgetCode c) {
+    switch (c) {
+        case GuardSlotBudgetCode::Ok: return "slot_budget_ok";
+        case GuardSlotBudgetCode::BelowTopK: return "slot_budget_below_top_k";
+        case GuardSlotBudgetCode::NegativeResidual: return "slot_budget_negative_residual";
+        case GuardSlotBudgetCode::NotNeeded: return "slot_budget_not_needed";
+        case GuardSlotBudgetCode::MissingField: return "slot_budget_missing_field";
+        case GuardSlotBudgetCode::InvalidField: return "slot_budget_invalid_field";
+        case GuardSlotBudgetCode::Overflow: return "slot_budget_overflow";
+    }
+    return "slot_budget_unknown";
+}
+
+namespace {
+
+// 无符号加溢出检测（a + b 是否超出 uint64）。
+bool addOverflowU64(std::uint64_t a, std::uint64_t b, std::uint64_t* out) {
+    if (a > UINT64_MAX - b) return true;
+    *out = a + b;
+    return false;
+}
+
+// 无符号乘溢出检测（a × b 是否超出 uint64）。
+bool mulOverflowU64(std::uint64_t a, std::uint64_t b, std::uint64_t* out) {
+    if (a != 0 && b > UINT64_MAX / a) return true;
+    *out = a * b;
+    return false;
+}
+
+}  // namespace
+
+GuardSlotBudgetResult guardSolveSlotBudget(const GuardSlotBudgetInput& in) {
+    GuardSlotBudgetResult r;
+    // 1. 缺字段：任一项 has_* = false 即拒，绝不默认 0 放行。
+    struct Field {
+        const char* name;
+        bool has;
+    };
+    const Field fields[] = {
+        {"limit_bytes", in.has_limit},
+        {"w_fix", in.has_w_fix},
+        {"s_state", in.has_s_state},
+        {"t_peak", in.has_t_peak},
+        {"r_inflight", in.has_r_inflight},
+        {"per_expert_bytes", in.has_per_expert_bytes},
+        {"top_k", in.has_top_k},
+        {"total_aligned_experts_bytes", in.has_total_aligned_experts_bytes},
+    };
+    for (const Field& f : fields) {
+        if (!f.has) {
+            r.code = GuardSlotBudgetCode::MissingField;
+            r.detail = std::string(toString(r.code)) + ": missing field " + f.name;
+            return r;
+        }
+    }
+    // 2. 字段非法：负值、per_expert<=0、top_k<=0、无路由专家（总字节<=0）。
+    if (in.limit_bytes < 0 || in.w_fix < 0 || in.s_state < 0 || in.t_peak < 0 ||
+        in.r_inflight < 0) {
+        r.code = GuardSlotBudgetCode::InvalidField;
+        r.detail = std::string(toString(r.code)) + ": negative byte field";
+        return r;
+    }
+    if (in.per_expert_bytes <= 0) {
+        r.code = GuardSlotBudgetCode::InvalidField;
+        r.detail = std::string(toString(r.code)) + ": per_expert_bytes must be > 0";
+        return r;
+    }
+    if (in.top_k <= 0) {
+        r.code = GuardSlotBudgetCode::InvalidField;
+        r.detail = std::string(toString(r.code)) + ": top_k must be > 0";
+        return r;
+    }
+    if (in.total_aligned_experts_bytes <= 0) {
+        r.code = GuardSlotBudgetCode::InvalidField;
+        r.detail = std::string(toString(r.code)) + ": no routed experts";
+        return r;
+    }
+
+    const std::uint64_t limit = static_cast<std::uint64_t>(in.limit_bytes);
+    const std::uint64_t w_fix = static_cast<std::uint64_t>(in.w_fix);
+    const std::uint64_t s_state = static_cast<std::uint64_t>(in.s_state);
+    const std::uint64_t t_peak = static_cast<std::uint64_t>(in.t_peak);
+    const std::uint64_t r_inflight = static_cast<std::uint64_t>(in.r_inflight);
+    const std::uint64_t per_expert = static_cast<std::uint64_t>(in.per_expert_bytes);
+    const std::uint64_t top_k = static_cast<std::uint64_t>(in.top_k);
+    const std::uint64_t total_experts = static_cast<std::uint64_t>(in.total_aligned_experts_bytes);
+
+    // 3. 乘加溢出：fixed 与 top-k × per_expert 均须在 int64 可表示范围内
+    //    （输入域是有符号十进制字节；超出即确定性拒绝，不静默回绕）。
+    const std::uint64_t kMaxI64 = static_cast<std::uint64_t>(INT64_MAX);
+    std::uint64_t fixed = 0;
+    std::uint64_t part = 0;
+    if (addOverflowU64(w_fix, s_state, &part) || addOverflowU64(part, t_peak, &part) ||
+        addOverflowU64(part, r_inflight, &part) || part > kMaxI64) {
+        r.code = GuardSlotBudgetCode::Overflow;
+        r.detail = std::string(toString(r.code)) + ": fixed components overflow";
+        return r;
+    }
+    fixed = part;
+    r.fixed_bytes = fixed;
+
+    std::uint64_t slot_min = 0;  // top-k × Σ_l b_l
+    if (mulOverflowU64(top_k, per_expert, &slot_min) || slot_min > kMaxI64) {
+        r.code = GuardSlotBudgetCode::Overflow;
+        r.detail = std::string(toString(r.code)) + ": top_k * per_expert_bytes overflow";
+        return r;
+    }
+    std::uint64_t b_min = 0;
+    if (addOverflowU64(fixed, slot_min, &b_min) || b_min > kMaxI64) {
+        r.code = GuardSlotBudgetCode::Overflow;
+        r.detail = std::string(toString(r.code)) + ": B_min overflow";
+        return r;
+    }
+
+    // B_min 五分项（复用 GuardBreakdown 口径；p_slot = top-k × Σ_l b_l）。
+    r.has_min_breakdown = true;
+    r.min_breakdown.w_fix = w_fix;
+    r.min_breakdown.s_state = s_state;
+    r.min_breakdown.t_peak = t_peak;
+    r.min_breakdown.r_inflight = r_inflight;
+    r.min_breakdown.p_slot = slot_min;
+    r.b_min = b_min;
+    r.shortfall = r.min_breakdown.shortfallToLimit(in.limit_bytes);
+
+    // 4. 负剩余：L < fixed → N 按 0 处理并走拒绝分支。
+    if (fixed > limit) {
+        r.code = GuardSlotBudgetCode::NegativeResidual;
+        r.n = 0;
+        r.residual_bytes = 0;
+        r.detail = std::string(toString(r.code)) + ": L=" + std::to_string(limit) +
+                   " < fixed=" + std::to_string(fixed) + "; B_min=" + std::to_string(b_min);
+        return r;
+    }
+    const std::uint64_t residual = limit - fixed;
+    r.residual_bytes = residual;
+    r.n = residual / per_expert;
+
+    // 5. 刚好全驻留：剩余足以驻留全部对齐路由专家 → 报错「不需要超内存」。
+    if (residual >= total_experts) {
+        r.code = GuardSlotBudgetCode::NotNeeded;
+        r.detail = std::string(toString(r.code)) + ": residual=" + std::to_string(residual) +
+                   " >= total_aligned_experts_bytes=" + std::to_string(total_experts) +
+                   "; N=" + std::to_string(r.n) + "; over-memory not needed";
+        return r;
+    }
+
+    // 6. N < top-k：拒绝并带 B_min 与缺额分项。
+    if (r.n < top_k) {
+        r.code = GuardSlotBudgetCode::BelowTopK;
+        r.detail = std::string(toString(r.code)) + ": N=" + std::to_string(r.n) +
+                   " < top_k=" + std::to_string(top_k) + "; B_min=" + std::to_string(b_min);
+        return r;
+    }
+
+    // 7. 可行：N ≥ top-k 且未覆盖全部专家。
+    r.code = GuardSlotBudgetCode::Ok;
+    r.detail = std::string(toString(r.code)) + ": N=" + std::to_string(r.n) +
+               " >= top_k=" + std::to_string(top_k);
+    return r;
+}
+
 }  // namespace engine

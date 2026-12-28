@@ -435,6 +435,77 @@ bool guardSampleCheck(FailureSampler& sampler, bool* ok_out, std::string* detail
 bool guardSampleCheck(FailureSampler& sampler, const GuardSlotStats& pool_stats, bool* ok_out,
                       std::string* detail_out);
 
+// ---------------------------------------------------------------------------
+// VC03 §6.1 槽位预算纯函数（N 求解 + 边界拒绝；不接准入、不读系统状态）
+// ---------------------------------------------------------------------------
+//
+// 公式（v2/architecture.md §6.1）：
+//   N = ⌊(L − W_fix − S_state − T_peak − R_inflight) / Σ_l b_l⌋
+// 边界规则（§6.1 可行性 + §3.3 末段）：
+//   - N < 0 按 0 处理并走拒绝分支（本函数对「负剩余」给 NegativeResidual 码）；
+//   - N < top-k：拒绝（BelowTopK），带最小预算 B_min 与五分项缺额分项
+//     （B_min = W_fix + S_state + T_peak + R_inflight + top-k × Σ_l b_l）；
+//   - 剩余容量足以驻留全部对齐的路由专家（residual ≥ 全部专家对齐后总字节）：
+//     报错「不需要超内存」（NotNeeded），不静默改跑全内存；
+//   - 缺字段 / 字段非法（负值、per_expert<=0、top_k<=0、无路由专家）/
+//     乘加溢出（中间量或 B_min 超出 int64 可表示范围）：确定性拒绝。
+// 分项口径复用 GuardBreakdown：B_min 的五分项装进 GuardBreakdown（p_slot =
+// top-k × Σ_l b_l），缺额分项直接调 GuardBreakdown::shortfallToLimit，不另造
+// 分项算法。纯函数：不读系统状态、不分配资源、不接准入（接入留给后续棒）。
+// ---------------------------------------------------------------------------
+
+// 槽位预算失败码（稳定字符串值见 toString）。
+enum class GuardSlotBudgetCode {
+    Ok = 0,            // N ≥ top-k 且未覆盖全部专家：准入可行
+    BelowTopK,         // N < top-k：拒绝，带 B_min 与缺额分项
+    NegativeResidual,  // L < W_fix+S_state+T_peak+R_inflight（负剩余）：拒绝
+    NotNeeded,         // 剩余足以驻留全部对齐路由专家：报错「不需要超内存」
+    MissingField,      // 缺字段（has_* = false）
+    InvalidField,      // 字段非法（负值 / per_expert<=0 / top_k<=0 / 无路由专家）
+    Overflow,          // 乘加溢出（fixed / top_k×Σ_l b_l / B_min 超出 int64）
+};
+
+const char* toString(GuardSlotBudgetCode c);
+
+// 纯预算函数输入。每个字段带 has_* 存在标志（缺字段即确定性拒绝，绝不默认 0
+// 放行）；数值用有符号十进制字节，负值即非法。
+struct GuardSlotBudgetInput {
+    bool has_limit = false;
+    std::int64_t limit_bytes = 0;                   // L（限额）
+    bool has_w_fix = false;
+    std::int64_t w_fix = 0;                         // W_fix
+    bool has_s_state = false;
+    std::int64_t s_state = 0;                       // S_state
+    bool has_t_peak = false;
+    std::int64_t t_peak = 0;                        // T_peak
+    bool has_r_inflight = false;
+    std::int64_t r_inflight = 0;                    // R_inflight
+    bool has_per_expert_bytes = false;
+    std::int64_t per_expert_bytes = 0;              // Σ_l b_l（每层一个专家各段字节和）
+    bool has_top_k = false;
+    std::int64_t top_k = 0;                         // top-k
+    bool has_total_aligned_experts_bytes = false;
+    std::int64_t total_aligned_experts_bytes = 0;   // 全部专家对齐后总字节
+};
+
+// 纯预算函数结果。code=Ok 时 n 为求解出的槽位数；非 Ok 时 n 仍按公式给出
+// （负剩余按 0），便于报告逐项核对。
+struct GuardSlotBudgetResult {
+    GuardSlotBudgetCode code = GuardSlotBudgetCode::Ok;
+    std::uint64_t n = 0;                  // N（负剩余时为 0）
+    std::uint64_t fixed_bytes = 0;        // W_fix + S_state + T_peak + R_inflight
+    std::uint64_t residual_bytes = 0;     // L − fixed（负剩余时为 0）
+    bool has_min_breakdown = false;       // B_min 五分项是否可得（输入合法且未溢出）
+    GuardBreakdown min_breakdown;         // B_min 五分项（p_slot = top-k × Σ_l b_l）
+    std::uint64_t b_min = 0;              // B_min = fixed + top-k × Σ_l b_l
+    std::vector<std::uint64_t> shortfall; // 对 L 的缺额分项（GuardBreakdown::shortfallToLimit）
+    std::string detail;                   // 人读原因（含稳定码值）
+};
+
+// §6.1 纯预算函数：输入 L 与五分项口径，输出 N 或确定性拒绝码。纯函数，不读
+// 系统状态、不分配资源、不接准入。
+GuardSlotBudgetResult guardSolveSlotBudget(const GuardSlotBudgetInput& in);
+
 }  // namespace engine
 
 #endif  // ENGINE_QWEN4EXP_GUARD_HPP

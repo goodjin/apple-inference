@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -530,24 +531,66 @@ int generateMain(int argc, char** argv) {
     rt::QueueSet queues(device, pool);
 
     engine::Qwen4expWeights weights;
+    engine::OverMemSlotBudget slotBudget;
+    std::vector<std::unique_ptr<rt::VESlotPool>> slotPools;  // 批1：load 期建池，转会话共享
     engine::HybridStatus st;
     {
         RT_PROFILE_SCOPE("cmd.weights_load");
         // VC04：ovReq 非空 = 已通过加载前预检，按「预留→填充」加载；为空 =
         // 默认全内存路径，逐位不变。overmem 未请求时传 (nullptr, nullptr) 回到
         // 原 5 参重载路径（off 逐位不变走到实际调用点）。
+        // 批1 接入面骨架：overmem 开（ovReq 非空）时传 slot_pools_out —— 生产路径真正
+        // 建池；同时要预算出参（load 期反算 N，供 execute 期会话复核）。off 时两者为
+        // 空出参，与现状逐位一致。
         st = engine::load_qwen4exp_weights(pool, plan, modelDir, weights, "g09.hybrid",
                                            ovReq,
-                                           ovReq != nullptr ? &ovReserve : nullptr);
+                                           ovReq != nullptr ? &ovReserve : nullptr,
+                                           ovReq != nullptr ? &slotPools : nullptr,
+                                           ovReq != nullptr ? &slotBudget : nullptr);
     }
     if (!st.ok()) {
         std::fprintf(stderr, "a04 generate-qwen4exp: 权重加载失败: %s\n", hybridText(st).c_str());
         return exitCodeForLoad(st);
     }
+    // 批1：H06 grouped 与超内存槽位路径互斥（未知④）——不支持的组合显式拒绝（不静默
+    // 二选一）。只在 overmem 开时检查；off 路径不检查、逐位不变。
+    if (ovReq != nullptr) {
+        std::string conflictCode, conflictMsg;
+        if (engine::qwen4exp_overmem_h06_conflict(true, &conflictCode, &conflictMsg)) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: %s: %s\n", conflictCode.c_str(),
+                         conflictMsg.c_str());
+            engine::release_qwen4exp_weights(pool, &weights);
+            return a04::kExitInvalidUsage;
+        }
+    }
     engine::Qwen4expSession session;
     {
         RT_PROFILE_SCOPE("cmd.session_open");
         st = engine::open_qwen4exp_session(pool, plan, maxCtx, session);
+    }
+    if (!st.ok()) {
+        std::fprintf(stderr, "a04 generate-qwen4exp: 会话创建失败: %s\n", hybridText(st).c_str());
+        engine::release_qwen4exp_weights(pool, &weights);
+        return exitCodeForRun(st);
+    }
+    // 批1 接入面骨架：load 期建好的槽位池转共享挂进会话（供 MoE 分派消费面；本批只到
+    // 会话持有，moe_experts 本体批3 改）。空数组 = 不改会话。
+    engine::qwen4exp_session_attach_slot_pools(session, std::move(slotPools));
+    // 批1：execute 期会话预算复核（未知①）。load 期反算 N 四分项全置 0 = 上界；open 期
+    // 拿到真实 S_state 后用同一纯函数口径复核 N，不满足 → 准入拒绝（CapacityExceeded，
+    // 带 B_min/缺额）。会话未带预算（守卫关回落 top_k 等分）→ 通过（逐位不变）。
+    {
+        engine::Qwen4expSessionBudgetInput binput;
+        binput.limit_bytes = session.slot_budget.limit_bytes;  // 守卫口径 L（load 期已存）
+        binput.s_state = static_cast<std::int64_t>(session.state_bytes);
+        st = engine::qwen4exp_session_slot_budget_recheck(session, binput, "g09.hybrid");
+        if (!st.ok()) {
+            std::fprintf(stderr, "a04 generate-qwen4exp: 会话预算复核拒绝: %s\n",
+                         hybridText(st).c_str());
+            engine::release_qwen4exp_session(pool, &session);
+            engine::release_qwen4exp_weights(pool, &weights);
+            return exitCodeForRun(st);
+        }
     }
     if (!st.ok()) {
         std::fprintf(stderr, "a04 generate-qwen4exp: 会话创建失败: %s\n", hybridText(st).c_str());
