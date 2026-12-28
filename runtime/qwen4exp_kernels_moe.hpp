@@ -249,6 +249,24 @@ Status mul_mat_id_q4_k_grouped(PipelineCache& cache, QueueSet& queues, BufferPoo
                                std::uint32_t n_tokens, std::uint32_t x_used,
                                std::string_view task = "g08.moe");
 
+// 批3 VE01/VE02：按专家分派的 mul_mat_id（VE 槽位路径）。w_bufs[slot] 是第 slot 个
+// 被选专家的权重切片缓冲（整段 Q4_K，已在槽位段内），w_offs[slot] 是该切片在
+// w_bufs[slot] 内的字节偏移（通常 0；复用整张量缓冲时 = expert×sliceBytes）。
+// x/y/ids/in_dim/out_dim/n_expert/n_used/n_tokens/x_used 与 mul_mat_id_q4_k 同口径；
+// 每 slot 的权重切片拷进临时缓冲后走 gemv_q4_k_offset（偏移 0），输出写 y 的
+// slot×yRowBytes。结果与「逐 slot 拷 w→wSlice + gemv_q4_k」逐位相同（同一内核、同一
+// 参数、同一调度）。校验同 mul_mat_id_q4_k（in/out/ids/x_used 范围 + x/y 互异），另
+// 要求 w_bufs/w_offs 大小 == n_tokens*n_used、w_bufs[slot] 非零、w_offs[slot] % 144
+// == 0；全部 InvalidArgument(stage=queue)，失败在碰 GPU 之前。
+Status mul_mat_id_q4_k_per_expert(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
+                                  const std::vector<BufferId>& w_bufs,
+                                  const std::vector<std::uint64_t>& w_offs,
+                                  const std::uint32_t* ids, BufferId x, BufferId y,
+                                  std::uint32_t in_dim, std::uint32_t out_dim,
+                                  std::uint32_t n_expert, std::uint32_t n_used,
+                                  std::uint32_t n_tokens, std::uint32_t x_used,
+                                  std::string_view task = "g08.moe");
+
 }  // namespace rt
 
 #endif  // RT_QWEN4EXP_KERNELS_MOE_HPP

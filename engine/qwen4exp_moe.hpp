@@ -52,7 +52,6 @@
 #include <vector>
 
 namespace engine {
-
 // 主模型常量（模型 KV：expert_count=256、expert_used_count=8）。
 inline constexpr std::uint32_t kQwen4NExpert = 256;
 inline constexpr std::uint32_t kQwen4NExpertUsed = 8;
@@ -184,6 +183,47 @@ MoeStatus moe_experts(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
                       std::uint32_t tokens, std::uint32_t n_expert = kQwen4NExpert,
                       std::uint32_t n_used = kQwen4NExpertUsed,
                       std::string_view task = "g08.moe");
+
+// ---- 批3：VE01/VE02 槽位分派几何（overmem 开时 moe_experts 的真执行路径）----
+//
+// 超内存开启时，路由专家的 gate/up/down 三段不整组常驻，而是按 (层,专家) 从槽位池
+// 借还：每层一个 VESlotPool（load 期构造、会话持有）；本层段几何给出三个专家张量
+// 各自的 (切片缓冲, 段内偏移) 序列，按全局专家号索引。moe_experts_slot_dispatch 对
+// 本层路由专家逐个 assign 槽位（命中复用 / 未命中按 VE02 LRU 驱逐）→ 用槽位段缓冲
+// 调 mul_mat_id_q4_k_per_expert（按段 gemv）→ releaseOccupancy 还槽。
+//
+// 段几何：gate/up/down 是三个独立张量，各含 n_expert 个专家段；第 e 个专家段在整
+// 张量内偏移 = e × (tensor.nbytes / n_expert)。槽位缓冲是「段缓冲」（大小 = alignUp
+// 段字节），整段 Q4_K 行主序；段内偏移通常为 0（槽位段缓冲只装一段）。复用整张量
+// 缓冲（未走槽位的层）时 w_buf = 整张量缓冲、w_offs = e×sliceBytes。
+struct MoeExpertSlotGeom {
+    // 三个专家张量（gate/up/down）各自：w_bufs[e] = 承载第 e 个专家段的缓冲 id，
+    // w_offs[e] = 该段在 w_bufs[e] 内的字节偏移（144 块对齐）。大小 = n_expert。
+    std::vector<rt::BufferId> gate_w_bufs;
+    std::vector<std::uint64_t> gate_w_offs;
+    std::vector<rt::BufferId> up_w_bufs;
+    std::vector<std::uint64_t> up_w_offs;
+    std::vector<rt::BufferId> down_w_bufs;
+    std::vector<std::uint64_t> down_w_offs;
+};
+
+// 批3 VE01/VE02 槽位分派的 moe_experts（overmem 开时的真执行路径）：与 moe_experts
+// 数值契约相同（同一路由、同一 swiglu/共享专家/合并），只把路由专家的 gate/up/down
+// 三段从「整张量缓冲」改为「按 (层,专家) 借还的槽位段缓冲」——逐专家 assign/bind
+// 段地址/校验/逐段 gemv/release。H06 grouped 与此路径互斥（批1 已定：overmem 开 +
+// h06GroupEnabled 显式拒），故本路径不走 grouped。段几何/槽位池由调用方（runFfnBlock）
+// 给出；slot_pools[layer] 为空或段几何不全 → 确定性拒绝（不静默回退整张量路径）。
+//
+// 参数语义与 moe_experts 一致（cur/ffn_*_shexp/expert_ids/weights/ffn_out/…），
+// 另加 layer（槽位池层号）、slot_pool（本层池）、geom（本层段几何）。共享专家仍走
+// 原整张量缓冲（ffn_*_shexp 不变）。
+MoeStatus moe_experts_slot_dispatch(
+    rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool, int layer,
+    rt::VESlotPool& slot_pool, const MoeExpertSlotGeom& geom, rt::BufferId cur,
+    rt::BufferId ffn_gate_inp_shexp, rt::BufferId ffn_gate_shexp, rt::BufferId ffn_up_shexp,
+    rt::BufferId ffn_down_shexp, const std::uint32_t* expert_ids, const float* weights,
+    rt::BufferId ffn_out, std::uint32_t n_embd, std::uint32_t ff, std::uint32_t tokens,
+    std::uint32_t n_expert, std::uint32_t n_used, std::string_view task = "g08.moe");
 
 }  // namespace engine
 

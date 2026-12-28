@@ -1042,19 +1042,23 @@ void testGuardOffForcedBudgetCheck() {
 //   (3) L 恰覆盖全部专家 → NotNeeded 报错「不需要超内存」；
 //   (4) 守卫关（env 未设）→ 回落 top_k 等分、逐位不变（与 (1) 的 N 来源形成对照）。
 // 微型 spec 单层 MoE：n_expert=4, top_k=2, 段 Q4_K{8,8,4}=144B。
-// VC03 B1 修正后的口径（期望值全部从 plan 几何现算，不写死数字）：
-//   layerAll_l = 该层三段整层对齐字节和（= 该层全部专家）；
-//   b_l        = layerAll_l / n_expert（该层一个专家）；
+// 批3 口径统一后的口径（期望值全部从 plan 几何现算，不写死数字）：
+//   layerAll_l = 该层三段整层对齐字节和（= 该层全部专家对齐后总字节）；
+//   b_l        = 该层一个专家各段字节和（每段先 alignUp32 再求和，§6.1）；
 //   per_expert = Σ_l b_l；total = Σ_l layerAll_l（= per_expert × n_expert）。
-// 修正前本块把第 0 层整层字节当「一个专家」字节（480）且 total 多乘一次 n_expert。
-// 预算期望：per_expert=120、total=480；N=⌊L/per_expert⌋，需 top_k(2)<N<n_expert(4)。
+// 批1 旧口径 b_l = layerAll_l / n_expert = 120 与批2 槽位填充 192 分歧；批3 起
+// 统一为 192（微型 spec：每段 36 B、alignUp32=64、三段和 192、n_expert=4）。
 struct MiniBudgetGeom {
     std::uint64_t layer_all = 0;       // 单层三段整层对齐字节和
-    std::uint64_t per_expert = 0;     // Σ_l b_l（每层一个专家）
+    std::uint64_t per_expert = 0;     // Σ_l b_l（每层一个专家，每段对齐后求和）
     std::uint64_t total_experts = 0;  // Σ_l layerAll_l（全部专家对齐后总字节）
 };
 
 // 从 plan 几何现算预算分项（与引擎准入块同口径：页对齐 32）。
+// 批3 口径统一：b_l = 每层一个专家各段字节和（每段先 alignUp 再求和，§6.1）；
+// total = per_expert × n_expert（与 per_expert 同口径，喂守卫 NotNeeded 判据）。
+// 批1 旧口径 b_l=layerAll/n_expert=120 与批2 槽位填充 192 分歧，统一为 192
+// （微型 spec：每段 36 B、alignUp32=64、三段和 192、n_expert=4 → total=768）。
 MiniBudgetGeom miniBudgetGeom(const Qwen4expPlan& plan) {
     MiniBudgetGeom g;
     const auto& hp = plan.hparams();
@@ -1064,16 +1068,17 @@ MiniBudgetGeom miniBudgetGeom(const Qwen4expPlan& plan) {
     };
     for (int il = 0; il < hp.block_count; ++il) {
         const auto& desc = plan.layer(il);
-        std::uint64_t layerAll = 0;
+        // b_l：每段先 alignUp 再求和（与引擎批3 口径一致）。
+        std::uint64_t bLayer = 0;
         for (const char* seg : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}) {
             const Qwen4expTensor* t = desc.find(seg);
             if (t == nullptr) continue;
-            layerAll += alignUp(t->nbytes);
+            bLayer += alignUp(t->nbytes / static_cast<std::uint64_t>(hp.n_expert));
         }
-        if (il == 0) g.layer_all = layerAll;
-        g.per_expert += layerAll / static_cast<std::uint64_t>(hp.n_expert);
-        g.total_experts += layerAll;
+        g.per_expert += bLayer;
     }
+    // total = per_expert × n_expert（与 per_expert 同口径）。
+    g.total_experts = g.per_expert * static_cast<std::uint64_t>(hp.n_expert);
     return g;
 }
 
@@ -1087,10 +1092,11 @@ void testSlotBudgetWiredAdmission() {
     const int block_count = w.plan.hparams().block_count;
     const int top_k = w.plan.hparams().n_expert_used;  // = 2
     const int n_expert = w.plan.hparams().n_expert;     // = 4
-    // 预算几何从 plan 现算（不写死）：per_expert=Σ_l b_l、total=Σ_l layerAll_l。
+    // 预算几何从 plan 现算（不写死）：per_expert=Σ_l b_l（批3 口径：每段 alignUp 后
+    // 求和 = 192）、total=Σ_l layerAll_l（= 768）。
     const MiniBudgetGeom geom = miniBudgetGeom(w.plan);
-    const std::uint64_t perExpert = geom.per_expert;      // = 120（微型 spec）
-    const std::uint64_t totalExperts = geom.total_experts;  // = 480
+    const std::uint64_t perExpert = geom.per_expert;
+    const std::uint64_t totalExperts = geom.total_experts;
     // N=⌊L/per_expert⌋，需 top_k < N < n_expert → N=3 → L ∈ [3×per_expert, total)。
     const std::uint64_t lOk = 3ull * perExpert;
     // 预算不足：L < top_k×per_expert → N < top_k → BelowTopK。
@@ -1146,7 +1152,23 @@ void testSlotBudgetWiredAdmission() {
             if (pools[static_cast<std::size_t>(il)] == nullptr) { built = false; break; }
             if (pools[static_cast<std::size_t>(il)]->slotCount() != expectN) { built = false; break; }
         }
-        const bool pass = ok && built && expectN != static_cast<std::uint64_t>(top_k) &&
+        // 批3 反例（复审提的「守卫开+槽位填充」准入用例）：守卫开 + 预算反算 Ok +
+        // reserve/pools 非空 → 槽位填充必须真实落地（slot_segments 非空、不整组常驻）。
+        // 现有用例只核池构造，未触发槽位填充，故补此断言暴露准入与填充的分歧。
+        // （预留逐槽位 N×Σb_l 的精确记账由 overmem_slot_segment_fills 核，此处只核
+        // 填充落地与不整组常驻。）
+        const std::size_t expectSegs =
+            static_cast<std::size_t>(block_count) * static_cast<std::size_t>(expectN) * 3u;
+        const bool filled = (weights.slot_segments.size() == expectSegs);
+        bool noWhole = true;
+        for (int il = 0; noWhole && il < block_count; ++il) {
+            const auto& lw = weights.layers[static_cast<std::size_t>(il)];
+            if (lw.ffn_gate_exps != 0 || lw.ffn_up_exps != 0 || lw.ffn_down_exps != 0) {
+                noWhole = false;
+            }
+        }
+        const bool pass = ok && built && filled && noWhole &&
+                           expectN != static_cast<std::uint64_t>(top_k) &&
                            expectN >= static_cast<std::uint64_t>(top_k) &&
                            expectN < static_cast<std::uint64_t>(n_expert);
         report("slot_budget_ok_admits_solved_n", pass,

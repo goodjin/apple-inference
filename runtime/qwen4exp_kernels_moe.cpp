@@ -844,6 +844,177 @@ Status mul_mat_id_q4_k_grouped(PipelineCache& cache, QueueSet& queues, BufferPoo
     return ok();
 }
 
+// 批3 VE01/VE02：按专家分派的 mul_mat_id（VE 槽位路径）。w_bufs[slot] 是第
+// slot 个被选专家的权重切片缓冲（整段 = out_dim 行 Q4_K，已在槽位段内），w_offs
+// [slot] 是该切片在 w_bufs[slot] 内的字节偏移（= 段内偏移，通常 0；整张量
+// 复用时 = expert×sliceBytes）；x/y 与逐 slot gemv 同口径。每 slot 用 w_bufs
+// [slot] 作 W、xRow/yRow 复用（拷进拷出），gemv_q4_k_offset 编进同一批，一次
+// submit+wait。输出与「逐 slot 拷 w→wSlice + gemv_q4_k(wSlice)」逐位相同（同一
+// 内核、同一参数、同一调度）。校验同 mul_mat_id_q4_k（in/out/n_expert/n_used/
+// n_tokens/x_used 范围 + w/x/y 互异）；另要求 w_bufs 非空、ids 在界、w_offs 块
+// 对齐（144）。失败在碰 GPU 前拒绝（InvalidArgument, stage=queue）。
+Status mul_mat_id_q4_k_per_expert(PipelineCache& cache, QueueSet& queues, BufferPool& pool,
+                                  const std::vector<BufferId>& w_bufs,
+                                  const std::vector<std::uint64_t>& w_offs,
+                                  const std::uint32_t* ids, BufferId x, BufferId y,
+                                  std::uint32_t in_dim, std::uint32_t out_dim,
+                                  std::uint32_t n_expert, std::uint32_t n_used,
+                                  std::uint32_t n_tokens, std::uint32_t x_used,
+                                  std::string_view task) {
+    if (in_dim == 0 || in_dim > 8192) {
+        return invalidArgument(task, "mul_mat_id_per_expert: in_dim must be in [1, 8192]");
+    }
+    if (out_dim == 0 || out_dim > 1048576u) {
+        return invalidArgument(task, "mul_mat_id_per_expert: out_dim must be in [1, 1048576]");
+    }
+    if (n_expert == 0) {
+        return invalidArgument(task, "mul_mat_id_per_expert: n_expert must be >= 1");
+    }
+    if (n_used == 0) {
+        return invalidArgument(task, "mul_mat_id_per_expert: n_used must be >= 1");
+    }
+    if (n_tokens == 0 || n_tokens > 2097152u) {
+        return invalidArgument(task, "mul_mat_id_per_expert: n_tokens must be in [1, 2097152]");
+    }
+    if (x_used != 1u && x_used != n_used) {
+        return invalidArgument(task, "mul_mat_id_per_expert: x_used must be 1 or n_used");
+    }
+    if (x == 0 || y == 0) {
+        return invalidArgument(task, "mul_mat_id_per_expert: x/y buffer id must be non-zero");
+    }
+    if (x == y) {
+        return invalidArgument(task, "mul_mat_id_per_expert: x and y must be distinct buffers");
+    }
+    const std::uint64_t totalSlots = static_cast<std::uint64_t>(n_tokens) * n_used;
+    if (w_bufs.size() != totalSlots || w_offs.size() != totalSlots) {
+        return invalidArgument(task, "mul_mat_id_per_expert: w_bufs/w_offs size != n_tokens*n_used");
+    }
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        for (std::uint32_t k = 0; k < n_used; ++k) {
+            const std::uint32_t id = ids[static_cast<std::size_t>(t) * n_used + k];
+            if (id >= n_expert) {
+                return invalidArgument(
+                    task, "mul_mat_id_per_expert: ids[" + std::to_string(t) + "][" +
+                              std::to_string(k) + "] = " + std::to_string(id) +
+                              " 越界：专家号必须在 [0, " + std::to_string(n_expert) + ") 内");
+            }
+            if (w_bufs[static_cast<std::size_t>(t) * n_used + k] == 0) {
+                return invalidArgument(task, "mul_mat_id_per_expert: w_bufs slot 缓冲 id 为 0");
+            }
+            if (w_offs[static_cast<std::size_t>(t) * n_used + k] % 144u != 0u) {
+                return invalidArgument(task, "mul_mat_id_per_expert: w_offs slot 非 144 字节块对齐");
+            }
+        }
+    }
+    // 行步长 / 专家切片字节（Q4_K：块 144 字节 / 256 元素；与 mul_mat_id_q4_k 同式）。
+    const std::uint64_t rowStride =
+        static_cast<std::uint64_t>(ceilDiv(in_dim, 256u)) * 144u;
+    const std::uint64_t sliceBytes = static_cast<std::uint64_t>(out_dim) * rowStride;
+    if (sliceBytes > (1ull << 30)) {
+        return invalidArgument(task, "mul_mat_id_per_expert: expert slice exceeds 2^30 bytes");
+    }
+    const std::uint64_t xRowBytes = static_cast<std::uint64_t>(in_dim) * sizeof(float);
+    const std::uint64_t yRowBytes = static_cast<std::uint64_t>(out_dim) * sizeof(float);
+    const std::uint64_t xRows = static_cast<std::uint64_t>(n_tokens) * x_used;
+    if (xRows * in_dim > 0xFFFFFFFFull || totalSlots * out_dim > 0xFFFFFFFFull) {
+        return invalidArgument(task, "mul_mat_id_per_expert: element count exceeds 2^32-1");
+    }
+
+    RT_PROFILE_SCOPE("mulmatid.per_expert");
+    Kernel copyKernel;
+    Status st = cache.get(kMoeCopyKernelMsl, "q4_moe_copy_bytes", CompileOptions{}, copyKernel);
+    if (st.code != Status::Code::Ok) {
+        st.task = std::string(task);
+        return st;
+    }
+
+    std::vector<BufferId> temps;
+    std::vector<BatchCommand> commands;
+    commands.reserve(static_cast<std::size_t>(totalSlots) * 3u);
+    auto fail = [&](const Status& err) -> Status {
+        releaseAll(pool, temps, task);
+        Status out = err;
+        out.task = std::string(task);
+        return out;
+    };
+    auto allocTemp = [&](std::uint64_t bytes, std::string_view what, BufferId& outId) -> Status {
+        BufferDesc desc;
+        desc.bytes = bytes;
+        desc.access = rt::Access::ReadWrite;
+        void* ptr = nullptr;
+        Bytes outBytes = 0;
+        Status s = pool.allocate(desc, outId, ptr, outBytes, task);
+        if (s.code == Status::Code::Ok) {
+            temps.push_back(outId);
+        } else {
+            s.message = "mul_mat_id_per_expert: 临时缓冲 " + std::string(what) +
+                        " 分配失败：" + s.message;
+        }
+        return s;
+    };
+    auto makeCopy = [&](BufferId src, BufferId dst, std::uint64_t srcOff, std::uint64_t dstOff,
+                        std::uint64_t nbytes) -> BatchCommand {
+        BatchCommand cmd;
+        cmd.kernel = copyKernel;
+        unsigned char bytes[24];
+        storeU64(bytes, 0, srcOff);
+        storeU64(bytes, 8, dstOff);
+        storeU64(bytes, 16, nbytes);
+        KernelArgDesc param;
+        param.kind = KernelArgDesc::Kind::ConstBytes;
+        param.buffer = 0;
+        param.access = Access::Read;
+        param.bytes = nullptr;
+        param.byteLen = 24;
+        cmd.args.push_back(bufferArg(src, Access::Read));
+        cmd.args.push_back(bufferArg(dst, Access::ReadWrite));
+        cmd.args.push_back(param);
+        cmd.constBytes.assign(bytes, bytes + sizeof(bytes));
+        cmd.dispatch = linearDispatch(nbytes);
+        return cmd;
+    };
+
+    for (std::uint64_t slot = 0; slot < totalSlots && st.code == Status::Code::Ok; ++slot) {
+        BufferId wSlice = 0, xRow = 0, yRow = 0;
+        st = allocTemp(sliceBytes, "wSlice", wSlice);
+        if (st.code == Status::Code::Ok) st = allocTemp(xRowBytes, "xRow", xRow);
+        if (st.code == Status::Code::Ok) st = allocTemp(yRowBytes, "yRow", yRow);
+        if (st.code != Status::Code::Ok) return fail(st);
+        // 1. 拷权重切片（w_bufs[slot] 的 w_offs[slot] 处 sliceBytes → wSlice）。
+        commands.push_back(makeCopy(w_bufs[slot], wSlice, w_offs[slot], 0, sliceBytes));
+        // 2. 拷输入行（x 的 xRowIdx×xRowBytes → xRow）。
+        const std::uint32_t t = static_cast<std::uint32_t>(slot / n_used);
+        const std::uint32_t k = static_cast<std::uint32_t>(slot % n_used);
+        const std::uint32_t xRowIdx = t * x_used + (x_used == 1u ? 0u : k);
+        commands.push_back(
+            makeCopy(x, xRow, static_cast<std::uint64_t>(xRowIdx) * xRowBytes, 0, xRowBytes));
+        // 3. gemv（wSlice 偏移 0 → yRow）：与逐 slot gemv_q4_k(wSlice,…) 逐位相同。
+        {
+            BatchCommand gemvCmd;
+            st = gemv_q4_k_offset_command(cache, wSlice, xRow, yRow, in_dim, out_dim, 0, gemvCmd,
+                                         task);
+            if (st.code != Status::Code::Ok) return fail(st);
+            commands.push_back(std::move(gemvCmd));
+        }
+        // 4. 拷输出行（yRow → y 的 slot×yRowBytes）。
+        commands.push_back(makeCopy(yRow, y, 0, slot * yRowBytes, yRowBytes));
+    }
+    if (st.code != Status::Code::Ok) return fail(st);
+
+    BatchId batch = 0;
+    st = queues.submitBatch(1, commands, batch, task);
+    if (st.code == Status::Code::Ok) {
+        BatchInfo info;
+        st = queues.wait(batch, kMoeWaitTimeoutMs, info);
+        if (st.code == Status::Code::Timeout) {
+            queues.forget(batch, task);
+        }
+    }
+    releaseAll(pool, temps, task);
+    st.task = std::string(task);
+    return st;
+}
+
 Status moe_swiglu(PipelineCache& cache, QueueSet& queues, BufferId gate, BufferId up,
                   BufferId y, std::uint32_t total, std::string_view task) {
     if (total == 0) {

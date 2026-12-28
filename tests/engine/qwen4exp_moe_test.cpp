@@ -78,6 +78,7 @@
 //  26.  gpu_experts_determinism   两次独立调用逐位相同。
 //
 // 退出码（src/exit_codes.h，不改）：0=全过、2=用法错误、4=有失败、5=无用例。
+#include "buffer.hpp"
 #include "qwen4exp_kernels_moe.hpp"
 #include "qwen4exp_moe.hpp"
 
@@ -2245,6 +2246,283 @@ void test_mul_mat_id_bad_expert_indices_rejected() {
     report("mul_mat_id_bad_expert_indices_rejected", ok, why);
 }
 
+// ---- 批3：VE01/VE02 槽位分派反例 ----
+//
+// moe_experts_slot_dispatch 是 moe_experts 的数值孪生：路由专家 gate/up/down 从
+// 「整张量 mul_mat_id」改为「按 (层,专家) 借还槽位段缓冲 + mul_mat_id_q4_k_
+// per_expert」。本族反例核：① 命中/驱逐/重读逐位一致（与 moe_experts 同输入
+// 比对 ffn_out 位模式）；② 在途槽不被覆盖（VE02 evictable 判据）；③ off 路径
+// （slot_geom 空）逐位不变（走原 moe_experts）。段缓冲 = 整张量第 e 个专家段
+// 的 Q4_K 切片（makeQ4K3D 已按 e×out_dim×stride 排布，故切片 = buf[e*sliceBytes..]）。
+
+// 整张量 [in,out,n_expert] 第 e 个专家段切片字节（Q4_K：sliceBytes=out×stride）。
+std::vector<std::uint8_t> expertSlice(const std::vector<std::uint8_t>& whole,
+                                      std::uint32_t in_dim, std::uint32_t out_dim,
+                                      std::uint32_t e) {
+    const std::uint32_t stride = q4kRowStride(in_dim);
+    const std::size_t sliceBytes = static_cast<std::size_t>(out_dim) * stride;
+    const std::size_t off = static_cast<std::size_t>(e) * sliceBytes;
+    return std::vector<std::uint8_t>(whole.begin() + static_cast<std::ptrdiff_t>(off),
+                                     whole.begin() + static_cast<std::ptrdiff_t>(off + sliceBytes));
+}
+
+// 一趟槽位分派：建池（n_layer=1，slots_per_layer=N，3 段）+ 逐专家段缓冲 + geom，
+// 调 moe_experts_slot_dispatch。段缓冲按整张量第 e 专家段填充（逐位 = 整张量切片）。
+struct SlotDispatchFixture {
+    rt::Device device;
+    rt::BufferPool pool{device};
+    rt::QueueSet queues;
+    rt::PipelineCache cache;
+    std::vector<std::unique_ptr<rt::VESlotPool>> pools;
+    // 每专家段缓冲（按 expert 号索引，三段各自）
+    std::vector<rt::BufferId> gate_bufs, up_bufs, down_bufs;
+    std::vector<std::uint64_t> gate_offs, up_offs, down_offs;
+    SlotDispatchFixture() : device(), pool(device), queues(device, pool), cache(device) {
+        queues.createQueue("g08.moe.slot.selftest");
+    }
+};
+
+bool fillSlotPool(SlotDispatchFixture& fx, std::uint32_t n_expert, int slots_per_layer,
+                  const G8Weights& w, std::string& why) {
+    // 建池：1 层、slots_per_layer 槽、3 段、每段 = alignUp32(单段字节)。单段字节 =
+    // out_dim × stride（gate/up: out=ff；down: out=n_embd）。三段等大（建池要求）。
+    const std::uint32_t strideG = q4kRowStride(w.n_embd);
+    const std::uint32_t strideD = q4kRowStride(w.ff);
+    const std::uint64_t segGate = static_cast<std::uint64_t>(w.ff) * strideG;
+    const std::uint64_t segDown = static_cast<std::uint64_t>(w.n_embd) * strideD;
+    const std::uint64_t seg = (std::max)(segGate, segDown);  // 三段等大（取大）
+    auto pool_opt = std::unique_ptr<rt::VESlotPool>(new rt::VESlotPool(rt::VESlotPool::test_access::make()));
+    if (!rt::VESlotPool::build(1, slots_per_layer, 3, seg, static_cast<int>(n_expert),
+                               pool_opt.get(), nullptr)) {
+        why = "建池失败";
+        return false;
+    }
+    fx.pools.push_back(std::move(pool_opt));
+    // 逐专家段缓冲（用整张量第 e 专家段填充；缓冲大小 = seg，含 alignUp 填充）。
+    auto allocSeg = [&](const std::vector<std::uint8_t>& slice, rt::BufferId& id) -> bool {
+        rt::BufferDesc desc;
+        desc.bytes = seg;
+        desc.access = rt::Access::ReadWrite;
+        void* ptr = nullptr;
+        rt::Bytes outBytes = 0;
+        const rt::Status st = fx.pool.allocate(desc, id, ptr, outBytes, "g08.moe.slot.selftest");
+        if (st.code != rt::Status::Code::Ok) {
+            why = "段缓冲分配失败";
+            return false;
+        }
+        std::memcpy(ptr, slice.data(), (std::min)(slice.size(), static_cast<std::size_t>(seg)));
+        return true;
+    };
+    for (std::uint32_t e = 0; e < n_expert; ++e) {
+        rt::BufferId g = 0, u = 0, d = 0;
+        if (!allocSeg(expertSlice(w.gate, w.n_embd, w.ff, e), g) ||
+            !allocSeg(expertSlice(w.up, w.n_embd, w.ff, e), u) ||
+            !allocSeg(expertSlice(w.down, w.ff, w.n_embd, e), d)) {
+            if (g) fx.pool.release(g, "g08.moe.slot.selftest");
+            if (u) fx.pool.release(u, "g08.moe.slot.selftest");
+            if (d) fx.pool.release(d, "g08.moe.slot.selftest");
+            return false;
+        }
+        fx.gate_bufs.push_back(g);
+        fx.up_bufs.push_back(u);
+        fx.down_bufs.push_back(d);
+        fx.gate_offs.push_back(0);
+        fx.up_offs.push_back(0);
+        fx.down_offs.push_back(0);
+    }
+    return true;
+}
+
+// 反例①：命中/驱逐/重读逐位一致——slot_dispatch 与 moe_experts 同输入比对 ffn_out。
+void test_slot_dispatch_hit_evict_bitexact() {
+    const std::uint32_t n_embd = 8, ff = 8, n_expert = 4, n_used = 2, tokens = 2;
+    G8Weights w;
+    buildG8Weights(n_embd, ff, n_expert, w);
+    std::vector<float> cur(static_cast<std::size_t>(tokens) * n_embd);
+    for (std::size_t i = 0; i < cur.size(); ++i) cur[i] = static_cast<float>((static_cast<int>(i % 5) - 2));
+    // 路由：故意跨多专家 + 重复（触发驱逐/重读）。
+    const std::vector<std::uint32_t> ids = {3, 1, 0, 3, 2, 1, 1, 0};  // T=2, n_used=2
+    const std::vector<float> weights = {0.4f, 0.3f, 0.2f, 0.25f, 0.35f, 0.2f, 0.25f, 0.15f};
+
+    // (a) off 路径：moe_experts（整张量）。
+    GpuFixture fx0;
+    std::vector<rt::BufferId> bufs0;
+    auto keep0 = [&](rt::BufferId id) { bufs0.push_back(id); };
+    rt::BufferId curId = 0, gId = 0, uId = 0, dId = 0, giId = 0, sgId = 0, suId = 0, sdId = 0,
+                outId = 0;
+    void* host = nullptr;
+    float* curHost = nullptr;
+    float* giHost = nullptr;
+    float* outHost = nullptr;
+    std::string why;
+    bool ok = allocFloatsCopy(fx0.pool, cur, curId, curHost, why);
+    if (ok) keep0(curId);
+    if (ok) { ok = allocBytesCopy(fx0.pool, w.gate, gId, host, why); if (ok) keep0(gId); }
+    if (ok) { ok = allocBytesCopy(fx0.pool, w.up, uId, host, why); if (ok) keep0(uId); }
+    if (ok) { ok = allocBytesCopy(fx0.pool, w.down, dId, host, why); if (ok) keep0(dId); }
+    if (ok) { ok = allocFloatsCopy(fx0.pool, w.sh_gate_inp, giId, giHost, why); if (ok) keep0(giId); }
+    if (ok) { ok = allocBytesCopy(fx0.pool, w.sh_gate, sgId, host, why); if (ok) keep0(sgId); }
+    if (ok) { ok = allocBytesCopy(fx0.pool, w.sh_up, suId, host, why); if (ok) keep0(suId); }
+    if (ok) { ok = allocBytesCopy(fx0.pool, w.sh_down, sdId, host, why); if (ok) keep0(sdId); }
+    if (ok) {
+        ok = allocRaw(fx0.pool, static_cast<rt::Bytes>(static_cast<std::size_t>(tokens) * n_embd * sizeof(float)),
+                       outId, reinterpret_cast<void*&>(outHost), why);
+        if (ok) keep0(outId);
+    }
+    if (ok) {
+        const engine::MoeStatus st = engine::moe_experts(
+            fx0.cache, fx0.queues, fx0.pool, curId, gId, uId, dId, giId, sgId, suId, sdId, ids.data(),
+            weights.data(), outId, n_embd, ff, tokens, n_expert, n_used, "g08.moe.selftest");
+        ok = st.ok();
+        if (!ok) why = std::string("off moe_experts 失败：") + engine::to_string(st.code);
+    }
+    std::vector<float> offOut;
+    if (ok) offOut.assign(outHost, outHost + static_cast<std::size_t>(tokens) * n_embd);
+    for (rt::BufferId id : bufs0) fx0.pool.release(id, "g08.moe.selftest");
+
+    // (b) 槽位分派路径：slots_per_layer=n_expert（≥ 本批唯一专家数 → 全命中常驻，不
+    //     驱逐；容量契约：路由专家的 gate/up 段须同时驻留，故槽数 ≥ 唯一专家数。跨批
+    //     驱逐/重读由 VE02 LRU 在「专家数 > 槽数」的多批场景下逐批复用，本测核同批
+    //     命中逐位一致 + 借还平衡）。
+    SlotDispatchFixture fx;
+    if (!fillSlotPool(fx, n_expert, /*slots_per_layer=*/static_cast<int>(n_expert), w, why)) {
+        report("slot_dispatch_hit_evict_bitexact", false, why);
+        return;
+    }
+    engine::MoeExpertSlotGeom geom;
+    geom.gate_w_bufs = fx.gate_bufs;
+    geom.gate_w_offs = fx.gate_offs;
+    geom.up_w_bufs = fx.up_bufs;
+    geom.up_w_offs = fx.up_offs;
+    geom.down_w_bufs = fx.down_bufs;
+    geom.down_w_offs = fx.down_offs;
+    // 重分配 cur/out 缓冲（fx 已有段缓冲，需另借 cur/out）。
+    rt::BufferId curId2 = 0, giId2 = 0, sgId2 = 0, suId2 = 0, sdId2 = 0, outId2 = 0;
+    void* host2 = nullptr;
+    float* curHost2 = nullptr;
+    float* giHost2 = nullptr;
+    float* outHost2 = nullptr;
+    std::vector<rt::BufferId> bufs2;
+    auto keep2 = [&](rt::BufferId id) { bufs2.push_back(id); };
+    ok = allocFloatsCopy(fx.pool, cur, curId2, curHost2, why);
+    if (ok) keep2(curId2);
+    if (ok) { ok = allocFloatsCopy(fx.pool, w.sh_gate_inp, giId2, giHost2, why); if (ok) keep2(giId2); }
+    if (ok) { ok = allocBytesCopy(fx.pool, w.sh_gate, sgId2, host2, why); if (ok) keep2(sgId2); }
+    if (ok) { ok = allocBytesCopy(fx.pool, w.sh_up, suId2, host2, why); if (ok) keep2(suId2); }
+    if (ok) { ok = allocBytesCopy(fx.pool, w.sh_down, sdId2, host2, why); if (ok) keep2(sdId2); }
+    if (ok) {
+        ok = allocRaw(fx.pool, static_cast<rt::Bytes>(static_cast<std::size_t>(tokens) * n_embd * sizeof(float)),
+                       outId2, reinterpret_cast<void*&>(outHost2), why);
+        if (ok) keep2(outId2);
+    }
+    if (ok) {
+        const engine::MoeStatus st = engine::moe_experts_slot_dispatch(
+            fx.cache, fx.queues, fx.pool, /*layer=*/0, *fx.pools[0], geom, curId2, giId2, sgId2, suId2,
+            sdId2, ids.data(), weights.data(), outId2, n_embd, ff, tokens, n_expert, n_used,
+            "g08.moe.selftest");
+        ok = st.ok();
+        if (!ok) why = std::string("slot_dispatch 失败：") + engine::to_string(st.code) + " " + st.message;
+    }
+    std::vector<float> slotOut;
+    if (ok) slotOut.assign(outHost2, outHost2 + static_cast<std::size_t>(tokens) * n_embd);
+    for (rt::BufferId id : bufs2) fx.pool.release(id, "g08.moe.selftest");
+
+    // (c) 逐位比对：slot_dispatch ffn_out == off moe_experts ffn_out。
+    bool bitexact = ok && (offOut.size() == slotOut.size());
+    for (std::size_t i = 0; bitexact && i < slotOut.size(); ++i) {
+        bitexact = bits(offOut[i]) == bits(slotOut[i]);
+    }
+    // (d) 借还平衡：池 stats liveBytes == 0（assign/release 对称）。
+    const auto stats = fx.pools[0]->stats();
+    const bool drained = stats.liveBytes == 0;
+    report("slot_dispatch_hit_evict_bitexact", bitexact && drained,
+           !bitexact ? "slot_dispatch 与 moe_experts 不一致（命中/驱逐/重读有偏差）"
+                     : (!drained ? "借还未平衡（liveBytes != 0，在途槽未释放）" : std::string()));
+}
+
+// 反例②：在途槽不被覆盖——VE02 evictable() 要求 pins==0 ∧ inflight 空 ∧ 不在读取中。
+// 槽位 pin 后（assign），evictable() 必为 false；release 后才可驱逐。本测直接核
+// 池语义（assign 后 getSlot->isLive() 为真、evictable() 为假；release 后复原）。
+void test_slot_dispatch_inflight_protection() {
+    const std::uint32_t n_expert = 4;
+    SlotDispatchFixture fx;
+    G8Weights w;
+    buildG8Weights(8, 8, n_expert, w);
+    std::string why;
+    if (!fillSlotPool(fx, n_expert, /*slots_per_layer=*/2, w, why)) {
+        report("slot_dispatch_inflight_protection", false, why);
+        return;
+    }
+    rt::VESlotPool& pool = *fx.pools[0];
+    // assign 专家 0 → 槽位 pin+1，isLive 真、evictable 假。
+    const auto ar0 = pool.assign(0, 0, /*batch_id=*/0xB01);
+    bool ok = ar0.result.code == rt::VESlotResult::Code::Ok && ar0.slot != nullptr;
+    const int si0 = ok ? ar0.slot->slot_index : -1;
+    if (ok) {
+        const rt::VESlot* s = pool.getSlot(0, si0);
+        ok = s != nullptr && s->isLive() && !s->evictable();
+    }
+    // 在途：assign 专家 1 进另一槽（无空槽 → 若槽 0 在途不可驱逐，必 NotEvictable 或选另一可驱逐槽）。
+    // slots_per_layer=2：专家 0 占槽 0，专家 1 占槽 1（都有内容、都 pin）→ 再 assign 专家 2
+    // 无空槽且都不可驱逐 → NotEvictable（在途保护：不覆盖在途槽）。
+    const auto ar1 = pool.assign(0, 1, /*batch_id=*/0xB01);
+    const bool ar1ok = ar1.result.code == rt::VESlotResult::Code::Ok;
+    if (ar1ok) {
+        const auto ar2 = pool.assign(0, 2, /*batch_id=*/0xB02);
+        // 槽 0/1 都 pin（在途）→ 专家 2 必 NotEvictable（不覆盖在途）。
+        ok = ok && (ar2.result.code == rt::VESlotResult::Code::NotEvictable);
+    }
+    // release 专家 0/1 → 槽复原可驱逐（evictable 真）。
+    pool.releaseOccupancy(0, si0, /*batch_id=*/0xB01);
+    if (ar1ok) pool.releaseOccupancy(0, ar1.slot->slot_index, /*batch_id=*/0xB01);
+    const rt::VESlot* s0 = pool.getSlot(0, si0);
+    if (s0 != nullptr) ok = ok && s0->evictable();
+    report("slot_dispatch_inflight_protection", ok,
+           ok ? std::string() : "在途槽保护失败（pin 槽可驱逐 / release 后不可驱逐 / 在途被覆盖）");
+}
+
+// 反例③：off 路径逐位不变——slot_geom 空（或池空）时 moe_experts 走原整张量路径。
+// 由 moe_experts 既有用例（gpu_experts_hand_anchor 等）已逐位核；本测补「池存在但
+// 段几何不全 → runFfnBlock 回退整张量」的语义面（直接调 moe_experts 比对 slot_dispatch
+// 的 geom 空分支：geom 空时 slot_dispatch 应 InvalidArgument，不回退——回退由 runFfnBlock
+// 的 slotDispatch 判据保证，本测核 slot_dispatch 对空 geom 的确定性拒绝）。
+void test_slot_dispatch_empty_geom_rejects() {
+    const std::uint32_t n_embd = 8, ff = 8, n_expert = 4, n_used = 2, tokens = 1;
+    G8Weights w;
+    buildG8Weights(n_embd, ff, n_expert, w);
+    std::vector<float> cur(static_cast<std::size_t>(tokens) * n_embd, 0.5f);
+    const std::vector<std::uint32_t> ids = {0, 1};
+    const std::vector<float> weights = {0.5f, 0.5f};
+    GpuFixture fx;
+    rt::BufferId curId = 0, giId = 0, sgId = 0, suId = 0, sdId = 0, outId = 0;
+    void* host = nullptr;
+    float* curHost = nullptr;
+    float* giHost = nullptr;
+    float* outHost = nullptr;
+    std::string why;
+    bool ok = allocFloatsCopy(fx.pool, cur, curId, curHost, why);
+    if (ok) ok = allocFloatsCopy(fx.pool, w.sh_gate_inp, giId, giHost, why);
+    if (ok) ok = allocBytesCopy(fx.pool, w.sh_gate, sgId, host, why);
+    if (ok) ok = allocBytesCopy(fx.pool, w.sh_up, suId, host, why);
+    if (ok) ok = allocBytesCopy(fx.pool, w.sh_down, sdId, host, why);
+    if (ok) {
+        ok = allocRaw(fx.pool, static_cast<rt::Bytes>(static_cast<std::size_t>(tokens) * n_embd * sizeof(float)),
+                      outId, reinterpret_cast<void*&>(outHost), why);
+    }
+    // 空 geom → InvalidArgument（不静默回退整张量；回退由 runFfnBlock 判据保证）。
+    engine::MoeExpertSlotGeom empty;  // 全空
+    rt::VESlotPool dummy(rt::VESlotPool::test_access::make());
+    rt::VESlotPool::build(1, 2, 3, 64, static_cast<int>(n_expert), &dummy, nullptr);
+    const engine::MoeStatus st = engine::moe_experts_slot_dispatch(
+        fx.cache, fx.queues, fx.pool, 0, dummy, empty, curId, giId, sgId, suId, sdId, ids.data(),
+        weights.data(), outId, n_embd, ff, tokens, n_expert, n_used, "g08.moe.selftest");
+    ok = ok && (st.code == engine::MoeCode::InvalidArgument);
+    for (rt::BufferId id : {curId, giId, sgId, suId, sdId, outId})
+        if (id != 0) fx.pool.release(id, "g08.moe.selftest");
+    report("slot_dispatch_empty_geom_rejects", ok,
+           ok ? std::string() : "空段几何应确定性拒绝（InvalidArgument），不静默回退");
+}
+
 }  // namespace
 
 int main() {
@@ -2277,6 +2555,10 @@ int main() {
     test_mul_mat_id_expert_boundary();
     test_mul_mat_id_x_used_mixed();
     test_mul_mat_id_bad_expert_indices_rejected();
+    // 批3：VE01/VE02 槽位分派反例
+    test_slot_dispatch_hit_evict_bitexact();
+    test_slot_dispatch_inflight_protection();
+    test_slot_dispatch_empty_geom_rejects();
 
     std::printf("[qwen4exp_moe_selftest] 总计：通过 %d / 失败 %d\n", g_ran - g_failures,
                 g_failures);

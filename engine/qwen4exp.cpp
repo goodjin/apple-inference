@@ -995,31 +995,37 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
         auto alignUp = [&](std::uint64_t v) -> std::uint64_t {
             return (v + align - 1) / align * align;
         };
-        // VC03 B1 修正（单位错）：喂纯预算函数的两个几何量口径对齐 §6.1/§6.2：
-        //   layerAll_l = 第 l 层三段(ffn_gate_exps/up/down)整层对齐字节和（= 该层全部专家）；
-        //   b_l        = layerAll_l / n_expert（第 l 层「一个专家」各段字节和，整除下取）；
+        // 批3 口径统一（复审提的非阻断，§6.1「一个专家各段字节数（页对齐后）」）：
+        //   b_l = 第 l 层「一个专家」各段字节和（每段先 alignUp 再求和）；
         //   per_expert_bytes           = Σ_l b_l（跨层一个专家的总字节；P_slot = N × Σ_l b_l）；
-        //   total_aligned_experts_bytes = Σ_l layerAll_l（= per_expert × n_expert）。
-        // 修正前：本块把第 0 层「全部专家整层字节」当一个专家字节（未除 n_expert、未按层
-        //   求和），且 total 多乘一次 n_expert → 与 §6.1 公式/§6.2 示例表冲突。
-        std::uint64_t perExpert = 0;     // Σ_l b_l（每层一个专家各段字节和）
-        std::uint64_t totalExperts = 0;  // Σ_l layerAll_l（全部专家对齐后总字节）
+        //   total_aligned_experts_bytes = per_expert × n_expert（全部专家对齐后总字节；喂
+        //     守卫 NotNeeded 判据 residual ≥ total 即「剩余够全驻留」——须与 per_expert 同
+        //     口径，否则每段对齐膨胀的 b_l 与整层对齐的 total 不自洽）。
+        // 批1 旧口径：b_l = alignUp(整层字节和)/n_expert = 120（微型 spec），与批2 槽位
+        //   填充 b_l=192 分歧。统一为每段先 alignUp 再求和（192）。
+        std::uint64_t perExpert = 0;     // Σ_l b_l（每层一个专家各段字节和，每段对齐后求和）
         bool budgetInputsOk = (hp.n_expert > 0);
         for (int il = 0; il < hp.block_count && budgetInputsOk; ++il) {
             const auto& desc = plan.layer(il);
-            std::uint64_t layerAll = 0;
+            std::uint64_t bLayer = 0;  // 本层一个专家各段字节和（每段 alignUp 后求和）
             for (const char* seg : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}) {
                 const Qwen4expTensor* t = desc.find(seg);
                 if (t == nullptr) { budgetInputsOk = false; break; }
-                layerAll += alignUp(t->nbytes);
+                // 每段字节 = 该张量 nbytes / n_expert（§5.1 单专家单段），段缓冲按
+                // alignUp32（与槽位填充 segBytes 同口径）；三段等大校验在槽位填充处。
+                if (t->nbytes == 0 || t->nbytes % static_cast<std::uint64_t>(hp.n_expert) != 0) {
+                    budgetInputsOk = false;
+                    break;
+                }
+                bLayer += alignUp(t->nbytes / static_cast<std::uint64_t>(hp.n_expert));
             }
             if (!budgetInputsOk) break;
-            if (layerAll == 0) { budgetInputsOk = false; break; }
-            const std::uint64_t bLayer = layerAll / static_cast<std::uint64_t>(hp.n_expert);
             if (bLayer == 0) { budgetInputsOk = false; break; }
             perExpert += bLayer;
-            totalExperts += layerAll;
         }
+        // total_aligned_experts_bytes = per_expert × n_expert（与 per_expert 同口径；§6.1）。
+        const std::uint64_t totalExperts =
+            budgetInputsOk ? perExpert * static_cast<std::uint64_t>(hp.n_expert) : 0;
 
         // 反算 N（Ok 时）或确定性拒绝。budgetDecided=Ok 时 N=反算值；守卫关时回落
         // top_k 等分（逐位不变）；守卫开但 L 算不出 → 确定性拒绝（不回落放行）。
@@ -3023,7 +3029,8 @@ HybridStatus runAttnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Bu
 HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::BufferPool& pool,
                          const Geom& g, const Qwen4expLayerWeights& lw, rt::BufferId cur,
                          rt::BufferId ffn_out, std::uint32_t tokens, Scratch& sc,
-                         std::string_view task) {
+                         std::string_view task, const Qwen4expWeights& weights,
+                         const Qwen4expSession& session, int layer) {
     (void)sc;
     MoeRouteResult route;
     MoeStatus ms;
@@ -3037,13 +3044,66 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
     if (!ms.ok()) return fromMoe(ms, task);
     {
         RT_PROFILE_SCOPE("moe.experts");
-        ms = moe_experts(cache, queues, pool, cur, lw.ffn_gate_exps, lw.ffn_up_exps,
-                         lw.ffn_down_exps, lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp,
-                         lw.ffn_up_shexp, lw.ffn_down_shexp, route.expert_ids.data(),
-                         route.weights.data(), ffn_out, static_cast<std::uint32_t>(g.n_embd),
-                         static_cast<std::uint32_t>(g.n_ff), tokens,
-                         static_cast<std::uint32_t>(g.n_expert),
-                         static_cast<std::uint32_t>(g.n_used), task);
+        // 批3：overmem 开 + 本层槽位池已构造 + 槽位填充已落地 → 走槽位分派（VE01/VE02
+        // 借还：路由专家按 (层,专家) assign/bind 段地址/逐段 gemv/release）。否则走原
+        // 整张量 mul_mat_id 路径（逐位不变；三护栏：池空/段几何不全/填充未落地都回退）。
+        const bool slotDispatch = !session.slot_pools.empty() &&
+                                  layer >= 0 &&
+                                  layer < static_cast<int>(session.slot_pools.size()) &&
+                                  session.slot_pools[static_cast<std::size_t>(layer)] != nullptr &&
+                                  !weights.slot_segments.empty() &&
+                                  lw.ffn_gate_exps == 0 && lw.ffn_up_exps == 0 &&
+                                  lw.ffn_down_exps == 0;
+        if (slotDispatch) {
+            // 段几何：从 weights.slot_segments 解析本层每个专家段的 (buffer_id, seg_offset)。
+            // slot_segments 按 (layer×N + slot_index)×3+segment 排；按段缓冲 id 聚合到
+            // 专家号（第 si 槽放第 si 专家，段缓冲已 bind 到该专家段）。
+            engine::MoeExpertSlotGeom geom;
+            const int nSlots = session.slot_pools[static_cast<std::size_t>(layer)]->slotsPerLayer();
+            const int nExpert = static_cast<int>(g.n_expert);
+            geom.gate_w_bufs.assign(static_cast<std::size_t>(nExpert), 0);
+            geom.up_w_bufs.assign(static_cast<std::size_t>(nExpert), 0);
+            geom.down_w_bufs.assign(static_cast<std::size_t>(nExpert), 0);
+            geom.gate_w_offs.assign(static_cast<std::size_t>(nExpert), 0);
+            geom.up_w_offs.assign(static_cast<std::size_t>(nExpert), 0);
+            geom.down_w_offs.assign(static_cast<std::size_t>(nExpert), 0);
+            for (const auto& s : weights.slot_segments) {
+                if (s.layer != layer) continue;
+                const std::size_t idx = static_cast<std::size_t>(s.slot_index);
+                if (idx >= geom.gate_w_bufs.size()) continue;
+                switch (s.segment) {
+                    case 0:
+                        geom.gate_w_bufs[idx] = s.buffer_id;
+                        geom.gate_w_offs[idx] = 0;  // 段缓冲只装一段（整段 Q4_K）
+                        break;
+                    case 1:
+                        geom.up_w_bufs[idx] = s.buffer_id;
+                        geom.up_w_offs[idx] = 0;
+                        break;
+                    case 2:
+                        geom.down_w_bufs[idx] = s.buffer_id;
+                        geom.down_w_offs[idx] = 0;
+                        break;
+                    default: break;
+                }
+            }
+            ms = engine::moe_experts_slot_dispatch(
+                cache, queues, pool, layer,
+                *session.slot_pools[static_cast<std::size_t>(layer)], geom, cur,
+                lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
+                route.expert_ids.data(), route.weights.data(), ffn_out,
+                static_cast<std::uint32_t>(g.n_embd), static_cast<std::uint32_t>(g.n_ff), tokens,
+                static_cast<std::uint32_t>(g.n_expert), static_cast<std::uint32_t>(g.n_used),
+                task);
+        } else {
+            ms = moe_experts(cache, queues, pool, cur, lw.ffn_gate_exps, lw.ffn_up_exps,
+                             lw.ffn_down_exps, lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp,
+                             lw.ffn_up_shexp, lw.ffn_down_shexp, route.expert_ids.data(),
+                             route.weights.data(), ffn_out, static_cast<std::uint32_t>(g.n_embd),
+                             static_cast<std::uint32_t>(g.n_ff), tokens,
+                             static_cast<std::uint32_t>(g.n_expert),
+                             static_cast<std::uint32_t>(g.n_used), task);
+        }
     }
     if (!ms.ok()) return fromMoe(ms, task);
     return okStatus(task);
@@ -3462,7 +3522,8 @@ static HybridStatus runLayerImpl(rt::PipelineCache& cache, rt::QueueSet& queues,
     if (!st.ok()) return st;
     {
         RT_PROFILE_SCOPE("layer.moe_block");
-        st = runFfnBlock(cache, queues, pool, g, lw, cur2, ffnOut, tokens, sc, task);
+        st = runFfnBlock(cache, queues, pool, g, lw, cur2, ffnOut, tokens, sc, task, weights,
+                         session, il);
     }
     if (!st.ok()) return st;
 

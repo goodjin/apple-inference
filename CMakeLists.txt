@@ -2169,6 +2169,7 @@ add_executable(qwen4exp_moe_selftest
   tests/engine/qwen4exp_moe_test.cpp
   engine/qwen4exp_moe.cpp
   runtime/qwen4exp_kernels_moe.cpp
+  runtime/buffer.cpp
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_gemv>
   $<TARGET_OBJECTS:runtime_gemm>
@@ -2710,6 +2711,7 @@ add_executable(h04_simdgroup_selftest
   tests/runtime/h04_simdgroup_selftest.cpp
   engine/qwen4exp_hc.cpp
   engine/qwen4exp_moe.cpp
+  runtime/buffer.cpp  # 批3：moe_experts_slot_dispatch 引用 VESlotPool::assign/releaseOccupancy
   runtime/qwen4exp_kernels_hc.cpp
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
@@ -2821,6 +2823,7 @@ add_test(NAME h05_submit_selftest COMMAND h05_submit_selftest)
 add_executable(h06_grouped_selftest
   tests/engine/qwen4exp_moe_group_test.cpp
   engine/qwen4exp_moe.cpp
+  runtime/buffer.cpp  # 批3：moe_experts_slot_dispatch 引用 VESlotPool::assign/releaseOccupancy
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_gemv>
@@ -3725,6 +3728,7 @@ add_test(NAME qwen4exp_mix_branch_selftest COMMAND qwen4exp_mix_branch_selftest)
 # 匿名命名空间纯逻辑层），故不再单独编译 engine/qwen4exp_moe.cpp，避免重复符号。
 add_executable(qwen4exp_vd01_selftest
   tests/engine/qwen4exp_vd01_test.cpp
+  runtime/buffer.cpp  # 批3：测试 #include qwen4exp_moe.cpp，引用 VESlotPool::assign/releaseOccupancy
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_gemv>
@@ -3755,6 +3759,7 @@ add_test(NAME qwen4exp_vd01_selftest COMMAND qwen4exp_vd01_selftest)
 # 本文件（取匿名命名空间纯逻辑层），故不再单独编译 engine/qwen4exp_moe.cpp，避免重复符号。
 add_executable(qwen4exp_vd02_selftest
   tests/engine/qwen4exp_vd02_test.cpp
+  runtime/buffer.cpp  # 批3：测试 #include qwen4exp_moe.cpp，引用 VESlotPool::assign/releaseOccupancy
   runtime/qwen4exp_kernels_moe.cpp
   $<TARGET_OBJECTS:runtime_core>
   $<TARGET_OBJECTS:runtime_gemv>
