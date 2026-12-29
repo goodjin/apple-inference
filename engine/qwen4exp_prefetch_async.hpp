@@ -265,6 +265,7 @@ class PrefetchReader {
         rec.state = PrefetchJobState::Queued;
         recs_[id] = rec;
         queue_.push_back(id);
+        if (queue_.size() > queue_depth_max_) queue_depth_max_ = queue_.size();
         ++submitted_;
         if (out_id != nullptr) *out_id = id;
         cv_.notify_all();
@@ -400,6 +401,7 @@ class PrefetchReader {
     std::uint64_t readerExitCount() { std::lock_guard<std::mutex> lk(mu_); return reader_exits_; }
     std::uint64_t queueFullCount() { std::lock_guard<std::mutex> lk(mu_); return queue_full_; }
     std::uint64_t enqueueTimeoutCount() { std::lock_guard<std::mutex> lk(mu_); return enqueue_timeouts_; }
+    std::uint64_t queueDepthMax() { std::lock_guard<std::mutex> lk(mu_); return queue_depth_max_; }
 
   private:
     struct JobRecord {
@@ -510,6 +512,7 @@ class PrefetchReader {
     std::uint64_t reader_exits_ = 0;
     std::uint64_t queue_full_ = 0;
     std::uint64_t enqueue_timeouts_ = 0;
+    std::uint64_t queue_depth_max_ = 0;
 };
 
 }  // namespace engine

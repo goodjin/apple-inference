@@ -43,6 +43,7 @@
 #include "qwen4exp_precision.hpp"  // K03：分层精度实验开关（默认全关）
 #include "qwen4exp_kernels_qsa.hpp"
 #include "qwen4exp_overmem.hpp"  // VC04：超内存预检 / allocAndRead 拆分
+#include "qwen4exp_profile.hpp"  // v2 埋点（QWEN4EXP_PROFILE；默认关零开销）
 #include "h06_switch.hpp"        // 批1：H06 grouped 开关（与超内存槽位路径互斥判定）
 #include "vd01_switch.hpp"       // 批4：VD01 同步按需读开关（显式同步路径 / 回退终点）
 #include "qwen4exp_guard.hpp"    // VC03-2：§6.1 纯预算函数 guardSolveSlotBudget（准入反算 N）
@@ -1294,6 +1295,14 @@ HybridStatus load_qwen4exp_weights(rt::BufferPool& pool, const Qwen4expPlan& pla
             budget_out->total_aligned_experts_bytes =
                 static_cast<std::int64_t>(totalExperts);
             budget_out->slots = static_cast<std::uint64_t>(slots_per_layer);
+            rt::qprof::noteBudget(
+                hasLimit ? static_cast<std::uint64_t>(limitL) : 0,
+                static_cast<std::uint64_t>(wFix), static_cast<std::uint64_t>(sStateEst),
+                0, static_cast<std::uint64_t>(rInflightEst),
+                static_cast<std::uint64_t>(perExpert) * static_cast<std::uint64_t>(slots_per_layer),
+                static_cast<std::uint64_t>(slots_per_layer),
+                static_cast<std::uint64_t>(perExpert),
+                static_cast<std::uint64_t>(totalExperts), "load");
         }
 
         for (int il = 0; il < hp.block_count; ++il) {
@@ -2372,6 +2381,7 @@ HybridStatus open_qwen4exp_session(rt::BufferPool& pool, const Qwen4expPlan& pla
     s.tokens_seen.reserve(max_ctx);
     // 批1：会话状态字节（S_state 口径）= open 期分配汇总（与 clear_ranges 登记一致）。
     s.state_bytes = stateBytesTotal;
+    rt::qprof::noteEnginePeak(static_cast<std::uint64_t>(s.state_bytes));
     out = std::move(s);
     return okStatus(task);
 }
@@ -3406,6 +3416,17 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
             weights.overmem_storage->hasLayerGeom(layer);
         const engine::OverMemExpertPath expertPath = engine::selectOverMemExpertPath(
             overmemOn, rt::vd01SyncReadEnabled(), slotAvailable, storageReady);
+        MoeExpertPathStats pathStats;
+        MoeExpertPathStats* pathStatsPtr = rt::qprof::enabled() ? &pathStats : nullptr;
+        if (rt::qprof::enabled() && overmemOn &&
+            expertPath != engine::OverMemExpertPath::SlotDispatch) {
+            const char* reason = "other";
+            if (rt::vd01SyncReadEnabled()) reason = "sync_env";
+            else if (!poolReady) reason = "no_slot_pool";
+            else if (!slotAvailable) reason = "slot_geom_incomplete";
+            else if (!storageReady) reason = "storage_not_ready";
+            rt::qprof::noteFallback(layer, "moe_path", reason);
+        }
         if (expertPath == engine::OverMemExpertPath::SyncRead) {
             ms = engine::moe_experts_sync_read_dispatch(
                 cache, queues, pool, layer, *weights.overmem_storage, cur,
@@ -3413,7 +3434,7 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
                 route.expert_ids.data(), route.weights.data(), ffn_out,
                 static_cast<std::uint32_t>(g.n_embd), static_cast<std::uint32_t>(g.n_ff), tokens,
                 static_cast<std::uint32_t>(g.n_expert), static_cast<std::uint32_t>(g.n_used),
-                task);
+                task, pathStatsPtr);
         } else if (expertPath == engine::OverMemExpertPath::SlotDispatch) {
             // 批4：槽位段缓冲按 slot_index 索引（内容随 assign/驱逐复用变化）；未命中由
             // slot_dispatch 从 weights.overmem_storage 重读并校验，唯一专家 > 槽数时分波。
@@ -3441,7 +3462,7 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
                 route.expert_ids.data(), route.weights.data(), ffn_out,
                 static_cast<std::uint32_t>(g.n_embd), static_cast<std::uint32_t>(g.n_ff), tokens,
                 static_cast<std::uint32_t>(g.n_expert), static_cast<std::uint32_t>(g.n_used),
-                task, weights.overmem_storage.get());
+                task, weights.overmem_storage.get(), pathStatsPtr);
         } else {
             ms = moe_experts(cache, queues, pool, cur, lw.ffn_gate_exps, lw.ffn_up_exps,
                              lw.ffn_down_exps, lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp,
@@ -3450,6 +3471,51 @@ HybridStatus runFfnBlock(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buf
                              static_cast<std::uint32_t>(g.n_ff), tokens,
                              static_cast<std::uint32_t>(g.n_expert),
                              static_cast<std::uint32_t>(g.n_used), task);
+        }
+        if (rt::qprof::enabled() &&
+            expertPath == engine::OverMemExpertPath::FullMemory) {
+            rt::qprof::LayerNote ln;
+            ln.layer = layer;
+            ln.path = expertPath == engine::OverMemExpertPath::SyncRead
+                          ? "SyncRead"
+                          : (expertPath == engine::OverMemExpertPath::SlotDispatch ? "SlotDispatch"
+                                                                                  : "FullMemory");
+            ln.tokens = tokens;
+            ln.routed = static_cast<std::uint64_t>(tokens) * g.n_used;
+            ln.distinct = pathStats.unique_experts;
+            ln.hits = pathStats.content_hits;
+            ln.misses = pathStats.content_misses;
+            ln.evictions = pathStats.evictions;
+            ln.reads = pathStats.reads;
+            ln.retries = pathStats.retries;
+            ln.read_bytes = pathStats.read_bytes;
+            ln.waves = pathStats.waves;
+            if (poolReady) {
+                const rt::VESlotPool& sp = *session.slot_pools[static_cast<std::size_t>(layer)];
+                ln.slot_n = static_cast<std::uint64_t>(sp.slotsPerLayer());
+                const rt::VEBufferStats ps = sp.stats();
+                ln.slot_live = ps.liveCount;
+                ln.slot_inflight = ps.inFlightCount;
+                ln.slot_pins = ps.pinsTotal;
+                if (ps.liveCount > 0 && ps.liveBytes > 0) {
+                    const std::uint64_t perSlot = ps.liveBytes / ps.liveCount;
+                    ln.slot_peak = perSlot > 0 ? ps.peakBytes / perSlot : 0;
+                }
+            }
+            ln.wave_c = pathStats.wave_capacity;
+            ln.prefetch_active = pathStats.prefetch_active;
+            ln.prefetch_double = pathStats.prefetch_double_buffer;
+            ln.prefetch_submitted = pathStats.prefetch_submitted;
+            ln.prefetch_settled = pathStats.prefetch_settled;
+            ln.prefetch_fallback_sync = pathStats.prefetch_fallback_sync;
+            ln.prefetch_queue_full = pathStats.prefetch_queue_full;
+            ln.prefetch_enq_timeouts = pathStats.prefetch_enqueue_timeouts;
+            ln.prefetch_cancelled = pathStats.prefetch_cancelled;
+            ln.prefetch_late_writes = pathStats.prefetch_late_writes;
+            ln.prefetch_reclaimed = pathStats.prefetch_reclaimed;
+            ln.prefetch_isolated = pathStats.prefetch_isolated;
+            ln.fallback_reason = pathStats.fallback_reason.c_str();
+            rt::qprof::noteLayer(ln);
         }
     }
     if (!ms.ok()) return fromMoe(ms, task);
@@ -4652,6 +4718,15 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
     out.prompt_tokens = prompt_tokens;
     out.prompt_ids.assign(prompt_ids, prompt_ids + prompt_tokens);
     out.step_logits.clear();
+    const std::int64_t qreq = rt::qprof::nextRequestId();
+    const std::int64_t qArrival = rt::qprof::enabled() ? rt::qprof::nowNs() : 0;
+    std::int64_t qPrefillNs = 0, qDecodeNs = 0;
+    if (rt::qprof::enabled()) rt::qprof::noteRequestArrival(qreq, "generate");
+    auto qEnd = [&](const char* reason, std::uint64_t tokens) {
+        if (!rt::qprof::enabled()) return;
+        rt::qprof::noteRequestEnd(qreq, reason, tokens, rt::qprof::nowNs() - qArrival, qPrefillNs,
+                                  qDecodeNs, 0);
+    };
 
     // J04a：开关 QWEN4EXP_SCHEDULER=1 → 同一个请求交给调度器（单 job、块步骤驱动）；
     // 默认关 → 下面的直通循环一行未变（关态等价）。
@@ -4666,6 +4741,7 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
         HybridStatus st = sched.submit(session, prompt_ids, prompt_tokens, eos_id, max_tokens,
                                        collect_logits, &job, should_cancel, 1u, task);
         if (!st.ok()) return st;
+        sched.setProfileReq(job, qreq);
         st = sched.run(task);
         const Qwen4expGenerateResult* res = sched.job_result(job);
         const HybridStatus* jst = sched.job_status(job);
@@ -4676,6 +4752,7 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
         } else if (!st.ok()) {
             finalSt = st;
         }
+        qEnd(finalSt.ok() ? out.finish_reason.c_str() : "error", out.tokens.size());
         sched.prune(job);
         return finalSt;
     }
@@ -4707,11 +4784,19 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
     // prompt prefill（T = prompt_tokens）：logits 取最后一个位置
     {
         RT_PROFILE_SCOPE("gen.prefill");
+        const std::int64_t t0 = rt::qprof::enabled() ? rt::qprof::nowNs() : 0;
         st = appendImpl(cache, queues, pool, plan, weights, session, prompt_ids, prompt_tokens,
                         logitsBuf, prefillFused ? argmaxP : nullptr, task, Qwen4expLayerExport{},
                         nullptr);
+        if (rt::qprof::enabled()) {
+            qPrefillNs = rt::qprof::nowNs() - t0;
+            rt::qprof::notePrefill(qreq, prompt_tokens, qPrefillNs, prompt_tokens, "cold");
+        }
     }
-    if (!st.ok()) return st;
+    if (!st.ok()) {
+        qEnd("error", 0);
+        return st;
+    }
 
     auto argmaxRow = [&](const float* row) -> std::int32_t {
         std::int32_t best = 0;
@@ -4726,6 +4811,8 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
     };
 
     std::uint32_t generated = 0;
+    std::int64_t qPrevConfirm = rt::qprof::enabled() ? rt::qprof::nowNs() : 0;
+    std::int64_t qLastStepNs = 0;
     while (generated < max_tokens) {
         if (should_cancel && should_cancel()) {
             out.cancelled = true;
@@ -4755,6 +4842,13 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
         }
         out.tokens.push_back(tok);
         ++generated;
+        if (rt::qprof::enabled()) {
+            const std::int64_t now = rt::qprof::nowNs();
+            if (generated > 1) {
+                rt::qprof::noteDecode(qreq, generated - 1, qLastStepNs, now - qPrevConfirm, 1);
+            }
+            qPrevConfirm = now;
+        }
         if (generated >= max_tokens) {
             out.finish_reason = "length";
             break;
@@ -4763,11 +4857,20 @@ HybridStatus generate_qwen4exp(rt::PipelineCache& cache, rt::QueueSet& queues,
         const std::int32_t one = tok;
         {
             RT_PROFILE_SCOPE("gen.decode_step");
+            const std::int64_t t0 = rt::qprof::enabled() ? rt::qprof::nowNs() : 0;
             st = appendImpl(cache, queues, pool, plan, weights, session, &one, 1, logitsBuf,
                             fuseOut ? argmaxP : nullptr, task, Qwen4expLayerExport{}, nullptr);
+            if (rt::qprof::enabled()) {
+                qLastStepNs = rt::qprof::nowNs() - t0;
+                qDecodeNs += qLastStepNs;
+            }
         }
-        if (!st.ok()) return st;
+        if (!st.ok()) {
+            qEnd("error", out.tokens.size());
+            return st;
+        }
     }
+    qEnd(out.finish_reason.empty() ? "length" : out.finish_reason.c_str(), out.tokens.size());
     return okStatus(task);
 }
 

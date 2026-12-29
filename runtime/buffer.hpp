@@ -142,6 +142,7 @@ struct VEBufferStats {
     std::uint64_t reuseHits = 0;    // 复用命中次数（同 (层,专家) 再取用）
     std::uint64_t evictCount = 0;   // 累计驱逐次数（无空槽时按策略选可驱逐槽位复用）
     Bytes peakBytes = 0;            // liveBytes 的历史最大值（单调不减）
+    std::uint64_t pinsTotal = 0;    // 埋点（qwen4exp_profile）：当前全部槽位占用数之和
 };
 
 // 驱逐选择策略（VE02，architecture.md §7.2「层内 LRU」）。无空槽时从可驱逐槽位里按

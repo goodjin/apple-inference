@@ -2,6 +2,7 @@
 // 口径见 qwen4exp_int.hpp 文件头；不改任何源的判定逻辑、不改验证器判定逻辑
 // （胶水只经 Qwen4expSpecGlue / VerifyOptions 的可选字段传入，默认 nullptr = 零变化）。
 #include "qwen4exp_int.hpp"
+#include "qwen4exp_profile.hpp"
 
 #include "qwen4exp_draft.hpp"
 #include "qwen4exp_draft_dflash.hpp"
@@ -163,6 +164,13 @@ HybridStatus generate_qwen4exp_spec_integrated(
                                       prompt_tokens, eos_id, max_tokens, nullptr, cfg, out,
                                       should_cancel, task);
     }
+    const std::int64_t qreq = rt::qprof::nextRequestId();
+    const std::int64_t qArrival = rt::qprof::enabled() ? rt::qprof::nowNs() : 0;
+    if (rt::qprof::enabled()) rt::qprof::noteRequestArrival(qreq, "generate_spec");
+    auto qEnd = [&](const char* reason, std::uint64_t tokens) {
+        if (!rt::qprof::enabled()) return;
+        rt::qprof::noteRequestEnd(qreq, reason, tokens, rt::qprof::nowNs() - qArrival, 0, 0, 0);
+    };
 
     if (adaptiveMode) {
         // ---- I07 自适应模式：全部可加载候选源 + 完整胶水 + AdaptiveDraftSource 包装 ----
@@ -380,6 +388,7 @@ HybridStatus generate_qwen4exp_spec_integrated(
     if (stats != nullptr && gctx.mtp != nullptr) {
         stats->nextn_fail_count = gctx.mtp->nextn_fail_count();
     }
+    qEnd(st.ok() ? out.finish_reason.c_str() : "error", out.tokens.size());
     return st;
 }
 

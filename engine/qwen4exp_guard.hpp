@@ -318,6 +318,14 @@ public:
     // 恢复接收（压力解除后调用；守卫只记账，不另做）。
     void resumeAdmit() { admit_paused_ = false; }
 
+    // 埋点（qwen4exp_profile）：admit/pressureCheck 的公开入口在返回前记一笔。
+    GuardDecision admitImpl(const GuardBreakdown& breakdown);
+    GuardDecision pressureCheckImpl(const GuardBreakdown& breakdown,
+                                    std::uint64_t evictable_bytes,
+                                    std::uint64_t shrinkable_bytes,
+                                    const std::function<std::uint64_t()>& evict_fn,
+                                    const std::function<std::uint64_t()>& shrink_fn);
+
     // 分项追踪器（失效采样只读引用其登记，不另记一份字节账）。
     GuardBreakdownTracker& tracker() { return tracker_; }
     const GuardBreakdownTracker& tracker() const { return tracker_; }

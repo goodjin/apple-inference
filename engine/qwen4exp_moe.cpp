@@ -14,6 +14,7 @@
 #include "h06_switch.hpp"
 #include "mul_mat_id_q4_k_simdgroup.hpp"
 #include "qwen4exp_kernels_moe.hpp"
+#include "qwen4exp_profile.hpp"
 #include "qwen4exp_prefetch_async.hpp"
 #include "force_baseline.hpp"
 #include "profile.hpp"
@@ -1573,6 +1574,7 @@ MoeStatus moe_experts_slot_dispatch(
     std::uint64_t asyncSubmitted = 0, asyncClaimed = 0, asyncSettled = 0, asyncCancelled = 0;
     std::uint64_t asyncFbSync = 0, asyncQueueFull = 0, asyncEnqTimeouts = 0;
     std::uint64_t asyncLateW = 0, asyncReclaimed = 0, asyncIsolates = 0, asyncReaderExits = 0;
+    std::uint64_t asyncOrphaned = 0;
     std::string asyncReason;
 
     // 波内计算（给定路由槽位子集 + 专家→槽位映射）：与批3/批4 逐句同口径（同内核、
@@ -1701,6 +1703,9 @@ MoeStatus moe_experts_slot_dispatch(
             const std::size_t W = w1 - w0;
             const std::uint64_t batchId = nextSlotBatchId();
             ++waves;
+            const bool qp = rt::qprof::enabled();
+            const std::int64_t qT0 = qp ? rt::qprof::nowNs() : 0;
+            std::int64_t qReadEnd = qT0;
             std::vector<std::pair<std::uint32_t, int>> assigned;  // (expert, slot_index)
             assigned.reserve(W);
             auto releaseAssigned = [&]() {
@@ -1754,6 +1759,7 @@ MoeStatus moe_experts_slot_dispatch(
                     }
                 }
             }
+            if (qp) qReadEnd = rt::qprof::nowNs();
             // 本波涉及的全局 slot 序（expert_ids 原序中的位置）。
             std::vector<std::uint32_t> waveSlots;
             waveSlots.reserve(totalSlots);
@@ -1777,6 +1783,16 @@ MoeStatus moe_experts_slot_dispatch(
             if (rs.code != rt::Status::Code::Ok) {
                 releaseAssigned();
                 return fail(rs, errObj != nullptr ? errObj : "wave_compute");
+            }
+            if (qp) {
+                const std::int64_t qEnd = rt::qprof::nowNs();
+                const std::uint64_t totalWaves =
+                    (uniq.size() + static_cast<std::size_t>(nSlots) - 1) /
+                    static_cast<std::size_t>(nSlots);
+                rt::qprof::noteWave(layer, waves, totalWaves, W,
+                                    static_cast<std::uint64_t>(nSlots),
+                                    static_cast<std::uint64_t>(nSlots), qEnd - qReadEnd,
+                                    qReadEnd - qT0, 0, "sync_slot");
             }
             releaseAssigned();
         }
@@ -1969,6 +1985,10 @@ MoeStatus moe_experts_slot_dispatch(
         bool asyncFailed = false;
         MoeStatus asyncErr;
         for (std::size_t wi = 0; wi < wplan.size() && !asyncFailed; ++wi) {
+            const bool qp = rt::qprof::enabled();
+            const std::int64_t qWaveStart = qp ? rt::qprof::nowNs() : 0;
+            std::int64_t qComputeNs = 0, qWaitNs = 0, qPrepareEnd = qWaveStart;
+            std::int64_t qLastComputeEnd = qWaveStart;
             // 1) 本波计算前先把下一波 assign+入队（本波计算时读下一波）。仅当两波 expert
             //    数之和 ≤ 槽数 N（双缓冲 C ≤ N/2 自动满足）才提前；否则等本波还 pin 后再准备。
             bool nextPrepared = false;
@@ -1983,20 +2003,27 @@ MoeStatus moe_experts_slot_dispatch(
                     nextPrepared = true;
                 }
             }
+            if (qp) qPrepareEnd = rt::qprof::nowNs();
             // 2) 先算本波已就绪部分（命中 + 同步回退补读）——与在途预取读重叠。
             std::sort(cur.readySlots.begin(), cur.readySlots.end());
             const char* errObj = nullptr;
             if (!cur.readySlots.empty()) {
+                const std::int64_t qc0 = qp ? rt::qprof::nowNs() : 0;
                 rs = computeSlots(cur.readySlots, cur.assigned, errObj);
                 if (rs.code != rt::Status::Code::Ok) {
                     asyncErr = runtimeError(rs, errObj != nullptr ? errObj : "wave_compute", task);
                     asyncFailed = true;
                     break;
                 }
+                if (qp) {
+                    qLastComputeEnd = rt::qprof::nowNs();
+                    qComputeNs += qLastComputeEnd - qc0;
+                }
             }
             // 3) 等本波预取读完成（带超时）。超时/预取不可用按 §9.3 判：
             //    未领取 → 撤销（无旧写）→ 原槽同步补读；旧读未停（已领取）→ 隔离计费、零重写。
             std::vector<std::uint32_t> afterWait;
+            const std::int64_t qw0 = qp ? rt::qprof::nowNs() : 0;
             for (auto& je : cur.jobs) {
                 PrefetchJobOutcome oc;
                 bool got = reader.waitFor(je.id, cfg.wait_timeout_ms, &oc);
@@ -2079,17 +2106,36 @@ MoeStatus moe_experts_slot_dispatch(
                     break;
                 }
             }
+            if (qp) qWaitNs += rt::qprof::nowNs() - qw0;
             if (asyncFailed) break;
             // 4) 计算本波余下（预取/同步补读完成）的槽位。
             std::sort(afterWait.begin(), afterWait.end());
             if (!afterWait.empty()) {
                 errObj = nullptr;
+                const std::int64_t qc0 = qp ? rt::qprof::nowNs() : 0;
                 rs = computeSlots(afterWait, cur.assigned, errObj);
                 if (rs.code != rt::Status::Code::Ok) {
                     asyncErr = runtimeError(rs, errObj != nullptr ? errObj : "wave_compute", task);
                     asyncFailed = true;
                     break;
                 }
+                if (qp) {
+                    qLastComputeEnd = rt::qprof::nowNs();
+                    qComputeNs += qLastComputeEnd - qc0;
+                }
+            }
+            if (qp) {
+                // 重叠口径（估算）：下一波预取已入队时，本波计算区间与「下一波读取在途
+                // 窗口」的重叠 = 本波计算结束时刻 − 下一波入队完成时刻（夹到 [0, compute]）。
+                std::int64_t overlap = 0;
+                if (nextPrepared && qLastComputeEnd > qPrepareEnd) {
+                    overlap = qLastComputeEnd - qPrepareEnd;
+                    if (overlap > qComputeNs) overlap = qComputeNs;
+                }
+                rt::qprof::noteWave(layer, wi + 1, wplan.size(), cur.assigned.size(),
+                                    static_cast<std::uint64_t>(nSlots), static_cast<std::uint64_t>(C),
+                                    qComputeNs, qWaitNs, overlap,
+                                    doubleBuf ? "async_double" : "async_single");
             }
             // 5) 还本波 pin；推进到下一波（已提前准备的直接切换，否则现在准备）。
             releasePrepared(cur);
@@ -2144,6 +2190,8 @@ MoeStatus moe_experts_slot_dispatch(
         asyncClaimed = reader.claimedCount();
         asyncSettled = settledLocal;
         asyncCancelled = reader.cancelledCount() + reader.orphanedCount();
+        asyncOrphaned = reader.orphanedCount();
+        rt::qprof::notePrefetchQueueDepth(reader.queueDepthMax());
         asyncFbSync = fbSync;
         asyncQueueFull = reader.queueFullCount();
         asyncEnqTimeouts = reader.enqueueTimeoutCount();
@@ -2246,6 +2294,45 @@ MoeStatus moe_experts_slot_dispatch(
         stats->prefetch_isolated = asyncIsolates;
         stats->prefetch_reader_exits = asyncReaderExits;
         stats->fallback_reason = asyncReason;
+    }
+    if (rt::qprof::enabled()) {
+        rt::qprof::LayerNote ln;
+        ln.layer = layer;
+        ln.path = "SlotDispatch";
+        ln.tokens = tokens;
+        ln.routed = totalSlots;
+        ln.distinct = static_cast<std::uint64_t>(uniq.size());
+        ln.hits = hits;
+        ln.misses = misses;
+        ln.evictions = evictions;
+        ln.reads = storage ? storage->reader().totalReads() - readsBefore : 0;
+        ln.retries = storage ? storage->reader().totalRetries() - retriesBefore : 0;
+        ln.read_bytes = storage ? storage->reader().totalBytesRead() - bytesBefore : 0;
+        ln.waves = waves;
+        ln.slot_n = static_cast<std::uint64_t>(nSlots);
+        ln.wave_c = asyncActive ? asyncWaveCap : static_cast<std::uint64_t>(nSlots);
+        ln.prefetch_active = asyncActive;
+        ln.prefetch_double = asyncDoubleBuf;
+        ln.prefetch_submitted = asyncSubmitted;
+        ln.prefetch_settled = asyncSettled;
+        ln.prefetch_fallback_sync = asyncFbSync;
+        ln.prefetch_queue_full = asyncQueueFull;
+        ln.prefetch_enq_timeouts = asyncEnqTimeouts;
+        ln.prefetch_cancelled = asyncCancelled;
+        ln.prefetch_orphaned = asyncOrphaned;
+        ln.prefetch_late_writes = asyncLateW;
+        ln.prefetch_reclaimed = asyncReclaimed;
+        ln.prefetch_isolated = asyncIsolates;
+        ln.fallback_reason = asyncReason.c_str();
+        const rt::VEBufferStats ps = slot_pool.stats();
+        ln.slot_live = ps.liveCount;
+        ln.slot_inflight = ps.inFlightCount;
+        ln.slot_pins = ps.pinsTotal;
+        if (ps.liveCount > 0 && ps.liveBytes > 0) {
+            const std::uint64_t perSlot = ps.liveBytes / ps.liveCount;
+            ln.slot_peak = perSlot > 0 ? ps.peakBytes / perSlot : 0;
+        }
+        rt::qprof::noteLayer(ln);
     }
     return okStatus(task);
 }
@@ -2563,6 +2650,20 @@ MoeStatus moe_experts_sync_read_dispatch(
         stats->temp_bytes = tempBytes;
         stats->reads = storage.reader().totalReads() - readsBefore;
         stats->retries = storage.reader().totalRetries() - retriesBefore;
+    }
+    if (rt::qprof::enabled()) {
+        rt::qprof::LayerNote ln;
+        ln.layer = layer;
+        ln.path = "SyncRead";
+        ln.tokens = tokens;
+        ln.routed = totalSlots;
+        ln.distinct = uniq.size();
+        ln.reads = storage.reader().totalReads() - readsBefore;
+        ln.retries = storage.reader().totalRetries() - retriesBefore;
+        ln.read_bytes = storage.reader().totalBytesRead() - bytesBefore;
+        ln.wave_c = 0;
+        ln.slot_n = 0;
+        rt::qprof::noteLayer(ln);
     }
     return okStatus(task);
 }

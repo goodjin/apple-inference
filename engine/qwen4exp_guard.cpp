@@ -5,6 +5,7 @@
 // 限额 / 分项 / 在途 / 终态机制。数值正确性底线：任何路径无法证明与原路径一致
 // 即停该接入、上报。
 #include "qwen4exp_guard.hpp"
+#include "qwen4exp_profile.hpp"
 
 #include "qwen4exp.hpp"  // HybridStatus（守卫 env 开关返回裁决；仅 .cpp 引用，头仍前向声明）
 
@@ -277,6 +278,12 @@ bool MemoryGuard::breakdownFromPlan(std::uint64_t w_fix, std::uint64_t s_state,
 }
 
 GuardDecision MemoryGuard::admit(const GuardBreakdown& breakdown) {
+    GuardDecision d = admitImpl(breakdown);
+    rt::qprof::noteGuard("admit", toString(d.code), d.total, d.limit_bytes, d.ok());
+    return d;
+}
+
+GuardDecision MemoryGuard::admitImpl(const GuardBreakdown& breakdown) {
     // 1. 限额 L 算不出：拒绝（缺采样/缺 H/缺 B_cap，绝不当 0 放行）。
     if (!limit_.available()) {
         GuardDecision d;
@@ -355,6 +362,17 @@ GuardDecision MemoryGuard::admit(const GuardBreakdown& breakdown) {
 }
 
 GuardDecision MemoryGuard::pressureCheck(const GuardBreakdown& breakdown,
+                                        std::uint64_t evictable_bytes,
+                                        std::uint64_t shrinkable_bytes,
+                                        const std::function<std::uint64_t()>& evict_fn,
+                                        const std::function<std::uint64_t()>& shrink_fn) {
+    GuardDecision d = pressureCheckImpl(breakdown, evictable_bytes, shrinkable_bytes, evict_fn,
+                                        shrink_fn);
+    rt::qprof::noteGuard("pressure", toString(d.code), d.total, d.limit_bytes, d.ok());
+    return d;
+}
+
+GuardDecision MemoryGuard::pressureCheckImpl(const GuardBreakdown& breakdown,
                                         std::uint64_t evictable_bytes,
                                         std::uint64_t shrinkable_bytes,
                                         const std::function<std::uint64_t()>& evict_fn,

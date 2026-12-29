@@ -22,6 +22,7 @@
 #include "qwen4exp_autotune.hpp"
 #include "qwen4exp_evict.hpp"
 #include "qwen4exp_guard.hpp"  // VG01 统一预算守卫（serve 全入口接线；env QWEN4EXP_GUARD 默认 0 = 关）
+#include "qwen4exp_profile.hpp"  // v2 埋点（QWEN4EXP_PROFILE；默认关零开销）
 #include "qwen4exp_hc.hpp"
 #include "qwen4exp_prefix.hpp"
 #include "qwen4exp_prefix_fp.hpp"
@@ -719,6 +720,10 @@ struct Server::Impl {
         std::string prefix_lookup;
         std::uint32_t prefix_seeded_tokens = 0;
         std::uint64_t prefix_checkpoint_id = 0;
+        // 埋点（QWEN4EXP_PROFILE 开时有效；关时恒 0 不参与任何逻辑）。
+        std::int64_t prof_req = 0;
+        std::int64_t prof_arrival = 0;
+        std::int64_t prof_queue_ns = 0;
     };
 
     // 请求登记表（线程安全）：活动 + 最近完成的（幂等重放）；完成快照与登记表**同窗口
@@ -1607,6 +1612,15 @@ struct Server::Impl {
             req->prefix_seeded_tokens = seeded;
             req->prefix_checkpoint_id = hitCheckpoint;
             cancelNow = req->cancel_requested;
+            if (rt::qprof::enabled() && req->prof_req != 0) {
+                req->prof_queue_ns = rt::qprof::nowNs() - req->prof_arrival;
+                rt::qprof::noteRequestQueued(req->prof_req, req->prof_queue_ns);
+                const char* cstate = seeded > 0 ? "prefix_hit"
+                                                : (outcomeStr == "computed_new" ? "prefix_miss"
+                                                                                : "cold");
+                rt::qprof::noteCacheState(req->prof_req, cstate, seeded);
+                sched.setProfileReq(job, req->prof_req);
+            }
         }
         if (cancelNow) sched.request_cancel(job);  // 竞态：取消先于 job_id 可见
         Active act;
@@ -1718,6 +1732,11 @@ struct Server::Impl {
             snap = snapshotLocked(*req);
             req->cv.notify_all();
         }
+        if (rt::qprof::enabled() && req->prof_req != 0) {
+            rt::qprof::noteRequestEnd(req->prof_req, finish.c_str(), snap.token_ids.size(),
+                                      rt::qprof::nowNs() - req->prof_arrival, 0, 0,
+                                      req->prof_queue_ns);
+        }
         completedRecord(req, snap);
     }
 
@@ -1780,6 +1799,11 @@ struct Server::Impl {
             req->error_message = emsg;
             snap = snapshotLocked(*req);
             req->cv.notify_all();
+        }
+        if (rt::qprof::enabled() && req->prof_req != 0) {
+            rt::qprof::noteRequestEnd(req->prof_req, finish.c_str(), snap.token_ids.size(),
+                                      rt::qprof::nowNs() - req->prof_arrival, 0, 0,
+                                      req->prof_queue_ns);
         }
         completedRecord(req, snap);
     }
@@ -2410,6 +2434,11 @@ struct Server::Impl {
         req->created_unix = static_cast<std::uint64_t>(::time(nullptr));
         req->prompt_tokens = static_cast<std::uint32_t>(p.ids.size());
         req->prefix_domain = p.domain;
+        if (rt::qprof::enabled()) {
+            req->prof_req = rt::qprof::nextRequestId();
+            req->prof_arrival = rt::qprof::nowNs();
+            rt::qprof::noteRequestArrival(req->prof_req, "serve");
+        }
         registry[p.id] = req;
         ++outstanding_count;
         outstanding_atomic.store(outstanding_count, std::memory_order_release);
@@ -2951,6 +2980,7 @@ void autotuneResetH03Cache() {
 }  // namespace
 
 int serveMain(int argc, char** argv) {
+    rt::qprof::AutoDump qprof_auto_dump;
     namespace fs = std::filesystem;
     ServeConfig cfg;
     cfg.port = 8317;

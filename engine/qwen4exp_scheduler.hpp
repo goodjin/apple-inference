@@ -228,6 +228,9 @@ class Qwen4expScheduler {
     std::size_t ready_count() const;
     const std::vector<Qwen4expSchedBlockLog>& block_log() const;
 
+    // 埋点（QWEN4EXP_PROFILE 开时有效）：把 job 关联到埋点请求 id（serve/generate 用）。
+    void setProfileReq(Qwen4expSchedJobId id, std::int64_t req);
+
     // 清理已结束（Done/Cancelled/Failed）的 job：释放其块执行器（会话级 Scratch 归还池）
     // 并删除记录（id 失效、不可再查询/取消）。活动 job（Queued）→ false（不清理）；
     // 不存在 → false。

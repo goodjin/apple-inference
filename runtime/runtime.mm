@@ -23,6 +23,7 @@
 #include "queue.hpp"
 #include "pipeline.hpp"
 #include "profile.hpp"
+#include "qwen4exp_profile.hpp"
 #include "force_baseline.hpp"
 
 #include <algorithm>
@@ -1343,6 +1344,7 @@ Status QueueSet::submit(QueueId queue, const std::vector<KernelArgDesc>& args,
         deferredObserver(out, deferredCompletion);
     }
     if (profOn) profile::note_submit(profile::now_ns() - profT0);
+    qprof::noteSubmit(profile::now_ns() - profT0);
     return ok();
 }
 
@@ -1419,6 +1421,7 @@ Status QueueSet::submitBatch(QueueId queue, const std::vector<BatchCommand>& com
         deferredObserver(out, deferredCompletion);
     }
     if (profOn) profile::note_submit(profile::now_ns() - profT0);
+    qprof::noteSubmit(profile::now_ns() - profT0);
     return ok();
 }
 
@@ -1490,6 +1493,12 @@ Status QueueSet::wait(BatchId id, std::uint64_t timeoutMs, BatchInfo& out) {
                                         [&record] { return record->finished; });
     snapshotLocked(*record, out);
     if (profOn) profile::note_wait(profile::now_ns() - profT0, out.gpuStart, out.gpuEnd);
+    {
+        const std::int64_t wns = profile::now_ns() - profT0;
+        double gns = 0.0;
+        if (out.gpuEnd > out.gpuStart && out.gpuStart > 0.0) gns = (out.gpuEnd - out.gpuStart) * 1e9;
+        qprof::noteWait(wns, gns);
+    }
     if (!done) {
         // 超时：Timeout（retryable=true 由 retryable() 推出）+ 当前快照。
         return makeStatus(Status::Code::Timeout, kStageQueue, "", id,

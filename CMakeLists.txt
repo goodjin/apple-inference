@@ -3884,3 +3884,28 @@ target_include_directories(qwen4exp_storage_selftest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qwen4exp_storage_selftest PRIVATE "-framework Metal" "-framework Foundation")
 add_test(NAME qwen4exp_storage_selftest COMMAND qwen4exp_storage_selftest)
+
+# --- v2 埋点（QWEN4EXP_PROFILE=counters|timeline；qwen4exp_profile_selftest）--------
+# tests/engine/qwen4exp_profile_test.cpp：开关矩阵与关态零行为、关态/timeline 逐位一致、
+# counters 快照与真实槽位分派运行计数自洽、timeline 事件单调与类型齐全且 JSON 可解析、
+# 环形缓冲容量上限与采样率。复用 storage 测试的合成 fixture（同一 TU include）。
+add_executable(qwen4exp_profile_selftest
+  tests/engine/qwen4exp_profile_test.cpp
+  engine/qwen4exp_moe.cpp
+  engine/qwen4exp_storage.cpp
+  runtime/buffer.cpp
+  runtime/qwen4exp_kernels_moe.cpp
+  $<TARGET_OBJECTS:runtime_core>
+  $<TARGET_OBJECTS:runtime_gemv>
+  $<TARGET_OBJECTS:runtime_gemm>
+  $<TARGET_OBJECTS:runtime_gemm_q4_k_simdgroup>
+  $<TARGET_OBJECTS:runtime_gemm_q8_0_simdgroup>
+  $<TARGET_OBJECTS:runtime_mul_mat_id_q4_k_simdgroup>)
+target_compile_options(qwen4exp_profile_selftest PRIVATE
+  $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall -Wextra -Wpedantic>)
+target_include_directories(qwen4exp_profile_selftest PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qwen4exp_profile_selftest PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME qwen4exp_profile_selftest COMMAND qwen4exp_profile_selftest)

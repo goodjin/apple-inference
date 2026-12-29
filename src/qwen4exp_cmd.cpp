@@ -14,6 +14,7 @@
 #include "device.hpp"
 #include "pipeline.hpp"
 #include "queue.hpp"
+#include "qwen4exp_profile.hpp"
 #include "tokenizer.hpp"
 #include "profile.hpp"
 #include "force_baseline.hpp"
@@ -235,6 +236,7 @@ engine::HybridStatus generateSpecCli(rt::PipelineCache& cache, rt::QueueSet& que
 int generateMain(int argc, char** argv) {
     // H01 插桩（QWEN4EXP_PROFILE=1 才生效）：AutoDump 在任意 return 路径上落盘。
     rt::profile::AutoDump prof_auto_dump;
+    rt::qprof::AutoDump qprof_auto_dump;
     RT_PROFILE_SCOPE("cmd.total");
     // H05 开关的 env 解析：QWEN4EXP_H05_BATCH 只认 "1"（开）/ "0" 或未设（关），
     // 与 rt::h05BatchEnabled() 同口径；其它取值按关处理并提示一条 stderr，

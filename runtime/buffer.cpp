@@ -450,6 +450,7 @@ VEBufferStats VESlotPool::stats() const {
             st.inFlightCount += 1;
             st.inFlightBytes += b;
         }
+        st.pinsTotal += s.pins;
     }
     st.allocCount = alloc_count_;
     st.freeCount = free_count_;

@@ -2,6 +2,7 @@
 #include "qwen4exp_storage.hpp"
 
 #include "qwen4exp_overmem.hpp"  // overmem_compute_segment_address（段地址单一来源）
+#include "qwen4exp_profile.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 
@@ -725,6 +726,7 @@ bool OverMemStorage::readExpertSegments(int layer, std::uint32_t expert, std::ui
         req.expert = expert;
         req.seg = static_cast<std::uint32_t>(seg);
         const StorageReadResult r = reader_.readSegment(req, dst[seg]);
+        rt::qprof::noteRead(len, r.ok(), r.retried);
         if (!r.ok()) {
             if (out != nullptr) *out = r;
             if (fail_seg != nullptr) *fail_seg = seg;

@@ -57,6 +57,7 @@
 // position = 已追加 prompt 前缀 + 已输出数、tokens_seen = prompt 前缀 + 已输出 token，
 // 剩余 prompt 块不再追加（J04c 口径；J04bc 用例覆盖跨线程 request_cancel × 分块）。
 #include "qwen4exp_scheduler.hpp"
+#include "qwen4exp_profile.hpp"
 #include "force_baseline.hpp"
 #include "qwen4exp_guard.hpp"  // VG01 统一预算守卫（准入侧；env QWEN4EXP_GUARD 默认 0 = 关）
 #include "qwen4exp_overmem.hpp"  // --overmem-budget → 守卫 B_cap 接缝（overmem_cli_budget）
@@ -245,6 +246,7 @@ struct Qwen4expScheduler::Impl {
 
     struct Job {
         Qwen4expSchedJobId id = 0;
+        std::int64_t prof_req = 0;  // 埋点：请求 id（0 = 未关联；serve/generate 设置）
         Qwen4expSession* session = nullptr;
         Qwen4expBlockExecutor* exec = nullptr;  // 会话级 Scratch（调度器拥有）
         std::vector<std::int32_t> prompt_ids;
@@ -439,6 +441,15 @@ struct Qwen4expScheduler::Impl {
                 if (failStatus != nullptr) *failStatus = st;
             }
             return true;
+        }
+        if (rt::qprof::enabled()) {
+            if (prefill) {
+                rt::qprof::notePrefill(job->prof_req, n, static_cast<std::int64_t>(elapsedNs), n,
+                                       "scheduler");
+            } else {
+                rt::qprof::noteDecode(job->prof_req, job->result.tokens.size(),
+                                      static_cast<std::int64_t>(elapsedNs), 0, 1);
+            }
         }
         if (prefill) job->prompt_offset += n;
         ++job->blocks_run;
@@ -733,6 +744,13 @@ std::size_t Qwen4expScheduler::ready_count() const { return impl_->ready.size();
 
 const std::vector<Qwen4expSchedBlockLog>& Qwen4expScheduler::block_log() const {
     return impl_->block_log;
+}
+
+void Qwen4expScheduler::setProfileReq(Qwen4expSchedJobId id, std::int64_t req) {
+    if (!rt::qprof::enabled()) return;
+    std::lock_guard<std::mutex> lk(impl_->jobs_mutex);
+    Impl::Job* j = impl_->findJobLocked(id);
+    if (j != nullptr) j->prof_req = req;
 }
 
 bool Qwen4expScheduler::prune(Qwen4expSchedJobId id) {
