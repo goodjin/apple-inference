@@ -20,6 +20,7 @@
 //       （即 padded 最后 K-1 行），同一趟完成滚动。
 // 加法顺序与参照一致（k 递增）；fastMathEnabled 恒 false（与 E04 一致）。
 #include "qwen4exp_kernels_gdn.hpp"
+#include "deferred_batch.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -248,6 +249,11 @@ Status gdn_conv_step(PipelineCache& cache, QueueSet& queues,
     param.bytes = bytes;
     param.byteLen = static_cast<Bytes>(kGdnConvParamBytes);
     args.push_back(param);
+    if (deferred::tryAppendCommand(
+            kernelHandle, args,
+            convDispatch(params.channels, params.tokens, params.kernel_size))) {
+        return ok();
+    }
 
     BatchId batch = 0;
     st = queues.submit(1, args, kernelHandle,
@@ -329,6 +335,10 @@ Status gdn_recurrent(PipelineCache& cache, QueueSet& queues,
     param.bytes = bytes;
     param.byteLen = static_cast<Bytes>(kGdnRecurrentParamBytes);
     args.push_back(param);
+    if (deferred::tryAppendCommand(kernelHandle, args,
+                                   recurrentDispatch(params.heads, params.s_v))) {
+        return ok();
+    }
 
     BatchId batch = 0;
     st = queues.submit(1, args, kernelHandle, recurrentDispatch(params.heads, params.s_v),

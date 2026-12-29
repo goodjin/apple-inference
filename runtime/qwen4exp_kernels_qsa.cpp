@@ -14,6 +14,7 @@
 // 升序累加 r 项；score 每线程组单线程按 h 升序、d 升序串行累加（relu 在头求和
 // 前）。f32 加乘顺序固定，逐位可复现。
 #include "qwen4exp_kernels_qsa.hpp"
+#include "deferred_batch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -154,6 +155,9 @@ Status submitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelS
     param.bytes = paramBytes;
     param.byteLen = static_cast<Bytes>(kQsaParamBytes);
     args.push_back(param);
+    if (deferred::tryAppendCommand(kernel, args, dispatch)) {
+        return ok();
+    }
 
     BatchId batch = 0;
     st = queues.submit(1, args, kernel, dispatch, batch, task);

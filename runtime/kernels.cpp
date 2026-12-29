@@ -25,6 +25,7 @@
 //   - rope：grid = {1,n_heads,1}、threadsPerGroup = {min(256,head_dim),1,1}。
 // MSL 里不用 simd_sum（SIMD 组内归约顺序规范未定义，误差界写不死）。
 #include "kernels.hpp"
+#include "deferred_batch.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -370,6 +371,9 @@ Status submitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelS
     param.bytes = paramBytes;
     param.byteLen = static_cast<Bytes>(paramLen);
     args.push_back(param);
+    if (deferred::tryAppendCommand(kernel, args, dispatch)) {
+        return ok();
+    }
 
     BatchId batch = 0;
     st = queues.submit(1, args, kernel, dispatch, batch, task);

@@ -20,6 +20,7 @@
 #include "gemv.hpp"
 
 #include "q4_1_msl.hpp"
+#include "deferred_batch.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -561,6 +562,9 @@ Status gemvRun(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
     paramDesc.bytes = param;
     paramDesc.byteLen = static_cast<Bytes>(kGemvParamBytes);
     args.push_back(paramDesc);
+    if (deferred::tryAppendCommand(kernel, args, gemvDispatch(rows))) {
+        return ok();
+    }
     BatchId batch = 0;
     st = queues.submit(1, args, kernel, gemvDispatch(rows), batch, task);
     if (st.code != Status::Code::Ok) {
@@ -613,6 +617,9 @@ Status gemvRunOffset(PipelineCache& cache, QueueSet& queues, const char* kernelS
     paramDesc.bytes = param;
     paramDesc.byteLen = static_cast<Bytes>(sizeof(param));
     args.push_back(paramDesc);
+    if (deferred::tryAppendCommand(kernel, args, gemvDispatch(rows))) {
+        return ok();
+    }
     BatchId batch = 0;
     st = queues.submit(1, args, kernel, gemvDispatch(rows), batch, task);
     if (st.code != Status::Code::Ok) {

@@ -31,6 +31,7 @@
 // cache.get（源码在前）→ 栈上拼参数块 → 构造 args（顺序 = buffer 索引顺序）
 // → submit → wait → 收尾（forget）。
 #include "attention.hpp"
+#include "deferred_batch.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -311,6 +312,9 @@ Status submitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelS
     param.bytes = paramBytes;
     param.byteLen = static_cast<Bytes>(paramLen);
     args.push_back(param);
+    if (deferred::tryAppendCommand(kernel, args, dispatch)) {
+        return ok();
+    }
 
     BatchId batch = 0;
     st = queues.submit(1, args, kernel, dispatch, batch, task);

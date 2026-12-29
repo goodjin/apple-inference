@@ -9,6 +9,7 @@
 #include "gemv.hpp"
 #include "force_baseline.hpp"
 #include "h05_switch.hpp"
+#include "deferred_batch.hpp"
 #include "profile.hpp"
 
 #include <algorithm>
@@ -289,6 +290,9 @@ Status submitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelS
     param.bytes = paramBytes;
     param.byteLen = static_cast<Bytes>(paramLen);
     args.push_back(param);
+    if (deferred::tryAppendCommand(kernel, args, dispatch)) {
+        return ok();
+    }
 
     BatchId batch = 0;
     st = queues.submit(1, args, kernel, dispatch, batch, task);
@@ -438,16 +442,22 @@ Status mulMatIdBatch(PipelineCache& cache, QueueSet& queues, BufferPool& pool, B
             commands.push_back(std::move(gemvCmd));
             commands.push_back(makeCopy(yRows[i], y, 0, yOff, yRowBytes));
         }
-        BatchId batch = 0;
-        st = queues.submitBatch(1, commands, batch, task);
-        if (st.code == Status::Code::Ok) {
-            BatchInfo info;
-            st = queues.wait(batch, kMoeWaitTimeoutMs, info);
-            if (st.code != Status::Code::Timeout) {
-                queues.forget(batch, task);
+        if (deferred::appendCommands(commands)) {
+            // 延迟批次：命令移入当前作用域，临时缓冲由作用域在批完成后统一归还。
+            deferred::adoptTemps(temps);
+            st = ok();
+        } else {
+            BatchId batch = 0;
+            st = queues.submitBatch(1, commands, batch, task);
+            if (st.code == Status::Code::Ok) {
+                BatchInfo info;
+                st = queues.wait(batch, kMoeWaitTimeoutMs, info);
+                if (st.code != Status::Code::Timeout) {
+                    queues.forget(batch, task);
+                }
             }
+            releaseAll(pool, temps, task);
         }
-        releaseAll(pool, temps, task);
         st.task = std::string(task);
         if (st.code != Status::Code::Ok) return st;
     }
@@ -828,16 +838,22 @@ Status mul_mat_id_q4_k_grouped(PipelineCache& cache, QueueSet& queues, BufferPoo
                                             yRowBytes));
             }
         }
-        BatchId batch = 0;
-        st = queues.submitBatch(1, commands, batch, task);
-        if (st.code == Status::Code::Ok) {
-            BatchInfo info;
-            st = queues.wait(batch, kMoeWaitTimeoutMs, info);
-            if (st.code != Status::Code::Timeout) {
-                queues.forget(batch, task);
+        if (deferred::appendCommands(commands)) {
+            // 延迟批次：命令移入当前作用域，临时缓冲由作用域在批完成后统一归还。
+            deferred::adoptTemps(temps);
+            st = ok();
+        } else {
+            BatchId batch = 0;
+            st = queues.submitBatch(1, commands, batch, task);
+            if (st.code == Status::Code::Ok) {
+                BatchInfo info;
+                st = queues.wait(batch, kMoeWaitTimeoutMs, info);
+                if (st.code != Status::Code::Timeout) {
+                    queues.forget(batch, task);
+                }
             }
+            releaseAll(pool, temps, task);
         }
-        releaseAll(pool, temps, task);
         st.task = std::string(task);
         if (st.code != Status::Code::Ok) return st;
         cursor += chunkSlots;
@@ -1017,6 +1033,11 @@ Status mul_mat_id_q4_k_per_expert(PipelineCache& cache, QueueSet& queues, Buffer
         commands.push_back(makeCopy(yRow, y, 0, slot * yRowBytes, yRowBytes));
     }
     if (st.code != Status::Code::Ok) return fail(st);
+    if (deferred::appendCommands(commands)) {
+        deferred::adoptTemps(temps);
+        st.task = std::string(task);
+        return st;
+    }
 
     BatchId batch = 0;
     st = queues.submitBatch(1, commands, batch, task);

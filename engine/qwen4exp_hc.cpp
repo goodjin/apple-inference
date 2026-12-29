@@ -8,6 +8,7 @@
 // 分派）、silu·scale（rt::silu_scale）、sigmoid 门均值（rt::hc_gate_mean）、
 // combine（rt::hc_combine）。不在本文件重写任何内核公式。
 #include "qwen4exp_hc.hpp"
+#include "deferred_batch.hpp"
 #include "profile.hpp"
 
 #include "gemm.hpp"
@@ -366,6 +367,11 @@ Qwen4expStatus hc_mix(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
         if (!st.ok()) return st;
     }
 
+    // 延迟批次（仅超内存路径 allowed）：rmsnorm → gemm_down → silu → gemm_up →
+    // gate_mean → gemm_inject 全程 GPU 链、无 CPU 读，合并为一个 submitBatch，
+    // 末尾一次 wait（同核同序，逐位一致）。
+    rt::deferred::BatchScope batchScope(cache, queues, pool, task);
+
     // ---- ① grouped RMSNorm（qwen4exp.cpp:281-283；prenorm 时由调用方在前一步算好）----
     if (!prenorm) {
         RT_PROFILE_SCOPE("hc.mix.rmsnorm");
@@ -471,6 +477,12 @@ Qwen4expStatus hc_mix(rt::PipelineCache& cache, rt::QueueSet& queues, rt::Buffer
             gemm_apply(weights.inject_dtype, cache, queues, weights.w_inject, xn, inject, hc_dim,
                        params.hc, params.tokens, task);
         if (!st.ok()) return st;
+    }
+    {
+        const rt::Status bs = batchScope.commit();
+        if (bs.code != rt::Status::Code::Ok) {
+            return runtimeError(bs, "hc_mix.batch", task);
+        }
     }
     return okStatus(task);
 }

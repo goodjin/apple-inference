@@ -12,6 +12,7 @@
 #include "gemv.hpp"
 #include "h04_switch.hpp"
 #include "h06_switch.hpp"
+#include "deferred_batch.hpp"
 #include "mul_mat_id_q4_k_simdgroup.hpp"
 #include "qwen4exp_kernels_moe.hpp"
 #include "qwen4exp_profile.hpp"
@@ -1645,6 +1646,9 @@ MoeStatus moe_experts_slot_dispatch(
             std::memcpy(xHost + j * n_embd, curHost + t * n_embd,
                         static_cast<std::size_t>(n_embd) * sizeof(float));
         }
+        // 延迟批次（仅超内存路径 allowed）：gate → up → swiglu → down 是同批内按序
+        // 执行的 GPU 链、无 CPU 读，合并进一个 submitBatch，末尾一次 wait（同核同序）。
+        rt::deferred::BatchScope slotBatch(cache, queues, pool, task);
         st = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbG, woffsG, idsWave.data(), xW,
                                             gW, n_embd, ff, n_expert, /*n_used=*/1u,
                                             static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
@@ -1670,6 +1674,11 @@ MoeStatus moe_experts_slot_dispatch(
                                             static_cast<std::uint32_t>(M), /*x_used=*/1u, task);
         if (st.code != rt::Status::Code::Ok) {
             errObj = "ffn_down_exps";
+            return st;
+        }
+        st = slotBatch.commit();
+        if (st.code != rt::Status::Code::Ok) {
+            errObj = "wave_batch_commit";
             return st;
         }
         // 散射本批 down 输出回全局逐 slot 布局（merge 按路由原序加权）。
@@ -2202,6 +2211,10 @@ MoeStatus moe_experts_slot_dispatch(
         asyncReason = reason;
     }
 
+    // 共享专家 + merge（仅超内存路径 allowed）：gate/up/swiglu/down/sigmoid 与 merge
+    // 是同一批内按序执行的 GPU 链（merge 的 downE/wBuf 由 CPU 在作用域外写好），
+    // 合并进一个 submitBatch，末尾一次 wait（同核同序，逐位一致）。
+    rt::deferred::BatchScope shexpBatch(cache, queues, pool, task);
     // ---- 共享专家（原整张量路径，逐位同 moe_experts）----
     {
         RT_PROFILE_SCOPE("moe.shexp.gemm_gate");
@@ -2264,6 +2277,8 @@ MoeStatus moe_experts_slot_dispatch(
                            tokens, task);
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_out");
+    rs = shexpBatch.commit();
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "shexp_batch_commit");
 
     releaseTemps();
     if (stats != nullptr) {
@@ -2551,6 +2566,10 @@ MoeStatus moe_experts_sync_read_dispatch(
     }
 
     // ---- 2. 提交本层专家批次（同内核、同参数、同路由顺序）----
+    // 延迟批次（仅超内存路径 allowed）：gate → up → swiglu → down → 共享专家 4 内核 →
+    // sigmoid → merge 全程 GPU 链、批内按序执行且无 CPU 读，合并进一个 submitBatch，
+    // 末尾一次 wait（同核同序，逐位一致）。
+    rt::deferred::BatchScope syncBatch(cache, queues, pool, task);
     {
         RT_PROFILE_SCOPE("moe.sync.gate");
         rs = rt::mul_mat_id_q4_k_per_expert(cache, queues, pool, wbGate, woffs, expert_ids, cur,
@@ -2635,6 +2654,8 @@ MoeStatus moe_experts_sync_read_dispatch(
                            tokens, task);
     }
     if (rs.code != rt::Status::Code::Ok) return fail(rs, "ffn_out");
+    rs = syncBatch.commit();
+    if (rs.code != rt::Status::Code::Ok) return fail(rs, "sync_batch_commit");
 
     // ---- 4. 等完成（各内核 submit+wait 已返回）→ 交还临时缓冲 ----
     releaseTemps();

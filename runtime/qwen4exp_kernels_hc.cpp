@@ -27,6 +27,7 @@
 //     threadsPerGroup = {256,1,1}，核内 idx >= total 守卫。
 //   ple_gate：total = tokens*hc，每个线程一个 (t,c)，d 维串行累加（固定顺序）。
 #include "qwen4exp_kernels_hc.hpp"
+#include "deferred_batch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -674,6 +675,9 @@ Status submitAndWait(PipelineCache& cache, QueueSet& queues, const char* kernelN
     param.bytes = block.bytes;
     param.byteLen = static_cast<Bytes>(block.len);
     args.push_back(param);
+    if (deferred::tryAppendCommand(kernel, args, dispatch)) {
+        return ok();
+    }
 
     BatchId batch = 0;
     st = queues.submit(1, args, kernel, dispatch, batch, task);
@@ -1368,6 +1372,9 @@ Status rope_batch(PipelineCache& cache, QueueSet& queues, BufferId x, BufferId y
         commands.push_back(std::move(cmd));
     }
 
+    if (deferred::appendCommands(commands)) {
+        return ok();
+    }
     BatchId batch = 0;
     st = queues.submitBatch(1, commands, batch, task);
     if (st.code != Status::Code::Ok) {

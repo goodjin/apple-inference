@@ -26,6 +26,7 @@
 #include "gemm.hpp"
 
 #include "q4_1_msl.hpp"
+#include "deferred_batch.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -640,6 +641,10 @@ Status gemmRun(PipelineCache& cache, QueueSet& queues, const char* kernelSource,
     paramDesc.bytes = param;
     paramDesc.byteLen = static_cast<Bytes>(kGemmParamBytes);
     args.push_back(paramDesc);
+    if (deferred::tryAppendCommand(kernel, args,
+                                   gemmDispatch(tokens, rows))) {
+        return ok();
+    }
     BatchId batch = 0;
     st = queues.submit(1, args, kernel, gemmDispatch(tokens, rows), batch, task);
     if (st.code != Status::Code::Ok) {
