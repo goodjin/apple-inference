@@ -193,10 +193,10 @@ struct VESlot {
 
     Bytes bytes() const { return static_cast<Bytes>(segment_count) * per_segment_bytes; }
     bool hasContent() const { return content.has_value(); }
-    // 可驱逐 ⇔ 内容存在 ∧ 载入就绪 ∧ 占用数为 0 ∧ 在途批次为 0 ∧ 不在读取中（§7.2）。
+    // 可驱逐 ⇔ 内容存在 ∧ 载入就绪 ∧ 占用数为 0 ∧ 在途批次为 0（§7.2）。Load::Ready 已排除
+    // Empty/Reading/Failed（Load 枚举互斥），无需再判 load != Load::Reading。
     bool evictable() const {
-        return hasContent() && load == Load::Ready && pins == 0 && inflight.empty() &&
-               load != Load::Reading;
+        return hasContent() && load == Load::Ready && pins == 0 && inflight.empty();
     }
     bool isLive() const { return pins > 0 || !inflight.empty(); }
 };

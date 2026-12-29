@@ -392,8 +392,6 @@ class PrefetchReader {
 
     std::uint64_t submittedCount() { std::lock_guard<std::mutex> lk(mu_); return submitted_; }
     std::uint64_t claimedCount() { std::lock_guard<std::mutex> lk(mu_); return claimed_; }
-    std::uint64_t completedOkCount() { std::lock_guard<std::mutex> lk(mu_); return completed_ok_; }
-    std::uint64_t completedFailCount() { std::lock_guard<std::mutex> lk(mu_); return completed_fail_; }
     std::uint64_t cancelledCount() { std::lock_guard<std::mutex> lk(mu_); return cancelled_; }
     std::uint64_t orphanedCount() { std::lock_guard<std::mutex> lk(mu_); return orphaned_; }
     std::uint64_t lateWriteCount() { std::lock_guard<std::mutex> lk(mu_); return late_writes_; }
@@ -477,8 +475,6 @@ class PrefetchReader {
                     r.state = PrefetchJobState::AbandonedDone;
                 } else {
                     r.state = PrefetchJobState::Done;
-                    if (oc.ok) ++completed_ok_;
-                    else ++completed_fail_;
                 }
                 cv_.notify_all();
             }
@@ -503,8 +499,6 @@ class PrefetchReader {
     // 计数（锁内更新）。
     std::uint64_t submitted_ = 0;
     std::uint64_t claimed_ = 0;
-    std::uint64_t completed_ok_ = 0;
-    std::uint64_t completed_fail_ = 0;
     std::uint64_t cancelled_ = 0;
     std::uint64_t orphaned_ = 0;
     std::uint64_t late_writes_ = 0;

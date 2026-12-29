@@ -1421,6 +1421,8 @@ void testSessionBudgetRecheck() {
 
     // (1) 复核拒绝：S_state 大到 N 复核值 < top_k。取 s_state = lOk − W_fix − top_k×per_expert
     //     （= 3b − 2b = b）→ N=1 < top_k=2 → BelowTopK 拒绝、带 B_min/缺额。
+    //     W_fix 显式设为真实预算（与 B2 用例一致；load 期未真跑、slot_budget 为默认构造
+    //     故 w_fix=0 不可靠，显式注入避免复核 W_fix 项失真）。
     {
         EnvRestore env({"QWEN4EXP_GUARD", "QWEN4EXP_GUARD_M_AVAIL", "QWEN4EXP_GUARD_H",
                         "QWEN4EXP_GUARD_B_CAP"});
@@ -1429,8 +1431,8 @@ void testSessionBudgetRecheck() {
         setenv("QWEN4EXP_GUARD_H", "0", 1);
         setenv("QWEN4EXP_GUARD_B_CAP", std::to_string(lOk).c_str(), 1);
         engine::overmem_set_cli_budget(-1);
-        engine::OverMemSlotBudget budget;
         engine::Qwen4expWeights weights;
+        engine::OverMemSlotBudget budget;
         engine::OverMemReservationLedger ledger;
         std::vector<std::unique_ptr<rt::VESlotPool>> pools;
         engine::OverMemRequest req;
@@ -1443,9 +1445,11 @@ void testSessionBudgetRecheck() {
             engine::qwen4exp_overmem_budget_limit().limit_bytes;
         engine::Qwen4expSession session;
         session.slot_budget = budget;   // load 期反算结果（N=3，W_fix 已入 budget）
+        session.slot_budget.w_fix = static_cast<std::int64_t>(wFix);  // 显式注入（默认构造为 0）
         engine::Qwen4expSessionBudgetInput binput;
         binput.s_state = static_cast<std::int64_t>(sState);
         binput.limit_bytes = limitL;
+        binput.w_fix = static_cast<std::int64_t>(wFix);
         const HybridStatus rst =
             engine::qwen4exp_session_slot_budget_recheck(session, binput, "g09.hybrid");
         const bool rej = !rst.ok() &&

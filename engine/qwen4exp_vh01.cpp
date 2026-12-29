@@ -23,15 +23,16 @@ namespace engine {
 
 namespace {
 
-// 顺序读 [begin, begin+len) 一遍并丢弃（计时用；不解析内容）。len==0 立即返回。
-// 用 ifstream 读不满时回退逐块 read，保证把整段读完。读失败不抛、不判，只影响上层吞吐
-// （失败样本在测量层标 ok=false）。
-void readRangeSequential(const std::string& path, std::uint64_t begin, std::uint64_t len) {
-    if (len == 0) return;
+// 顺序读 [begin, begin+len) 一遍并丢弃（计时用；不解析内容）。返回是否整段读完：
+// 打不开文件、seek 失败或中途读不满（got<=0 / 收尾有剩余）→ false。读失败不抛，由上层
+// 把该样本标 ok=false（避免「打不开→近零时长→吞吐算出极大正值」被当成有效测量）。
+// 注：仅自测用（vh01 自测），未接入生产加载/推理路径。
+bool readRangeSequential(const std::string& path, std::uint64_t begin, std::uint64_t len) {
+    if (len == 0) return true;
     std::ifstream f(path, std::ios::binary);
-    if (!f) return;
+    if (!f) return false;
     f.seekg(static_cast<std::streamoff>(begin));
-    if (!f) return;
+    if (!f) return false;
     constexpr std::size_t kBuf = 4u << 20;  // 4 MiB 读缓冲（顺序读，足够大）
     std::vector<char> buf(kBuf);
     std::uint64_t left = len;
@@ -39,10 +40,12 @@ void readRangeSequential(const std::string& path, std::uint64_t begin, std::uint
         const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(left, kBuf));
         f.read(buf.data(), static_cast<std::streamsize>(want));
         const std::streamsize got = f.gcount();
-        if (got <= 0) break;  // 读失败/到文件尾：停止（该样本吞吐会偏低，由 ok 标记）
+        if (got <= 0) break;  // 读失败/到文件尾
         left -= static_cast<std::uint64_t>(got);
     }
+    return left == 0;
 }
+// 注意：readRangeSequential 仅自测用（vh01 自测），未接入生产加载/推理路径。
 
 double bytesToMiBPerS(std::uint64_t bytes, double seconds) {
     if (seconds <= 0.0) return 0.0;
@@ -54,9 +57,10 @@ double bytesToMiBPerS(std::uint64_t bytes, double seconds) {
 double vh01MeasureSingleThreadReadMiBPerS(const std::string& path, std::uint64_t file_bytes) {
     if (file_bytes == 0) return 0.0;
     const auto t0 = std::chrono::steady_clock::now();
-    readRangeSequential(path, 0, file_bytes);
+    const bool read_ok = readRangeSequential(path, 0, file_bytes);
     const auto t1 = std::chrono::steady_clock::now();
     const double sec = std::chrono::duration<double>(t1 - t0).count();
+    if (!read_ok || sec <= 0.0) return 0.0;
     return bytesToMiBPerS(file_bytes, sec);
 }
 
@@ -68,17 +72,23 @@ double vh01MeasureMultiThreadReadMiBPerS(const std::string& path, std::uint64_t 
     const std::uint64_t seg = file_bytes / static_cast<std::uint64_t>(threads);
     const std::uint64_t used = seg * static_cast<std::uint64_t>(threads);
     std::vector<std::thread> pool;
+    std::vector<char> ok(static_cast<std::size_t>(threads), 1);  // 每线程读成功标记
     pool.reserve(static_cast<std::size_t>(threads));
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < threads; ++i) {
         const std::uint64_t begin = static_cast<std::uint64_t>(i) * seg;
         std::uint64_t len = seg;
         if (i == 0) len += (file_bytes - used);  // 首段吃掉余数，覆盖到文件尾
-        pool.emplace_back([path, begin, len]() { readRangeSequential(path, begin, len); });
+        pool.emplace_back([path, begin, len, &ok, i]() {
+            ok[static_cast<std::size_t>(i)] = readRangeSequential(path, begin, len) ? 1 : 0;
+        });
     }
     for (auto& t : pool) t.join();
     const auto t1 = std::chrono::steady_clock::now();
     const double sec = std::chrono::duration<double>(t1 - t0).count();
+    if (sec <= 0.0) return 0.0;
+    for (char k : ok)
+        if (!k) return 0.0;  // 有线程未读完 → 该样本无效
     return bytesToMiBPerS(file_bytes, sec);
 }
 

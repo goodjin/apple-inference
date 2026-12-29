@@ -1857,9 +1857,14 @@ void test_async_prefetch_read_errors() {
         }
     }
     // (b) 两次均败（times=2）→ 存储失败，不补读不隔离。
+    //     加固：确定性注入。单波（WAVE_CAP=1 → C=1、波容量 1 → 4 波）+ WAIT_MS=60000
+    //     让 4 条请求串行被领取、无一被撤销 → prefetch_cancelled 恒 0（不再依赖并行高
+    //     负载下的时序）；存储失败是终态（不重读、不补读、不隔离）的断言不变。
     if (ok) {
         PrefetchEnvGuard guard;
         ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+        ::setenv("QWEN4EXP_VF02_WAIT_MS", "60000", 1);
+        ::setenv("QWEN4EXP_VF02_WAVE_CAP", "1", 1);
         SlotEnv env;
         if (!setupSlotEnv(fx, 4, tokens, env, why)) { ok = false; why2 = why; }
         if (ok) {
@@ -1872,7 +1877,7 @@ void test_async_prefetch_read_errors() {
             const MoeStatus ms = runSlotEnv(fx, env, ids, weights, tokens, n_used, &st);
             const bool core = ms.code == MoeCode::RuntimeError && ms.stage == "storage" &&
                               st.prefetch_fallback_sync == 0 && st.prefetch_isolated == 0 &&
-                              st.prefetch_cancelled >= 1 && st.retries == 1 &&
+                              st.prefetch_cancelled == 0 && st.retries == 1 &&
                               env.pool->stats().liveBytes == 0;
             if (!core) { ok = false; why2 = "短读两次失败不符: msg=" + ms.message + " retries=" + std::to_string(st.retries) + " fb=" + std::to_string(st.prefetch_fallback_sync) + " cancel=" + std::to_string(st.prefetch_cancelled); }
             fx.storage.reader().clearFaultsForTest();

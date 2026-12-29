@@ -753,7 +753,8 @@ struct Server::Impl {
 
     // ---- VG01 统一预算守卫观测（serve 全入口接线；env QWEN4EXP_GUARD 默认 0 = 关）----
     // 守卫默认关时这些计数恒 0、admit/pressure/sample 一律不调用 → serve 行为逐位不变。
-    // 调度线程写、任意线程读（原子镜像）。/debug/guard 透出，供 on 态可观察证据核对。
+    // 调度线程写、任意线程读（原子镜像）。
+    // 注：未接 HTTP 路由（无 /debug/guard handler）；guardStatsSnapshot() 当前无调用方（仅定义，属只写不读的观测面，留待观测/接线路由补用）。
     std::atomic<std::uint64_t> guard_admit_calls{0};      // 守卫 admit 调用次数
     std::atomic<std::uint64_t> guard_admit_rejected{0};   // 守卫拒收（超限，不建 job 不入队）
     std::atomic<std::uint64_t> guard_pressure_calls{0};   // 守卫 pressureCheck 调用次数
@@ -1362,7 +1363,8 @@ struct Server::Impl {
         return def;
     }
 
-    // VG01 守卫观测快照（任意线程读；原子镜像）。供 /debug/guard 与 on 态可观察证据核对。
+    // VG01 守卫观测快照（任意线程读；原子镜像）。供库内与测试读取核对；未接 HTTP 路由
+    // （serve 无 /debug/guard handler）。
     struct GuardStats {
         bool enabled = false;
         std::uint64_t admit_calls = 0;

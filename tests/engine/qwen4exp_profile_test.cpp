@@ -312,6 +312,100 @@ void test_timeline_events_real_run() {
     rt::qprof::reloadForTest();
 }
 
+// F. timeline 档 + 异步预取开启（QWEN4EXP_VF02_PREFETCH=1）：验证异步分支的 layer/wave
+//    事件 pf_*/async 字段与 overlap 估算有回归保护。
+//
+//    夹具与 E4/E5 的存储/异步用例同形：合成 fixture、4 专家 {3,1,0,2} 全路由；槽数 4 ≥ 2·n_used
+//    → 双缓冲（C=⌊N/2⌋=2）→ 2 波（{3,1}/{0,2}）；读线程默认足够快 → 波0 计算时波1 预取已入队
+//    且大概率完成，overlap 估算稳定取到正值（估算口径见 v2/profile-points.md §2.3）。
+//    预取无回退（无队满/撤销/隔离）→ pf_* 计数干净。
+void test_timeline_async_prefetch_events() {
+    const std::string out = tmpOut("prof_timeline_async");
+    ::setenv("QWEN4EXP_PROFILE", "timeline", 1);
+    ::setenv("QWEN4EXP_PROFILE_OUT", out.c_str(), 1);
+    ::setenv("QWEN4EXP_VF02_PREFETCH", "1", 1);
+    ::unsetenv("QWEN4EXP_PROFILE_CAP");
+    ::unsetenv("QWEN4EXP_PROFILE_RATE");
+    rt::qprof::reloadForTest();
+    StorageFixture fx;
+    std::string why;
+    if (!setupStorageFixture(&fx, &why)) {
+        prof_report("timeline_async_prefetch_events", false, why);
+        ::unsetenv("QWEN4EXP_VF02_PREFETCH");
+        ::unsetenv("QWEN4EXP_PROFILE");
+        ::unsetenv("QWEN4EXP_PROFILE_OUT");
+        rt::qprof::reloadForTest();
+        return;
+    }
+    SlotEnv env;
+    if (!setupSlotEnv(fx, 4, 4, env, why)) {  // n_expert=4, tokens=4：与下方 runSlotEnv(tokens=4) 的缓冲尺寸一致（原 tokens=2 会越界）
+        prof_report("timeline_async_prefetch_events", false, why);
+        teardownSlotEnv(fx, env);
+        ::unsetenv("QWEN4EXP_VF02_PREFETCH");
+        ::unsetenv("QWEN4EXP_PROFILE");
+        ::unsetenv("QWEN4EXP_PROFILE_OUT");
+        rt::qprof::reloadForTest();
+        return;
+    }
+    const std::vector<std::uint32_t> ids = {3, 1, 0, 2};  // 4 位置各 1 专家 → 4 唯一专家
+    const std::vector<float> w = {0.4f, 0.3f, 0.2f, 0.25f};
+    // n_used=1（每位置 1 专家）：4 位置路由 {3,1,0,2} 全不同 → 4 唯一专家；槽数 4 ≥ 2·1
+    // → 双缓冲（C=2）→ 2 波（{3,1}/{0,2}），每波 2 专家各 3 段 → 12 次读。
+    MoeExpertPathStats st;
+    const MoeStatus ms = runSlotEnv(fx, env, ids, w, 4, 1, &st);
+    teardownSlotEnv(fx, env);
+    const bool dumped = rt::qprof::dumpNow();
+    const std::vector<std::string> lines = readLines(out);
+    std::int64_t last = -1;
+    bool mono = true, hasAsyncLayer = false, hasAsyncWave = false, hasOverlap = false;
+    for (const std::string& l : lines) {
+        const std::int64_t t = static_cast<std::int64_t>(extractUint(l, "t_ns"));
+        if (t < last) mono = false;
+        last = t;
+        if (contains(l, "\"ev\":\"layer\"") && contains(l, "\"path\":\"SlotDispatch\"") &&
+            contains(l, "\"prefetch\":true") && contains(l, "\"double_buffer\":true") &&
+            contains(l, "\"pf_submitted\":4") && contains(l, "\"pf_settled\":4") &&
+            contains(l, "\"pf_fallback_sync\":0") && contains(l, "\"pf_cancelled\":0") &&
+            contains(l, "\"pf_isolated\":0") && contains(l, "\"fallback_reason\":\"\""))
+            hasAsyncLayer = true;
+        if (contains(l, "\"ev\":\"wave\"") && contains(l, "\"mode\":\"async_double\""))
+            hasAsyncWave = true;
+        // overlap 是估算：异步分支才有意义；取到正值即说明「本波计算与下一波预取在途
+        // 窗口重叠」的估算口径在走（夹到 [0, compute_ns]）。
+        if (contains(l, "\"ev\":\"wave\"")) {
+            const std::size_t p = l.find("\"overlap_ns\":");
+            if (p != std::string::npos) {
+                const std::size_t q = l.find(',', p);
+                if (q != std::string::npos && extractUint(l.substr(p, q - p), "overlap_ns") > 0)
+                    hasOverlap = true;
+            }
+        }
+    }
+    const bool jsonOk = jsonParseOk(out);
+    const bool ok = ms.ok() && dumped && !lines.empty() && mono && hasAsyncLayer &&
+                    hasAsyncWave && hasOverlap && jsonOk &&
+                    contains(lines.back(), "\"prefetch_submitted\":4") &&
+                    contains(lines.back(), "\"prefetch_settled\":4") &&
+                    contains(lines.back(), "\"prefetch_fallback_sync\":0") &&
+                    contains(lines.back(), "\"prefetch_cancelled\":0") &&
+                    contains(lines.back(), "\"waves_total\":2");
+    prof_report("timeline_async_prefetch_events", ok,
+                !ms.ok() ? ms.message
+                         : (!dumped ? "dump 失败"
+                                    : (!mono ? "时间戳非单调"
+                                             : (!hasAsyncLayer
+                                                    ? "layer 事件缺异步 pf_* 字段"
+                                                    : (!hasAsyncWave ? "缺 async_double wave 事件"
+                                                                     : (!hasOverlap
+                                                                            ? "overlap_ns 未取到正值（估算口径回归）"
+                                                                            : (!jsonOk ? "JSON 解析失败"
+                                                                                       : "counters 异步字段不符")))))));
+    ::unsetenv("QWEN4EXP_VF02_PREFETCH");
+    ::unsetenv("QWEN4EXP_PROFILE");
+    ::unsetenv("QWEN4EXP_PROFILE_OUT");
+    rt::qprof::reloadForTest();
+}
+
 // E. 环形缓冲容量上限与采样率。
 void test_cap_and_rate() {
     const std::string out = tmpOut("prof_cap");
@@ -353,6 +447,7 @@ int main() {
     test_off_vs_timeline_bitwise();
     test_counters_snapshot_real_run();
     test_timeline_events_real_run();
+    test_timeline_async_prefetch_events();
     test_cap_and_rate();
     std::printf("[qwen4exp_profile_selftest] %d ran, %d failed\n", g_ran, g_failures);
     if (g_ran == 0) return 5;

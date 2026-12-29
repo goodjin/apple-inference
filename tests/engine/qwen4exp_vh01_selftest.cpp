@@ -155,6 +155,26 @@ void testBandwidthDegenerate() {
     report("bandwidth_zero_len_zero", m == 0.0);
 }
 
+// 回归：文件打不开（不存在）/ seek 失败 → ok=false 且吞吐 0（旧实现静默返近零时长→
+// 吞吐算出极大正值且 ok 恒 true，会把「打不开」当成有效测量）。
+void testBandwidthUnopenableIsInvalid() {
+    const std::vector<VH01BandwidthSample> s = vh01MeasureBandwidth(
+        "/tmp/does_not_vh01_missing_file", 4u << 20, {2, 4});
+    // 样本 = 单线程 + 2 档多线程 = 3 条；全部 ok=false、吞吐 0。
+    bool shape = (s.size() == 3);
+    report("bandwidth_unopenable_shape", shape, "样本数应=3，实为 " + std::to_string(s.size()));
+    if (!shape) return;
+    bool allInvalid = true;
+    std::string info;
+    for (const auto& x : s) {
+        info += "threads=" + std::to_string(x.threads) + " ok=" + std::to_string((int)x.ok) +
+                " mib=" + std::to_string(x.mib_per_s) + "; ";
+        if (x.ok || x.mib_per_s != 0.0) allInvalid = false;
+    }
+    report("bandwidth_unopenable_all_invalid", allInvalid,
+           "文件打不开时各档应 ok=false 且吞吐 0（不得报出正值）", info);
+}
+
 // N 线程顺序读：单线程 + N=2/4/8 一组，全部吞吐为正；多线程不慢到 0（能测到聚合带宽）。
 void testBandwidthMultiThread() {
     const std::string path = makeTempFile();
@@ -425,6 +445,7 @@ int main() {
     // A. 带宽自测
     testBandwidthSingleThread();
     testBandwidthDegenerate();
+    testBandwidthUnopenableIsInvalid();
     testBandwidthMultiThread();
     testBandwidthThreadsOneIsSingle();
     // B. 决策

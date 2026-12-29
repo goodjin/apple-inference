@@ -95,3 +95,40 @@
 5. **`overlap_ns` 是估算**：同步路径恒 0（无重叠）；异步路径 = 本波计算结束 − 下一波入队完成（夹到 `[0, compute_ns]`），不等同于硬件级重叠。
 6. **系统采样**（RSS/compression/swap）不在引擎内，由外部采样器完成（见 2.6）。
 7. 关态零开销：所有埋点入口先查缓存的 `mode()`（一次 getenv 后静态缓存）；关时 `nextRequestId()` 返回 0、所有 `note*` 立即返回、`AutoDump` 析构不写文件；`qwen4exp_profile_selftest` 的 `off_vs_timeline_bitwise` 用真实槽位分派（驱逐+重读+分波）验证关态与开态输出逐位一致。
+
+## 4. 相关 env 开关速查（v2 超内存 MoE 相关；只列含义/默认值，口径以源码为准）
+
+| env | 默认 | 取值 | 含义 |
+|---|---|---|---|
+| `QWEN4EXP_VF02_PREFETCH` | 关（未设=0） | `1`/`true`/`on` 开，其余关 | VF02 异步预取 + 分波（§9.3/§9.4）。开则槽位分派走异步分支：固定 1 读线程 + 有界队列 + 每请求终态；关则走批4 同步槽位分派（逐位不变）。存储未就绪或 K04 强制基线时不开。 |
+| `QWEN4EXP_VF02_QUEUE_CAP` | 0（= 2×波容量） | 正整数 | 预取有界队列容量。0 = 自动取 `2×C`（足够同时容纳本波与下一波未命中请求）；测试/Plan 可显式限小以触发队满回退。 |
+| `QWEN4EXP_VF02_WAVE_CAP` | 0（自动） | 正整数 | 波容量 C。0 = 自动：槽数 N ≥ 2·n_used → 双缓冲 `C=⌊N/2⌋`，否则单缓冲 `C=N`。显式设值则取 `min(设定值, N)`。 |
+| `QWEN4EXP_VF02_WAIT_MS` | 60000 | 非负整数（毫秒） | 等待本波预取就绪超时。超时后按 §9.3 判：未领取 → 撤销（无旧写）→ 原槽同步补读；已领取（旧读未停）→ 隔离计费、零重写。 |
+| `QWEN4EXP_VF02_ENQ_MS` | 0（= 队满即拒） | 非负整数（毫秒） | 入队超时。0 = 队满立即拒（`prefetch_queue_full` 回退同步补读）；>0 = 等空位这么久再拒（超时记 `prefetch_enqueue_timeouts`）。 |
+| `QWEN4EXP_VD01_SYNCREAD` | 关 | `1` 开 | 强制走 VD01 同步按需读（§9.1；即使槽位可用也走同步读）。槽位不可用时的回退是另一条触发，不经此 env。关保持选路逻辑（槽位可用走槽位，不可用回退同步）。 |
+| `QWEN4EXP_VD02_GROUPED` | 关 | `1` 开 | VD02 整组偏移（§9.1/§10）。开则 moe_experts 按「同层同专家分组」的整组偏移读取（与批4 布局同形）；关保持原逐槽位偏移。 |
+| `QWEN4EXP_VD03_ISOLATE` | 关 | `1` 开 | VD03 会话级隔离收尾编排层（B2e）。开则批次取消时按会话隔离记账收尾；关为 no-op（既有路径不碰）。 |
+| `QWEN4EXP_PROFILE` | 关 | `0`/`false`/`off`/未设=关；`1`/`counters`=轻量档；`timeline`=详细档 | v2 埋点档位（见 §1）。关时零开销、逐位不变。 |
+| `QWEN4EXP_PROFILE_CAP` | 65536 | 正整数 | timeline 事件环形缓冲容量。满了丢最旧并累加 `events_dropped`。 |
+| `QWEN4EXP_PROFILE_RATE` | 1（全记） | 正整数 1/N | 高频事件采样率。N=4 = 每 4 条事件记 1 条（按全局序号取模）。 |
+| `QWEN4EXP_PROFILE_OUT` | `./qwen4exp-prof.jsonl` | 路径 | 埋点 JSONL 输出文件。`AutoDump` 析构或 `qprof::dumpNow(path)` 写盘；写失败只打 stderr。 |
+| `QWEN4EXP_GUARD` | 关（0） | `0`/`false`/`off`=关；`1`/`true`/`on`=开；其它非法值=拒收（invalidArg） | VG01 统一预算守卫。开则 submit 准入侧核总预留 ≤ L（L = min(M_AVAIL−H, B_cap, 预算)），超限拒收；关时守卫路径不执行、serve 逐位不变。 |
+| `QWEN4EXP_GUARD_M_AVAIL` | 1<<40（1 TiB） | 十进制字节 int64 | 守卫入参「可用内存估计」M_avail。L 的一分子：L ≤ M_avail − H。 |
+| `QWEN4EXP_GUARD_H` | 0 | 十进制字节 int64 | 守卫入参「预留/高水位」H。从 M_avail 中扣除：L ≤ M_avail − H。 |
+| `QWEN4EXP_GUARD_B_CAP` | 1<<40（1 TiB） | 十进制字节 int64 | 守卫入参「预算上限」B_cap。L 的另一分子：L ≤ B_cap（与 load 期算出的预算取 min）。 |
+
+注：「开/关」判定以各自源码为准：`QWEN4EXP_VF02_PREFETCH` 与 `QWEN4EXP_GUARD` 认 `1`/`true`/`on`；`QWEN4EXP_VD01_SYNCREAD`、`QWEN4EXP_VD02_GROUPED`、`QWEN4EXP_VD03_ISOLATE`、`QWEN4EXP_FORCE_BASELINE`（只认 `1`；开则强制关 VD01/VD02，走强制基线）只认 `1`。守卫三参数（`_M_AVAIL`/`_H`/`_B_CAP`）在守卫关时不读，开态下解析失败回落缺省值。
+
+## 5. 已知限制（如实列出；只记录，不改行为）
+
+1. **prefetch shutdown join 无界**：`PrefetchReader::shutdown` 等在途读真实返回后才 join（§7.6 偏差）。依赖底层 `readExpertSegments` 会返回；若某段读永久阻塞（NFS/坏盘），关闭会跟着卡。真机端到端前需确认读层有界。
+2. **S_state 估算与 open 两处并行逻辑需同步维护**：`budget_out`（load 期反算 N）与 `open_qwen4exp_session`（S_state 实际汇总）是两处独立计算；`qwen4exp_session_slot_budget_recheck`（execute 期复核）用 open 期 S_state + load 期 W_fix 复核 N。任一处改了 S_state/W_fix 口径，另一处必须同步，否则复核误判。
+3. **槽位预算求解/复核的 t_peak 为 0**：`noteBudget` 与 `guardSolveSlotBudget` 的 `t_peak` 都取 0（临时区峰值未纳入槽位反算），故 L 不含 T_peak 余量；serve 的 `guardAdmitPrecheck` 里的 `bd.t_peak = effectiveTokens*vocab*4` 非 0，属另一口径。
+4. **profile 靠 AutoDump 析构落盘**：进程被 SIGKILL（或崩溃跳过析构）时，timeline 事件与 counters 快照不落盘（只 stderr 一行）。需要可靠落盘时显式 `qprof::dumpNow(path)`。
+5. **FullMemory 无 wave 事件**：全内存路径无槽位/分波概念，只有 `layer` 事件（`path=FullMemory`，统计字段为 0）。
+6. **serve decode `interval_ns=0`**：调度器路径的 `request_decode` 只记块耗时 `compute_ns`，`interval_ns` 为 0（无直通循环的相邻确认间隔可算）。
+7. **读字节为推算**：`read_bytes` 按段长累加（非硬件计数器实测）；带宽估算用它，不等同于 V3「实测」口径。
+8. **overlap 为估算**：`overlap_ns` = 本波计算结束 − 下一波入队完成（夹到 `[0, compute_ns]`），不是硬件级重叠测量（见 §3.5）。
+9. **系统采样在引擎外**：RSS/compression/swap/时间戳对齐由外部采样器做（见 §2.6），引擎只提供自报预算/峰值锚点。
+10. **serve agents 4 例慢（pre-existing）**：`serve_agents_*` 中 2 例（`serve_agents_disjoint_prefix_load`、`serve_agents_burst_wait`）在并行高负载下偶发「应 200 实际 0」（无响应/连接级；单独跑 23/0），推测为既有时序 flake；未在 HEAD 对照构建上完全确认。与本次清理改动无因果路径。
+11. **VE05 依 VD05 偏差未复核**：VE05（多位置校验）依赖 VD05 读错分类偏差，当前未做真机端到端复核。
