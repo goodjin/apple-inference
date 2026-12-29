@@ -546,7 +546,8 @@ int generateMain(int argc, char** argv) {
                                            ovReq,
                                            ovReq != nullptr ? &ovReserve : nullptr,
                                            ovReq != nullptr ? &slotPools : nullptr,
-                                           ovReq != nullptr ? &slotBudget : nullptr);
+                                           ovReq != nullptr ? &slotBudget : nullptr,
+                                           maxCtx);  // B2：load 期按配置（max_ctx）保守估算 S_state/R_inflight
     }
     if (!st.ok()) {
         std::fprintf(stderr, "a04 generate-qwen4exp: 权重加载失败: %s\n", hybridText(st).c_str());
@@ -576,12 +577,15 @@ int generateMain(int argc, char** argv) {
     // 批1 接入面骨架：load 期建好的槽位池转共享挂进会话（供 MoE 分派消费面；本批只到
     // 会话持有，moe_experts 本体批3 改）。空数组 = 不改会话。
     engine::qwen4exp_session_attach_slot_pools(session, std::move(slotPools));
+    // B1：把 load 期反算的预算对象挂进会话（serve 同款；否则 execute 复核读到默认空对象直接放行）。
+    session.slot_budget = slotBudget;
     // 批1：execute 期会话预算复核（未知①）。load 期反算 N 四分项全置 0 = 上界；open 期
     // 拿到真实 S_state 后用同一纯函数口径复核 N，不满足 → 准入拒绝（CapacityExceeded，
     // 带 B_min/缺额）。会话未带预算（守卫关回落 top_k 等分）→ 通过（逐位不变）。
     {
         engine::Qwen4expSessionBudgetInput binput;
         binput.limit_bytes = session.slot_budget.limit_bytes;  // 守卫口径 L（load 期已存）
+        binput.w_fix = session.slot_budget.w_fix;  // §6.1 常驻固定权重（load 期 plan 现算）
         binput.s_state = static_cast<std::int64_t>(session.state_bytes);
         // 批4：同步按需读路径（显式同步 env 或槽位不可用）在途读计入 R_inflight；
         // 槽位分派阶段为 0（§6.1）；overmem 关为 0（逐位不变）。

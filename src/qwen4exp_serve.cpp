@@ -1569,6 +1569,7 @@ struct Server::Impl {
         {
             engine::Qwen4expSessionBudgetInput binput;
             binput.limit_bytes = session->slot_budget.limit_bytes;  // 守卫口径 L（load 期已存）
+            binput.w_fix = session->slot_budget.w_fix;  // §6.1 常驻固定权重（load 期 plan 现算）
             binput.s_state = static_cast<std::int64_t>(session->state_bytes);
             // 批4：同步按需读路径在途读计入 R_inflight；槽位分派阶段为 0（§6.1）。
             binput.r_inflight = engine::qwen4exp_overmem_r_inflight(
@@ -3382,7 +3383,8 @@ int serveMain(int argc, char** argv) {
         engine::load_qwen4exp_weights(pool, plan, modelDir, weights, "j05.serve", ovReq,
                                       ovReq != nullptr ? &ovReserve : nullptr,
                                       ovReq != nullptr ? &slotPools : nullptr,
-                                      ovReq != nullptr ? &slotBudget : nullptr);
+                                      ovReq != nullptr ? &slotBudget : nullptr,
+                                      cfg.max_ctx);  // B2：load 期按配置（max_ctx）保守估算 S_state/R_inflight
     if (!st.ok()) {
         const std::string detail = std::string("[") + engine::to_string(st.code) + "] " +
                                    st.message;

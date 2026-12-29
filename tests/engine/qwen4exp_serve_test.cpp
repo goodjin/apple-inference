@@ -4996,6 +4996,7 @@ void testSessionBudgetRecheckRealEntry(Fx& fx, Synth& sm) {
         big.valid = true;
         big.guard_on = true;
         big.limit_bytes = 806912;        // = S_state(~802816) + 4×1024 → N=4
+        big.w_fix = 0;                    // 微型 serve fixture 无 W_fix（会话预算手构）
         big.per_expert_bytes = 1024;
         big.top_k = 2;
         big.total_aligned_experts_bytes = 8192;  // 8×1024
@@ -5027,6 +5028,7 @@ void testSessionBudgetRecheckRealEntry(Fx& fx, Synth& sm) {
             b.valid = true;
             b.guard_on = true;
             b.limit_bytes = 1;  // 1 字节：远小于会话状态 → 复核必拒
+            b.w_fix = 0;
             b.per_expert_bytes = 1;
             b.top_k = 2;
             b.total_aligned_experts_bytes = 2;

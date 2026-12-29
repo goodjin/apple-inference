@@ -268,17 +268,19 @@ struct OverMemReservationLedger;
 //   Σ_l b_l = 跨层一个专家的总字节（喂纯函数 per_expert_bytes）；
 //   total_aligned_experts_bytes = Σ_l layerAll_l（= per_expert × n_expert）。
 //
-// load 期（准入）：四分项全置 0 → 反算出的 N 是**上界**（剩余最大时的槽位数）。
-// execute 期（会话）：用真实 W_fix/S_state/T_peak/R_inflight 复核 N；不满足 → 准入拒绝
-// （口径与守卫一致：同一个纯函数 guardSolveSlotBudget + 同一组稳定码）。
+// load 期（准入）：B2 修复后按会话配置（max_ctx）保守估算 S_state/R_inflight 纳入反算
+// N = ⌊(L − W_fix − S_state_est − T_peak_est − R_inflight_est) / Σ_l b_l⌋（估算取不到 →
+// 确定性拒绝，不置 0 放行）。execute 期（会话）：用真实 W_fix/S_state/T_peak/R_inflight
+// 复核 N（真实 ≤ 保守估算 → 自然通过）；不满足 → 准入拒绝（口径与守卫一致：同一个纯函数
+// guardSolveSlotBudget + 同一组稳定码）。session_max_ctx=0 的旧调用方仍按四分项置 0 上界。
 struct OverMemSlotBudget {
     bool valid = false;               // load 期反算得出（守卫开且结果 Ok）
     bool guard_on = false;             // 守卫开（反算生效）；关 = 回落 top_k 等分
     std::int64_t limit_bytes = 0;      // L（守卫口径 min(M_avail−H, B_cap)）
     std::int64_t w_fix = 0;           // 常驻不可换出（除路由专家外的权重 + 固定开销）
-    std::int64_t s_state = 0;         // 会话状态（KV/indexer/SSM/PLE + 采样历史）
-    std::int64_t t_peak = 0;          // 临时区峰值（激活与中间量）
-    std::int64_t r_inflight = 0;      // 在途读取（槽位阶段 = 0，§6.1）
+    std::int64_t s_state = 0;         // load 期保守估算 S_state_est（按 max_ctx 配置的上界）
+    std::int64_t t_peak = 0;          // 临时区峰值（准入期保守 = 0）
+    std::int64_t r_inflight = 0;      // load 期保守估算 R_inflight_est（同步路径上界，同 rInflightWorstCaseBytes）
     std::int64_t per_expert_bytes = 0;      // Σ_l b_l
     std::int64_t top_k = 0;                 // top-k
     std::int64_t total_aligned_experts_bytes = 0;  // Σ_l layerAll_l
@@ -299,7 +301,27 @@ HybridStatus load_qwen4exp_weights(::rt::BufferPool& pool, const Qwen4expPlan& p
                                    std::string_view task, const OverMemRequest* overmem,
                                    OverMemReservationLedger* reserve,
                                    std::vector<std::unique_ptr<::rt::VESlotPool>>* slot_pools_out = nullptr,
-                                   OverMemSlotBudget* budget_out = nullptr);
+                                   OverMemSlotBudget* budget_out = nullptr,
+                                   std::uint32_t session_max_ctx = 0);
+// session_max_ctx（B2 修复）：会话态配置（max_ctx）。非 0 且 overmem 开时，load 期按该
+// 配置保守估算 S_state（qwen4exp_estimate_session_state，与 open 期同口径）并把
+// R_inflight 保守上界（n_expert × max_l b_l，同 rInflightWorstCaseBytes）纳入
+// guardSolveSlotBudget 反算 N；budget_out 写出保守的 s_state/r_inflight。估算取不到 →
+// 确定性拒绝（不置 0 放行）。0 = 旧行为（S_state/R_inflight 置 0 上界；测试/未接线调用方）。
+
+// B2 修复：load 期会话态保守估算（返回 s_state / t_peak / r_inflight）。
+// s_state = 按 max_ctx 配置的会话态上界（与 open_qwen4exp_session 同几何口径，逐缓冲按
+// align 向上取整 → 真实 state_bytes ≤ 估算）；t_peak/r_inflight 在准入期由调用方另计
+// （r_inflight 取同步按需读路径上界，见 load_qwen4exp_weights）。ok=false = 估算取不到
+// （max_ctx 非法 / paged env 非法 / 与 K03 或页对齐冲突 / align 未知）。
+struct Qwen4expSessionStateEstimate {
+    std::int64_t s_state = 0;
+    std::int64_t t_peak = 0;
+    std::int64_t r_inflight = 0;
+};
+Qwen4expSessionStateEstimate qwen4exp_estimate_session_state(
+    const Qwen4expPlan& plan, std::uint32_t max_ctx, bool* ok,
+    std::uint64_t align = 0, std::string_view task = "g09.hybrid");
 
 // 释放全部权重缓冲。
 void release_qwen4exp_weights(rt::BufferPool& pool, Qwen4expWeights* weights);

@@ -48,6 +48,7 @@ using engine::OverMemShardSource;
 using engine::Qwen4expPlan;
 using engine::Qwen4expPlanStatus;
 using engine::Qwen4expTensor;
+using engine::Qwen4expTensorCategory;
 using engine::to_string;
 
 int g_ran = 0;
@@ -956,79 +957,13 @@ void testOverMemSlotSegmentFills() {
     (void)n_expert;
 }
 
-// L-VADMIT-B：默认全内存路径也强制预算校验。守卫关（QWEN4EXP_GUARD 不设/0）时，
-// 命令行显式 --overmem-budget 1（1 字节 vs 微型 plan 数千字节预留）→ 加载准入必拒
-// （现有拒绝码 CapacityExceeded，exit≠0 语义，带 total reservation / budget / 缺额）。
-// 对照：守卫关 + 不给 --overmem-budget（overmem_cli_budget()==-1）→ 默认全内存
-// 路径逐位不变（加载成功）。合成小模型，不碰真实权重。
-void testGuardOffForcedBudgetCheck() {
-    MiniWorld w;
-    std::string why;
-    if (!setupMiniWorld(&w, &why)) {
-        skip("guard_off_forced_budget_check", why);
-        return;
-    }
-    const std::string name = "guard_off_forced_budget_check";
-    // 守卫关（不设 QWEN4EXP_GUARD；子进程环境无该变量即默认 0）。
-    struct CliBudgetRestore {
-        long long old;
-        explicit CliBudgetRestore(long long v) : old(engine::overmem_cli_budget()) {
-            engine::overmem_set_cli_budget(v);
-        }
-        ~CliBudgetRestore() { engine::overmem_set_cli_budget(old); }
-    };
-    // (1) 守卫关 + --overmem-budget 1 → 必拒（CapacityExceeded，带缺额）。
-    {
-        CliBudgetRestore cb(engine::overmem_budget_bytes("1"));
-        engine::Qwen4expWeights weights;
-        engine::OverMemReservationLedger ledger;
-        engine::OverMemRequest req;
-        req.mode = "m";
-        req.budget = "1";
-        const HybridStatus st = engine::load_qwen4exp_weights(
-            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger);
-        const bool rejected = !st.ok() &&
-                              st.code == engine::HybridCode::CapacityExceeded &&
-                              st.message.find("total reservation") != std::string::npos &&
-                              st.message.find("overmem budget(1)") != std::string::npos &&
-                              st.message.find("shortfall") != std::string::npos;
-        report(name + "_reject", rejected,
-               rejected ? std::string()
-                        : ("守卫关+budget=1 应 CapacityExceeded 拒收带缺额，实际 code=" +
-                           std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
-    }
-    // (2) 守卫关 + 不给 --overmem-budget（未登记 -1）→ 默认全内存路径逐位不变（放行）。
-    {
-        CliBudgetRestore cb(-1);
-        engine::Qwen4expWeights weights;
-        engine::OverMemReservationLedger ledger;
-        const HybridStatus st = engine::load_qwen4exp_weights(
-            w.pool, w.plan, w.dir, weights, "g09.hybrid", nullptr, &ledger);
-        const bool okPath = st.ok() && weights.token_embd_host != nullptr &&
-                             ledger.pending_count() == 0;
-        report(name + "_default_unchanged", okPath,
-               okPath ? std::string()
-                      : ("守卫关+无预算 应放行且 off 路径逐位不变，实际 code=" +
-                         std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
-    }
-    // (3) 守卫关 + --overmem-budget 足够大 → 放行（预算校验不误伤合法预算）。
-    {
-        CliBudgetRestore cb(engine::overmem_budget_bytes("1073741824"));
-        engine::Qwen4expWeights weights;
-        engine::OverMemReservationLedger ledger;
-        engine::OverMemRequest req;
-        req.mode = "m";
-        req.budget = "1073741824";
-        const HybridStatus st = engine::load_qwen4exp_weights(
-            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger);
-        const bool okPath = st.ok() && weights.token_embd_host != nullptr;
-        report(name + "_budget_ok_passes", okPath,
-               okPath ? std::string()
-                      : ("守卫关+budget=1GiB 应放行，实际 code=" +
-                         std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
-    }
-}
-
+// L-VADMIT-B（口径修正）：守卫关但显式带 --overmem-budget 时，加载准入按超内存
+// 路径**实际预留**（§6.1 逐槽位 N×Σ_l b_l，非整组全权重）核预算：用 guardSolveSlotBudget
+// 反算 N（L=budget，与守卫 env 取 min）——N<top_k → 拒并列 B_min 缺额；N≥n_expert →
+// 「over-memory not needed」；N 合法 → 放行，逐槽位预留。合成小模型，不碰真实权重。
+// 微型 spec 单层 MoE：n_expert=4, top_k=2, 每段 36 B、alignUp32=64、b_l=192、
+// total_aligned_experts_bytes=768（与 testSlotBudgetWiredAdmission 同几何，期望值从
+// plan 现算不写死）。
 // 三态用例：通过引擎公开入口直接驱动 allocAndRead（不依赖完整 plan）。
 // 用 engine 内部 LoadCtx 不可行（匿名），改为经 load_qwen4exp_weights 的完整微型
 // plan——但完整 plan 体量大。折中：用 BufferPool + 自读分片复刻 allocAndRead 的
@@ -1054,6 +989,7 @@ struct MiniBudgetGeom {
     std::uint64_t layer_all = 0;       // 单层三段整层对齐字节和
     std::uint64_t per_expert = 0;     // Σ_l b_l（每层一个专家，每段对齐后求和）
     std::uint64_t total_experts = 0;  // Σ_l layerAll_l（全部专家对齐后总字节）
+    std::uint64_t w_fix = 0;          // §6.1 常驻固定权重：全局 + 层内非路由专家张量字节和
 };
 
 // 从 plan 几何现算预算分项（与引擎准入块同口径：页对齐 32）。
@@ -1061,6 +997,8 @@ struct MiniBudgetGeom {
 // total = per_expert × n_expert（与 per_expert 同口径，喂守卫 NotNeeded 判据）。
 // 批1 旧口径 b_l=layerAll/n_expert=120 与批2 槽位填充 192 分歧，统一为 192
 // （微型 spec：每段 36 B、alignUp32=64、三段和 192、n_expert=4 → total=768）。
+// W_fix：全局张量 + 层内非专家张量（路由专家 = ffn_{gate,up,down}_exps，与引擎
+// 准入块同口径从 plan 现算，不写死）。
 MiniBudgetGeom miniBudgetGeom(const Qwen4expPlan& plan) {
     MiniBudgetGeom g;
     const auto& hp = plan.hparams();
@@ -1081,7 +1019,150 @@ MiniBudgetGeom miniBudgetGeom(const Qwen4expPlan& plan) {
     }
     // total = per_expert × n_expert（与 per_expert 同口径）。
     g.total_experts = g.per_expert * static_cast<std::uint64_t>(hp.n_expert);
+    // W_fix：全局张量 + 层内非路由专家张量（与引擎准入块同口径）。
+    for (const Qwen4expTensor* t : plan.tensors_by_category(
+             Qwen4expTensorCategory::Global)) {
+        g.w_fix += t->nbytes;
+    }
+    for (int il = 0; il < hp.block_count; ++il) {
+        const auto& desc = plan.layer(il);
+        for (const Qwen4expTensor& t : desc.tensors) {
+            const bool routedExpert =
+                t.slot == "ffn_gate_exps" || t.slot == "ffn_up_exps" ||
+                t.slot == "ffn_down_exps";
+            if (!routedExpert) g.w_fix += t.nbytes;
+        }
+    }
     return g;
+}
+
+void testGuardOffForcedBudgetCheck() {
+    MiniWorld w;
+    std::string why;
+    if (!setupMiniWorld(&w, &why)) {
+        skip("guard_off_forced_budget_check", why);
+        return;
+    }
+    const std::string name = "guard_off_forced_budget_check";
+    const MiniBudgetGeom geom = miniBudgetGeom(w.plan);
+    const std::uint64_t perExpert = geom.per_expert;      // =192
+    const std::uint64_t wFix = geom.w_fix;                // §6.1 常驻固定权重（plan 现算）
+    const int top_k = w.plan.hparams().n_expert_used;     // =2
+    // 守卫关（不设 QWEN4EXP_GUARD；子进程环境无该变量即默认 0）。
+    struct CliBudgetRestore {
+        long long old;
+        explicit CliBudgetRestore(long long v) : old(engine::overmem_cli_budget()) {
+            engine::overmem_set_cli_budget(v);
+        }
+        ~CliBudgetRestore() { engine::overmem_set_cli_budget(old); }
+    };
+    // (1) 守卫关 + --overmem-budget 1（1 字节 < W_fix）→ 必拒（CapacityExceeded）。
+    //     W_fix 计入后 L=1 < fixed=W_fix → NegativeResidual（N=0 且负剩余）；若
+    //     W_fix ≤ L < W_fix+top_k×per_expert 则 BelowTopK——两者都是带 B_min/缺额的
+    //     确定性拒绝，断言覆盖两种拒因码。
+    {
+        CliBudgetRestore cb(engine::overmem_budget_bytes("1"));
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        engine::OverMemRequest req;
+        req.mode = "m";
+        req.budget = "1";
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger);
+        const bool rejectCode = st.message.find("slot_budget_negative_residual") !=
+                                    std::string::npos ||
+                                st.message.find("slot_budget_below_top_k") != std::string::npos;
+        const bool rejected = !st.ok() &&
+                              st.code == engine::HybridCode::CapacityExceeded &&
+                              rejectCode &&
+                              st.message.find("B_min=") != std::string::npos &&
+                              st.message.find("shortfall") != std::string::npos &&
+                              st.message.find("budget=1") != std::string::npos;
+        report(name + "_reject", rejected,
+               rejected ? std::string()
+                        : ("守卫关+budget=1 应按新口径拒收（N<top_k/B_min/缺额），实际 code=" +
+                           std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
+    }
+    // (2) 守卫关 + 不给 --overmem-budget（未登记 -1）→ 默认全内存路径逐位不变（放行）。
+    {
+        CliBudgetRestore cb(-1);
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", nullptr, &ledger);
+        const bool okPath = st.ok() && weights.token_embd_host != nullptr &&
+                             ledger.pending_count() == 0;
+        report(name + "_default_unchanged", okPath,
+               okPath ? std::string()
+                      : ("守卫关+无预算 应放行且 off 路径逐位不变，实际 code=" +
+                         std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
+    }
+    // (3) 守卫关 + --overmem-budget ≥ 全部专家对齐总字节（N≥n_expert）→「不需要超内存」
+    //     （新口径按 NotNeeded 拒，不再拿整组全权重比预算；预算 1 GiB 远大于微型 spec
+    //     的 768 B 专家总量）。
+    {
+        CliBudgetRestore cb(engine::overmem_budget_bytes("1073741824"));
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        engine::OverMemRequest req;
+        req.mode = "m";
+        req.budget = "1073741824";
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger);
+        const bool rejected = !st.ok() &&
+                              st.code == engine::HybridCode::CapacityExceeded &&
+                              st.message.find("over-memory not needed") != std::string::npos &&
+                              st.message.find("total_aligned_experts_bytes") != std::string::npos;
+        report(name + "_not_needed_errors", rejected,
+               rejected ? std::string()
+                        : ("守卫关+budget≥total 应报 over-memory not needed，实际 ok=" +
+                           std::to_string(st.ok()) + " msg=" + st.message));
+    }
+    // (4) 守卫关 + --overmem-budget 落在 [W_fix + top_k×per_expert, W_fix + total) →
+    //     N=⌊(budget−W_fix)/per_expert⌋ 合法 → 放行，逐槽位预留 N×Σb_l（§6.1 P_slot，
+    //     非整组全权重）。取 budget=W_fix + 3×per_expert → N=3（∈[top_k=2, n_expert=4)）。
+    {
+        const std::uint64_t budgetOk = wFix + 3ull * perExpert;
+        CliBudgetRestore cb(engine::overmem_budget_bytes(std::to_string(budgetOk)));
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        std::vector<std::unique_ptr<rt::VESlotPool>> pools;
+        engine::OverMemRequest req;
+        req.mode = "m";
+        req.budget = std::to_string(budgetOk);
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger, &pools);
+        const int block_count = w.plan.hparams().block_count;
+        const std::uint64_t expectN = (budgetOk - wFix) / perExpert;  // =3
+        bool built = (static_cast<int>(pools.size()) == block_count);
+        for (int il = 0; built && il < block_count; ++il) {
+            if (pools[static_cast<std::size_t>(il)] == nullptr) { built = false; break; }
+            if (pools[static_cast<std::size_t>(il)]->slotCount() !=
+                static_cast<std::size_t>(expectN)) { built = false; break; }
+        }
+        // 槽位填充真实落地（批2）：slot_segments = block×N×3，专家整张量不整组常驻。
+        const std::size_t expectSegs =
+            static_cast<std::size_t>(block_count) * static_cast<std::size_t>(expectN) * 3u;
+        bool noWhole = true;
+        for (int il = 0; noWhole && il < block_count; ++il) {
+            const auto& lw = weights.layers[static_cast<std::size_t>(il)];
+            if (lw.ffn_gate_exps != 0 || lw.ffn_up_exps != 0 || lw.ffn_down_exps != 0) {
+                noWhole = false;
+            }
+        }
+        const bool okPath = st.ok() && built &&
+                            weights.slot_segments.size() == expectSegs && noWhole &&
+                            expectN >= static_cast<std::uint64_t>(top_k) &&
+                            expectN < static_cast<std::uint64_t>(w.plan.hparams().n_expert);
+        report(name + "_budget_ok_passes", okPath,
+               okPath ? std::string()
+                      : ("守卫关+budget=W_fix+3×per_expert 应放行并逐槽位预留 N=" +
+                         std::to_string(expectN) + "，实际 ok=" + std::to_string(st.ok()) +
+                         " built=" + std::to_string(built) + " segs=" +
+                         std::to_string(weights.slot_segments.size()) + "/" +
+                         std::to_string(expectSegs) + " noWhole=" + std::to_string(noWhole) +
+                         " msg=" + st.message));
+    }
 }
 
 void testSlotBudgetWiredAdmission() {
@@ -1095,16 +1176,17 @@ void testSlotBudgetWiredAdmission() {
     const int top_k = w.plan.hparams().n_expert_used;  // = 2
     const int n_expert = w.plan.hparams().n_expert;     // = 4
     // 预算几何从 plan 现算（不写死）：per_expert=Σ_l b_l（批3 口径：每段 alignUp 后
-    // 求和 = 192）、total=Σ_l layerAll_l（= 768）。
+    // 求和 = 192）、total=Σ_l layerAll_l（= 768）、W_fix=非路由专家张量字节和。
     const MiniBudgetGeom geom = miniBudgetGeom(w.plan);
     const std::uint64_t perExpert = geom.per_expert;
     const std::uint64_t totalExperts = geom.total_experts;
-    // N=⌊L/per_expert⌋，需 top_k < N < n_expert → N=3 → L ∈ [3×per_expert, total)。
-    const std::uint64_t lOk = 3ull * perExpert;
-    // 预算不足：L < top_k×per_expert → N < top_k → BelowTopK。
-    const std::uint64_t lLow = perExpert;
-    // 覆盖全部专家：L ≥ total → NotNeeded。
-    const std::uint64_t lAll = totalExperts;
+    const std::uint64_t wFix = geom.w_fix;
+    // N=⌊(L−W_fix)/per_expert⌋，需 top_k < N < n_expert → N=3 → L ∈ [W_fix+3×per_expert, W_fix+total)。
+    const std::uint64_t lOk = wFix + 3ull * perExpert;
+    // 预算不足：L < W_fix + top_k×per_expert → N < top_k → BelowTopK。
+    const std::uint64_t lLow = wFix + perExpert;
+    // 覆盖全部专家：L − W_fix ≥ total → NotNeeded。
+    const std::uint64_t lAll = wFix + totalExperts;
 
     struct EnvRestore {
         std::vector<std::string> had;  // 每项 "key=val"；原本不存在则 "key=\x01"
@@ -1147,8 +1229,8 @@ void testSlotBudgetWiredAdmission() {
         const HybridStatus st = engine::load_qwen4exp_weights(
             w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger, &pools);
         const bool ok = st.ok();
-        // 反算 N = ⌊L / per_expert⌋（per_expert 从 plan 几何现算，不写死）。
-        expectN = lOk / perExpert;
+        // 反算 N = ⌊(L − W_fix) / per_expert⌋（per_expert 从 plan 几何现算，不写死）。
+        expectN = (lOk - wFix) / perExpert;
         bool built = (static_cast<int>(pools.size()) == block_count);
         for (int il = 0; built && il < block_count; ++il) {
             if (pools[static_cast<std::size_t>(il)] == nullptr) { built = false; break; }
@@ -1180,8 +1262,8 @@ void testSlotBudgetWiredAdmission() {
                        std::to_string(ok) + " built=" + std::to_string(built) + " msg=" +
                        st.message));
     }
-    // (2) 预算不足：固定分项=0，per_expert=Σ_l b_l，top_k=2 → B_min=top_k×per_expert。
-    //     取 L=lLow=per_expert → N=1 < top_k → BelowTopK 确定性拒绝（带 B_min/缺额）。
+    // (2) 预算不足：W_fix 计入，per_expert=Σ_l b_l，top_k=2 → B_min=W_fix+top_k×per_expert。
+    //     取 L=lLow=W_fix+per_expert → N=1 < top_k → BelowTopK 确定性拒绝（带 B_min/缺额）。
     {
         EnvRestore env({"QWEN4EXP_GUARD", "QWEN4EXP_GUARD_M_AVAIL", "QWEN4EXP_GUARD_H",
                         "QWEN4EXP_GUARD_B_CAP"});
@@ -1208,7 +1290,7 @@ void testSlotBudgetWiredAdmission() {
                       std::to_string(st.ok()) + " code=" +
                       std::to_string(static_cast<int>(st.code)) + " msg=" + st.message));
     }
-    // (3) L 覆盖全部专家：L=total=Σ_l layerAll_l → N=⌊total/per_expert⌋=n_expert →
+    // (3) L 覆盖全部专家：L=W_fix+total → N=⌊total/per_expert⌋=n_expert →
     //     NotNeeded 报错（不需要超内存，不静默改跑全内存）。
     {
         EnvRestore env({"QWEN4EXP_GUARD", "QWEN4EXP_GUARD_M_AVAIL", "QWEN4EXP_GUARD_H",
@@ -1297,9 +1379,10 @@ void testSlotBudgetWiredAdmission() {
 }
 
 // 批1 骨架反例：execute 期会话预算复核（未知①）。
-// load 期反算 N 时四分项全置 0（N 是上界）；open 期拿到真实 S_state 后，会话侧复核
-// 同一纯函数口径。S_state 大到使 L 不够 → 确定性拒绝（session slot budget recheck
-// failed、带 B_min/缺额）；S_state 小 → 通过。
+// load 期反算 N 时 W_fix 已计入、S_state/T_peak/R_inflight 置 0（N 是上界）；open 期
+// 拿到真实 S_state 后，会话侧复核同一纯函数口径（W_fix 从 load 期预算带入）。S_state
+// 大到使 L 不够 → 确定性拒绝（session slot budget recheck failed、带 B_min/缺额）；
+// S_state 小 → 通过。
 void testSessionBudgetRecheck() {
     MiniWorld w;
     std::string why;
@@ -1313,7 +1396,8 @@ void testSessionBudgetRecheck() {
     const MiniBudgetGeom geom = miniBudgetGeom(w.plan);
     const std::uint64_t perExpert = geom.per_expert;
     const std::uint64_t totalExperts = geom.total_experts;
-    const std::uint64_t lOk = 3ull * perExpert;
+    const std::uint64_t wFix = geom.w_fix;
+    const std::uint64_t lOk = wFix + 3ull * perExpert;
 
     struct EnvRestore {
         std::vector<std::string> had;
@@ -1335,8 +1419,8 @@ void testSessionBudgetRecheck() {
         }
     };
 
-    // (1) 复核拒绝：S_state 大到 N 复核值 < top_k。取 s_state = lOk − top_k×per_expert
-    //     （= 3×b − 2×b = b）→ N=1 < top_k=2 → BelowTopK 拒绝、带 B_min/缺额。
+    // (1) 复核拒绝：S_state 大到 N 复核值 < top_k。取 s_state = lOk − W_fix − top_k×per_expert
+    //     （= 3b − 2b = b）→ N=1 < top_k=2 → BelowTopK 拒绝、带 B_min/缺额。
     {
         EnvRestore env({"QWEN4EXP_GUARD", "QWEN4EXP_GUARD_M_AVAIL", "QWEN4EXP_GUARD_H",
                         "QWEN4EXP_GUARD_B_CAP"});
@@ -1354,11 +1438,11 @@ void testSessionBudgetRecheck() {
         req.budget = std::to_string(lOk);
         const HybridStatus st = engine::load_qwen4exp_weights(
             w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger, &pools, &budget);
-        const std::uint64_t sState = lOk - static_cast<std::uint64_t>(top_k) * perExpert;
+        const std::uint64_t sState = lOk - wFix - static_cast<std::uint64_t>(top_k) * perExpert;
         const std::int64_t limitL =
             engine::qwen4exp_overmem_budget_limit().limit_bytes;
         engine::Qwen4expSession session;
-        session.slot_budget = budget;   // load 期反算结果（N=3，四分项 0）
+        session.slot_budget = budget;   // load 期反算结果（N=3，W_fix 已入 budget）
         engine::Qwen4expSessionBudgetInput binput;
         binput.s_state = static_cast<std::int64_t>(sState);
         binput.limit_bytes = limitL;
@@ -1384,9 +1468,9 @@ void testSessionBudgetRecheck() {
     {
         EnvRestore env({"QWEN4EXP_GUARD", "QWEN4EXP_GUARD_M_AVAIL", "QWEN4EXP_GUARD_H",
                         "QWEN4EXP_GUARD_B_CAP"});
-        // L = top_k×per_expert + S_state上界 + 余量（这里用 per_expert×1000 作 L，确保
-        // N=⌊(L−S_state)/per_expert⌋ ≥ top_k 且 L < total）。
-        const std::uint64_t lPass = perExpert * 1000;
+        // L = W_fix + top_k×per_expert + S_state上界 + 余量（这里用 W_fix + per_expert×1000
+        // 作 L，确保 N=⌊(L−W_fix−S_state)/per_expert⌋ ≥ top_k 且 L < total）。
+        const std::uint64_t lPass = wFix + perExpert * 1000;
         setenv("QWEN4EXP_GUARD", "1", 1);
         setenv("QWEN4EXP_GUARD_M_AVAIL", std::to_string(lPass).c_str(), 1);
         setenv("QWEN4EXP_GUARD_H", "0", 1);
@@ -1399,6 +1483,7 @@ void testSessionBudgetRecheck() {
         session.slot_budget.valid = true;
         session.slot_budget.guard_on = true;
         session.slot_budget.limit_bytes = static_cast<std::int64_t>(lPass);
+        session.slot_budget.w_fix = static_cast<std::int64_t>(wFix);  // §6.1 常驻固定权重
         session.slot_budget.per_expert_bytes = static_cast<std::int64_t>(perExpert);
         session.slot_budget.top_k = top_k;
         session.slot_budget.total_aligned_experts_bytes =
@@ -1498,6 +1583,159 @@ void testSessionBudgetRecheck() {
             engine::qwen4exp_session_slot_budget_recheck(session, binput, "g09.hybrid");
         report("session_budget_recheck_skipped_when_guard_off", rst.ok(),
                rst.ok() ? std::string() : ("守卫关应跳过复核（逐位不变），实际 msg=" + rst.message));
+    }
+}
+
+// B2 修复：load 期按配置（max_ctx）保守估算 S_state/R_inflight 纳入预算反算。
+// 验收：估算 ≥ open 期真实 state_bytes；load 期 budget_out 写出保守 s_state/r_inflight，
+// N = ⌊(L − W_fix − S_state_est − R_inflight_est) / per_expert⌋；execute 期用真实 S_state
+// 复核通过；估算取不到 → 确定性拒绝（不置 0 放行）。
+void testB2LoadTimeSessionStateEstimate() {
+    MiniWorld w;
+    std::string why;
+    if (!setupMiniWorld(&w, &why)) {
+        skip("b2_load_time_session_state_estimate", why);
+        return;
+    }
+    const int top_k = w.plan.hparams().n_expert_used;
+    const int n_expert = w.plan.hparams().n_expert;
+    const MiniBudgetGeom geom = miniBudgetGeom(w.plan);
+    const std::uint64_t perExpert = geom.per_expert;
+    const std::uint64_t wFix = geom.w_fix;
+    const std::uint32_t kMaxCtx = 64;
+    const std::uint64_t align = w.pool.usableAlignment();
+
+    struct EnvRestore {
+        std::vector<std::string> had;
+        explicit EnvRestore(std::vector<std::string> ks) {
+            for (auto& k : ks) {
+                const char* v = std::getenv(k.c_str());
+                if (v) had.push_back(k + "=" + std::string(v));
+                else had.push_back(k + "=\x01");
+            }
+        }
+        ~EnvRestore() {
+            for (const auto& spec : had) {
+                const std::string k = spec.substr(0, spec.find('='));
+                const std::string val = spec.substr(spec.find('=') + 1);
+                if (val == "\x01") unsetenv(k.c_str());
+                else setenv(k.c_str(), val.c_str(), 1);
+            }
+        }
+    };
+
+    // (1) 估算与 open 期真实 state_bytes 同口径：保守 ≥ 真实。
+    bool estOk = false;
+    const engine::Qwen4expSessionStateEstimate est =
+        engine::qwen4exp_estimate_session_state(w.plan, kMaxCtx, &estOk, align, "g09.hybrid");
+    engine::Qwen4expSession probe;
+    const HybridStatus ost = engine::open_qwen4exp_session(w.pool, w.plan, kMaxCtx, probe);
+    const bool covers = estOk && ost.ok() && est.s_state > 0 &&
+                        static_cast<std::uint64_t>(est.s_state) >= probe.state_bytes;
+    const std::uint64_t realStateBytes = probe.state_bytes;
+    if (ost.ok()) engine::release_qwen4exp_session(w.pool, &probe);
+    report("b2_estimate_covers_open_state_bytes", covers,
+           covers ? std::string()
+                  : ("估算应 ≥ open 期真实 state_bytes：estOk=" + std::to_string(estOk) +
+                     " est=" + std::to_string(est.s_state) + " real=" +
+                     std::to_string(realStateBytes) + " open=" + std::to_string(ost.ok())));
+
+    // (2) load 期纳入反算：单层微型 plan → max_l b_l = per_expert；R_inflight_est =
+    //     n_expert × max_l b_l（同 rInflightWorstCaseBytes）；L 取 residual = 3×per_expert
+    //     → N=3（> top_k=2 且 < n_expert=4）。
+    const std::uint64_t sEst = estOk ? static_cast<std::uint64_t>(est.s_state) : 0;
+    const std::uint64_t rEst = static_cast<std::uint64_t>(n_expert) * perExpert;
+    const std::uint64_t lB2 = wFix + sEst + rEst + 3ull * perExpert;
+    {
+        EnvRestore env({"QWEN4EXP_GUARD", "QWEN4EXP_GUARD_M_AVAIL", "QWEN4EXP_GUARD_H",
+                        "QWEN4EXP_GUARD_B_CAP"});
+        setenv("QWEN4EXP_GUARD", "1", 1);
+        setenv("QWEN4EXP_GUARD_M_AVAIL", std::to_string(lB2).c_str(), 1);
+        setenv("QWEN4EXP_GUARD_H", "0", 1);
+        setenv("QWEN4EXP_GUARD_B_CAP", std::to_string(lB2).c_str(), 1);
+        engine::overmem_set_cli_budget(-1);
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        std::vector<std::unique_ptr<rt::VESlotPool>> pools;
+        engine::OverMemSlotBudget budget;
+        engine::OverMemRequest req;
+        req.mode = "m";
+        req.budget = std::to_string(lB2);
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger, &pools, &budget, kMaxCtx);
+        const std::uint64_t expectN = (lB2 - wFix - sEst - rEst) / perExpert;
+        bool built = (static_cast<int>(pools.size()) == w.plan.hparams().block_count);
+        for (int il = 0; built && il < w.plan.hparams().block_count; ++il) {
+            if (pools[static_cast<std::size_t>(il)] == nullptr ||
+                pools[static_cast<std::size_t>(il)]->slotCount() != expectN) {
+                built = false;
+            }
+        }
+        const bool pass = st.ok() && estOk && built && expectN == 3 &&
+                          expectN != static_cast<std::uint64_t>(top_k) &&
+                          budget.s_state == static_cast<std::int64_t>(sEst) &&
+                          budget.r_inflight == static_cast<std::int64_t>(rEst) &&
+                          budget.slots == expectN;
+        report("b2_load_solves_n_with_conservative_state", pass,
+               pass ? std::string()
+                    : ("load 应纳入保守 S_state/R_inflight 并反算 N=3，实际 ok=" +
+                       std::to_string(st.ok()) + " estOk=" + std::to_string(estOk) +
+                       " expectN=" + std::to_string(expectN) + " slots=" +
+                       std::to_string(budget.slots) + " budget.s_state=" +
+                       std::to_string(budget.s_state) + " sEst=" + std::to_string(sEst) +
+                       " budget.r_inflight=" + std::to_string(budget.r_inflight) +
+                       " rEst=" + std::to_string(rEst) + " msg=" + st.message));
+        // (3) execute 期复核（真实 S_state ≤ 估算、槽位路径 R_inflight=0）通过。
+        //     微型 spec total=768 太小，放大 total 避免 NotNeeded（真实模型 total 远大于 L）。
+        if (st.ok()) {
+            engine::OverMemSlotBudget b2 = budget;
+            b2.total_aligned_experts_bytes = static_cast<std::int64_t>(perExpert) * 100000;
+            engine::Qwen4expSession sess;
+            const HybridStatus o2 = engine::open_qwen4exp_session(w.pool, w.plan, kMaxCtx, sess);
+            sess.slot_budget = b2;
+            engine::Qwen4expSessionBudgetInput binput;
+            binput.limit_bytes = b2.limit_bytes;
+            binput.w_fix = b2.w_fix;
+            binput.s_state = static_cast<std::int64_t>(sess.state_bytes);
+            binput.r_inflight = 0;  // 槽位分派阶段 R_inflight=0（≤ 保守估算）
+            const HybridStatus rst =
+                engine::qwen4exp_session_slot_budget_recheck(sess, binput, "g09.hybrid");
+            const bool recheckPass = o2.ok() && realStateBytes <= sEst && rst.ok();
+            report("b2_execute_recheck_passes_with_conservative_budget", recheckPass,
+                   recheckPass ? std::string()
+                               : ("保守估算预算下 execute 复核应通过，实际 open=" +
+                                  std::to_string(o2.ok()) + " recheck ok=" +
+                                  std::to_string(rst.ok()) + " msg=" + rst.message));
+            if (o2.ok()) engine::release_qwen4exp_session(w.pool, &sess);
+        }
+        engine::release_qwen4exp_weights(w.pool, &weights);
+    }
+    // (4) 估算取不到（max_ctx 超出 [1, 2^24]）→ 确定性拒绝，不得置 0 放行。
+    {
+        EnvRestore env({"QWEN4EXP_GUARD", "QWEN4EXP_GUARD_M_AVAIL", "QWEN4EXP_GUARD_H",
+                        "QWEN4EXP_GUARD_B_CAP"});
+        setenv("QWEN4EXP_GUARD", "1", 1);
+        setenv("QWEN4EXP_GUARD_M_AVAIL", std::to_string(lB2).c_str(), 1);
+        setenv("QWEN4EXP_GUARD_H", "0", 1);
+        setenv("QWEN4EXP_GUARD_M_AVAIL", std::to_string(lB2).c_str(), 1);
+        engine::overmem_set_cli_budget(-1);
+        engine::Qwen4expWeights weights;
+        engine::OverMemReservationLedger ledger;
+        std::vector<std::unique_ptr<rt::VESlotPool>> pools;
+        engine::OverMemSlotBudget budget;
+        engine::OverMemRequest req;
+        req.mode = "m";
+        req.budget = std::to_string(lB2);
+        const HybridStatus st = engine::load_qwen4exp_weights(
+            w.pool, w.plan, w.dir, weights, "g09.hybrid", &req, &ledger, &pools, &budget,
+            (1u << 24) + 1u);
+        const bool rejected = !st.ok() &&
+                              st.message.find("slot_budget_missing_s_state_estimate") !=
+                                  std::string::npos;
+        report("b2_estimate_unavailable_rejects", rejected,
+               rejected ? std::string()
+                        : ("估算取不到应确定性拒绝（slot_budget_missing_s_state_estimate），实际 "
+                           "ok=" + std::to_string(st.ok()) + " msg=" + st.message));
     }
 }
 
@@ -1765,6 +2003,7 @@ int main(int argc, char** argv) {
     // VC03-2：纯预算函数接进准入——N 来源由 top_k 改预算反算（含 4 反例）
     testSlotBudgetWiredAdmission();
     testSessionBudgetRecheck();
+    testB2LoadTimeSessionStateEstimate();
     // L-VADMIT-B：默认路径强制预算校验（守卫关 + --overmem-budget 超限必拒）
     testGuardOffForcedBudgetCheck();
     // E. 五入口共享预检（inspect/bench/generate/serve 同口径）
